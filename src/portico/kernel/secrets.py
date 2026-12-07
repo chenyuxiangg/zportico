@@ -1,0 +1,108 @@
+"""密钥存储与按清单授权的读取代理。
+
+配置文件里只写 `${secret:NAME}`；插件只能读取清单里声明过的密钥名。
+M0 使用 0600 权限的本地文件后端，age 加密 / 系统钥匙串计划在 M5 替换。
+"""
+from __future__ import annotations
+
+import logging
+import os
+import re
+from pathlib import Path
+from typing import Any, Protocol
+
+import yaml
+
+from .errors import PermissionDenied
+
+_SECRET_RE = re.compile(r"\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+class SecretStore(Protocol):
+    def get(self, name: str) -> str | None: ...
+
+    def set(self, name: str, value: str) -> None: ...
+
+    def names(self) -> list[str]: ...
+
+
+class FileSecretStore:
+    def __init__(self, path: Path, *, logger: logging.Logger | None = None) -> None:
+        self.path = path
+        self._logger = logger or logging.getLogger("portico")
+        self._cache: dict[str, str] | None = None
+
+    def _load(self) -> dict[str, str]:
+        if self._cache is None:
+            if self.path.exists():
+                if self.path.stat().st_mode & 0o077:
+                    self._logger.warning("密钥文件 %s 的权限过宽，应为 0600", self.path)
+                raw = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+                self._cache = {str(k): str(v) for k, v in raw.items()}
+            else:
+                self._cache = {}
+        return self._cache
+
+    def get(self, name: str) -> str | None:
+        return self._load().get(name)
+
+    def set(self, name: str, value: str) -> None:
+        data = dict(self._load())
+        data[name] = value
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+        os.chmod(self.path, 0o600)
+        self._cache = data
+
+    def names(self) -> list[str]:
+        return sorted(self._load())
+
+
+class EnvSecretStore:
+    """仅用于本地调试：必须显式配置 `secrets_backend: env` 才启用。"""
+
+    def get(self, name: str) -> str | None:
+        return os.environ.get(name)
+
+    def set(self, name: str, value: str) -> None:
+        os.environ[name] = value
+
+    def names(self) -> list[str]:
+        return sorted(k for k in os.environ if k.isupper())
+
+
+class ScopedSecrets:
+    def __init__(
+        self,
+        store: SecretStore,
+        allowed: set[str],
+        *,
+        plugin_id: str,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self._store = store
+        self._allowed = set(allowed)
+        self._plugin_id = plugin_id
+        self._logger = logger or logging.getLogger("portico")
+
+    def get(self, name: str) -> str | None:
+        if name not in self._allowed:
+            self._logger.warning("插件 %s 读取了未声明的密钥 %s", self._plugin_id, name)
+            raise PermissionDenied(f"插件 {self._plugin_id} 未声明密钥 {name}")
+        return self._store.get(name)
+
+    def require(self, name: str) -> str:
+        value = self.get(name)
+        if value is None:
+            raise PermissionDenied(f"密钥 {name} 未配置")
+        return value
+
+    def resolve(self, text: str) -> str:
+        """把 `${secret:NAME}` 替换为明文；未声明的名字直接拒绝。"""
+        return _SECRET_RE.sub(lambda m: self.require(m.group(1)), text)
+
+
+def build_secret_store(config: Any, *, logger: logging.Logger | None = None) -> SecretStore:
+    if config.secrets_backend == "env":
+        return EnvSecretStore()
+    return FileSecretStore(config.base_dir / "secrets.yaml", logger=logger)
