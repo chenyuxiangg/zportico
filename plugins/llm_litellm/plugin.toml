@@ -1,0 +1,40 @@
+[plugin]
+id = "llm.litellm"
+name = "LLM LiteLLM"
+version = "0.1.0"
+api = "1"
+entry = "portico_llm_litellm:Plugin"
+provides = ["llm_provider"]
+requires = []
+depends = []
+optional = []
+isolation = "inproc"
+permissions = ["secrets:read", "network:egress"]
+secrets = [
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "GOOGLE_API_KEY",
+  "GEMINI_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "DASHSCOPE_API_KEY",
+  "ZHIPUAI_API_KEY",
+  "ZAI_API_KEY",
+  "MOONSHOT_API_KEY",
+  "OLLAMA_API_KEY",
+  "AZURE_API_KEY",
+  "LITELLM_MASTER_KEY",
+]
+egress = [
+  "api.openai.com",
+  "api.anthropic.com",
+  "generativelanguage.googleapis.com",
+  "aiplatform.googleapis.com",
+  "api.deepseek.com",
+  "dashscope.aliyuncs.com",
+  "open.bigmodel.cn",
+  "api.moonshot.cn",
+  "localhost",
+  "127.0.0.1",
+]
+
+[hooks]
