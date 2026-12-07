@@ -95,6 +95,7 @@ async def test_m0_closed_loop(tmp_path: Path):
             events = [f["event"] for f in frames]
             assert events[0] == "session.started"
             started = frames[0]["data"]
+            assert started["generation_id"] == f"{session['id']}:{started['request_id']}"
             assert "text.delta" in events
             assert events[-1] == "done"
             assert [f["id"] for f in frames] == sorted(f["id"] for f in frames)

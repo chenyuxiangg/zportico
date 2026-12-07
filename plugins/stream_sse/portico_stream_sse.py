@@ -55,6 +55,7 @@ def client_frame(ev: StreamEvent, context: dict[str, Any]) -> tuple[str, dict[st
         fields = {
             "session_id": context.get("session_id"),
             "message_id": context.get("message_id"),
+            "generation_id": context.get("generation_id"),
             "alias": context.get("alias"),
             "provider": ev.provider or context.get("provider"),
             "model": ev.model or context.get("model"),
