@@ -1,0 +1,8 @@
+[plugin]
+id = "stream.sse"
+name = "Stream SSE"
+version = "0.1.0"
+api = "1"
+entry = "portico_stream_sse:Plugin"
+provides = ["stream_encoder"]
+permissions = []
