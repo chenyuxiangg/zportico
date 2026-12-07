@@ -206,6 +206,18 @@ async def test_plugin_config_is_validated(make_harness, plugins_dir):
     await h2.stop()
 
 
+async def test_kernel_startup_is_idempotent(make_harness, plugins_dir):
+    """重复调用 startup() 不应把已启动的插件打回 failed（曾导致钩子重复注册）。"""
+    write_plugin(plugins_dir, "demo.idem", manifest='provides = ["thing"]', code=PROVIDES_THING)
+    h = make_harness()
+    await h.start()
+    await h.kernel.startup()
+    record = h.kernel.plugins.get("demo.idem")
+    assert record.state is PluginState.ACTIVE
+    assert h.kernel.capabilities.get("thing") is not None
+    await h.stop()
+
+
 async def test_disabled_in_config_is_not_started(make_harness, plugins_dir):
     write_plugin(plugins_dir, "demo.off", manifest="\n[hooks]\non_startup = {}", code=ORDER_CODE)
     h = make_harness(plugins={"demo.off": {"enabled": False}})

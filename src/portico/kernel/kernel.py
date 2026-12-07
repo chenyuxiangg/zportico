@@ -75,9 +75,11 @@ class Kernel:
     # ---------- 生命周期 ----------
 
     async def startup(self, app: Any | None = None) -> None:
-        """启动内核。"""
+        """启动内核。重复调用是幂等的：只绑定应用，不重复发现与加载插件。"""
         if app is not None:
             self.attach_app(app)
+        if self.started:
+            return
         self.storage.ensure_dirs()
         self.registry.load(self.config.models_file)
         self.plugins.discover()
