@@ -1,0 +1,11 @@
+[plugin]
+id = "router.priority"
+name = "Router Priority"
+version = "0.1.0"
+api = "1"
+entry = "portico_router_priority:Plugin"
+provides = ["router"]
+permissions = []
+
+[hooks]
+on_route = { priority = 50 }
