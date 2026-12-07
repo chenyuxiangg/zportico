@@ -5,14 +5,15 @@ import argparse
 import json
 import sys
 
-from portico import __version__
-from portico.kernel import Kernel, load_config
+from . import __version__
+from .kernel import Kernel, load_config
 
 
 def _parser() -> argparse.ArgumentParser:
+    # 子命令也接受 -c；用 SUPPRESS 避免子解析器的默认值覆盖顶层已给的值
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
-        "-c", "--config", default=None, help="配置文件路径（默认 ~/.portico/portico.yaml）"
+        "-c", "--config", default=argparse.SUPPRESS, help="配置文件路径（默认 ~/.portico/portico.yaml）"
     )
 
     parser = argparse.ArgumentParser(prog="portico", description="Portico 个人大模型网关")
@@ -42,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         import uvicorn
 
-        from portico.kernel.app import create_app
+        from .kernel.app import create_app
 
         if args.host:
             config.server.host = args.host
