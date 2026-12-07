@@ -571,3 +571,60 @@ async def test_chat_stop_is_not_implemented(client):
     body = response.json()
     assert body["error"]["code"] == "not_implemented"
     assert body["error"]["request_id"]
+
+
+class GroupsMeter:
+    """与 meter.sqlite 一致的 summary 形状：groups[{key, ...}] + totals。"""
+
+    def __init__(self) -> None:
+        self.records: list[Any] = []
+
+    async def record(self, usage: Any) -> None:
+        self.records.append(usage)
+
+    async def query(self, **filters: Any) -> list[dict[str, Any]]:
+        return []
+
+    async def summary(
+        self, since: str | None = None, until: str | None = None, group_by: str = "model"
+    ) -> dict[str, Any]:
+        return {
+            "group_by": group_by,
+            "filters": {"since": since, "until": until},
+            "totals": {"requests": 1, "input_tokens": 10, "output_tokens": 2, "cost_usd": 0.0},
+            "groups": [
+                {
+                    "key": "fake-model",
+                    "requests": 1,
+                    "input_tokens": 10,
+                    "output_tokens": 2,
+                    "cached_tokens": 0,
+                    "cost_usd": 0.0,
+                    "errors": 0,
+                    "avg_ttft_ms": 0.0,
+                }
+            ],
+        }
+
+
+async def test_usage_maps_meter_groups_to_items(client):
+    """回归：meter 能力的 summary 返回 groups 时，接口必须映射成 items（曾因此返回空列表）。"""
+    http, harness = client
+    harness.provide("meter", GroupsMeter(), plugin_id="harness.groups_meter", priority=2000)
+
+    response = await http.get("/api/v1/usage", params={"group_by": "model"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["items"] == [
+        {
+            "model": "fake-model",
+            "requests": 1,
+            "input_tokens": 10,
+            "output_tokens": 2,
+            "cached_tokens": 0,
+            "cost_usd": 0.0,
+            "errors": 0,
+            "avg_ttft_ms": 0.0,
+        }
+    ]
+    assert body["totals"]["requests"] == 1

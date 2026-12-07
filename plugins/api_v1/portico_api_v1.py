@@ -143,7 +143,15 @@ def _normalize_summary(raw: Any, group_by: str) -> dict[str, Any]:
         totals = dict(raw.get("totals") or {})
         items = raw.get("items")
         if items is None:
-            return {"items": [], "totals": totals}
+            # meter 能力的标准形状是 groups[{key, ...}]（见 meter.sqlite），映射成对外的 items
+            groups = raw.get("groups")
+            if groups is None:
+                return {"items": [], "totals": totals}
+            items = [
+                {group_by: group.get("key"), **{k: v for k, v in group.items() if k != "key"}}
+                for group in groups
+                if isinstance(group, dict)
+            ]
         return {"items": list(items), "totals": totals}
     if isinstance(raw, list):
         return _aggregate_rows(raw, group_by)
