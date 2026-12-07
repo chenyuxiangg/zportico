@@ -1,0 +1,154 @@
+import { describe, expect, it } from 'vitest'
+
+import { applyEvent, initialStreamState, streamReducer } from './streamReducer'
+
+describe('streamReducer', () => {
+  it('累积正文增量', () => {
+    let state = streamReducer(initialStreamState, { type: 'start' })
+    state = streamReducer(state, { type: 'delta', text: '你' })
+    state = streamReducer(state, { type: 'delta', text: '好' })
+    expect(state.text).toBe('你好')
+    expect(state.status).toBe('streaming')
+  })
+
+  it('累积推理增量，且与正文分开', () => {
+    let state = streamReducer(initialStreamState, { type: 'start' })
+    state = streamReducer(state, { type: 'delta', reasoning: '先想想' })
+    state = streamReducer(state, { type: 'delta', text: '答案' })
+    expect(state.reasoning).toBe('先想想')
+    expect(state.text).toBe('答案')
+  })
+
+  it('开始新一轮会清掉上一轮的内容', () => {
+    let state = streamReducer(initialStreamState, { type: 'start' })
+    state = streamReducer(state, { type: 'delta', text: '上一轮' })
+    state = streamReducer(state, { type: 'start' })
+    expect(state.text).toBe('')
+    expect(state.status).toBe('streaming')
+  })
+
+  it('记录 usage', () => {
+    const state = streamReducer(initialStreamState, {
+      type: 'event',
+      event: {
+        type: 'usage',
+        data: {
+          input_tokens: 1820,
+          output_tokens: 412,
+          reasoning_tokens: 30,
+          cached_tokens: 1100,
+          cost_usd: 0.0312,
+        },
+      },
+    })
+    expect(state.usage).toEqual({
+      input_tokens: 1820,
+      output_tokens: 412,
+      reasoning_tokens: 30,
+      cached_tokens: 1100,
+      cost_usd: 0.0312,
+    })
+  })
+
+  it('错误事件把状态置为 error', () => {
+    const state = streamReducer(initialStreamState, {
+      type: 'event',
+      event: { type: 'error', data: { code: 'upstream_error', message: '炸了', retryable: true } },
+    })
+    expect(state.status).toBe('error')
+    expect(state.error).toEqual({ code: 'upstream_error', message: '炸了', retryable: true })
+  })
+
+  it('done 收尾', () => {
+    const state = streamReducer(initialStreamState, {
+      type: 'event',
+      event: { type: 'done', data: { finish_reason: 'stop', message_id: 'm1' } },
+    })
+    expect(state.status).toBe('done')
+    expect(state.finishReason).toBe('stop')
+    expect(state.messageId).toBe('m1')
+  })
+
+  it('abort 标记为已停止', () => {
+    let state = streamReducer(initialStreamState, { type: 'start' })
+    state = streamReducer(state, { type: 'delta', text: '半句' })
+    state = streamReducer(state, { type: 'abort' })
+    expect(state.status).toBe('stopped')
+    expect(state.stopped).toBe(true)
+    expect(state.text).toBe('半句')
+  })
+
+  it('没有在生成时 abort 不改变状态', () => {
+    const state = streamReducer(initialStreamState, { type: 'abort' })
+    expect(state).toBe(initialStreamState)
+  })
+
+  it('session.started 记录会话与模型', () => {
+    const state = streamReducer(initialStreamState, {
+      type: 'event',
+      event: {
+        type: 'session.started',
+        data: {
+          session_id: 's1',
+          message_id: 'm1',
+          alias: 'smart',
+          provider: 'fake',
+          model: 'fake-model',
+        },
+      },
+    })
+    expect(state.sessionId).toBe('s1')
+    expect(state.messageId).toBe('m1')
+    expect(state.alias).toBe('smart')
+    expect(state.model).toBe('fake-model')
+  })
+
+  it('工具调用与引用会被记录下来', () => {
+    let state = streamReducer(initialStreamState, {
+      type: 'event',
+      event: { type: 'tool_call.delta', data: { call_id: 'c1', name: 'search', arguments: '{"q":' } },
+    })
+    state = streamReducer(state, {
+      type: 'event',
+      event: {
+        type: 'tool_call.done',
+        data: { call_id: 'c1', name: 'search', arguments: { q: 'x' }, requires_approval: true },
+      },
+    })
+    state = streamReducer(state, {
+      type: 'event',
+      event: { type: 'tool_result', data: { call_id: 'c1', output: { hits: 2 }, status: 'ok' } },
+    })
+    state = streamReducer(state, {
+      type: 'event',
+      event: { type: 'citation', data: { doc_id: 'd1', title: '设计文档', score: 0.9 } },
+    })
+
+    expect(state.tools).toHaveLength(1)
+    expect(state.tools[0].name).toBe('search')
+    expect(state.tools[0].arguments).toBe('{"q":"x"}')
+    expect(state.tools[0].requires_approval).toBe(true)
+    expect(state.tools[0].status).toBe('ok')
+    expect(state.citations).toHaveLength(1)
+    expect(state.citations[0].doc_id).toBe('d1')
+  })
+
+  it('连接断了给出可重试的失败', () => {
+    const state = streamReducer(initialStreamState, {
+      type: 'fail',
+      code: 'stream_interrupted',
+      message: '连接中断，请重新生成。',
+      retryable: true,
+    })
+    expect(state.status).toBe('error')
+    expect(state.error?.retryable).toBe(true)
+  })
+
+  it('applyEvent 与 reducer 的事件分支一致', () => {
+    const state = applyEvent(initialStreamState, {
+      type: 'text.delta',
+      data: { index: 0, text: '你好' },
+    })
+    expect(state.text).toBe('你好')
+  })
+})
