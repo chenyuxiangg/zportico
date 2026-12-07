@@ -1,0 +1,8 @@
+[plugin]
+id = "llm.fake"
+name = "Fake LLM"
+version = "0.1.0"
+api = "1"
+entry = "portico_llm_fake:Plugin"
+provides = ["llm_provider"]
+permissions = []
