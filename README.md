@@ -1,0 +1,37 @@
+# Portico
+
+只给自己用的大模型网关：微内核 + 插件总线，覆盖模型切换、Token 统计、流式响应、知识管理、记忆管理、任务编排。唯一客户端是自研浏览器端。
+
+- 设计文档：[`docs/design/portico-design-v2.0.html`](docs/design/portico-design-v2.0.html)
+- 开发计划：[`docs/development-plan.md`](docs/development-plan.md)
+
+## 快速开始
+
+```bash
+uv sync
+uv run portico serve            # 默认 127.0.0.1:8787
+uv run portico plugin check     # 校验清单、钩子签名、权限与依赖环
+```
+
+PyPI 较慢时可以让 uv 走镜像：`UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple uv sync`。
+
+前端开发：`cd web && npm install && npm run dev`（`/api` 代理到网关）；发布时 `npm run build`，产物由 `web.static` 插件同源托管。
+
+## 目录
+
+```text
+src/portico/kernel/   微内核：HTTP 承载、插件调度、事件总线
+src/portico/sdk/      插件 SDK：PluginBase、@hook、能力与上下文协议
+plugins/              内置插件（每个目录含 plugin.toml）
+web/                  前端源码（React + TypeScript + Vite）
+tests/                内核、插件契约、端到端测试
+docs/                 设计文档与开发计划
+```
+
+## 分支规范
+
+一特性一分支 `feat/<slug>`、一缺陷一分支 `fix/<slug>`；验证通过后 `git merge --no-ff` 合入 `main`。
+
+## 已知临时方案
+
+- 密钥存储目前使用 0600 权限的本地文件后端，age 加密 / 系统钥匙串计划在 M5 补齐。

@@ -1,0 +1,200 @@
+# Portico 开发计划
+
+> 依据：《Portico · 个人大模型网关方案设计》v2.0（2026-12-07），已随仓库存于 `docs/design/portico-design-v2.0.html`
+> 仓库：<https://github.com/chenyuxiangg/zportico>
+> 计划版本：v1.0（2026-12-07）
+
+## 1. 起点与前提
+
+- GitHub 上的 `zportico` 目前是**空仓库**（页面显示 "This repository is empty"），没有可拉取的历史代码，开发从零开始。
+- 当前开发环境里 git 的 smart-HTTP 端点不可达（握手被中断，SSH 无密钥），因此**先在本地提交与合并**；推送需要凭据或在你的环境执行（见 §8）。
+- 设计文档是唯一事实来源。本文只做拆解、排期与取舍记录（§7），不重新设计架构。
+
+## 2. 技术基线
+
+| 项 | 选择 |
+|---|---|
+| 语言 / 运行时 | Python 3.11+；`uv` 管理虚拟环境，`uv.lock` 锁定版本与哈希 |
+| 内核 | FastAPI（ASGI）+ Pluggy（钩子发现与校验）+ Pydantic v2（配置与协议模型） |
+| 模型层 | LiteLLM SDK，仅作为 `llm.litellm` 插件接入，不使用其 Proxy |
+| 存储 | SQLite（WAL）为主；LanceDB（M2）、DuckDB（M5）按需引入 |
+| 前端 | React + TypeScript + Vite + Tailwind CSS；构建产物由 `web.static` 插件同源托管 |
+| 目录 | `src/portico/{kernel,sdk}`、`plugins/<name>/`、`web/`、`tests/`、`docs/` |
+| 运行时数据 | `~/.portico/`（配置、密钥、SQLite、向量库、原始文档、日志） |
+
+## 3. 分支与合并规范
+
+1. **一特性一分支**：`feat/<slug>`；**一缺陷一分支**：`fix/<slug>`。分支从 `main` 切出，合并前先同步 `main`（`git fetch origin && git rebase origin/main`）。
+2. **验证通过才合并**：合并前必须满足 §6 的质量门；未通过不合并、不删除分支。
+3. **合并方式**：`git merge --no-ff <branch>` 合入 `main`，保留特性分支历史；合并后删除分支。
+4. **提交信息**：Conventional Commits，`feat(kernel): ...`、`fix(stream-sse): ...`。
+5. **仓库引导例外**：仓库为空，没有可分支的历史，`M0-0`（骨架、依赖、设计文档、本计划）直接作为 `main` 的初始提交。除此之外所有代码改动都走分支。
+6. 集成阶段发现的问题按缺陷处理：每个问题一个 `fix/` 分支，复现测试先失败、修复后通过，再合并。
+
+## 4. 里程碑与任务拆解
+
+工期为设计文档给出的单人投入估算，仅作参考。任务按依赖排序，括号内是分支名。
+
+### M0 最小闭环（设计估算 4–6 天）
+
+| 任务 | 交付 | 依赖 | 验证 |
+|---|---|---|---|
+| M0-0 仓库引导（`main` 初始提交） | `pyproject.toml`、`uv.lock`、README、设计文档、本计划 | — | `uv sync` 成功 |
+| M0-1 微内核（`feat/kernel`） | 规范类型、钩子管道、插件管理器、能力注册表、事件总线、配置 / 密钥 / 存储、请求管线、`PluginHarness`、CLI | M0-0 | `tests/kernel` 全绿 |
+| M0-2 流式编码（`feat/stream-sse`） | `stream.sse`：SSE 帧、递增事件 ID、心跳、环形缓冲与回放 | M0-1 | 契约测试 |
+| M0-3 模型适配（`feat/llm-litellm`） | `llm.litellm`：规范 → 厂商、流式归一、usage、embed、caps | M0-1 | 契约测试 + 本地假 OpenAI 端点集成 |
+| M0-4 路由（`feat/router-priority`） | `router.priority` + 模型注册表（别名 → 部署）、能力过滤 | M0-1 | 契约测试 |
+| M0-5 计量（`feat/meter-sqlite`） | `meter.sqlite`：用量落库、成本、日汇总、估算兜底 | M0-1 | 契约测试 |
+| M0-6 原生接口（`feat/api-v1`） | `api.v1`：会话 / 消息、`POST /chat/stream`、models、plugins、usage | M0-1～M0-5（经能力注册表解耦，单测用 harness 假实现） | 契约测试 + 集成测试 |
+| M0-7 客户端（`feat/web-chat`） | React + TS + Vite 对话页；`web.static` 同源托管 | M0-6 | `vite build` + Playwright 冒烟 |
+| M0-8 集成修复（`fix/*`） | 集成阶段暴露的缺陷，逐个分支处理 | 上述 | 复现测试 + 回归 |
+
+**M0 验收（§13）**：浏览器里能流式对话；刷新后历史还在；点"停止"能取消上游；禁用 meter 插件后对话照常。
+
+### M1 对话体验完整（4–6 天）
+
+| 任务 | 交付 |
+|---|---|
+| `feat/auth-session` | 单用户登录、会话 Cookie、CSRF 头与 Origin 校验、命令行长令牌 |
+| `feat/tools-approval` | `tool_provider` 能力、工具调用状态机、确认卡片与"本会话始终允许" |
+| `feat/attachments` | 上传流式落盘、大小 / 类型限制、图片进入多模态请求 |
+| `feat/stream-resume` | 断线续传：重连宽限窗口、`Last-Event-ID`、`stream_expired` |
+| `feat/failover` | 健康检查、熔断、退避重试、首字节前透明故障转移 |
+| `feat/policy-budget` | 预算预检 / 提交、软硬阈值、reject / downgrade / cancel、告警 |
+| `feat/ratelimit-local` | 每入口限流（并发槽已在 M0 内核） |
+| `feat/context-portable` | 跨厂商上下文可移植化（剥离 reasoning、call_id 规范化、多模态降级、系统提示词搬运、重新计数） |
+| `feat/trace-sqlite` | 请求级追踪与时间线 |
+| `feat/events-push` | `GET /events` 服务端推送 + `notify.webpush` 站内推送 |
+| `feat/chat-ux` | 前端：重新生成 / 编辑 / 分支、对比模式、引用与推理展示、工具卡片 |
+
+**M1 验收**：断网后能续传；未批准的工具不会被执行；主模型不可用时自动切到备用；超预算时拒绝或降级。
+
+### M2 知识（4–6 天）
+
+`feat/kb-indexer`（解析 / 分块 / 向量化 / 增量）、`feat/kb-lancedb`（向量库）、`feat/kb-fts`（SQLite FTS5 关键词）、`feat/kb-hybrid`（向量 + 关键词 RRF 融合）、`feat/kb-rerank`（本地 cross-encoder）、`feat/kb-inject`（自动判定、注入与引用）、`feat/skills`（Agent Skills 渐进披露）、`feat/web-knowledge`（上传、来源与索引状态、检索调试器、文档查看器、黄金集评测）。
+
+**M2 验收**：上传文档后对话能引用到正确来源；检索调试器能看到召回与分数；关闭 `kb.inject` 后对话不受影响。
+
+### M3 记忆（4–6 天）
+
+`feat/memory-store`（SQLite + 向量）、`feat/memory-extract`（异步抽取、去重、冲突处理）、`feat/memory-recall`（混合打分、稳定注入）、`feat/memory-working`（会话窗口与压缩）、`feat/web-memory`（搜索、筛选、编辑、删除、溯源）。
+
+**M3 验收**：跨会话记住偏好；错误记忆可纠正并保留历史；注入顺序稳定，缓存命中率不下降。
+
+### M4 编排（5–7 天）
+
+`feat/orch-langgraph`（持久化执行、检查点、崩溃恢复）、`feat/workflows-yaml`（数据驱动工作流与节点类型）、`feat/triggers-cron`、`feat/human-approval`（人工确认暂停 / 恢复）、`feat/notify-webpush`、`feat/web-tasks`（列表、节点时间线、日志、审批、取消）。
+
+**M4 验收**：定时任务能跑通，中途杀掉进程后能恢复；人工确认可暂停与恢复；花费可按任务归因。
+
+### M5 平台化与加固（按需）
+
+`feat/usage-dashboard`、`feat/plugin-console`（界面启停与配置表单）、`feat/mcp-host`、`feat/trace-otel`、`feat/tools-sandbox`、`feat/pwa-webpush`、`feat/endpoint-compat`（OpenAI / Anthropic / Responses 兼容入口，默认关闭）、`feat/secrets-hardening`（age / 系统钥匙串）、`feat/backup-restore`（备份与恢复演练）。
+
+**M5 验收**：插件可在界面上启停与改配置；外部 MCP 工具可被模型调用；代码类工具在沙箱里执行。
+
+## 5. 插件契约（M0 开发时遵循）
+
+**清单** `plugins/<dir>/plugin.toml`：
+
+```toml
+[plugin]
+id = "stream.sse"            # 全局唯一，点分命名
+name = "Stream SSE"
+version = "0.1.0"
+api = "1"                    # 内核 API 主版本，不匹配拒绝加载
+entry = "portico_stream_sse:Plugin"
+provides = ["stream_encoder"]        # 声明提供的能力
+requires = []                         # 依赖的能力（由配置绑定到实现）
+depends = []                          # 强依赖插件
+optional = []                         # 存在则启用
+isolation = "inproc"
+permissions = ["storage:sqlite", "secrets:read", "network:none"]
+
+[hooks]
+on_stream_event = { priority = 50, fail = "open", timeout_ms = 100 }
+```
+
+**钩子**（优先级数值越小越先执行；除 `on_route` 为 first-result 外均按优先级串行）：
+
+| 钩子 | 时机 | 默认超时 | 默认失败策略 |
+|---|---|---|---|
+| `on_startup` / `on_shutdown` | 内核启停 | 无 | 启动失败仅该插件 failed；关闭 fail-open |
+| `on_request` | 进入模型层前 | 2 s | 由清单声明：鉴权 / 预算用 `fail = "closed"`，其余 open |
+| `on_llm_pre` | 路由前，上下文装配 | 300 ms | open（超时跳过并记降级） |
+| `on_route` | 选出部署 | 200 ms | open（失败取第一个候选） |
+| `on_stream_event` | 每个流事件 | 100 ms | open（异常计数） |
+| `on_llm_post` | 响应完成 | 2 s | open（错误进死信队列） |
+| `on_error` | 任意阶段出错 | 1 s | open |
+
+**能力**（M0 相关）：`llm_provider`、`router`、`meter`、`stream_encoder`、`endpoint`、`tracer`（可选）。插件只按能力取依赖，不 import 其他插件的实现。
+
+**事件**：`request.started`、`request.finished`、`llm.chunk`、`llm.completed`、`llm.attempt_failed`（本计划新增，用于失败尝试记账）、`usage.recorded`、`conversation.turn_completed`、`plugin.error`、`plugin.state_changed`。
+
+**约定**：错误体统一 `{error: {code, message, request_id}}`；SSE 帧为 `id:` / `event:` / `data:` 三行加空行，空闲发 `: ping`；清单 `[hooks]` 声明集合必须与代码里 `@hook` 标记一致；`provides` 必须在 `setup` 中通过 `ctx.capabilities.provide` 真正注册。
+
+## 6. 质量门（合并前必须满足）
+
+1. `uv run pytest` 全绿；新增 / 变更插件必须带契约测试（`tests/plugins/<id>/`），用 `PluginHarness` 脱离真实厂商验证。
+2. 涉及线上协议或接口的改动：更新 Pydantic 模型 → 重新生成 OpenAPI → 前端类型同步（`npm run gen:api`）。
+3. 涉及插件清单的改动：`portico plugin check` 通过（清单、钩子签名、权限、依赖环）。
+4. 里程碑验收：M0 用 `tests/e2e/` 冒烟（假厂商提供方 + 真实 ASGI 管线），前端用 Playwright 冒烟。
+5. 没有厂商密钥时，用 `tests/fixtures/plugins/llm_fake` 验证全链路；真实厂商验证由你在本地补。
+
+## 7. 与设计文档的取舍记录
+
+| 项 | 文档 | 本计划 | 理由 |
+|---|---|---|---|
+| `resolve_endpoint` 钩子 | 列为钩子 | 用 `endpoint` 能力的 `routes()` 挂载实现 | 路由挂载已覆盖该职责，少一层间接 |
+| `on_request` 失败策略 | 按插件类型描述 | 由清单 `fail` 字段显式声明 | 策略显式可校验；`fail = "closed"` 的插件不参与自动熔断，避免鉴权被熔断后裸奔 |
+| 密钥存储 | 系统钥匙串或 age 加密文件 | M0 用 0600 权限的本地文件后端，age / 钥匙串留到 M5 | 先打通；已在 README 标注为临时方案 |
+| 断线续传 | 断连立即取消上游 + 环形缓冲续传 | M0：断连立即取消，重连回放已产生事件并以 `cancelled` 结束；M1 加重连宽限窗口与显式停止接口 | 两条要求存在张力，先按成本优先落地，宽限窗口在 M1 补齐 |
+| 故障转移 | M1 交付 | M0 内核预留尝试循环，默认 `max_attempts = 1` | 保持 M0 最小闭环 |
+| 前端组件库 | Tailwind + shadcn/ui | M0 只用 Tailwind，shadcn/ui 在 M1 引入 | 减少 M0 前端依赖面 |
+| 上下文注入块 | 示例用 `with_system_block` | 请求上新增 `system_blocks`（具名、稳定排序），适配器负责落到厂商的 system 位置 | 让"注入顺序稳定、命中提示缓存"可被测试 |
+| 路由规则语义 | `routing.rules` 的 `use` 指向别名 | 规则命中即以规则为准（策略级高于请求级），可切到与请求别名不相交的别名；该别名下没有满足 `required_caps` 的部署时回退默认排序 | 否则文档里 `task: memory.extract → cheap` 这类规则在别名不相交时永远不生效 |
+| 计量汇总形状 | 未定义 | `meter.summary()` 返回 `{group_by, filters, totals, groups[]}`；`api.v1` 的 `/usage` 映射为 `{items, totals}` | 两个插件并行开发时靠契约测试对齐，集成时补了兼容与回归测试 |
+| 续传标识 | 帧里没有 `generation_id` | `session.started` 事件下发 `generation_id`，响应头同时给 `X-Portico-Generation-Id` | 客户端续传必须命中服务端的生成缓冲 |
+| LiteLLM 出网 | 清单声明 `network:egress` 白名单 | M0 仅为声明性约束：LiteLLM 用自己的 HTTP 客户端，不经过 `ctx.http`，内核的出网守卫拦不到 | 留到 M5 与"沙箱 / 网络策略"一起加固 |
+| 取消时的界面用量 | 停止后已产生的 token 照常记账 | 计量侧会估算并落库；但流被取消时响应里没有 usage 事件，界面显示 0 | M1 用 `GET /events` 推送 `usage.recorded` 回填界面 |
+| 插件启停入口 | CLI 与管理接口 | M0 的 CLI 只有 `plugin list` / `plugin check`；启停走 `POST /plugins/{id}/enable|disable`（或改配置） | 避免 CLI 用 PyYAML 重写用户配置导致注释丢失 |
+
+## 8. 仓库同步与推送
+
+- 规则：每次开工先 `git fetch origin && git pull --rebase`；合并前再同步一次 `main`。
+- 现状：仓库为空且当前环境无法访问 git 端点，因此本次全部提交与合并都在本地 `main` 完成，尚未推送。
+- 推送方式（任选）：提供 GitHub 令牌（PAT，`repo` 权限）由我推送；在你的环境执行 `git push -u origin main` 与各特性分支；或配置 SSH 部署密钥。
+
+## 9. 进度
+
+### M0（已完成，2026-12-07）
+
+- [x] M0-0 仓库引导（`main` 初始提交）
+- [x] M0-1 微内核（`feat/kernel`）
+- [x] M0-2 流式编码（`feat/stream-sse`）
+- [x] M0-3 模型适配（`feat/llm-litellm`）
+- [x] M0-4 路由（`feat/router-priority`）
+- [x] M0-5 计量（`feat/meter-sqlite`）
+- [x] M0-6 原生接口（`feat/api-v1`）
+- [x] M0-7 客户端（`feat/web-chat`，含 `web.static`）
+- [x] M0 验收（`feat/e2e-m0-smoke` + 浏览器冒烟）
+
+集成阶段发现并修复的缺陷（各一个分支）：
+
+- `fix/api-v1-usage-groups`：用量接口兼容 `meter` 能力的 `groups` 形状
+- `fix/resume-generation-id`：`session.started` 下发续传标识
+- `fix/kernel-startup-idempotent`：内核 `startup()` 幂等
+- `fix/cli-imports`：命令行导入路径与 `-c` 参数位置
+
+M0 验收结果：`pytest` 168 项通过；`ruff` 无告警；`portico plugin check` 全部通过；
+真实端口上的端到端测试验证"流式对话、刷新后历史还在、断开即取消上游、禁用 meter 后对话照常"；
+无头 Chromium 里验证了流式渲染、点"停止"、刷新后历史仍在、无控制台报错。
+真实厂商尚未验证（需要 API Key）。
+
+### 后续
+
+- [ ] M1 对话体验完整
+- [ ] M2 知识
+- [ ] M3 记忆
+- [ ] M4 编排
+- [ ] M5 平台化与加固
