@@ -59,6 +59,21 @@ async def test_frames_and_client_mapping(tmp_path):
     await h.stop()
 
 
+async def test_session_started_carries_generation_id(tmp_path):
+    """续传需要 generation_id：session.started 必须把它带给客户端。"""
+    h, encoder = await _encoder(tmp_path)
+    events = [
+        StreamEvent(type="start", seq=1, model="m", provider="p"),
+        StreamEvent(type="end", seq=2, finish_reason="stop"),
+    ]
+    out = await _drain(
+        encoder, events, context={"session_id": "s1", "message_id": "m1", "generation_id": "s1:req_1"}
+    )
+    first = json.loads(out.decode().split("\n\n")[0].split("data: ", 1)[1])
+    assert first["generation_id"] == "s1:req_1"
+    await h.stop()
+
+
 async def test_tool_and_citation_events(tmp_path):
     h, encoder = await _encoder(tmp_path)
     events = [
