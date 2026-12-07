@@ -1,0 +1,138 @@
+"""内核配置：`~/.portico/portico.yaml`。
+
+插件各自的配置由插件自己的 Pydantic 模型校验；这里只负责内核级配置、
+环境变量插值与路径解析。
+"""
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from .errors import ConfigError
+
+_ENV_RE = re.compile(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def repo_root() -> Path:
+    """代码仓库根目录（src/portico/kernel/config.py 往上三层）。"""
+    return Path(__file__).resolve().parents[3]
+
+
+class ServerConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    host: str = "127.0.0.1"
+    port: int = 8787
+    workers: int = 1
+
+
+class StorageConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dir: str = "data"
+    sqlite: str = "portico.db"
+    vectors: str = "vectors"
+    duckdb: str = "analytics.duckdb"
+    files: str = "files"
+
+
+class WebConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dist: str = "web/dist"
+
+
+class PluginConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class KernelConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    root: Path = Field(default_factory=repo_root)
+    data_dir: Path = Path("~/.portico")
+    server: ServerConfig = Field(default_factory=ServerConfig)
+    storage: StorageConfig = Field(default_factory=StorageConfig)
+    web: WebConfig = Field(default_factory=WebConfig)
+    models_file: Path | None = None
+    budgets_file: Path | None = None
+    workflows_dir: Path | None = None
+    plugins_dirs: list[Path] = Field(default_factory=list)
+    plugins: dict[str, PluginConfig] = Field(default_factory=dict)
+    capabilities: dict[str, str] = Field(default_factory=dict)
+    concurrency: int = 8
+    breaker_fail_threshold: int = 5
+    setup_timeout_s: float = 30.0
+    hook_timeouts: dict[str, int] = Field(default_factory=dict)
+    secrets_backend: Literal["file", "env"] = "file"
+    log_level: str = "INFO"
+
+    @property
+    def base_dir(self) -> Path:
+        return self.data_dir.expanduser().resolve()
+
+    @property
+    def storage_dir(self) -> Path:
+        return self._under(self.base_dir, self.storage.dir)
+
+    def root_path(self, value: str | Path) -> Path:
+        return self._under(self.root, value)
+
+    def data_path(self, value: str | Path) -> Path:
+        return self._under(self.base_dir, value)
+
+    @staticmethod
+    def _under(base: Path, value: str | Path) -> Path:
+        path = Path(value).expanduser()
+        return path.resolve() if path.is_absolute() else (base / path).resolve()
+
+    def plugin_enabled(self, plugin_id: str) -> bool:
+        entry = self.plugins.get(plugin_id)
+        return entry.enabled if entry else True
+
+    def plugin_config(self, plugin_id: str) -> dict[str, Any]:
+        entry = self.plugins.get(plugin_id)
+        return dict(entry.config) if entry else {}
+
+
+def _interpolate_env(value: Any) -> Any:
+    if isinstance(value, str):
+        def repl(match: re.Match[str]) -> str:
+            name = match.group(1)
+            if name not in os.environ:
+                raise ConfigError(f"配置引用了未设置的环境变量：{name}")
+            return os.environ[name]
+
+        return _ENV_RE.sub(repl, value)
+    if isinstance(value, dict):
+        return {k: _interpolate_env(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_interpolate_env(v) for v in value]
+    return value
+
+
+def load_config(path: str | Path | None = None) -> KernelConfig:
+    """读取配置文件；文件不存在时返回默认配置。"""
+    if path is None:
+        path = os.environ.get("PORTICO_CONFIG") or Path("~/.portico/portico.yaml")
+    path = Path(path).expanduser()
+    if not path.exists():
+        return KernelConfig()
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"配置文件 {path} 不是合法 YAML：{exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"配置文件 {path} 的顶层必须是映射")
+    try:
+        return KernelConfig.model_validate(_interpolate_env(raw))
+    except ValidationError as exc:
+        raise ConfigError(f"配置文件 {path} 校验失败：{exc}") from exc

@@ -1,0 +1,168 @@
+"""内核：把各个子系统装配在一起，并对外提供调度入口。
+
+内核不认识"模型""知识""记忆"，只认识插件、钩子、能力与事件。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+from collections.abc import AsyncIterator
+from typing import Any
+
+import pluggy
+
+from .capabilities import CapabilityRegistry
+from .config import KernelConfig
+from .errors import Conflict
+from .events import EventBus
+from .hooks import HookPipeline, KernelHooks
+from .pipeline import ChatPipeline, ConcurrencyGate
+from .plugins import PluginManager
+from .registry import ModelRegistry
+from .secrets import build_secret_store
+from .storage import StorageFactory
+from .types import CanonicalRequest, CanonicalResponse, RequestContext, StreamEvent
+
+
+def build_logger(level: str = "INFO") -> logging.Logger:
+    logger = logging.getLogger("portico")
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+        logger.addHandler(handler)
+    logger.setLevel(level.upper())
+    return logger
+
+
+class Kernel:
+    def __init__(self, config: KernelConfig, *, logger: logging.Logger | None = None) -> None:
+        self.config = config
+        self.logger = logger or build_logger(config.log_level)
+        self.events = EventBus(self.logger)
+        self.capabilities = CapabilityRegistry(config.capabilities, logger=self.logger)
+        self.pm = pluggy.PluginManager("portico")
+        self.pm.add_hookspecs(KernelHooks)
+        self.hooks = HookPipeline(
+            self.pm,
+            logger=self.logger,
+            fail_threshold=config.breaker_fail_threshold,
+            on_trip=self._on_trip,
+            timeouts=config.hook_timeouts,
+        )
+        self.storage = StorageFactory(config)
+        self.secrets = build_secret_store(config, logger=self.logger)
+        self.registry = ModelRegistry(config.models_file, logger=self.logger)
+        self.gate = ConcurrencyGate(config.concurrency)
+        self.plugins = PluginManager(
+            config,
+            pm=self.pm,
+            hooks=self.hooks,
+            capabilities=self.capabilities,
+            events=self.events,
+            storage=self.storage,
+            secrets=self.secrets,
+            runtime=self,
+            logger=self.logger,
+        )
+        self.hooks.bind(is_active=self.plugins.is_active)
+        self.pipeline = ChatPipeline(self)
+        self.app: Any | None = None
+        self.started = False
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._mounted: dict[str, list[Any]] = {}
+
+    # ---------- 生命周期 ----------
+
+    async def startup(self, app: Any | None = None) -> None:
+        """启动内核。"""
+        if app is not None:
+            self.attach_app(app)
+        self.storage.ensure_dirs()
+        self.registry.load(self.config.models_file)
+        self.plugins.discover()
+        self.plugins.validate()
+        await self.plugins.start_all()
+        self.started = True
+
+    async def shutdown(self) -> None:
+        await self.plugins.stop_all()
+        await self.drain()
+        self.started = False
+
+    def attach_app(self, app: Any) -> None:
+        self.app = app
+
+    def track(self, task: asyncio.Task[Any]) -> None:
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def drain(self) -> None:
+        while self._tasks:
+            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+        await self.events.drain()
+
+    # ---------- 调度入口（供端点插件使用） ----------
+
+    def stream_chat(self, req: CanonicalRequest, rc: RequestContext) -> AsyncIterator[StreamEvent]:
+        """返回语义事件流。
+
+        直接返回管线生成器（不再包一层），这样调用方关闭它时上游请求一定会被取消。
+        """
+        return self.pipeline.stream(req, rc)
+
+    async def complete_chat(self, req: CanonicalRequest, rc: RequestContext) -> CanonicalResponse:
+        return await self.pipeline.complete(req, rc)
+
+    # ---------- 插件管理 ----------
+
+    async def _on_trip(self, plugin_id: str, reason: str) -> None:
+        self.logger.error("插件 %s 被熔断：%s", plugin_id, reason)
+        await self.events.publish(
+            "plugin.error", {"plugin_id": plugin_id, "error": reason, "phase": "circuit_breaker"}
+        )
+        try:
+            await self.plugins.disable(plugin_id, force=True, reason=f"熔断：{reason}")
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("熔断后停用插件 %s 失败：%s", plugin_id, exc)
+
+    async def enable_plugin(self, plugin_id: str) -> dict[str, Any]:
+        record = await self.plugins.start(plugin_id)
+        if record.state.value != "active":
+            raise Conflict(f"插件 {plugin_id} 启动失败：{record.error}")
+        return self._info(record)
+
+    async def disable_plugin(self, plugin_id: str, *, force: bool = False) -> dict[str, Any]:
+        record = await self.plugins.disable(plugin_id, force=force)
+        return self._info(record)
+
+    def _info(self, record: Any) -> dict[str, Any]:
+        return next(i for i in self.plugins.infos() if i["id"] == record.manifest.id)
+
+    def plugin_infos(self) -> list[dict[str, Any]]:
+        return self.plugins.infos()
+
+    # ---------- 端点挂载 ----------
+
+    def _require_app(self) -> Any:
+        if self.app is None:
+            raise RuntimeError("内核尚未绑定 ASGI 应用")
+        return self.app
+
+    def mount_endpoint(self, plugin_id: str, prefix: str, router: Any) -> None:
+        app = self._require_app()
+        before = len(app.router.routes)
+        app.include_router(router, prefix=prefix)
+        self._mounted.setdefault(plugin_id, []).extend(app.router.routes[before:])
+
+    def mount_asgi(self, plugin_id: str, path: str, asgi_app: Any, *, name: str | None = None) -> None:
+        app = self._require_app()
+        before = len(app.router.routes)
+        app.mount(path, app=asgi_app, name=name)
+        self._mounted.setdefault(plugin_id, []).extend(app.router.routes[before:])
+
+    def unmount_endpoint(self, plugin_id: str) -> None:
+        added = self._mounted.pop(plugin_id, [])
+        if not added or self.app is None:
+            return
+        self.app.router.routes = [r for r in self.app.router.routes if not any(r is x for x in added)]

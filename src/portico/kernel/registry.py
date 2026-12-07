@@ -1,0 +1,98 @@
+"""模型注册表：别名 → 部署列表。
+
+数据来自 `~/.portico/models.yaml`；改别名指向的模型就是"切换模型"，
+不需要改代码，也不需要重启。
+"""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field, ValidationError
+
+from .errors import ConfigError
+from .types import Deployment
+
+
+class FailoverConfig(BaseModel):
+    max_attempts: int = 1
+    backoff: list[float] = Field(default_factory=lambda: [0.5, 1.0, 2.0])
+    circuit_breaker: dict[str, Any] = Field(default_factory=dict)
+
+
+class RoutingConfig(BaseModel):
+    default: str | None = None
+    rules: list[dict[str, Any]] = Field(default_factory=list)
+    failover: FailoverConfig = Field(default_factory=FailoverConfig)
+
+
+class ModelRegistry:
+    def __init__(self, path: Path | None = None, *, logger: logging.Logger | None = None) -> None:
+        self._path = Path(path).expanduser() if path else None
+        self._logger = logger or logging.getLogger("portico")
+        self._aliases: dict[str, list[Deployment]] = {}
+        self._routing = RoutingConfig()
+
+    def load(self, path: Path | None = None) -> None:
+        if path is not None:
+            self._path = Path(path).expanduser()
+        if self._path is None or not self._path.exists():
+            self._aliases, self._routing = {}, RoutingConfig()
+            return
+        try:
+            raw = yaml.safe_load(self._path.read_text(encoding="utf-8")) or {}
+        except yaml.YAMLError as exc:
+            raise ConfigError(f"模型注册表 {self._path} 不是合法 YAML：{exc}") from exc
+        aliases: dict[str, list[Deployment]] = {}
+        for alias, items in (raw.get("models") or {}).items():
+            if not isinstance(items, list) or not items:
+                raise ConfigError(f"模型注册表：别名 {alias} 必须是非空部署列表")
+            try:
+                aliases[str(alias)] = [Deployment.model_validate(item) for item in items]
+            except ValidationError as exc:
+                raise ConfigError(f"模型注册表：别名 {alias} 的部署非法：{exc}") from exc
+        try:
+            routing = RoutingConfig.model_validate(raw.get("routing") or {})
+        except ValidationError as exc:
+            raise ConfigError(f"模型注册表：routing 段非法：{exc}") from exc
+        self._aliases, self._routing = aliases, routing
+
+    def reload(self) -> None:
+        self.load()
+
+    def aliases(self) -> list[str]:
+        return sorted(self._aliases)
+
+    def deployments(self, alias: str) -> list[Deployment]:
+        return sorted(self._aliases.get(alias, []), key=lambda d: d.priority)
+
+    def all_deployments(self) -> list[Deployment]:
+        return [d for alias in self.aliases() for d in self.deployments(alias)]
+
+    def routing(self) -> RoutingConfig:
+        return self._routing
+
+    def resolve(self, model: str | None) -> list[Deployment]:
+        """把请求里的 `model` 解析成候选部署：别名、`provider/model` 或裸模型名。"""
+        name = (model or "").strip() or self._routing.default or ""
+        if not name:
+            return []
+        if name in self._aliases:
+            return [d for d in self.deployments(name) if d.enabled]
+        if "/" in name:
+            provider, model_name = name.split("/", 1)
+            for deployment in self.all_deployments():
+                if deployment.key == name:
+                    return [deployment] if deployment.enabled else []
+            return [Deployment(provider=provider, model=model_name, priority=0)]
+        return [d for d in self.all_deployments() if d.model == name and d.enabled]
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "aliases": {
+                alias: [d.model_dump() for d in self.deployments(alias)] for alias in self.aliases()
+            },
+            "routing": self._routing.model_dump(),
+        }
