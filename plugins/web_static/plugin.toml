@@ -1,0 +1,8 @@
+[plugin]
+id = "web.static"
+name = "Web Static"
+version = "0.1.0"
+api = "1"
+entry = "portico_web_static:Plugin"
+provides = ["endpoint"]
+permissions = []

@@ -1,0 +1,246 @@
+/**
+ * 当前会话的流式状态：用本地 reducer 管，不进 TanStack Query。
+ *
+ * 服务端数据（会话、消息、模型）走 Query；这里只管"正在生成的那条消息"。
+ */
+
+import type {
+  CitationEvent,
+  ErrorEvent,
+  StreamEvent,
+  Usage,
+} from '../../api/types'
+
+/** 一次生成的状态机。 */
+export type StreamStatus = 'idle' | 'streaming' | 'done' | 'error' | 'stopped'
+
+/** 工具调用卡片。 */
+export interface ToolCallState {
+  call_id: string
+  name: string
+  /** 参数的 JSON 文本（流式拼接或服务端给的对象序列化而来）。 */
+  arguments: string
+  requires_approval: boolean
+  output?: unknown
+  status?: string
+}
+
+/** 流式状态。 */
+export interface StreamState {
+  status: StreamStatus
+  sessionId: string | null
+  messageId: string | null
+  alias: string | null
+  provider: string | null
+  model: string | null
+  generationId: string | null
+  /** 正文。 */
+  text: string
+  /** 推理内容（界面里默认折叠）。 */
+  reasoning: string
+  tools: ToolCallState[]
+  citations: CitationEvent[]
+  usage: Usage | null
+  error: ErrorEvent | null
+  finishReason: string | null
+  /** 用户点了"停止"。 */
+  stopped: boolean
+  lastEventId: string | null
+}
+
+export const initialStreamState: StreamState = {
+  status: 'idle',
+  sessionId: null,
+  messageId: null,
+  alias: null,
+  provider: null,
+  model: null,
+  generationId: null,
+  text: '',
+  reasoning: '',
+  tools: [],
+  citations: [],
+  usage: null,
+  error: null,
+  finishReason: null,
+  stopped: false,
+  lastEventId: null,
+}
+
+/** reducer 的动作。 */
+export type StreamAction =
+  /** 开始一次新的生成。 */
+  | { type: 'start'; generationId?: string | null }
+  /** 增量文本（已按动画帧合并）。 */
+  | { type: 'delta'; text?: string; reasoning?: string }
+  /** 一个完整事件。 */
+  | { type: 'event'; event: StreamEvent }
+  /** 用户点了"停止"。 */
+  | { type: 'abort' }
+  /** 连接彻底断了，提示重新生成。 */
+  | { type: 'fail'; code: string; message: string; retryable: boolean }
+  /** 清空。 */
+  | { type: 'reset' }
+
+function upsertTool(tools: ToolCallState[], next: ToolCallState): ToolCallState[] {
+  const index = tools.findIndex((tool) => tool.call_id === next.call_id)
+  if (index === -1) return [...tools, next]
+  const merged = { ...tools[index], ...next }
+  const out = [...tools]
+  out[index] = merged
+  return out
+}
+
+function toText(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value === undefined || value === null) return ''
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+/** 流式状态 reducer。 */
+export function streamReducer(state: StreamState, action: StreamAction): StreamState {
+  switch (action.type) {
+    case 'start':
+      return {
+        ...initialStreamState,
+        status: 'streaming',
+        generationId: action.generationId ?? null,
+      }
+
+    case 'delta': {
+      if (!action.text && !action.reasoning) return state
+      return {
+        ...state,
+        status: 'streaming',
+        text: state.text + (action.text ?? ''),
+        reasoning: state.reasoning + (action.reasoning ?? ''),
+      }
+    }
+
+    case 'event':
+      return applyEvent(state, action.event)
+
+    case 'abort':
+      if (state.status !== 'streaming') return state
+      return { ...state, status: 'stopped', stopped: true }
+
+    case 'fail':
+      return {
+        ...state,
+        status: 'error',
+        error: { code: action.code, message: action.message, retryable: action.retryable },
+      }
+
+    case 'reset':
+      return initialStreamState
+
+    default:
+      return state
+  }
+}
+
+/** 把一个事件合并进状态。 */
+export function applyEvent(state: StreamState, event: StreamEvent): StreamState {
+  switch (event.type) {
+    case 'session.started':
+      return {
+        ...state,
+        status: 'streaming',
+        sessionId: event.data.session_id ?? state.sessionId,
+        messageId: event.data.message_id ?? state.messageId,
+        alias: event.data.alias ?? state.alias,
+        provider: event.data.provider ?? state.provider,
+        model: event.data.model ?? state.model,
+        generationId: event.data.generation_id ?? state.generationId,
+      }
+
+    case 'text.delta':
+      return { ...state, status: 'streaming', text: state.text + (event.data.text ?? '') }
+
+    case 'reasoning.delta':
+      return { ...state, status: 'streaming', reasoning: state.reasoning + (event.data.text ?? '') }
+
+    case 'tool_call.delta':
+      return {
+        ...state,
+        status: 'streaming',
+        tools: upsertTool(state.tools, {
+          call_id: event.data.call_id,
+          name: event.data.name,
+          arguments: (state.tools.find((t) => t.call_id === event.data.call_id)?.arguments ?? '') +
+            (event.data.arguments ?? ''),
+          requires_approval:
+            state.tools.find((t) => t.call_id === event.data.call_id)?.requires_approval ?? false,
+        }),
+      }
+
+    case 'tool_call.done':
+      return {
+        ...state,
+        status: 'streaming',
+        tools: upsertTool(state.tools, {
+          call_id: event.data.call_id,
+          name: event.data.name,
+          arguments: toText(event.data.arguments),
+          requires_approval: Boolean(event.data.requires_approval),
+        }),
+      }
+
+    case 'tool_result':
+      return {
+        ...state,
+        status: 'streaming',
+        tools: upsertTool(state.tools, {
+          call_id: event.data.call_id,
+          name: state.tools.find((t) => t.call_id === event.data.call_id)?.name ?? '',
+          arguments:
+            state.tools.find((t) => t.call_id === event.data.call_id)?.arguments ?? '',
+          requires_approval:
+            state.tools.find((t) => t.call_id === event.data.call_id)?.requires_approval ?? false,
+          output: event.data.output,
+          status: event.data.status,
+        }),
+      }
+
+    case 'citation':
+      return { ...state, citations: [...state.citations, event.data] }
+
+    case 'usage':
+      return {
+        ...state,
+        usage: {
+          input_tokens: event.data.input_tokens ?? 0,
+          output_tokens: event.data.output_tokens ?? 0,
+          reasoning_tokens: event.data.reasoning_tokens ?? 0,
+          cached_tokens: event.data.cached_tokens ?? 0,
+          cost_usd: event.data.cost_usd ?? 0,
+        },
+      }
+
+    case 'error':
+      return {
+        ...state,
+        status: 'error',
+        error: {
+          code: event.data.code ?? 'internal_error',
+          message: event.data.message ?? '',
+          retryable: Boolean(event.data.retryable),
+        },
+      }
+
+    case 'done':
+      return {
+        ...state,
+        status: 'done',
+        finishReason: event.data.finish_reason ?? 'stop',
+        messageId: event.data.message_id ?? state.messageId,
+      }
+
+    default:
+      return state
+  }
+}

@@ -1,0 +1,125 @@
+/**
+ * REST 客户端：统一前缀、统一错误体。
+ *
+ * 网关的错误体固定是 { error: { code, message, request_id } }，
+ * 这里把它转成 ApiError，界面直接读 code / message / retryable。
+ */
+
+import type {
+  ApiErrorBody,
+  HealthResponse,
+  Message,
+  ModelsResponse,
+  Page,
+  Session,
+} from './types'
+
+const BASE = '/api/v1'
+
+/** 网关返回的错误。 */
+export class ApiError extends Error {
+  readonly code: string
+  readonly requestId?: string
+  readonly status: number
+  readonly retryable: boolean
+
+  constructor(
+    message: string,
+    opts: { code?: string; requestId?: string; status?: number; retryable?: boolean } = {},
+  ) {
+    super(message)
+    this.name = 'ApiError'
+    this.code = opts.code ?? 'unknown_error'
+    this.requestId = opts.requestId
+    this.status = opts.status ?? 0
+    this.retryable = opts.retryable ?? false
+  }
+}
+
+/** 判断是不是可以重试的错误。 */
+export function isRetryable(err: unknown): boolean {
+  if (err instanceof ApiError) return err.retryable || err.status === 0 || err.status >= 500
+  return false
+}
+
+/** 读网关的统一错误体；不是 JSON 就当没有。 */
+export async function readErrorBody(res: Response): Promise<ApiErrorBody | null> {
+  try {
+    return (await res.json()) as ApiErrorBody
+  } catch {
+    return null
+  }
+}
+
+async function toApiError(res: Response): Promise<ApiError> {
+  const body = await readErrorBody(res)
+  const detail = body?.error
+  return new ApiError(detail?.message || `请求失败（HTTP ${res.status}）`, {
+    code: detail?.code ?? 'http_error',
+    requestId: detail?.request_id,
+    status: res.status,
+    retryable: res.status >= 500 || res.status === 429,
+  })
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers)
+  if (init.body !== undefined && !headers.has('content-type')) {
+    headers.set('content-type', 'application/json')
+  }
+  const res = await fetch(`${BASE}${path}`, { ...init, headers })
+  if (!res.ok) throw await toApiError(res)
+  if (res.status === 204) return undefined as T
+  return (await res.json()) as T
+}
+
+function query(params: Record<string, string | number | undefined>): string {
+  const search = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === '') continue
+    search.set(key, String(value))
+  }
+  const qs = search.toString()
+  return qs ? `?${qs}` : ''
+}
+
+/** 网关 REST 接口。 */
+export const api = {
+  health: () => request<HealthResponse>('/health'),
+
+  models: () => request<ModelsResponse>('/models'),
+
+  listSessions: (opts: { cursor?: string; limit?: number } = {}) =>
+    request<Page<Session>>(`/sessions${query({ cursor: opts.cursor, limit: opts.limit })}`),
+
+  createSession: (body: { title?: string; model?: string } = {}) =>
+    request<Session>('/sessions', { method: 'POST', body: JSON.stringify(body) }),
+
+  getSession: (id: string) => request<Session>(`/sessions/${encodeURIComponent(id)}`),
+
+  updateSession: (id: string, body: { title?: string; model?: string }) =>
+    request<Session>(`/sessions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  deleteSession: (id: string) =>
+    request<void>(`/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  listMessages: (id: string, opts: { cursor?: string; limit?: number } = {}) =>
+    request<Page<Message>>(
+      `/sessions/${encodeURIComponent(id)}/messages${query({ cursor: opts.cursor, limit: opts.limit })}`,
+    ),
+}
+
+/** 会话列表里所有可选的模型别名。 */
+export function modelAliases(models: ModelsResponse | undefined): string[] {
+  if (!models) return []
+  return Object.keys(models.aliases ?? {}).sort()
+}
+
+/** 默认模型别名：优先用 routing.default，其次用顶层 default。 */
+export function defaultAlias(models: ModelsResponse | undefined): string | undefined {
+  if (!models) return undefined
+  return models.routing?.default ?? models.default
+}
