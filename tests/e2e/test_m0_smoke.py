@@ -109,6 +109,9 @@ async def test_m0_closed_loop(tmp_path: Path):
             assert messages[1]["content"][0]["text"] == "echo: 你好"
             assert messages[1]["usage"]["output_tokens"] > 0
 
+            # 3. 用量落库
+            usage_report = (await client.get("/api/v1/usage?group_by=model")).json()
+            assert usage_report["items"]
 
             # 4. 禁用 meter 后对话照常
             disabled = await client.post("/api/v1/plugins/meter.sqlite/disable")
