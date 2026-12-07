@@ -1,0 +1,11 @@
+[plugin]
+id = "meter.sqlite"
+name = "Meter SQLite"
+version = "0.1.0"
+api = "1"
+entry = "portico_meter_sqlite:Plugin"
+provides = ["meter"]
+permissions = ["storage:sqlite"]
+
+[hooks]
+on_llm_post = { priority = 90 }
