@@ -1,0 +1,12 @@
+[plugin]
+id = "api.v1"
+name = "API v1"
+version = "0.1.0"
+api = "1"
+entry = "portico_api_v1:Plugin"
+provides = ["endpoint"]
+requires = []
+depends = []
+optional = []
+isolation = "inproc"
+permissions = ["storage:sqlite"]
