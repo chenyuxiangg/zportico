@@ -1,0 +1,573 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from helpers import write_plugin
+
+from portico.kernel.app import create_app
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+PLUGIN_DIR = REPO_ROOT / "plugins" / "api_v1"
+SSE_DIR = REPO_ROOT / "plugins" / "stream_sse"
+
+DEPENDENT_CODE = """
+from portico.sdk import PluginBase
+
+
+class Plugin(PluginBase):
+    async def setup(self, ctx):
+        pass
+"""
+
+USER_ITEMS = [
+    {"type": "message", "role": "user", "content": [{"type": "text", "text": "你好"}]}
+]
+
+
+def parse_sse(raw: bytes) -> list[dict[str, Any]]:
+    """把 SSE 响应体解析成 [{id, event, data}]。"""
+    frames: list[dict[str, Any]] = []
+    for block in raw.decode("utf-8").split("\n\n"):
+        if not block.strip() or block.lstrip().startswith(":"):
+            continue
+        frame: dict[str, Any] = {"data": {}}
+        for line in block.splitlines():
+            if line.startswith("id: "):
+                frame["id"] = int(line[4:])
+            elif line.startswith("event: "):
+                frame["event"] = line[7:]
+            elif line.startswith("data: "):
+                frame["data"] = json.loads(line[6:])
+        frames.append(frame)
+    return frames
+
+
+class DisconnectAfter:
+    """在收到第 N 个响应分块后向应用发 http.disconnect，模拟客户端断开。"""
+
+    def __init__(self, app: Any, after: int = 1) -> None:
+        self.app = app
+        self.after = after
+        self.chunks = 0
+        self.disconnected = False
+        self.body_done = False
+        self.completed = False
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.body":
+                if message.get("more_body"):
+                    self.chunks += 1
+                    if self.chunks >= self.after:
+                        self.disconnected = True
+                else:
+                    self.completed = True
+            await send(message)
+
+        async def receive_wrapper() -> dict[str, Any]:
+            if not self.body_done:
+                message = await receive()
+                if message["type"] == "http.request" and not message.get("more_body", False):
+                    self.body_done = True
+                return message
+            while not self.disconnected:
+                await asyncio.sleep(0.005)
+            return {"type": "http.disconnect"}
+
+        await self.app(scope, receive_wrapper, send_wrapper)
+        if not self.completed:
+            # 应用被中断：补一个结束帧，免得传输层断言失败
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+
+class FakeMeter:
+    """带 summary 的假计量实现。"""
+
+    def __init__(self) -> None:
+        self.records: list[Any] = []
+        self.calls: list[dict[str, Any]] = []
+
+    async def record(self, usage: Any) -> None:
+        self.records.append(usage)
+
+    async def query(self, **filters: Any) -> list[dict[str, Any]]:
+        return [r if isinstance(r, dict) else r.model_dump() for r in self.records]
+
+    async def summary(
+        self, since: str | None = None, until: str | None = None, group_by: str = "model"
+    ) -> dict[str, Any]:
+        self.calls.append({"since": since, "until": until, "group_by": group_by})
+        return {
+            "items": [
+                {
+                    "model": "fake-model",
+                    "requests": 2,
+                    "input_tokens": 20,
+                    "output_tokens": 4,
+                    "cost_usd": 0.01,
+                }
+            ],
+            "totals": {
+                "requests": 2,
+                "input_tokens": 20,
+                "output_tokens": 4,
+                "cost_usd": 0.01,
+            },
+        }
+
+
+@pytest.fixture
+async def client(make_harness):
+    harness = make_harness()
+    harness.register_fakes()
+    app = create_app(kernel=harness.kernel)
+    async with app.router.lifespan_context(app):
+        await harness.load(SSE_DIR)
+        await harness.load(PLUGIN_DIR)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            yield http, harness
+    await harness.stop()
+
+
+async def test_health_and_models(client):
+    http, _ = client
+    response = await http.get("/api/v1/health")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert isinstance(body["version"], str) and body["version"]
+    assert body["plugins"]["active"] >= 2
+    assert body["plugins"]["failed"] == 0
+
+    response = await http.get("/api/v1/models")
+    assert response.status_code == 200
+    body = response.json()
+    assert "smart" in body["aliases"]
+    assert body["aliases"]["smart"][0]["provider"] == "fake"
+    assert body["routing"]["default"] == "smart"
+    assert body["default"] == "smart"
+
+
+async def test_sessions_crud_and_cursor_pagination(client):
+    http, _ = client
+    response = await http.post("/api/v1/sessions", json={"title": "第一条", "model": "smart"})
+    assert response.status_code == 201
+    first = response.json()
+    assert first["title"] == "第一条"
+    assert first["model"] == "smart"
+    assert first["message_count"] == 0
+    assert first["id"] and first["created_at"] and first["updated_at"]
+
+    second = (await http.post("/api/v1/sessions", json={})).json()
+    assert second["title"] == ""
+    assert second["model"] is None
+
+    response = await http.get("/api/v1/sessions", params={"limit": 1})
+    page = response.json()
+    assert len(page["items"]) == 1
+    assert page["next_cursor"]
+
+    response = await http.get(
+        "/api/v1/sessions", params={"limit": 1, "cursor": page["next_cursor"]}
+    )
+    page2 = response.json()
+    assert len(page2["items"]) == 1
+    assert page2["items"][0]["id"] != page["items"][0]["id"]
+    assert {first["id"], second["id"]} == {page["items"][0]["id"], page2["items"][0]["id"]}
+
+    response = await http.patch(f"/api/v1/sessions/{first['id']}", json={"title": "改过"})
+    assert response.status_code == 200
+    assert response.json()["title"] == "改过"
+    assert response.json()["id"] == first["id"]
+
+    response = await http.delete(f"/api/v1/sessions/{first['id']}")
+    assert response.status_code == 204
+    assert (await http.get(f"/api/v1/sessions/{first['id']}")).status_code == 404
+
+
+async def test_openapi_schema_is_generated(client):
+    http, _ = client
+    response = await http.get("/api/openapi.json")
+    assert response.status_code == 200
+    paths = response.json()["paths"]
+    assert "/api/v1/chat/stream" in paths
+    assert "/api/v1/sessions" in paths
+    assert "/api/v1/sessions/{session_id}/messages" in paths
+    assert "/api/v1/models" in paths
+    assert "/api/v1/plugins" in paths
+
+
+async def test_chat_stream_emits_sse_frames(client):
+    http, _ = client
+    response = await http.post("/api/v1/chat/stream", json={"items": USER_ITEMS})
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/event-stream"
+    assert response.headers["cache-control"] == "no-cache"
+    assert response.headers["x-accel-buffering"] == "no"
+    assert response.headers["x-portico-request-id"]
+
+    frames = parse_sse(response.content)
+    events = [frame["event"] for frame in frames]
+    assert events[0] == "session.started"
+    assert "text.delta" in events
+    assert "usage" in events
+    assert events[-1] == "done"
+
+    started = frames[0]["data"]
+    assert started["session_id"]
+    assert started["message_id"]
+    assert started["alias"] == "smart"
+    assert started["provider"] == "fake"
+
+    delta = next(frame for frame in frames if frame["event"] == "text.delta")
+    assert delta["data"]["text"] == "你好"
+
+    usage = next(frame for frame in frames if frame["event"] == "usage")
+    assert usage["data"]["input_tokens"] == 10
+    assert usage["data"]["output_tokens"] == 2
+
+    done = frames[-1]["data"]
+    assert done["finish_reason"] == "stop"
+    assert done["message_id"] == started["message_id"]
+
+    ids = [frame["id"] for frame in frames]
+    assert ids == sorted(ids)
+    assert len(set(ids)) == len(ids)
+
+
+async def test_chat_stream_persists_user_and_assistant_messages(client):
+    http, _ = client
+    response = await http.post("/api/v1/chat/stream", json={"items": USER_ITEMS})
+    frames = parse_sse(response.content)
+    session_id = frames[0]["data"]["session_id"]
+
+    response = await http.get(f"/api/v1/sessions/{session_id}/messages")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["next_cursor"] is None
+    assert len(body["items"]) == 2
+
+    user, assistant = body["items"]
+    assert user["role"] == "user"
+    assert user["content"][0]["text"] == "你好"
+    assert user["parent_id"] is None
+    assert assistant["role"] == "assistant"
+    assert assistant["parent_id"] == user["id"]
+    assert assistant["content"][0]["text"] == "你好"
+    assert assistant["usage"]["input_tokens"] == 10
+    assert assistant["usage"]["output_tokens"] == 2
+    assert assistant["status"] == "completed"
+
+    session = (await http.get(f"/api/v1/sessions/{session_id}")).json()
+    assert session["message_count"] == 2
+
+
+async def test_chat_stream_persists_messages_for_existing_session(client):
+    http, _ = client
+    session_id = (await http.post("/api/v1/sessions", json={"title": "既有会话"})).json()["id"]
+    response = await http.post(
+        "/api/v1/chat/stream", json={"session_id": session_id, "items": USER_ITEMS}
+    )
+    assert response.status_code == 200
+    frames = parse_sse(response.content)
+    assert frames[0]["data"]["session_id"] == session_id
+
+    body = (await http.get(f"/api/v1/sessions/{session_id}/messages")).json()
+    assert [item["role"] for item in body["items"]] == ["user", "assistant"]
+    assert body["items"][1]["parent_id"] == body["items"][0]["id"]
+
+
+async def test_client_disconnect_cancels_upstream(make_harness):
+    harness = make_harness()
+    harness.register_fakes()
+    harness.fake_llm.delay = 0.05
+    app = create_app(kernel=harness.kernel)
+    async with app.router.lifespan_context(app):
+        await harness.load(SSE_DIR)
+        await harness.load(PLUGIN_DIR)
+        transport = httpx.ASGITransport(app=DisconnectAfter(app, after=1))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            response = await http.post("/api/v1/chat/stream", json={"items": USER_ITEMS})
+            assert response.status_code == 200
+            # 只收到第一帧：流被客户端断开截断
+            assert len(parse_sse(response.content)) == 1
+
+            for _ in range(100):
+                if harness.fake_llm.closed:
+                    break
+                await asyncio.sleep(0.02)
+            assert harness.fake_llm.closed is True
+
+            # 取消也要落库：助手消息状态为 cancelled
+            sessions = (await http.get("/api/v1/sessions")).json()["items"]
+            assert sessions
+            session_id = sessions[0]["id"]
+            assistant = None
+            for _ in range(100):
+                items = (
+                    await http.get(f"/api/v1/sessions/{session_id}/messages")
+                ).json()["items"]
+                assistant = next((i for i in items if i["role"] == "assistant"), None)
+                if assistant is not None:
+                    break
+                await asyncio.sleep(0.02)
+            assert assistant is not None
+            assert assistant["status"] == "cancelled"
+    await harness.stop()
+
+
+async def test_resume_replays_buffered_frames(client):
+    http, _ = client
+    response = await http.post("/api/v1/chat/stream", json={"items": USER_ITEMS})
+    frames = parse_sse(response.content)
+    session_id = frames[0]["data"]["session_id"]
+    request_id = response.headers["x-portico-request-id"]
+    generation_id = f"{session_id}:{request_id}"
+
+    response = await http.post(
+        "/api/v1/chat/stream",
+        json={
+            "session_id": session_id,
+            "resume": True,
+            "generation_id": generation_id,
+            "last_event_id": 1,
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/event-stream"
+    replayed = parse_sse(response.content)
+    assert [frame["id"] for frame in replayed] == [
+        frame["id"] for frame in frames if frame["id"] > 1
+    ]
+
+    # 也支持 Last-Event-ID 请求头
+    response = await http.post(
+        "/api/v1/chat/stream",
+        json={"session_id": session_id, "resume": True, "generation_id": generation_id},
+        headers={"Last-Event-ID": "2"},
+    )
+    replayed = parse_sse(response.content)
+    assert [frame["id"] for frame in replayed] == [
+        frame["id"] for frame in frames if frame["id"] > 2
+    ]
+
+
+async def test_resume_with_expired_buffer_reports_stream_expired(client):
+    http, _ = client
+    response = await http.post(
+        "/api/v1/chat/stream",
+        json={
+            "session_id": "sess_unknown",
+            "resume": True,
+            "generation_id": "unknown-generation",
+            "last_event_id": 3,
+        },
+    )
+    assert response.status_code == 404  # 未知会话先被拦下
+
+    session_id = (await http.post("/api/v1/sessions", json={})).json()["id"]
+    response = await http.post(
+        "/api/v1/chat/stream",
+        json={
+            "session_id": session_id,
+            "resume": True,
+            "generation_id": "unknown-generation",
+            "last_event_id": 3,
+        },
+    )
+    assert response.status_code == 200
+    frames = parse_sse(response.content)
+    assert len(frames) == 1
+    assert frames[0]["event"] == "error"
+    assert frames[0]["data"]["code"] == "stream_expired"
+    assert frames[0]["data"]["retryable"] is False
+    assert frames[0]["data"]["message"]
+
+
+async def test_concurrent_streams_on_same_session_conflict(client):
+    http, harness = client
+    harness.fake_llm.delay = 0.05
+    session_id = (await http.post("/api/v1/sessions", json={"title": "并发"})).json()["id"]
+    payload = {"session_id": session_id, "items": USER_ITEMS}
+
+    first, second = await asyncio.gather(
+        http.post("/api/v1/chat/stream", json=payload),
+        http.post("/api/v1/chat/stream", json=payload),
+    )
+    responses = [first, second]
+    conflicts = []
+    for response in responses:
+        assert response.status_code == 200
+        frames = parse_sse(response.content)
+        errors = [frame for frame in frames if frame["event"] == "error"]
+        if errors:
+            conflicts.append(errors[0]["data"]["code"])
+    assert conflicts == ["conflict"]
+
+
+async def test_unknown_session_returns_standard_error_body(client):
+    http, _ = client
+    response = await http.get("/api/v1/sessions/sess_missing")
+    assert response.status_code == 404
+    body = response.json()
+    assert set(body) == {"error"}
+    assert body["error"]["code"] == "not_found"
+    assert body["error"]["message"]
+    assert body["error"]["request_id"]
+
+    response = await http.get("/api/v1/sessions/sess_missing/messages")
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+
+    response = await http.post("/api/v1/chat/stream", json={"session_id": "sess_missing"})
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+
+
+async def test_invalid_cursor_returns_400(client):
+    http, _ = client
+    response = await http.get("/api/v1/sessions", params={"cursor": "not-a-cursor"})
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_request"
+
+
+async def test_plugins_enable_disable_and_conflict(make_harness, tmp_path):
+    harness = make_harness()
+    harness.register_fakes()
+    app = create_app(kernel=harness.kernel)
+    async with app.router.lifespan_context(app):
+        await harness.load(SSE_DIR)
+        await harness.load(PLUGIN_DIR)
+        dependent_dir = write_plugin(
+            tmp_path / "extra",
+            "demo.dependent",
+            manifest='depends = ["stream.sse"]',
+            code=DEPENDENT_CODE,
+        )
+        await harness.load(dependent_dir)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            response = await http.get("/api/v1/plugins")
+            assert response.status_code == 200
+            items = response.json()["items"]
+            ids = {item["id"] for item in items}
+            assert {"api.v1", "stream.sse", "demo.dependent"} <= ids
+
+            # 被依赖的插件不能直接停用
+            response = await http.post("/api/v1/plugins/stream.sse/disable")
+            assert response.status_code == 409
+            assert response.json()["error"]["code"] == "conflict"
+
+            # force 停用：级联停用依赖方
+            response = await http.post("/api/v1/plugins/stream.sse/disable", params={"force": "true"})
+            assert response.status_code == 200
+            assert response.json()["state"] == "disabled"
+
+            # 重新启用
+            response = await http.post("/api/v1/plugins/stream.sse/enable")
+            assert response.status_code == 200
+            assert response.json()["state"] == "active"
+
+            # 未知插件
+            response = await http.post("/api/v1/plugins/nope/enable")
+            assert response.status_code == 404
+            assert response.json()["error"]["code"] == "not_found"
+    await harness.stop()
+
+
+async def test_usage_without_meter_returns_501(client):
+    http, harness = client
+    harness.kernel.capabilities.revoke_plugin("harness.meter")
+    response = await http.get("/api/v1/usage")
+    assert response.status_code == 501
+    assert response.json()["error"]["code"] == "not_implemented"
+
+
+async def test_usage_with_meter_summary(client):
+    http, harness = client
+    fake = FakeMeter()
+    harness.provide("meter", fake, plugin_id="harness.fake_meter", priority=2000)
+
+    response = await http.get("/api/v1/usage", params={"group_by": "model"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["items"][0]["model"] == "fake-model"
+    assert body["totals"]["requests"] == 2
+    assert fake.calls == [{"since": None, "until": None, "group_by": "model"}]
+
+
+async def test_usage_falls_back_to_meter_query(client):
+    http, harness = client
+    await harness.meter.record(
+        {
+            "alias": "smart",
+            "provider": "fake",
+            "model": "fake-model",
+            "usage": {"input_tokens": 10, "output_tokens": 2},
+            "cost_usd": 0.001,
+            "status": "completed",
+        }
+    )
+    response = await http.get("/api/v1/usage")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["items"][0]["model"] == "fake-model"
+    assert body["items"][0]["requests"] == 1
+    assert body["items"][0]["input_tokens"] == 10
+    assert body["totals"]["requests"] == 1
+    assert body["totals"]["cost_usd"] == pytest.approx(0.001)
+
+
+async def test_disabling_api_v1_unmounts_routes_but_keeps_the_app_alive(client):
+    http, harness = client
+    response = await http.post("/api/v1/plugins/api.v1/disable")
+    assert response.status_code == 200
+    assert response.json()["state"] == "disabled"
+
+    # 路由已卸载，但内核与其它插件不受影响
+    assert (await http.get("/api/v1/health")).status_code == 404
+    healthz = await http.get("/healthz")
+    assert healthz.status_code == 200
+    assert healthz.json()["status"] == "ok"
+
+    # 插件停用后自己的入口就没了，只能由内核重新启用
+    info = await harness.kernel.enable_plugin("api.v1")
+    assert info["state"] == "active"
+    assert (await http.get("/api/v1/health")).status_code == 200
+
+
+async def test_chat_stream_without_stream_encoder_returns_503(client):
+    http, _ = client
+    response = await http.post("/api/v1/plugins/stream.sse/disable")
+    assert response.status_code == 200
+
+    response = await http.post("/api/v1/chat/stream", json={"items": USER_ITEMS})
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "capability_not_found"
+
+
+async def test_idempotency_key_is_accepted(client):
+    http, _ = client
+    response = await http.post(
+        "/api/v1/sessions",
+        json={"title": "带幂等键"},
+        headers={"Idempotency-Key": "abc-123"},
+    )
+    assert response.status_code == 201
+    assert response.json()["title"] == "带幂等键"
+
+
+async def test_chat_stop_is_not_implemented(client):
+    http, _ = client
+    response = await http.post("/api/v1/chat/stop", json={"session_id": "sess_x"})
+    assert response.status_code == 501
+    body = response.json()
+    assert body["error"]["code"] == "not_implemented"
+    assert body["error"]["request_id"]
