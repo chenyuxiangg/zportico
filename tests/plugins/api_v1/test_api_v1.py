@@ -135,6 +135,41 @@ async def client(make_harness):
     await harness.stop()
 
 
+async def test_models_reload_picks_up_new_registry(client):
+    """改了 models.yaml 之后重载，别名立刻生效，不必重启网关。"""
+    http, harness = client
+    path = harness.kernel.config.models_file
+    assert path is not None
+    path.write_text(
+        "models:\n"
+        "  fresh:\n"
+        "    - { provider: fake, model: fresh-model, priority: 1 }\n"
+        "routing:\n"
+        "  default: fresh\n",
+        encoding="utf-8",
+    )
+
+    response = await http.post("/api/v1/models/reload")
+    assert response.status_code == 200
+    body = response.json()
+    assert "fresh" in body["aliases"]
+    assert body["default"] == "fresh"
+
+    # 注册表已经换成新的，再拉一次确认
+    response = await http.get("/api/v1/models")
+    assert "fresh" in response.json()["aliases"]
+
+
+async def test_plugin_reload_endpoint(client):
+    """重载插件：改完密钥不用重启网关，重载一次即可生效。"""
+    http, _ = client
+    response = await http.post("/api/v1/plugins/stream.sse/reload")
+    assert response.status_code == 200
+    info = response.json()
+    assert info["id"] == "stream.sse"
+    assert info["state"] == "active"
+
+
 async def test_health_and_models(client):
     http, _ = client
     response = await http.get("/api/v1/health")

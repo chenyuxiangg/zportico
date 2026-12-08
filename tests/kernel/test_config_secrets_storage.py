@@ -70,6 +70,16 @@ def test_scoped_secrets_denies_undeclared_names(tmp_path):
         scoped.resolve("${secret:B}")
 
 
+def test_file_secret_store_rereads_when_file_changes(tmp_path):
+    """密钥文件改了要能立刻看到，不能一直吃启动时的缓存。"""
+    path = tmp_path / "secrets.yaml"
+    path.write_text("A: first-key\n", encoding="utf-8")
+    store = FileSecretStore(path)
+    assert store.get("A") == "first-key"
+    path.write_text("A: second-longer-key\n", encoding="utf-8")
+    assert store.get("A") == "second-longer-key"
+
+
 def test_scoped_secrets_distinguish_missing_value_from_undeclared_name(tmp_path):
     """没配值与清单没声明，是两种错误：前者可跳过，后者必须让人看见。"""
     store = FileSecretStore(tmp_path / "secrets.yaml")

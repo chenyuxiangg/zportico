@@ -39,9 +39,21 @@ class FileSecretStore:
         self.path = path
         self._logger = logger or logging.getLogger("portico")
         self._cache: dict[str, str] | None = None
+        self._stamp: tuple[int, int] | None = None
+
+    def _file_stamp(self) -> tuple[int, int] | None:
+        """文件指纹（mtime + 大小）：文件被改过就能被发现。"""
+        try:
+            stat = self.path.stat()
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size)
 
     def _load(self) -> dict[str, str]:
-        if self._cache is None:
+        # 密钥文件改了要能立刻看到，不能一直吃启动时的缓存：
+        # 指纹变了就重读，这样重载插件就能用上新填的密钥。
+        stamp = self._file_stamp()
+        if self._cache is None or stamp != self._stamp:
             if self.path.exists():
                 if self.path.stat().st_mode & 0o077:
                     self._logger.warning("密钥文件 %s 的权限过宽，应为 0600", self.path)
@@ -53,6 +65,7 @@ class FileSecretStore:
                 }
             else:
                 self._cache = {}
+            self._stamp = stamp
         return self._cache
 
     def get(self, name: str) -> str | None:
@@ -65,6 +78,7 @@ class FileSecretStore:
         self.path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
         os.chmod(self.path, 0o600)
         self._cache = data
+        self._stamp = self._file_stamp()
 
     def names(self) -> list[str]:
         return sorted(self._load())

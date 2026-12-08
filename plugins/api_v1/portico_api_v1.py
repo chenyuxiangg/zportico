@@ -571,6 +571,31 @@ class Plugin(PluginBase):
             info = await runtime.disable_plugin(plugin_id, force=force)
             return PluginInfoOut(**info)
 
+        @router.post(
+            "/plugins/{plugin_id}/reload",
+            response_model=PluginInfoOut,
+            summary="重载插件（重读密钥）",
+            responses=ERROR_RESPONSES,
+        )
+        async def reload_plugin(request: Request, plugin_id: str) -> PluginInfoOut:
+            info = await runtime.reload_plugin(plugin_id)
+            return PluginInfoOut(**info)
+
+        @router.post(
+            "/models/reload",
+            response_model=ModelsOut,
+            summary="重读模型注册表",
+            responses=ERROR_RESPONSES,
+        )
+        async def reload_models(request: Request) -> ModelsOut:
+            described = runtime.reload_models()
+            routing = described.get("routing") or {}
+            return ModelsOut(
+                aliases=described.get("aliases") or {},
+                routing=routing,
+                default=routing.get("default"),
+            )
+
         @router.get("/usage", response_model=UsageOut, summary="用量汇总", responses=ERROR_RESPONSES)
         async def usage(
             request: Request,

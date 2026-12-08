@@ -138,6 +138,23 @@ class Kernel:
         record = await self.plugins.disable(plugin_id, force=force)
         return self._info(record)
 
+    async def reload_plugin(self, plugin_id: str) -> dict[str, Any]:
+        """重载插件：停用后重新启用，重跑 setup。
+
+        setup 里会重新解析密钥，所以改完密钥文件不用重启网关，重载一次即可生效。
+        依赖该插件的其它插件会被级联停用，重载后不会自动恢复。
+        """
+        await self.plugins.disable(plugin_id, force=True, reason="重载")
+        record = await self.plugins.start(plugin_id)
+        if record.state.value != "active":
+            raise Conflict(f"插件 {plugin_id} 重载失败：{record.error}")
+        return self._info(record)
+
+    def reload_models(self) -> dict[str, Any]:
+        """重读模型注册表：改完 models.yaml 不用重启网关。"""
+        self.registry.reload()
+        return self.registry.describe()
+
     def _info(self, record: Any) -> dict[str, Any]:
         return next(i for i in self.plugins.infos() if i["id"] == record.manifest.id)
 
