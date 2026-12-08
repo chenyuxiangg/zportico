@@ -10,7 +10,7 @@ from portico.kernel.config import KernelConfig, load_config
 from portico.kernel.errors import ConfigError, PermissionDenied
 from portico.kernel.fs import ScopedFS
 from portico.kernel.http import EgressGuard
-from portico.kernel.secrets import FileSecretStore, ScopedSecrets
+from portico.kernel.secrets import FileSecretStore, ScopedSecrets, SecretNotConfigured
 from portico.kernel.storage import StorageFactory, migrate
 
 
@@ -68,6 +68,19 @@ def test_scoped_secrets_denies_undeclared_names(tmp_path):
         scoped.get("B")
     with pytest.raises(PermissionDenied):
         scoped.resolve("${secret:B}")
+
+
+def test_scoped_secrets_distinguish_missing_value_from_undeclared_name(tmp_path):
+    """没配值与清单没声明，是两种错误：前者可跳过，后者必须让人看见。"""
+    store = FileSecretStore(tmp_path / "secrets.yaml")
+    store.set("A", "1")
+    # B 声明了但没值；C 连声明都没有
+    scoped = ScopedSecrets(store, {"A", "B"}, plugin_id="p")
+    with pytest.raises(SecretNotConfigured):
+        scoped.resolve("${secret:B}")
+    with pytest.raises(PermissionDenied) as exc:
+        scoped.get("C")
+    assert not isinstance(exc.value, SecretNotConfigured)
 
 
 def test_scoped_fs_limits_to_declared_roots(tmp_path):

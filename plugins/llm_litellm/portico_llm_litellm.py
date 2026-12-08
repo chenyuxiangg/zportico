@@ -24,6 +24,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from portico.kernel.errors import GatewayError, UpstreamError, UpstreamTimeout
+from portico.kernel.secrets import SecretNotConfigured
 from portico.sdk import (
     CanonicalRequest,
     CanonicalResponse,
@@ -770,7 +771,13 @@ class Plugin(PluginBase):
         api_keys: dict[str, str] = {}
         for provider, reference in (config.api_keys or {}).items():
             # 只在 setup 时解析一次；密钥不进日志，也不进错误信息。
-            api_keys[provider] = ctx.secrets.resolve(reference)
+            try:
+                api_keys[provider] = ctx.secrets.resolve(reference)
+            except SecretNotConfigured as exc:
+                # 这个厂商的密钥没配，就跳过这个厂商：多厂商共存时不该因为
+                # 其中一个没填密钥就让整个插件起不来，真用到它时再报认证错误。
+                # 清单没声明密钥名属于另一种错误，不在这里吞掉。
+                ctx.logger.warning("厂商 %s 的密钥未配置，已跳过该厂商：%s", provider, exc)
         self.provider = LiteLLMProvider(config, api_keys)
         # litellm 导入要 1~3 秒，放线程里预热，别卡住事件循环。
         await asyncio.to_thread(litellm)

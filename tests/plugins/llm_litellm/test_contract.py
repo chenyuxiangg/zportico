@@ -112,6 +112,37 @@ async def test_secret_is_resolved_from_config(
         await harness.stop()
 
 
+async def test_missing_secret_skips_that_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """某个厂商的密钥没配时，插件要照常起来，只是这个厂商没有密钥可用。
+
+    多厂商共存时，不能因为其中一个还没填密钥就让整个 llm.litellm 启动失败。
+    """
+    monkeypatch.delenv("MINIMAX_API_KEY", raising=False)
+    harness = await load_plugin(
+        tmp_path,
+        monkeypatch,
+        api_keys={
+            "openai": "${secret:OPENAI_API_KEY}",
+            "minimax": "${secret:MINIMAX_API_KEY}",
+        },
+    )
+    try:
+        impl = harness.kernel.capabilities.get_from("llm.litellm", "llm_provider")
+        assert impl is not None
+        # 配了密钥的厂商照常拿到密钥
+        req = make_req()
+        req.deployment = Deployment(provider="openai", model="gpt-4o-mini")
+        assert impl.build_kwargs(req, stream=False)["api_key"] == "sk-from-secret-store"
+        # 没配密钥的厂商不带 api_key，请求会在厂商侧报认证错误，而不是启动失败
+        other = make_req()
+        other.deployment = Deployment(provider="minimax", model="MiniMax-M3")
+        assert "api_key" not in impl.build_kwargs(other, stream=False)
+    finally:
+        await harness.stop()
+
+
 async def test_embed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     harness = await load_plugin(tmp_path, monkeypatch)
     try:

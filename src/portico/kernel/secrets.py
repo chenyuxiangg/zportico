@@ -18,6 +18,14 @@ from .errors import PermissionDenied
 _SECRET_RE = re.compile(r"\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
+class SecretNotConfigured(PermissionDenied):
+    """密钥名在清单里声明了，但存储里没有这个密钥的值。
+
+    与「清单没声明这个密钥名」区分开：前者是用户还没填，属于可跳过的状态；
+    后者是清单写错了，必须让插件启动失败，不能悄悄放过。
+    """
+
+
 class SecretStore(Protocol):
     def get(self, name: str) -> str | None: ...
 
@@ -98,7 +106,7 @@ class ScopedSecrets:
     def require(self, name: str) -> str:
         value = self.get(name)
         if value is None:
-            raise PermissionDenied(f"密钥 {name} 未配置")
+            raise SecretNotConfigured(f"密钥 {name} 未配置")
         return value
 
     def resolve(self, text: str) -> str:
