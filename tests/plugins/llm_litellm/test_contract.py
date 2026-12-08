@@ -268,13 +268,19 @@ async def test_plugin_registers_with_default_priority(
         await harness.stop()
 
 
-def test_manifest_declares_minimax_secret_and_egress() -> None:
-    """清单必须放行 MiniMax 的密钥与出网域名。
+def test_manifest_declares_vendor_secrets_and_egress() -> None:
+    """清单必须放行各厂商的密钥名与出网域名。
 
     密钥白名单是插件清单里写死的：少声明一个名字，插件 setup 阶段就会以
     「未声明密钥」失败，网关起得来但没有可用的模型厂商。
     """
     manifest = load_manifest(PLUGIN_DIR / "plugin.toml")
+    # MiniMax：国内站与国际站
     assert "MINIMAX_API_KEY" in manifest.secrets
     assert "api.minimax.cn" in manifest.egress
     assert "api.minimax.io" in manifest.egress
+    # 智谱 GLM：开放平台国内站与国际站
+    assert "ZHIPUAI_API_KEY" in manifest.secrets
+    assert "ZAI_API_KEY" in manifest.secrets
+    assert "open.bigmodel.cn" in manifest.egress
+    assert "api.z.ai" in manifest.egress
