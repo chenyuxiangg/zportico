@@ -143,6 +143,44 @@ async def test_missing_secret_skips_that_provider(
         await harness.stop()
 
 
+async def test_reload_plugin_picks_up_changed_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """改完密钥文件后重载插件，新密钥立刻生效，不必重启网关。"""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    secrets = data_dir / "secrets.yaml"
+    secrets.write_text("OPENAI_API_KEY: sk-first-key\n", encoding="utf-8")
+    harness = PluginHarness(
+        root=tmp_path,
+        data_dir=data_dir,
+        config_overrides={
+            "secrets_backend": "file",
+            "models_file": write_models(tmp_path),
+        },
+    )
+    await harness.start()
+    try:
+        record = await harness.load(
+            PLUGIN_DIR, config={"api_keys": {"openai": "${secret:OPENAI_API_KEY}"}}
+        )
+        assert record.state is PluginState.ACTIVE
+        req = make_req()
+        req.deployment = Deployment(provider="openai", model="gpt-4o-mini")
+        impl = harness.kernel.capabilities.get_from("llm.litellm", "llm_provider")
+        assert impl.build_kwargs(req, stream=False)["api_key"] == "sk-first-key"
+
+        # 改了密钥文件，重载后应该用新的那把
+        secrets.write_text("OPENAI_API_KEY: sk-second-longer-key\n", encoding="utf-8")
+        info = await harness.kernel.reload_plugin("llm.litellm")
+        assert info["state"] == "active"
+        reloaded = harness.kernel.capabilities.get_from("llm.litellm", "llm_provider")
+        assert reloaded.build_kwargs(req, stream=False)["api_key"] == "sk-second-longer-key"
+    finally:
+        await harness.stop()
+
+
 async def test_embed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     harness = await load_plugin(tmp_path, monkeypatch)
     try:
