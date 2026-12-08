@@ -9,7 +9,7 @@ import litellm as litellm_module
 import pytest
 
 from portico.kernel.harness import PluginHarness
-from portico.kernel.plugins import PluginState
+from portico.kernel.plugins import PluginState, load_manifest
 from portico.sdk import CanonicalRequest, ContentPart, Deployment, Item, RequestContext
 
 PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins" / "llm_litellm"
@@ -235,3 +235,15 @@ async def test_plugin_registers_with_default_priority(
         assert mine and mine[0].priority == 10
     finally:
         await harness.stop()
+
+
+def test_manifest_declares_minimax_secret_and_egress() -> None:
+    """清单必须放行 MiniMax 的密钥与出网域名。
+
+    密钥白名单是插件清单里写死的：少声明一个名字，插件 setup 阶段就会以
+    「未声明密钥」失败，网关起得来但没有可用的模型厂商。
+    """
+    manifest = load_manifest(PLUGIN_DIR / "plugin.toml")
+    assert "MINIMAX_API_KEY" in manifest.secrets
+    assert "api.minimax.cn" in manifest.egress
+    assert "api.minimax.io" in manifest.egress

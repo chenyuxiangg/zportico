@@ -20,6 +20,7 @@ secrets = [
   "ZHIPUAI_API_KEY",
   "ZAI_API_KEY",
   "MOONSHOT_API_KEY",
+  "MINIMAX_API_KEY",
   "OLLAMA_API_KEY",
   "AZURE_API_KEY",
   "LITELLM_MASTER_KEY",
@@ -33,6 +34,10 @@ egress = [
   "dashscope.aliyuncs.com",
   "open.bigmodel.cn",
   "api.moonshot.cn",
+  "api.moonshot.ai",
+  "api.minimax.cn",
+  "api.minimaxi.com",
+  "api.minimax.io",
   "localhost",
   "127.0.0.1",
 ]
