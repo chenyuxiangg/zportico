@@ -221,6 +221,14 @@ def test_stream_kwargs_request_usage(provider: LiteLLMProvider) -> None:
     assert kwargs["stream_options"] == {"include_usage": True}
 
 
+def test_minimax_stream_requests_usage(provider: LiteLLMProvider) -> None:
+    """MiniMax 不带 stream_options 时流末帧 usage 为 null，计量只能估算。"""
+    req = make_req(deployment=Deployment(provider="minimax", model="MiniMax-M4"))
+    kwargs = provider.build_kwargs(req, stream=True)
+    assert kwargs["model"] == "minimax/MiniMax-M4"
+    assert kwargs["stream_options"] == {"include_usage": True}
+
+
 def test_provider_alias_maps_to_litellm_prefix() -> None:
     adapter = LiteLLMProvider(Config(), {})
     req = make_req(deployment=Deployment(provider="zhipuai", model="glm-4"))

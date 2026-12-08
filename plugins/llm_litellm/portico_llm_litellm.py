@@ -56,6 +56,8 @@ PROVIDER_ALIASES: dict[str, str] = {
 }
 
 # OpenAI 兼容端点：可以安全地带上 stream_options={"include_usage": True}。
+# MiniMax 也是 OpenAI 兼容端点：带上它，流末帧才回真实 usage（不带时是 null，
+# 计量只能按估算兜底）。
 OPENAI_COMPATIBLE_PROVIDERS: frozenset[str] = frozenset(
     {
         "openai",
@@ -66,6 +68,7 @@ OPENAI_COMPATIBLE_PROVIDERS: frozenset[str] = frozenset(
         "deepseek",
         "moonshot",
         "zai",
+        "minimax",
         "dashscope",
         "together_ai",
         "togetherai",
