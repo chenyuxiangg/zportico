@@ -34,6 +34,18 @@ class ModelRegistry:
         self._logger = logger or logging.getLogger("portico")
         self._aliases: dict[str, list[Deployment]] = {}
         self._routing = RoutingConfig()
+        self._vendor_base_urls: dict[str, str] = {}
+
+    def set_vendors(self, vendors: list[Any]) -> None:
+        """记下各厂商的端点。
+
+        目录里动态发现出来的型号不一定在 models.yaml 里，但用户仍然可以直接选
+        它（provider/model）；解析时要从这里拿端点，否则会退回 LiteLLM 的默认
+        域名，国内账号就会打到国际站去。
+        """
+        self._vendor_base_urls = {
+            vendor.provider: vendor.base_url for vendor in vendors if vendor.base_url
+        }
 
     def load(self, path: Path | None = None) -> None:
         if path is not None:
@@ -86,7 +98,15 @@ class ModelRegistry:
             for deployment in self.all_deployments():
                 if deployment.key == name:
                     return [deployment] if deployment.enabled else []
-            return [Deployment(provider=provider, model=model_name, priority=0)]
+            # 目录里发现、但没写进 models.yaml 的型号：按厂商表补上端点
+            return [
+                Deployment(
+                    provider=provider,
+                    model=model_name,
+                    priority=0,
+                    base_url=self._vendor_base_urls.get(provider),
+                )
+            ]
         return [d for d in self.all_deployments() if d.model == name and d.enabled]
 
     def describe(self) -> dict[str, Any]:

@@ -417,6 +417,14 @@ class Plugin(PluginBase):
                 ),
             )
 
+        @router.get("/catalog", summary="模型目录（按厂商动态发现）")
+        async def catalog(request: Request) -> dict[str, Any]:
+            return runtime.catalog_snapshot()
+
+        @router.post("/catalog/reload", summary="重新发现模型目录")
+        async def reload_catalog(request: Request) -> dict[str, Any]:
+            return await runtime.refresh_catalog()
+
         @router.get("/models", response_model=ModelsOut, summary="模型别名与路由")
         async def models(request: Request) -> ModelsOut:
             described = runtime.registry.describe()

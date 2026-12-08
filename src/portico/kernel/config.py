@@ -17,6 +17,20 @@ from .errors import ConfigError
 
 _ENV_RE = re.compile(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
 
+# 配置里写的厂商名 → LiteLLM 认的厂商前缀。
+# litellm 只认自己的命名（智谱是 zai 不是 zhipuai，Kimi 是 moonshot 不是 kimi）。
+LITELLM_PROVIDER_ALIASES: dict[str, str] = {
+    "zhipu": "zai",
+    "zhipuai": "zai",
+    "google": "gemini",
+    "google_genai": "gemini",
+    "qwen": "dashscope",
+    "alibaba": "dashscope",
+    "azure_openai": "azure",
+    "kimi": "moonshot",
+    "openai_compatible": "openai",
+}
+
 
 def repo_root() -> Path:
     """代码仓库根目录（src/portico/kernel/config.py 往上三层）。"""
@@ -54,6 +68,28 @@ class PluginConfig(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
+class VendorConfig(BaseModel):
+    """一个模型厂商：网关从这里拿到端点与密钥，并动态发现它家的型号。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str  # LiteLLM 认的厂商名，如 minimax / zhipu / deepseek / kimi
+    name: str = ""  # 界面显示名，缺省用 provider
+    base_url: str  # 调模型的端点，如 https://api.minimax.cn/v1
+    models_url: str = ""  # 型号列表端点，缺省取 base_url 下的 /models
+    key: str = ""  # ${secret:NAME}；留空表示这个厂商不需要密钥
+    extra_models: list[str] = Field(default_factory=list)  # 厂商接口不列但仍可调用的存量型号
+    note: str = ""  # 界面上的一句话说明，比如套餐覆盖范围
+
+    @property
+    def display_name(self) -> str:
+        return self.name or self.provider
+
+    @property
+    def models_endpoint(self) -> str:
+        return self.models_url or f"{self.base_url.rstrip('/')}/models"
+
+
 class KernelConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -67,6 +103,7 @@ class KernelConfig(BaseModel):
     workflows_dir: Path | None = None
     plugins_dirs: list[Path] = Field(default_factory=list)
     plugins: dict[str, PluginConfig] = Field(default_factory=dict)
+    vendors: list[VendorConfig] = Field(default_factory=list)
     capabilities: dict[str, str] = Field(default_factory=dict)
     concurrency: int = 8
     breaker_fail_threshold: int = 5

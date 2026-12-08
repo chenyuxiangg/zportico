@@ -23,7 +23,8 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from portico.kernel.errors import GatewayError, UpstreamError, UpstreamTimeout
+from portico.kernel.config import LITELLM_PROVIDER_ALIASES
+from portico.kernel.errors import GatewayError, PermissionDenied, UpstreamError, UpstreamTimeout
 from portico.kernel.secrets import SecretNotConfigured
 from portico.sdk import (
     CanonicalRequest,
@@ -43,17 +44,7 @@ os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 # 注册表里的厂商名 → litellm 的厂商前缀。litellm 只认自己的命名
 # （智谱是 zai 不是 zhipuai，Google 是 gemini 不是 google）。
-PROVIDER_ALIASES: dict[str, str] = {
-    "zhipu": "zai",
-    "zhipuai": "zai",
-    "google": "gemini",
-    "google_genai": "gemini",
-    "qwen": "dashscope",
-    "alibaba": "dashscope",
-    "azure_openai": "azure",
-    "kimi": "moonshot",
-    "openai_compatible": "openai",
-}
+PROVIDER_ALIASES: dict[str, str] = dict(LITELLM_PROVIDER_ALIASES)
 
 # OpenAI 兼容端点：可以安全地带上 stream_options={"include_usage": True}。
 # MiniMax 也是 OpenAI 兼容端点：带上它，流末帧才回真实 usage（不带时是 null，
@@ -781,6 +772,23 @@ class Plugin(PluginBase):
                 # 其中一个没填密钥就让整个插件起不来，真用到它时再报认证错误。
                 # 清单没声明密钥名属于另一种错误，不在这里吞掉。
                 ctx.logger.warning("厂商 %s 的密钥未配置，已跳过该厂商：%s", provider, exc)
+
+        # 内核的厂商表也带密钥；厂商表是唯一事实来源，这里再取一遍，
+        # 这样新增厂商只要改配置，不用在两处各写一遍。
+        vendors = list(getattr(getattr(ctx.runtime, "config", None), "vendors", []) or [])
+        for vendor in vendors:
+            provider = getattr(vendor, "provider", "")
+            reference = str(getattr(vendor, "key", "") or "").strip()
+            if not provider or not reference or provider in api_keys:
+                continue
+            try:
+                api_keys[provider] = ctx.secrets.resolve(reference)
+            except SecretNotConfigured as exc:
+                ctx.logger.warning("厂商 %s 的密钥未配置，已跳过该厂商：%s", provider, exc)
+            except PermissionDenied as exc:
+                # 插件清单没声明这个密钥名：新增厂商要同时把密钥名加进清单。
+                ctx.logger.warning("厂商 %s 的密钥没在插件清单里声明，已跳过：%s", provider, exc)
+
         self.provider = LiteLLMProvider(config, api_keys)
         # litellm 导入要 1~3 秒，放线程里预热，别卡住事件循环。
         await asyncio.to_thread(litellm)
