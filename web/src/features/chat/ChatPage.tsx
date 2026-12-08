@@ -9,6 +9,7 @@ import { Composer } from './Composer'
 import { MessageList } from './MessageList'
 import { messageText } from './MessageBubble'
 import { ModelPicker } from './ModelPicker'
+import { ReloadButton } from './ReloadButton'
 import { SessionSidebar } from './SessionSidebar'
 import { useChatStream } from './useChatStream'
 
@@ -182,6 +183,7 @@ export function ChatPage() {
             value={selectedModel}
             onChange={setSelectedModel}
           />
+          <ReloadButton />
           <span className="ml-auto text-xs text-slate-400">{healthText}</span>
         </header>
 

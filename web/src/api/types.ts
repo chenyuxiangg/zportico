@@ -67,6 +67,17 @@ export interface ModelsResponse {
   default?: string
 }
 
+/** 插件信息（GET /api/v1/plugins、重载端点都返回这个形状）。 */
+export interface PluginInfo {
+  id: string
+  name?: string
+  version?: string
+  state?: string
+  error?: string | null
+  provides?: string[]
+  requires?: string[]
+}
+
 /** GET /api/v1/health 的响应。 */
 export interface HealthResponse {
   status: string

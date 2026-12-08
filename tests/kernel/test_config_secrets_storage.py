@@ -70,6 +70,18 @@ def test_scoped_secrets_denies_undeclared_names(tmp_path):
         scoped.resolve("${secret:B}")
 
 
+def test_file_secret_store_reports_broken_yaml(tmp_path):
+    """密钥文件写坏了要说清是哪个文件坏了，而不是抛原始的 YAML 异常。"""
+    path = tmp_path / "secrets.yaml"
+    path.write_text("BROKEN: [unclosed\n", encoding="utf-8")
+    store = FileSecretStore(path)
+
+    with pytest.raises(ConfigError) as exc:
+        store.get("A")
+    assert "secrets.yaml" in str(exc.value)
+    assert "不是合法 YAML" in str(exc.value)
+
+
 def test_file_secret_store_rereads_when_file_changes(tmp_path):
     """密钥文件改了要能立刻看到，不能一直吃启动时的缓存。"""
     path = tmp_path / "secrets.yaml"
