@@ -48,6 +48,17 @@ def test_file_secret_store_roundtrip_and_permissions(tmp_path):
     assert oct((tmp_path / "secrets.yaml").stat().st_mode & 0o777) == "0o600"
 
 
+def test_file_secret_store_treats_empty_value_as_unset(tmp_path):
+    """只写键名或写成空串等于「没配」，不能变成字符串 "None" 混进请求头。"""
+    path = tmp_path / "secrets.yaml"
+    path.write_text("A: 1\nB:\nC: ''\n", encoding="utf-8")
+    store = FileSecretStore(path)
+    assert store.get("A") == "1"
+    assert store.get("B") is None
+    assert store.get("C") is None
+    assert store.names() == ["A"]
+
+
 def test_scoped_secrets_denies_undeclared_names(tmp_path):
     store = FileSecretStore(tmp_path / "secrets.yaml")
     store.set("A", "1")
