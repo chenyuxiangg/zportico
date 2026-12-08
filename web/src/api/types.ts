@@ -78,6 +78,39 @@ export interface PluginInfo {
   requires?: string[]
 }
 
+/** 模型目录里的一个型号。 */
+export interface CatalogModel {
+  id: string
+  key: string
+  category: string
+  category_label: string
+  /** true = 免费档，false = 收费，null = 未知 */
+  free: boolean | null
+  context_window: number | null
+  max_output_tokens: number | null
+  capabilities: string[]
+  input_cost_per_token: number | null
+  output_cost_per_token: number | null
+  /** 来源：api = 厂商在售，static = 仅 LiteLLM 已知，extra = 手动补充 */
+  sources: string[]
+}
+
+/** 模型目录里的一个厂商。 */
+export interface CatalogVendor {
+  provider: string
+  name: string
+  base_url: string
+  available: boolean
+  error: string | null
+  note: string
+  models: CatalogModel[]
+}
+
+/** GET /api/v1/catalog 的响应。 */
+export interface CatalogResponse {
+  vendors: CatalogVendor[]
+}
+
 /** GET /api/v1/health 的响应。 */
 export interface HealthResponse {
   status: string

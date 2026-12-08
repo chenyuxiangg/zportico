@@ -8,6 +8,7 @@ from typing import Any
 import litellm as litellm_module
 import pytest
 
+from portico.kernel.config import VendorConfig
 from portico.kernel.harness import PluginHarness
 from portico.kernel.plugins import PluginState, load_manifest
 from portico.sdk import CanonicalRequest, ContentPart, Deployment, Item, RequestContext
@@ -177,6 +178,42 @@ async def test_reload_plugin_picks_up_changed_secret(
         assert info["state"] == "active"
         reloaded = harness.kernel.capabilities.get_from("llm.litellm", "llm_provider")
         assert reloaded.build_kwargs(req, stream=False)["api_key"] == "sk-second-longer-key"
+    finally:
+        await harness.stop()
+
+
+async def test_api_keys_come_from_the_vendor_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """厂商表是密钥的唯一事实来源：插件要能直接读到里面的密钥。"""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "secrets.yaml").write_text("OPENAI_API_KEY: sk-from-vendor-table\n", encoding="utf-8")
+    harness = PluginHarness(
+        root=tmp_path,
+        data_dir=data_dir,
+        config_overrides={
+            "secrets_backend": "file",
+            "models_file": write_models(tmp_path),
+        },
+    )
+    # 内核配置里的厂商表
+    harness.kernel.config.vendors = [
+        VendorConfig(
+            provider="openai",
+            base_url="https://api.openai.com/v1",
+            key="${secret:OPENAI_API_KEY}",
+        )
+    ]
+    await harness.start()
+    try:
+        record = await harness.load(PLUGIN_DIR, config={})
+        assert record.state is PluginState.ACTIVE
+        req = make_req()
+        req.deployment = Deployment(provider="openai", model="gpt-4o-mini")
+        impl = harness.kernel.capabilities.get_from("llm.litellm", "llm_provider")
+        assert impl.build_kwargs(req, stream=False)["api_key"] == "sk-from-vendor-table"
     finally:
         await harness.stop()
 

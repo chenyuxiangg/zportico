@@ -135,6 +135,30 @@ async def client(make_harness):
     await harness.stop()
 
 
+async def test_catalog_lists_vendors_and_models(client):
+    """模型目录：按厂商分组，带功能分类与免费标记。"""
+    http, _ = client
+    response = await http.get("/api/v1/catalog")
+    assert response.status_code == 200
+    body = response.json()
+    assert isinstance(body["vendors"], list)
+    for vendor in body["vendors"]:
+        assert "provider" in vendor
+        assert "name" in vendor
+        assert isinstance(vendor["models"], list)
+        for model in vendor["models"]:
+            assert model["key"] == f"{vendor['provider']}/{model['id']}"
+            assert model["category_label"]
+            assert model["free"] in (True, False, None)
+
+
+async def test_catalog_reload_endpoint(client):
+    http, _ = client
+    response = await http.post("/api/v1/catalog/reload")
+    assert response.status_code == 200
+    assert "vendors" in response.json()
+
+
 async def test_models_reload_picks_up_new_registry(client):
     """改了 models.yaml 之后重载，别名立刻生效，不必重启网关。"""
     http, harness = client

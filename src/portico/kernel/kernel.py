@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import sys
 from collections.abc import AsyncIterator
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 import pluggy
 
 from .capabilities import CapabilityRegistry
+from .catalog import ModelCatalog
 from .config import KernelConfig
 from .errors import Conflict
 from .events import EventBus
@@ -23,6 +25,8 @@ from .registry import ModelRegistry
 from .secrets import build_secret_store
 from .storage import StorageFactory
 from .types import CanonicalRequest, CanonicalResponse, RequestContext, StreamEvent
+
+_SECRET_REF_RE = re.compile(r"\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 def build_logger(level: str = "INFO") -> logging.Logger:
@@ -67,6 +71,8 @@ class Kernel:
         )
         self.hooks.bind(is_active=self.plugins.is_active)
         self.pipeline = ChatPipeline(self)
+        self.catalog = ModelCatalog(logger=self.logger)
+        self._vendor_keys: dict[str, str] = {}
         self.app: Any | None = None
         self.started = False
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -82,10 +88,39 @@ class Kernel:
             return
         self.storage.ensure_dirs()
         self.registry.load(self.config.models_file)
+        self.registry.set_vendors(self.config.vendors)
         self.plugins.discover()
         self.plugins.validate()
         await self.plugins.start_all()
+        await self.refresh_catalog()
         self.started = True
+
+    # ---------- 模型目录 ----------
+
+    def _resolve_vendor_keys(self) -> dict[str, str]:
+        """厂商表里的 ${secret:NAME} 解析成明文；没配的厂商就跳过。"""
+        keys: dict[str, str] = {}
+        for vendor in self.config.vendors:
+            reference = (vendor.key or "").strip()
+            if not reference:
+                continue
+            match = _SECRET_REF_RE.fullmatch(reference)
+            if match is None:
+                continue
+            value = self.secrets.get(match.group(1))
+            if value:
+                keys[vendor.provider] = value
+        return keys
+
+    async def refresh_catalog(self) -> dict[str, Any]:
+        """重新发现各厂商的型号：动态目录的核心动作。"""
+        self._vendor_keys = self._resolve_vendor_keys()
+        vendors = await self.catalog.discover(self.config.vendors, keys=self._vendor_keys)
+        return {"vendors": [v.to_dict() for v in vendors]}
+
+    def catalog_snapshot(self) -> dict[str, Any]:
+        """当前目录的快照。"""
+        return {"vendors": [v.to_dict() for v in self.catalog.vendors]}
 
     async def shutdown(self) -> None:
         await self.plugins.stop_all()

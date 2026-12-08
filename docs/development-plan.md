@@ -191,6 +191,20 @@ M0 验收结果：`pytest` 168 项通过；`ruff` 无告警；`portico plugin ch
 无头 Chromium 里验证了流式渲染、点"停止"、刷新后历史仍在、无控制台报错。
 真实厂商尚未验证（需要 API Key）。
 
+### 多厂商接入（2026-12-09）
+
+- `feat/llm-litellm-minimax`：插件清单放行 MiniMax 的密钥与出网域名
+- `fix/secrets-empty-value`：密钥文件里的空值算「没配」，不再变成字符串 "None" 发给厂商
+- `fix/llm-litellm-missing-secret`：某个厂商没配密钥时只跳过那个厂商，不再让整个插件启动失败
+- `fix/litellm-minimax-usage`：MiniMax 也是 OpenAI 兼容端点，流式请求带上 `include_usage` 才回真实 token
+- `feat/hot-reload`：密钥与模型表支持热生效（密钥文件按指纹重读 + 重载插件 / 重读注册表）
+- `feat/web-reload-button`：顶栏加「重载」按钮，改完密钥不用敲命令行
+- `feat/llm-catalog`：模型目录按厂商动态发现，带功能分类与免费标记
+
+多厂商接入后的实测：`pytest` 195 项通过；`ruff` 无告警；`portico plugin check` 全部通过；
+MiniMax（订阅 Key）与智谱 GLM（标准 Key）各型号均已实测可流式调用，
+目录里发现但没写进 `models.yaml` 的型号（如 `zhipu/glm-4.6v`）也能直接选用。
+
 ### 后续
 
 - [ ] M1 对话体验完整

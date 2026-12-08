@@ -42,7 +42,9 @@ export function ReloadButton() {
       for (const id of SECRET_PLUGIN_IDS) {
         await api.reloadPlugin(id)
       }
+      await api.reloadCatalog()
       await queryClient.invalidateQueries({ queryKey: ['models'] })
+      await queryClient.invalidateQueries({ queryKey: ['catalog'] })
       await queryClient.invalidateQueries({ queryKey: ['health'] })
       setStatus({ kind: 'ok', text: '已重载' })
       // 成功提示会自动消失，错误提示要留着，等用户看完或下次点击

@@ -38,6 +38,11 @@ export function ChatPage() {
     queryFn: api.models,
     staleTime: 60_000,
   })
+  const catalogQuery = useQuery({
+    queryKey: ['catalog'],
+    queryFn: api.catalog,
+    staleTime: 60_000,
+  })
   const healthQuery = useQuery({
     queryKey: ['health'],
     queryFn: api.health,
@@ -180,6 +185,7 @@ export function ChatPage() {
           </Button>
           <ModelPicker
             models={modelsQuery.data}
+            catalog={catalogQuery.data}
             value={selectedModel}
             onChange={setSelectedModel}
           />

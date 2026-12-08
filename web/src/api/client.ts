@@ -7,6 +7,7 @@
 
 import type {
   ApiErrorBody,
+  CatalogResponse,
   HealthResponse,
   Message,
   ModelsResponse,
@@ -114,6 +115,12 @@ export const api = {
 
   /** 重读模型注册表：改完 models.yaml 不用重启网关。 */
   reloadModels: () => request<ModelsResponse>('/models/reload', { method: 'POST' }),
+
+  /** 模型目录：按厂商动态发现的型号，带功能分类与免费标记。 */
+  catalog: () => request<CatalogResponse>('/catalog'),
+
+  /** 重新发现模型目录。 */
+  reloadCatalog: () => request<CatalogResponse>('/catalog/reload', { method: 'POST' }),
 
   /** 重载插件：重跑 setup，改完 secrets.yaml 不用重启网关。 */
   reloadPlugin: (id: string) =>
