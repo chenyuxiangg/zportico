@@ -68,3 +68,17 @@ export function ChevronIcon({ className = 'h-4 w-4' }: IconProps) {
     </svg>
   )
 }
+
+export function RefreshIcon({ className = 'h-4 w-4' }: IconProps) {
+  return (
+    <svg viewBox="0 0 20 20" fill="none" className={className} aria-hidden="true">
+      <path
+        d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6M16.5 3.5V7H13"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}

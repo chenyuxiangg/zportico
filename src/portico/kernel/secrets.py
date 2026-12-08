@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 import yaml
 
-from .errors import PermissionDenied
+from .errors import ConfigError, PermissionDenied
 
 _SECRET_RE = re.compile(r"\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -57,7 +57,13 @@ class FileSecretStore:
             if self.path.exists():
                 if self.path.stat().st_mode & 0o077:
                     self._logger.warning("密钥文件 %s 的权限过宽，应为 0600", self.path)
-                raw = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+                try:
+                    raw = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+                except yaml.YAMLError as exc:
+                    # 直接把 YAML 的原始异常抛给用户没用，要说清是哪个文件坏了
+                    raise ConfigError(f"密钥文件 {self.path} 不是合法 YAML：{exc}") from exc
+                if not isinstance(raw, dict):
+                    raise ConfigError(f"密钥文件 {self.path} 的顶层必须是映射")
                 # 只写键名或写成空串，等于「这个密钥没配」：
                 # 不能把 None 转成字符串 "None"，否则它会被当成真密钥发到厂商。
                 self._cache = {

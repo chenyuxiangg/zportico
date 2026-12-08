@@ -11,6 +11,7 @@ import type {
   Message,
   ModelsResponse,
   Page,
+  PluginInfo,
   Session,
 } from './types'
 
@@ -110,6 +111,13 @@ export const api = {
     request<Page<Message>>(
       `/sessions/${encodeURIComponent(id)}/messages${query({ cursor: opts.cursor, limit: opts.limit })}`,
     ),
+
+  /** 重读模型注册表：改完 models.yaml 不用重启网关。 */
+  reloadModels: () => request<ModelsResponse>('/models/reload', { method: 'POST' }),
+
+  /** 重载插件：重跑 setup，改完 secrets.yaml 不用重启网关。 */
+  reloadPlugin: (id: string) =>
+    request<PluginInfo>(`/plugins/${encodeURIComponent(id)}/reload`, { method: 'POST' }),
 }
 
 /** 会话列表里所有可选的模型别名。 */
