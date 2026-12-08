@@ -38,7 +38,11 @@ class FileSecretStore:
                 if self.path.stat().st_mode & 0o077:
                     self._logger.warning("密钥文件 %s 的权限过宽，应为 0600", self.path)
                 raw = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
-                self._cache = {str(k): str(v) for k, v in raw.items()}
+                # 只写键名或写成空串，等于「这个密钥没配」：
+                # 不能把 None 转成字符串 "None"，否则它会被当成真密钥发到厂商。
+                self._cache = {
+                    str(k): str(v) for k, v in raw.items() if v is not None and str(v).strip() != ""
+                }
             else:
                 self._cache = {}
         return self._cache
