@@ -138,6 +138,16 @@ export function describeOverrides(overrides: RequestOverrides | null): string {
   return parts.join(' · ') || '未启用'
 }
 
+/**
+ * 顶栏按钮的短标签。
+ *
+ * 顶栏在 1280 宽度下只富余几十像素，把 describeOverrides 的长描述塞进按钮会把
+ * 「重载 / 工具 / 对话 / 事件流 / 设置」挤成竖排；详情留给悬停提示与面板。
+ */
+export function overrideButtonLabel(overrides: RequestOverrides | null): string {
+  return overrides ? '已启用' : '未启用'
+}
+
 // ---------- 本地存取（按会话 id） ----------
 
 interface StorageLike {

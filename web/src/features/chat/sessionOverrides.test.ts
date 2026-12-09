@@ -8,6 +8,7 @@ import {
   isBlank,
   loadOverride,
   migratePending,
+  overrideButtonLabel,
   overridesFromDraft,
   saveOverride,
   validateDraft,
@@ -114,6 +115,24 @@ describe('描述', () => {
     expect(text).toContain('zhipu/glm-4.7')
     expect(text).toContain('自带凭证')
     expect(text).toContain('30s')
+  })
+})
+
+describe('顶栏短标签', () => {
+  it('没开覆盖时显示未启用', () => {
+    expect(overrideButtonLabel(null)).toBe('未启用')
+  })
+
+  it('开了覆盖只显示已启用，长描述留给悬停提示', () => {
+    expect(
+      overrideButtonLabel({
+        provider: 'zhipu',
+        model: 'glm-4.7',
+        credentials: { zhipu: '${secret:X}' },
+        timeout_s: 30,
+        vendor: { enable_thinking: false },
+      }),
+    ).toBe('已启用')
   })
 })
 
