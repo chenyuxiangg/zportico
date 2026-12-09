@@ -15,6 +15,8 @@ models:
     - { provider: fake, model: fake-model-2, priority: 2 }
   novision:
     - { provider: fake, model: plain, priority: 1, caps: { vision: false, tools: false } }
+  small:
+    - { provider: fake, model: fake-small, priority: 1, caps: { context_window: 1000 } }
 routing:
   default: smart
 """

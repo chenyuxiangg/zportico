@@ -1,0 +1,12 @@
+[plugin]
+id = "context.compaction"
+name = "Context Compaction"
+version = "0.1.0"
+api = "1"
+entry = "portico_context_compaction:Plugin"
+provides = ["context_compactor"]
+requires = []
+depends = []
+optional = []
+isolation = "inproc"
+permissions = []

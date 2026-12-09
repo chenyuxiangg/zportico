@@ -58,6 +58,34 @@ function eventTone(type: string): string {
   return 'text-slate-700'
 }
 
+/** 压缩留痕：模型这一轮没看到的内容。 */
+function CompactionTrace({ payload }: { payload: Record<string, unknown> }) {
+  const compactions = (payload.compactions ?? []) as Record<string, unknown>[]
+  if (!compactions.length) {
+    return null
+  }
+  const trace = compactions[compactions.length - 1]
+  const before = Number(trace.estimated_tokens_before ?? 0)
+  const after = Number(trace.estimated_tokens_after ?? 0)
+  const dropped = (trace.dropped ?? []) as Record<string, unknown>[]
+  const truncated = dropped.filter((d) => d.action === 'truncate').length
+  const window = Number(trace.context_window ?? 0)
+  const trigger = trace.trigger === 'context-overflow' ? '溢出后重压' : '上下文压力'
+  return (
+    <div className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+      <div className="mb-1 font-medium">
+        这一轮裁掉了 {dropped.length} 条旧消息
+        {truncated ? `（其中 ${truncated} 条正文被截断）` : ''}
+        <span className="ml-1 font-normal text-amber-700">（{trigger}）</span>
+      </div>
+      <div>
+        估算 {before.toLocaleString()} → {after.toLocaleString()} token
+        {window ? `（窗口 ${window.toLocaleString()}）` : ''}
+      </div>
+    </div>
+  )
+}
+
 /** 请求侧摘要：模型这一轮实际收到的东西。 */
 function RequestSummary({ payload }: { payload: Record<string, unknown> }) {
   const request = (payload.request ?? null) as Record<string, unknown> | null
@@ -94,6 +122,7 @@ function RequestSummary({ payload }: { payload: Record<string, unknown> }) {
             : '无'}
         </dd>
       </dl>
+      <CompactionTrace payload={payload} />
     </div>
   )
 }
