@@ -10,11 +10,24 @@ import pytest
 from helpers import write_plugin
 
 from portico.kernel.app import create_app
+from portico.kernel.plugins import load_manifest
 from portico.kernel.types import StreamEvent
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PLUGIN_DIR = REPO_ROOT / "plugins" / "api_v1"
 SSE_DIR = REPO_ROOT / "plugins" / "stream_sse"
+
+INJECT_PLUGIN_CODE = """
+from portico.kernel.types import CanonicalRequest
+from portico.sdk import PluginBase, hook
+
+
+class Plugin(PluginBase):
+    @hook("on_llm_pre")
+    async def inject(self, req: CanonicalRequest) -> CanonicalRequest:
+        return req.with_system_block("policy", "注入的内容")
+"""
+
 
 DEPENDENT_CODE = """
 from portico.sdk import PluginBase
@@ -218,6 +231,78 @@ async def test_events_endpoint_rejects_unknown_session(client):
     http, _ = client
     response = await http.get("/api/v1/sessions/no-such-session/events")
     assert response.status_code == 404
+
+
+async def test_request_side_records_what_the_model_saw(client):
+    """请求侧留痕：模型这一轮实际收到的模型、路由结果与消息都要在事件流里。"""
+    http, _ = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    await http.post("/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS})
+
+    events = (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()["items"]
+    context = events[0]
+    assert context["type"] == "turn.context"
+    # 客户端要的别名与路由后真正用的部署，两个都记着
+    assert context["payload"]["alias"] == "smart"
+    request = context["payload"]["request"]
+    assert request["requested_model"] == "smart"
+    assert request["model"] == "fake/fake-model"
+    assert request["deployment"]["provider"] == "fake"
+    # 模型收到的消息条目也要留着（逐字正文，正文表里另有一份）
+    roles = [item["role"] for item in request["items"]]
+    assert "user" in roles
+    assert request["items"][-1]["parts"][0]["text"]
+
+    # 按轮回放拿到的是完整载荷
+    turn = (
+        await http.get(f"/api/v1/sessions/{session['id']}/turns/{context['turn_id']}")
+    ).json()
+    full = turn["events"][0]["payload"]
+    assert full["request"]["items"][-1]["parts"][0]["text"] == USER_ITEMS[0]["content"][0]["text"]
+
+
+async def test_hook_injected_context_is_auditable(client):
+    """on_llm_pre 钩子注入的内容要进请求摘要：上下文注入是可审计的。"""
+    http, harness = client
+    directory = write_plugin(
+        harness.root / "plugins",
+        "ctx.inject",
+        manifest="\n[hooks]\non_llm_pre = {}",
+        code=INJECT_PLUGIN_CODE,
+    )
+    harness.kernel.plugins.add(load_manifest(directory / "plugin.toml"), directory)
+    await harness.kernel.plugins.start("ctx.inject")
+
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    await http.post("/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS})
+
+    events = (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()["items"]
+    request = events[0]["payload"]["request"]
+    names = [block["name"] for block in request["system_blocks"]]
+    assert "policy" in names
+    texts = [block["text"] for block in request["system_blocks"] if block["name"] == "policy"]
+    assert texts and "注入的内容" in texts[0]
+
+
+async def test_event_list_returns_brief_payload(client):
+    """列表接口给瘦身载荷，完整载荷留给按轮回放。"""
+    http, _ = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    response = await http.post(
+        "/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS}
+    )
+    turn_id = parse_sse(response.content)[0]["data"]["generation_id"]
+
+    listed = (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()["items"]
+    context = listed[0]
+    # 瘦身：正文被截断成一小段
+    brief_text = context["payload"]["request"]["items"][-1]["parts"][0]["text"]
+    assert len(brief_text) <= 200
+
+    full = (
+        await http.get(f"/api/v1/sessions/{session['id']}/turns/{turn_id}")
+    ).json()["events"][0]["payload"]
+    assert full["request"]["items"][-1]["parts"][0]["text"] == USER_ITEMS[0]["content"][0]["text"]
 
 
 async def test_catalog_lists_vendors_and_models(client):

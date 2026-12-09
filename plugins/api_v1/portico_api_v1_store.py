@@ -77,6 +77,26 @@ def _event_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _brief_value(value: Any, depth: int = 0) -> Any:
+    """瘦身载荷：长文本只留开头，嵌套太深的只留规模。
+
+    列表接口要的是「有哪些事件」，不是事件里的全部内容；
+    完整载荷留给按轮回放的接口。深度上限要够深，否则请求摘要里的
+    消息条目会被整个折叠掉，看不出这一轮带了什么。
+    """
+    if isinstance(value, str):
+        return value if len(value) <= 160 else value[:160] + "…"
+    if isinstance(value, list):
+        if depth >= 8:
+            return f"[{len(value)} 项]"
+        return [_brief_value(item, depth + 1) for item in value[:20]]
+    if isinstance(value, dict):
+        if depth >= 8:
+            return f"{{…{len(value)} 项}}"
+        return {key: _brief_value(item, depth + 1) for key, item in value.items()}
+    return value
+
+
 class SessionStore:
     """会话与消息的读写。所有方法都是同步的，调用点不得在事务中 await。"""
 
@@ -305,7 +325,7 @@ class SessionStore:
     def list_events(
         self, *, session_id: str, cursor: str | None = None, limit: int = 200
     ) -> tuple[list[dict[str, Any]], str | None]:
-        """按时间升序返回事件流，游标分页。"""
+        """按时间升序返回事件流，游标分页；载荷是瘦身过的摘要。"""
         sql = "SELECT * FROM session_events WHERE session_id = ?"
         params: list[Any] = [session_id]
         if cursor:
@@ -315,7 +335,11 @@ class SessionStore:
         sql += " ORDER BY created_at ASC, id ASC LIMIT ?"
         params.append(limit + 1)
         rows = self._conn.execute(sql, params).fetchall()
-        items = [_event_dict(row) for row in rows[:limit]]
+        items = []
+        for row in rows[:limit]:
+            item = _event_dict(row)
+            item["payload"] = _brief_value(item["payload"])
+            items.append(item)
         next_cursor = None
         if len(rows) > limit and items:
             last = items[-1]

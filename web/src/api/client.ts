@@ -8,12 +8,14 @@
 import type {
   ApiErrorBody,
   CatalogResponse,
+  EventListResponse,
   HealthResponse,
   Message,
   ModelsResponse,
   Page,
   PluginInfo,
   Session,
+  TurnResponse,
 } from './types'
 
 const BASE = '/api/v1'
@@ -121,6 +123,18 @@ export const api = {
 
   /** 重新发现模型目录。 */
   reloadCatalog: () => request<CatalogResponse>('/catalog/reload', { method: 'POST' }),
+
+  /** 会话事件流（列表接口返回的是瘦身载荷）。 */
+  listEvents: (sessionId: string, opts: { cursor?: string; limit?: number } = {}) =>
+    request<EventListResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/events${query({ cursor: opts.cursor, limit: opts.limit })}`,
+    ),
+
+  /** 一轮生成的事件流（完整载荷，用于回放）。 */
+  getTurn: (sessionId: string, turnId: string) =>
+    request<TurnResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}`,
+    ),
 
   /** 重载插件：重跑 setup，改完 secrets.yaml 不用重启网关。 */
   reloadPlugin: (id: string) =>

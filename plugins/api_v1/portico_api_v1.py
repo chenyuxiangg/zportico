@@ -366,6 +366,8 @@ class Plugin(PluginBase):
 
         ctx.capabilities.provide("endpoint", self)
         ctx.events.subscribe("llm.completed", self._on_llm_completed)
+        # 请求侧留痕：管线在 on_llm_pre 之后、真正发给模型之前发布的
+        ctx.events.subscribe("request.bound", self._on_request_bound)
 
     async def teardown(self) -> None:
         self._pending.clear()
@@ -771,7 +773,11 @@ class Plugin(PluginBase):
             "alias": alias or None,
         }
         recorded = self._record_events(
-            events, session_id=session_id, turn_id=generation_id, context=context
+            events,
+            session_id=session_id,
+            turn_id=generation_id,
+            context=context,
+            request_id=request_id,
         )
         try:
             frames = encoder.encode(recorded, generation_id=generation_id, context=context)
@@ -791,27 +797,35 @@ class Plugin(PluginBase):
         session_id: str,
         turn_id: str,
         context: dict[str, Any],
+        request_id: str,
     ) -> AsyncIterator[Any]:
         """把这一轮的语义事件写进事件流，再交给编码器。
 
-        事件流是「模型这一轮看到了什么」的记录：只追加、不改写，
-        seq 与 SSE 帧 id 对齐（同轮内从 1 递增），回放时按 seq 排序即可。
+        第 0 行是 turn.context：这一轮的上下文（消息、别名）与模型实际收到的请求摘要
+        （系统块、工具定义、路由结果、消息内容）；之后每行对应一个 SSE 帧，
+        seq 与帧 id 对齐，回放时按 seq 排序即可。
         """
         store = self.store
-        store.append_event(
-            session_id=session_id,
-            turn_id=turn_id,
-            seq=0,
-            type="turn.context",
-            payload={
+        pending = self._pending.get(request_id) or {}
+        wrote_context = False
+
+        def write_context() -> None:
+            payload = {
                 "session_id": session_id,
                 "turn_id": turn_id,
                 "message_id": context.get("message_id"),
                 "alias": context.get("alias"),
-            },
-        )
+                "request": pending.pop("bound", None),
+            }
+            store.append_event(
+                session_id=session_id, turn_id=turn_id, seq=0, type="turn.context", payload=payload
+            )
+
         try:
             async for ev in events:
+                if not wrote_context:
+                    wrote_context = True
+                    write_context()
                 store.append_event(
                     session_id=session_id,
                     turn_id=turn_id,
@@ -821,10 +835,22 @@ class Plugin(PluginBase):
                 )
                 yield ev
         finally:
+            if not wrote_context:
+                write_context()
             close = getattr(events, "aclose", None)
             if close is not None:
                 with contextlib.suppress(BaseException):
                     await close()
+
+    def _on_request_bound(self, name: str, payload: dict[str, Any]) -> None:
+        """收下管线发来的「模型这一轮实际收到什么」，写事件流时并进 turn.context。"""
+        request_id = payload.get("request_id")
+        if not request_id:
+            return
+        pending = self._pending.get(request_id)
+        if pending is None:
+            return
+        pending["bound"] = payload.get("request")
 
     def _resume(
         self,
