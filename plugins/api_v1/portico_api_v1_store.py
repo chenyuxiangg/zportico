@@ -65,6 +65,18 @@ def _message_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _event_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "session_id": row["session_id"],
+        "turn_id": row["turn_id"],
+        "seq": int(row["seq"]),
+        "type": row["type"],
+        "payload": json.loads(row["payload_json"] or "{}"),
+        "created_at": row["created_at"],
+    }
+
+
 class SessionStore:
     """会话与消息的读写。所有方法都是同步的，调用点不得在事务中 await。"""
 
@@ -151,6 +163,7 @@ class SessionStore:
         with self._conn:
             cursor = self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            self._conn.execute("DELETE FROM session_events WHERE session_id = ?", (session_id,))
         return cursor.rowcount > 0
 
     def touch_session(self, session_id: str) -> None:
@@ -249,3 +262,80 @@ class SessionStore:
                 }
             )
         return items
+
+    # ---------- 事件流 ----------
+
+    def append_event(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        seq: int,
+        type: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """追加一条事件。事件流只追加，不改写。"""
+        ident = new_id("evt")
+        now = utcnow_iso()
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO session_events"
+                " (id, session_id, turn_id, seq, type, payload_json, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    ident,
+                    session_id,
+                    turn_id,
+                    seq,
+                    type,
+                    json.dumps(payload, ensure_ascii=False, default=str),
+                    now,
+                ),
+            )
+        return {
+            "id": ident,
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "seq": seq,
+            "type": type,
+            "payload": payload,
+            "created_at": now,
+        }
+
+    def list_events(
+        self, *, session_id: str, cursor: str | None = None, limit: int = 200
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """按时间升序返回事件流，游标分页。"""
+        sql = "SELECT * FROM session_events WHERE session_id = ?"
+        params: list[Any] = [session_id]
+        if cursor:
+            created_at, ident = decode_cursor(cursor)
+            sql += " AND (created_at > ? OR (created_at = ? AND id > ?))"
+            params += [created_at, created_at, ident]
+        sql += " ORDER BY created_at ASC, id ASC LIMIT ?"
+        params.append(limit + 1)
+        rows = self._conn.execute(sql, params).fetchall()
+        items = [_event_dict(row) for row in rows[:limit]]
+        next_cursor = None
+        if len(rows) > limit and items:
+            last = items[-1]
+            next_cursor = encode_cursor(last["created_at"], last["id"])
+        return items, next_cursor
+
+    def turn_events(self, *, session_id: str, turn_id: str) -> list[dict[str, Any]]:
+        """一轮生成的全部事件，按 seq 升序；用于回放。"""
+        rows = self._conn.execute(
+            "SELECT * FROM session_events WHERE session_id = ? AND turn_id = ?"
+            " ORDER BY seq ASC",
+            (session_id, turn_id),
+        ).fetchall()
+        return [_event_dict(row) for row in rows]
+
+    def turn_ids(self, session_id: str) -> list[str]:
+        """会话里出现过的生成轮次，按时间升序。"""
+        rows = self._conn.execute(
+            "SELECT DISTINCT turn_id FROM session_events WHERE session_id = ?"
+            " ORDER BY MIN(created_at) ASC, turn_id ASC",
+            (session_id,),
+        ).fetchall()
+        return [row["turn_id"] for row in rows]

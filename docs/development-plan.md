@@ -229,6 +229,20 @@ M0 验收结果：`pytest` 168 项通过；`ruff` 无告警；`portico plugin ch
 MiniMax（订阅 Key）与智谱 GLM（标准 Key）各型号均已实测可流式调用，
 目录里发现但没写进 `models.yaml` 的型号（如 `zhipu/glm-4.6v`）也能直接选用。
 
+### 机制层 H（2026-12-09 起，转向 agent harness）
+
+- [x] H-1 会话事件流（`feat/session-event-stream`）：事件流只追加落库（`session_events`），
+      每轮记 turn 上下文，事件 seq 与 SSE 帧 id 对齐；`GET /sessions/{id}/events` 与
+      `GET /sessions/{id}/turns/{turn_id}` 两个接口
+- [ ] H-2 上下文压缩与溢出恢复
+- [ ] H-3 工具运行时与审批门
+- [ ] H-4 配置平面（设置页）
+- [ ] H-5 机制层细节（类型化 ID / 工具结果外置 / 文件上下文事件门 / 增量 Markdown 渲染）
+
+H-1 实测：存量库上增量迁移生效；一次 MiniMax-M4 的生成在事件流里留下 9 条事件
+（含 3 条推理增量、正文、usage、end），按轮次回放 seq 连续且与 SSE 帧 id 一一对应。
+推理内容只在事件流留痕，消息表仍只存正文。
+
 ### 后续
 
 - [ ] M1 对话体验完整

@@ -235,6 +235,31 @@ class MessageListOut(BaseModel):
     next_cursor: str | None = None
 
 
+class EventOut(BaseModel):
+    """事件流里的一条记录。"""
+
+    id: str
+    session_id: str
+    turn_id: str
+    seq: int
+    type: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: str
+
+
+class EventListOut(BaseModel):
+    items: list[EventOut] = Field(default_factory=list)
+    next_cursor: str | None = None
+
+
+class TurnOut(BaseModel):
+    """一轮生成的事件流，用于回放。"""
+
+    turn_id: str
+    session_id: str
+    events: list[EventOut] = Field(default_factory=list)
+
+
 class PluginInfoOut(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -513,6 +538,43 @@ class Plugin(PluginBase):
             return Response(status_code=204)
 
         @router.get(
+            "/sessions/{session_id}/events",
+            response_model=EventListOut,
+            summary="会话事件流",
+            responses=ERROR_RESPONSES,
+        )
+        async def list_events(
+            request: Request,
+            session_id: str,
+            cursor: str | None = Query(default=None, description="游标"),
+            limit: int = Query(default=200, ge=1, le=cfg.max_page_size),
+        ) -> EventListOut:
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            items, next_cursor = self.store.list_events(
+                session_id=session_id, cursor=cursor, limit=limit
+            )
+            return EventListOut(items=[EventOut(**item) for item in items], next_cursor=next_cursor)
+
+        @router.get(
+            "/sessions/{session_id}/turns/{turn_id}",
+            response_model=TurnOut,
+            summary="一轮生成的事件流（回放）",
+            responses=ERROR_RESPONSES,
+        )
+        async def get_turn(request: Request, session_id: str, turn_id: str) -> TurnOut:
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            events = self.store.turn_events(session_id=session_id, turn_id=turn_id)
+            if not events:
+                raise NotFound(f"未知生成轮次：{turn_id}")
+            return TurnOut(
+                turn_id=turn_id,
+                session_id=session_id,
+                events=[EventOut(**item) for item in events],
+            )
+
+        @router.get(
             "/sessions/{session_id}/messages",
             response_model=MessageListOut,
             summary="会话消息",
@@ -708,16 +770,61 @@ class Plugin(PluginBase):
             "generation_id": generation_id,
             "alias": alias or None,
         }
+        recorded = self._record_events(
+            events, session_id=session_id, turn_id=generation_id, context=context
+        )
         try:
-            frames = encoder.encode(events, generation_id=generation_id, context=context)
+            frames = encoder.encode(recorded, generation_id=generation_id, context=context)
         except TypeError:  # 兼容不认 context 的编码器实现
-            frames = encoder.encode(events, generation_id=generation_id)
+            frames = encoder.encode(recorded, generation_id=generation_id)
 
         return StreamingResponse(
-            self._sse_body(frames, events),
+            self._sse_body(frames, recorded),
             status_code=200,
             headers=_sse_headers(request_id, generation_id),
         )
+
+    async def _record_events(
+        self,
+        events: Any,
+        *,
+        session_id: str,
+        turn_id: str,
+        context: dict[str, Any],
+    ) -> AsyncIterator[Any]:
+        """把这一轮的语义事件写进事件流，再交给编码器。
+
+        事件流是「模型这一轮看到了什么」的记录：只追加、不改写，
+        seq 与 SSE 帧 id 对齐（同轮内从 1 递增），回放时按 seq 排序即可。
+        """
+        store = self.store
+        store.append_event(
+            session_id=session_id,
+            turn_id=turn_id,
+            seq=0,
+            type="turn.context",
+            payload={
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "message_id": context.get("message_id"),
+                "alias": context.get("alias"),
+            },
+        )
+        try:
+            async for ev in events:
+                store.append_event(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    seq=int(getattr(ev, "seq", 0) or 0),
+                    type=str(getattr(ev, "type", "unknown")),
+                    payload=ev.model_dump(exclude_none=True),
+                )
+                yield ev
+        finally:
+            close = getattr(events, "aclose", None)
+            if close is not None:
+                with contextlib.suppress(BaseException):
+                    await close()
 
     def _resume(
         self,

@@ -10,6 +10,7 @@ import pytest
 from helpers import write_plugin
 
 from portico.kernel.app import create_app
+from portico.kernel.types import StreamEvent
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PLUGIN_DIR = REPO_ROOT / "plugins" / "api_v1"
@@ -133,6 +134,90 @@ async def client(make_harness):
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
             yield http, harness
     await harness.stop()
+
+
+async def test_events_are_recorded_for_each_turn(client):
+    """一轮生成的事件要落进事件流，且 seq 与 SSE 帧 id 对齐。"""
+    http, _ = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    response = await http.post(
+        "/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS}
+    )
+    frames = parse_sse(response.content)
+    turn_id = frames[0]["data"]["generation_id"]
+
+    body = (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()
+    events = body["items"]
+    types = [event["type"] for event in events]
+    assert types[0] == "turn.context"
+    assert "text.delta" in types
+    assert "usage" in types
+    # seq 与 SSE 帧 id 一一对应（turn.context 的 seq 是 0，不参与）
+    frame_ids = sorted(frame["id"] for frame in frames if "id" in frame)
+    event_seqs = sorted(event["seq"] for event in events if event["seq"] > 0)
+    assert event_seqs == frame_ids
+    # 上下文记着这一轮的消息与别名
+    context = events[0]["payload"]
+    assert context["turn_id"] == turn_id
+    assert context["session_id"] == session["id"]
+    assert context["message_id"]
+
+
+async def test_event_stream_keeps_reasoning_that_messages_drop(client):
+    """推理内容只在事件流里留痕：消息表只存正文。"""
+    http, harness = client
+    harness.fake_llm.script = [
+        StreamEvent(type="start", model="fake-model", provider="fake"),
+        StreamEvent(type="reasoning.delta", index=0, text="先想想"),
+        StreamEvent(type="text.delta", index=0, text="你好"),
+        StreamEvent(type="end", finish_reason="stop"),
+    ]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    await http.post("/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS})
+
+    events = (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()["items"]
+    reasoning = [event for event in events if event["type"] == "reasoning.delta"]
+    assert reasoning
+    assert reasoning[0]["payload"]["text"] == "先想想"
+
+    messages = (await http.get(f"/api/v1/sessions/{session['id']}/messages")).json()["items"]
+    assert all("先想想" not in str(message["content"]) for message in messages)
+
+
+async def test_turn_can_be_replayed(client):
+    """按轮次回放：拿到这一轮的全部事件。"""
+    http, _ = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    response = await http.post(
+        "/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS}
+    )
+    turn_id = parse_sse(response.content)[0]["data"]["generation_id"]
+
+    body = (await http.get(f"/api/v1/sessions/{session['id']}/turns/{turn_id}")).json()
+    assert body["turn_id"] == turn_id
+    assert body["session_id"] == session["id"]
+    seqs = [event["seq"] for event in body["events"]]
+    assert seqs == sorted(seqs)
+
+    missing = await http.get(f"/api/v1/sessions/{session['id']}/turns/no-such-turn")
+    assert missing.status_code == 404
+
+
+async def test_events_are_removed_with_the_session(client):
+    http, _ = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    await http.post("/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS})
+    assert (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()["items"]
+
+    assert (await http.delete(f"/api/v1/sessions/{session['id']}")).status_code == 204
+    gone = await http.get(f"/api/v1/sessions/{session['id']}/events")
+    assert gone.status_code == 404
+
+
+async def test_events_endpoint_rejects_unknown_session(client):
+    http, _ = client
+    response = await http.get("/api/v1/sessions/no-such-session/events")
+    assert response.status_code == 404
 
 
 async def test_catalog_lists_vendors_and_models(client):
