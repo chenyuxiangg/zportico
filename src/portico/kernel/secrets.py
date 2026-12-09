@@ -13,6 +13,7 @@ from typing import Any, Protocol
 
 import yaml
 
+from .atomic import atomic_write_text
 from .errors import ConfigError, PermissionDenied
 
 _SECRET_RE = re.compile(r"\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -30,6 +31,8 @@ class SecretStore(Protocol):
     def get(self, name: str) -> str | None: ...
 
     def set(self, name: str, value: str) -> None: ...
+
+    def delete(self, name: str) -> None: ...
 
     def names(self) -> list[str]: ...
 
@@ -80,9 +83,21 @@ class FileSecretStore:
     def set(self, name: str, value: str) -> None:
         data = dict(self._load())
         data[name] = value
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
-        os.chmod(self.path, 0o600)
+        # 原子写 + 0600：写崩了不能把其它密钥一起弄丢，也不能有一瞬间是 0644。
+        atomic_write_text(
+            self.path, yaml.safe_dump(data, allow_unicode=True), mode=0o600
+        )
+        self._cache = data
+        self._stamp = self._file_stamp()
+
+    def delete(self, name: str) -> None:
+        data = dict(self._load())
+        if name not in data:
+            return
+        data.pop(name)
+        atomic_write_text(
+            self.path, yaml.safe_dump(data, allow_unicode=True), mode=0o600
+        )
         self._cache = data
         self._stamp = self._file_stamp()
 
@@ -98,6 +113,9 @@ class EnvSecretStore:
 
     def set(self, name: str, value: str) -> None:
         os.environ[name] = value
+
+    def delete(self, name: str) -> None:
+        os.environ.pop(name, None)
 
     def names(self) -> list[str]:
         return sorted(k for k in os.environ if k.isupper())

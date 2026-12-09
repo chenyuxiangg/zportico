@@ -1,0 +1,275 @@
+"""契约测试：配置平面（`kernel/settings.py`）。
+
+钉住四条底线：
+
+1. 写进去的一定能读回来（用真实的读取路径复核）；
+2. 校验不过时原文件**字节不变**，也不留临时文件；
+3. 密钥文件始终 0600，且快照里永远不回显密钥值；
+4. 备份只在真的落盘前产生。
+"""
+
+from __future__ import annotations
+
+import stat
+from pathlib import Path
+
+import pytest
+
+from portico.kernel.config import load_config
+from portico.kernel.registry import ModelRegistry
+from portico.kernel.secrets import FileSecretStore
+from portico.kernel.settings import SettingsError, SettingsWriter
+
+CONFIG = """\
+# 手写注释：写配置会把它冲掉，备份里留着
+root: {root}
+data_dir: {root}/data
+server:
+  port: 8787
+plugins:
+  llm.litellm:
+    config:
+      timeout_s: 120
+vendors:
+  - provider: zhipu
+    name: 智谱
+    base_url: https://open.bigmodel.cn/api/paas/v4
+    key: ${{secret:ZHIPUAI_API_KEY}}
+"""
+
+MODELS = """\
+# 手写注释
+models:
+  smart:
+    - { provider: zhipu, model: glm-4.7, priority: 1 }
+routing:
+  default: smart
+"""
+
+
+@pytest.fixture
+def writer(tmp_path: Path) -> SettingsWriter:
+    config_path = tmp_path / "portico.yaml"
+    config_path.write_text(CONFIG.format(root=tmp_path), encoding="utf-8")
+    models_path = tmp_path / "models.yaml"
+    models_path.write_text(MODELS, encoding="utf-8")
+    store = FileSecretStore(tmp_path / "secrets.yaml")
+    return SettingsWriter(
+        config_path=config_path,
+        models_path=models_path,
+        secrets=store,
+        secrets_path=tmp_path / "secrets.yaml",
+    )
+
+
+def _vendors(writer: SettingsWriter) -> list[dict]:
+    return [v.model_dump() for v in load_config(writer._config_path).vendors]
+
+
+# ---------- 厂商表 ----------
+
+
+def test_write_vendors_round_trips_and_keeps_other_sections(writer: SettingsWriter) -> None:
+    result = writer.write_vendors(
+        [
+            {
+                "provider": "zhipu",
+                "name": "智谱 GLM",
+                "base_url": "https://open.bigmodel.cn/api/paas/v4",
+                "key": "${secret:ZHIPUAI_API_KEY}",
+                "extra_models": ["glm-4"],
+            },
+            {"provider": "deepseek", "base_url": "https://api.deepseek.com"},
+        ]
+    )
+    assert result.changed is True
+    assert result.backup is not None and result.backup.exists()
+
+    config = load_config(writer._config_path)
+    assert [v.provider for v in config.vendors] == ["zhipu", "deepseek"]
+    assert config.vendors[0].extra_models == ["glm-4"]
+    # 没被改的段必须原样留着
+    assert config.server.port == 8787
+    assert config.plugins["llm.litellm"].config["timeout_s"] == 120
+
+
+def test_write_vendors_backs_up_the_previous_file(writer: SettingsWriter) -> None:
+    before = writer._config_path.read_text(encoding="utf-8")
+    writer.write_vendors([{"provider": "kimi", "base_url": "https://api.moonshot.cn/v1"}])
+    assert writer._config_path.with_name("portico.yaml.bak").read_text(encoding="utf-8") == before
+
+
+def test_write_vendors_loses_comments_by_design(writer: SettingsWriter) -> None:
+    """pyyaml 回写会冲掉注释：这是选定的策略，备份里留着原文。"""
+    writer.write_vendors([{"provider": "kimi", "base_url": "https://api.moonshot.cn/v1"}])
+    assert "手写注释" not in writer._config_path.read_text(encoding="utf-8")
+    assert "手写注释" in writer._config_path.with_name("portico.yaml.bak").read_text(
+        encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize(
+    "vendors",
+    [
+        pytest.param([{"provider": "zhipu"}], id="缺 base_url"),
+        pytest.param(
+            [{"provider": "zhipu", "base_url": "https://x", "key": "sk-plaintext"}],
+            id="明文密钥",
+        ),
+        pytest.param(
+            [
+                {"provider": "zhipu", "base_url": "https://x"},
+                {"provider": "zhipu", "base_url": "https://y"},
+            ],
+            id="provider 重复",
+        ),
+        pytest.param([{"provider": "zhipu", "base_url": "https://x", "unknown": 1}], id="未知字段"),
+    ],
+)
+def test_invalid_vendors_leave_the_file_untouched(writer: SettingsWriter, vendors: list) -> None:
+    before = writer._config_path.read_bytes()
+    with pytest.raises(SettingsError):
+        writer.write_vendors(vendors)
+    assert writer._config_path.read_bytes() == before
+    assert not writer._config_path.with_name("portico.yaml.bak").exists()
+    assert not list(writer._config_path.parent.glob("*.staged"))
+
+
+def test_write_vendors_accepts_an_empty_list(writer: SettingsWriter) -> None:
+    """清空厂商表是合法操作（之后所有厂商都没密钥，目录会空）。"""
+    writer.write_vendors([])
+    assert _vendors(writer) == []
+
+
+# ---------- 模型注册表 ----------
+
+
+def test_write_models_round_trips(writer: SettingsWriter) -> None:
+    writer.write_models(
+        {
+            "smart": [
+                {"provider": "zhipu", "model": "glm-4.7", "priority": 1},
+                {"provider": "deepseek", "model": "deepseek-chat", "priority": 2},
+            ],
+            "fast": [{"provider": "zhipu", "model": "glm-4.7-flash"}],
+        },
+        routing={"default": "fast"},
+    )
+    registry = ModelRegistry(writer._models_path)
+    registry.load()
+    assert registry.aliases() == ["fast", "smart"]
+    assert [d.model for d in registry.deployments("smart")] == ["glm-4.7", "deepseek-chat"]
+    assert registry.routing().default == "fast"
+
+
+def test_write_models_keeps_routing_when_not_given(writer: SettingsWriter) -> None:
+    writer.write_models({"only": [{"provider": "zhipu", "model": "glm-4.7"}]})
+    registry = ModelRegistry(writer._models_path)
+    registry.load()
+    assert registry.routing().default == "smart"
+
+
+@pytest.mark.parametrize(
+    "models",
+    [
+        pytest.param({"smart": []}, id="空部署列表"),
+        pytest.param({"smart": [{"provider": "zhipu"}]}, id="缺 model"),
+        pytest.param({"": [{"provider": "zhipu", "model": "glm-4.7"}]}, id="空别名"),
+    ],
+)
+def test_invalid_models_leave_the_file_untouched(writer: SettingsWriter, models: dict) -> None:
+    before = writer._models_path.read_bytes()
+    with pytest.raises(SettingsError):
+        writer.write_models(models)
+    assert writer._models_path.read_bytes() == before
+    assert not writer._models_path.with_name("models.yaml.bak").exists()
+
+
+# ---------- 密钥 ----------
+
+
+def test_write_secret_is_0600_and_readable(writer: SettingsWriter) -> None:
+    writer.write_secret("ZHIPUAI_API_KEY", "sk-secret-value")
+    mode = stat.S_IMODE(writer._secrets_path.stat().st_mode)
+    assert mode == 0o600
+    assert writer._secrets.get("ZHIPUAI_API_KEY") == "sk-secret-value"
+
+
+def test_write_secret_leaves_no_backup(writer: SettingsWriter) -> None:
+    """备份会把密钥复制到另一个文件，多一个泄露面。"""
+    writer.write_secret("A_KEY", "sk-1")
+    assert not writer._secrets_path.with_name("secrets.yaml.bak").exists()
+
+
+def test_delete_secret_removes_it(writer: SettingsWriter) -> None:
+    writer.write_secret("A_KEY", "sk-1")
+    writer.delete_secret("A_KEY")
+    assert writer._secrets.get("A_KEY") is None
+    assert writer._secrets.names() == []
+
+
+@pytest.mark.parametrize("name", ["1BAD", "has-dash", "has space", ""])
+def test_invalid_secret_names_are_rejected(writer: SettingsWriter, name: str) -> None:
+    with pytest.raises(SettingsError):
+        writer.write_secret(name, "sk-1")
+
+
+def test_empty_secret_value_is_rejected(writer: SettingsWriter) -> None:
+    with pytest.raises(SettingsError):
+        writer.write_secret("A_KEY", "   ")
+
+
+def test_secret_survives_a_failed_write(writer: SettingsWriter) -> None:
+    """写新密钥不能把已有的密钥弄丢（原子写）。"""
+    writer.write_secret("KEEP", "sk-keep")
+    with pytest.raises(SettingsError):
+        writer.write_secret("BAD NAME", "sk-x")
+    assert writer._secrets.get("KEEP") == "sk-keep"
+
+
+# ---------- 快照（脱敏） ----------
+
+
+def test_snapshot_never_echoes_secret_values(writer: SettingsWriter) -> None:
+    writer.write_secret("ZHIPUAI_API_KEY", "sk-super-secret")
+    snapshot = writer.snapshot()
+    assert "sk-super-secret" not in str(snapshot)
+    assert [s["name"] for s in snapshot["secrets"]] == ["ZHIPUAI_API_KEY"]
+    assert snapshot["vendors"][0]["key"] == "${secret:ZHIPUAI_API_KEY}"
+    assert snapshot["vendors"][0]["key_configured"] is True
+
+
+def test_snapshot_reports_unconfigured_vendor_keys(writer: SettingsWriter) -> None:
+    snapshot = writer.snapshot()
+    assert snapshot["vendors"][0]["key_configured"] is False
+
+
+def test_snapshot_shows_models_and_routing(writer: SettingsWriter) -> None:
+    snapshot = writer.snapshot()
+    assert snapshot["models"]["smart"][0]["model"] == "glm-4.7"
+    assert snapshot["routing"]["default"] == "smart"
+
+
+# ---------- 坏文件 ----------
+
+
+def test_broken_yaml_is_reported_and_nothing_is_written(tmp_path: Path) -> None:
+    config_path = tmp_path / "portico.yaml"
+    config_path.write_text("vendors: [unclosed\n", encoding="utf-8")
+    writer = SettingsWriter(
+        config_path=config_path,
+        models_path=None,
+        secrets=FileSecretStore(tmp_path / "secrets.yaml"),
+        secrets_path=tmp_path / "secrets.yaml",
+    )
+    before = config_path.read_bytes()
+    with pytest.raises(SettingsError):
+        writer.write_vendors([{"provider": "zhipu", "base_url": "https://x"}])
+    assert config_path.read_bytes() == before
+
+
+def test_no_staged_files_are_left_behind(writer: SettingsWriter) -> None:
+    writer.write_vendors([{"provider": "zhipu", "base_url": "https://x"}])
+    writer.write_models({"smart": [{"provider": "zhipu", "model": "glm-4.7"}]})
+    leftovers = [p.name for p in writer._config_path.parent.iterdir() if p.suffix in {".staged", ".tmp"}]
+    assert leftovers == []

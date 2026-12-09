@@ -50,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.port:
             config.server.port = args.port
         uvicorn.run(
-            create_app(config),
+            create_app(config, config_path=args.config),
             host=config.server.host,
             port=config.server.port,
             log_level=config.log_level.lower(),
