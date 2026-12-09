@@ -52,6 +52,8 @@ class Config(BaseModel):
     min_kept_items: int = 4
     #: 查不到窗口时的兜底值。
     fallback_context_window: int = FALLBACK_CONTEXT_WINDOW
+    #: 溢出触发时压到当前估算值的这个比例（上游说装不下，就按实际量收敛）。
+    overflow_shrink_ratio: float = 0.5
     #: 逐个型号覆盖上下文窗口（目录里查不到的型号在这里补）。
     context_windows: dict[str, int] = Field(default_factory=dict)
 
@@ -135,12 +137,16 @@ class ContextCompactor:
                 trigger=trigger,
             )
 
-        # 溢出触发：不给缓冲，直接把历史压到最小保留量。
+        # 溢出触发：上游已经明说装不下了，这时候要压得比正常阈值更狠。
+        # 预算取两者的较小值：
+        # - 按窗口算的预算（窗口可能本来就填错了，但通常是上界）；
+        # - 当前请求估算值的一半（按实际量收敛，不信可能失真的窗口）。
+        # 两者取严，才能既救得回来又不至于比正常触发还松。
         budget = policy.budget_for(window)
         keep_recent = self._cfg.keep_recent_items
         min_kept = self._cfg.min_kept_items
         if trigger == "context-overflow":
-            budget = int(budget * 0.5)
+            budget = max(1, min(budget, int(before * self._cfg.overflow_shrink_ratio)))
             keep_recent = min(keep_recent, min_kept)
             min_kept = 1
 

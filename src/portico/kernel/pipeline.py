@@ -165,6 +165,9 @@ class _RunState:
 
 
 class ChatPipeline:
+    #: 上游报上下文溢出时最多重试几次（每次压缩得更狠）。
+    _OVERFLOW_MAX_ATTEMPTS = 3
+
     def __init__(self, kernel: Any) -> None:
         self._k = kernel
 
@@ -235,8 +238,12 @@ class ChatPipeline:
         """判断上游错误是不是"上下文装不下"。
 
         上游对这类错误的说法不统一：LiteLLM 映射成不可重试的 `upstream_error`，
-        消息里带着 context length / too many tokens 之类的字样。这里按消息识别，
-        识别到了就换成"压缩后重试"这条路，而不是直接把错误抛给用户。
+        消息里带着各家自己的措辞。这里按消息识别，识别到了就换成
+        "压缩后重试"这条路，而不是直接把错误抛给用户。
+
+        标记表要跟真实厂商对齐——实测智谱的说法是
+        `Prompt exceeds max length`（`BadRequestError`），不在常见英文措辞里，
+        漏了就会让本该恢复的请求直接失败。
         """
         if err.code == "context_overflow":
             return True
@@ -248,10 +255,17 @@ class ChatPipeline:
             "context window",
             "too many tokens",
             "prompt is too long",
+            "prompt too long",
+            "prompt exceeds",
+            "exceeds max length",
+            "exceed max length",
+            "input length",
             "reduce the length",
             "上下文超长",
             "上下文长度",
             "超过最大长度",
+            "超出最大长度",
+            "长度超限",
         )
         return any(marker in message for marker in markers)
 
@@ -380,23 +394,31 @@ class ChatPipeline:
                     finally:
                         await upstream.aclose()
                 except GatewayError as err:
-                    # 上游说上下文装不下：压缩得更狠一点再试一次。
+                    # 上游说上下文装不下：压缩得更狠一点再试。
                     # 已经吐过正文就不能重试了——客户端会收到两段内容。
                     if not self._is_context_overflow(err) or state.texts:
                         raise
-                    retry = await self._compact(bound, deployment, trigger="context-overflow")
-                    if retry is None or not retry.compacted:
-                        raise
-                    bound = retry.request
-                    await self._publish_compaction(bound, retry)
-                    await self._publish_bound(bound, req)
-                    state.reset()
-                    upstream = self._consume_upstream(provider, bound, req, state, seq, started)
-                    try:
-                        async for ev in upstream:
-                            yield ev
-                    finally:
-                        await upstream.aclose()
+                    for attempt in range(self._OVERFLOW_MAX_ATTEMPTS):
+                        retry = await self._compact(bound, deployment, trigger="context-overflow")
+                        if retry is None or not retry.compacted:
+                            raise
+                        bound = retry.request
+                        await self._publish_compaction(bound, retry)
+                        await self._publish_bound(bound, req)
+                        state.reset()
+                        try:
+                            upstream = self._consume_upstream(provider, bound, req, state, seq, started)
+                            try:
+                                async for ev in upstream:
+                                    yield ev
+                            finally:
+                                await upstream.aclose()
+                            break
+                        except GatewayError as retry_err:
+                            if not self._is_context_overflow(retry_err) or state.texts:
+                                raise
+                            if attempt == self._OVERFLOW_MAX_ATTEMPTS - 1:
+                                raise
                 completed = True
         except GatewayError as err:
             status, error = "failed", err.to_dict(req.id)["error"]
@@ -464,16 +486,24 @@ class ChatPipeline:
                 try:
                     result = await provider.complete(bound)
                 except GatewayError as err:
-                    # 上游说上下文装不下：压缩得更狠一点再试一次。
+                    # 上游说上下文装不下：压缩得更狠一点再试。
                     if not self._is_context_overflow(err):
                         raise
-                    retry = await self._compact(bound, deployment, trigger="context-overflow")
-                    if retry is None or not retry.compacted:
-                        raise
-                    bound = retry.request
-                    await self._publish_compaction(bound, retry)
-                    await self._publish_bound(bound, req)
-                    result = await provider.complete(bound)
+                    for attempt in range(self._OVERFLOW_MAX_ATTEMPTS):
+                        retry = await self._compact(bound, deployment, trigger="context-overflow")
+                        if retry is None or not retry.compacted:
+                            raise
+                        bound = retry.request
+                        await self._publish_compaction(bound, retry)
+                        await self._publish_bound(bound, req)
+                        try:
+                            result = await provider.complete(bound)
+                            break
+                        except GatewayError as retry_err:
+                            if not self._is_context_overflow(retry_err):
+                                raise
+                            if attempt == self._OVERFLOW_MAX_ATTEMPTS - 1:
+                                raise
                 resp = result.model_copy(
                     update={
                         "request_id": req.id,
