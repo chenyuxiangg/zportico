@@ -68,6 +68,15 @@ export function vendorsPayload(drafts: VendorDraft[]): VendorSetting[] {
   return drafts.map(fromVendorDraft).filter((vendor) => vendor.provider.length > 0)
 }
 
+/** 优先级兜底：清空、非数字、缺失都算没填。空串要单独判——`Number('')` 是 0。 */
+function normalizePriority(value: unknown): number {
+  if (value === null || value === undefined) return 100
+  const text = typeof value === 'string' ? value.trim() : value
+  if (text === '') return 100
+  const parsed = Number(text)
+  return Number.isFinite(parsed) ? parsed : 100
+}
+
 /** 草稿 → 提交给网关的别名表：没填 provider 或 model 的部署丢掉，priority 兜底。 */
 export function modelsPayload(
   models: Record<string, DeploymentSetting[]>,
@@ -81,9 +90,7 @@ export function modelsPayload(
         ...deployment,
         provider: (deployment.provider ?? '').trim(),
         model: (deployment.model ?? '').trim(),
-        priority: Number.isFinite(Number(deployment.priority))
-          ? Number(deployment.priority)
-          : 100,
+        priority: normalizePriority(deployment.priority),
       }))
       .filter((deployment) => deployment.provider.length > 0 && deployment.model.length > 0)
     if (cleaned.length > 0) out[name] = cleaned

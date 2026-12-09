@@ -62,11 +62,18 @@ def summarize_request(req: CanonicalRequest, *, requested_model: str | None = No
     记的是「模型看到了什么」：系统块、工具定义、路由结果、以及每条消息的内容。
     on_llm_pre 钩子注入的东西也在里面，所以上下文注入是可审计的。
     requested_model 是客户端要的别名，model 是路由之后真正用的部署。
+
+    请求级凭证只留厂商名（`credential_providers`），值不进事件流：
+    摘要会被写进会话库、回放接口和界面，密钥进去就等于公开。
     """
     return {
         "requested_model": requested_model,
         "model": req.model,
         "deployment": req.deployment.model_dump(mode="json") if req.deployment else None,
+        "deployment_override": (
+            req.deployment_override.model_dump(mode="json") if req.deployment_override else None
+        ),
+        "credential_providers": sorted(req.credentials),
         "system_blocks": [block.model_dump(mode="json") for block in req.system_blocks],
         "tools": [
             {
@@ -242,7 +249,14 @@ class ChatPipeline:
         return all(deployment.caps.supports(cap) is not False for cap in required)
 
     async def _route(self, req: CanonicalRequest) -> Deployment:
-        candidates = [d for d in self._k.registry.resolve(req.model) if self._caps_ok(d, req.required_caps)]
+        override = req.deployment_override
+        if override is not None:
+            # 请求级配置：这一轮就用它，不查注册表（别名、默认路由都不参与）。
+            candidates = [override]
+        else:
+            candidates = [
+                d for d in self._k.registry.resolve(req.model) if self._caps_ok(d, req.required_caps)
+            ]
         if not candidates:
             raise NoCandidate(
                 f"没有满足要求的模型部署：{req.model or '默认'}（所需能力：{sorted(req.required_caps)}）"

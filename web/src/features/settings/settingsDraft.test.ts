@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import type { DeploymentSetting } from '../../api/types'
 import {
   aliasNames,
   draftsFromSnapshot,
@@ -60,6 +61,21 @@ describe('别名草稿', () => {
   it('priority 不是数字时兜底成 100', () => {
     const payload = modelsPayload({
       smart: [{ provider: 'zhipu', model: 'glm-4.7', priority: 'abc' as unknown as number }],
+    })
+    expect(payload.smart[0].priority).toBe(100)
+  })
+
+  it('priority 被清空时兜底成 100，不能变成 0', () => {
+    // 清空输入框得到的是空串：Number('') 是 0，会把这个部署顶到最前面。
+    const payload = modelsPayload({
+      smart: [{ provider: 'zhipu', model: 'glm-4.7', priority: '' as unknown as number }],
+    })
+    expect(payload.smart[0].priority).toBe(100)
+  })
+
+  it('priority 缺失时兜底成 100', () => {
+    const payload = modelsPayload({
+      smart: [{ provider: 'zhipu', model: 'glm-4.7' } as unknown as DeploymentSetting],
     })
     expect(payload.smart[0].priority).toBe(100)
   })

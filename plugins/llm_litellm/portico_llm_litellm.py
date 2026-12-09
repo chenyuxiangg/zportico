@@ -419,6 +419,20 @@ class LiteLLMProvider:
                 return key
         return None
 
+    @staticmethod
+    def _request_key(req: CanonicalRequest, *providers: str) -> str | None:
+        """请求级凭证：只在这一次请求里有效，优先于全局厂商表。"""
+        for name in providers:
+            if not name:
+                continue
+            secret = req.credentials.get(name)
+            if secret is None:
+                continue
+            value = secret.get_secret_value()
+            if value:
+                return value
+        return None
+
     def _model_info(self, model: str) -> dict[str, Any] | None:
         lit = litellm()
         candidates = [model]
@@ -564,7 +578,9 @@ class LiteLLMProvider:
         if deployment is not None and deployment.base_url:
             kwargs["api_base"] = deployment.base_url
 
-        api_key = self._api_key(deployment.provider if deployment else "", provider)
+        names = (deployment.provider if deployment else "", provider)
+        # 请求级凭证先于全局厂商表：这一轮要用哪把钥匙，请求自己说了算。
+        api_key = self._request_key(req, *names) or self._api_key(*names)
         if api_key:
             kwargs["api_key"] = api_key
 
@@ -585,7 +601,7 @@ class LiteLLMProvider:
         try:
             response = await lit.acompletion(**kwargs)
         except Exception as exc:  # noqa: BLE001 - 统一映射成网关错误
-            raise self._error(exc) from exc
+            raise self._error(exc, req) from exc
         return self._to_response(req, response)
 
     def _to_response(self, req: CanonicalRequest, response: Any) -> CanonicalResponse:
@@ -641,7 +657,7 @@ class LiteLLMProvider:
         try:
             response = await lit.acompletion(**kwargs)
         except Exception as exc:  # noqa: BLE001
-            raise self._error(exc) from exc
+            raise self._error(exc, req) from exc
 
         model, provider = self._litellm_model(req)
         tools: dict[int, dict[str, Any]] = {}
@@ -680,7 +696,7 @@ class LiteLLMProvider:
             for event in self._tool_done(tools, None):
                 yield event
         except Exception as exc:  # noqa: BLE001
-            raise self._error(exc) from exc
+            raise self._error(exc, req) from exc
         finally:
             await close_upstream(response)
         yield StreamEvent(type="end", finish_reason=finish_reason or "stop")
@@ -753,8 +769,12 @@ class LiteLLMProvider:
 
     # ---------- 错误 ----------
 
-    def _error(self, exc: Exception) -> GatewayError:
-        return map_litellm_error(exc, secrets=self._api_keys.values())
+    def _error(self, exc: Exception, req: CanonicalRequest | None = None) -> GatewayError:
+        # 错误信息会进事件流与响应体：全局密钥与这一轮的请求级密钥都要脱敏。
+        secrets = list(self._api_keys.values())
+        if req is not None:
+            secrets.extend(secret.get_secret_value() for secret in req.credentials.values())
+        return map_litellm_error(exc, secrets=secrets)
 
 
 class Plugin(PluginBase):

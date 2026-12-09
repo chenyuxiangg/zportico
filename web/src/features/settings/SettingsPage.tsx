@@ -223,11 +223,18 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
                   >
                     删除这个厂商
                   </Button>
-                  {snapshot?.vendors[index]?.key ? (
-                    <span className="text-xs text-slate-400">
-                      密钥{snapshot.vendors[index].key_configured ? '已配置' : '未配置'}
-                    </span>
-                  ) : null}
+                  {(() => {
+                    // 按 provider 认人：草稿可以删行、改名，用下标会指着别的厂商。
+                    const saved = snapshot?.vendors.find(
+                      (item) => item.provider === vendor.provider.trim(),
+                    )
+                    if (!saved?.key) return null
+                    return (
+                      <span className="text-xs text-slate-400">
+                        密钥{saved.key_configured ? '已配置' : '未配置'}
+                      </span>
+                    )
+                  })()}
                 </div>
               </div>
             ))}
