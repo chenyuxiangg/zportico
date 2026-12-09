@@ -139,3 +139,23 @@ def test_new_fields_default_to_empty(field: str) -> None:
     req = make_request()
     value = getattr(req, field)
     assert value in ({}, None)
+
+
+# ---------- 请求级超时与透传字段 ----------
+
+
+def test_summarize_request_records_timeout_and_vendor() -> None:
+    req = make_request(timeout_s=7.5, request_vendor={"enable_thinking": True})
+    summary = summarize_request(req)
+
+    assert summary["timeout_s"] == 7.5
+    assert summary["request_vendor"] == {"enable_thinking": True}
+
+
+async def test_timeout_and_vendor_reach_the_provider(harness) -> None:
+    req = make_request(timeout_s=7.5, request_vendor={"enable_thinking": True})
+    await collect(harness.kernel.pipeline.stream(req, make_rc()))
+
+    bound = harness.fake_llm.requests[-1]
+    assert bound.timeout_s == 7.5
+    assert bound.request_vendor == {"enable_thinking": True}

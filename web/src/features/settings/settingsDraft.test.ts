@@ -5,6 +5,7 @@ import {
   aliasNames,
   draftsFromSnapshot,
   emptyVendorDraft,
+  findPriorityProblem,
   fromVendorDraft,
   modelsPayload,
   parseList,
@@ -87,6 +88,42 @@ describe('别名草稿', () => {
 
   it('别名列表按字母序', () => {
     expect(aliasNames({ vision: [], smart: [], fast: [] })).toEqual(['fast', 'smart', 'vision'])
+  })
+})
+
+describe('findPriorityProblem', () => {
+  it('范围内的 priority 没问题', () => {
+    expect(
+      findPriorityProblem({
+        smart: [
+          { provider: 'zhipu', model: 'glm-4.7', priority: 0 },
+          { provider: 'zhipu', model: 'glm-4.6', priority: 1_000_000 },
+        ],
+      }),
+    ).toBeNull()
+  })
+
+  it('越界要报出是哪个部署', () => {
+    const problem = findPriorityProblem({
+      smart: [{ provider: 'zhipu', model: 'glm-4.7', priority: -1 }],
+    })
+    expect(problem).toContain('smart')
+    expect(problem).toContain('zhipu/glm-4.7')
+    expect(problem).toContain('-1')
+  })
+
+  it('超过上限也要拦下', () => {
+    expect(
+      findPriorityProblem({
+        smart: [{ provider: 'zhipu', model: 'glm-4.7', priority: 1_000_001 }],
+      }),
+    ).toContain('priority')
+  })
+
+  it('空行不算问题（提交前会被丢掉）', () => {
+    expect(
+      findPriorityProblem({ smart: [{ provider: '', model: '', priority: -5 }] }),
+    ).toBeNull()
   })
 })
 

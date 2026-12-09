@@ -271,6 +271,17 @@ H-4 实测：全部在隔离网关上做（独立 `PORTICO_CONFIG`、独立 `dat
 两次保存都返回写入路径、备份位置与重载结果；磁盘上原文件被改写而 `.bak` 保留手写注释，
 密钥文件仍 0600；写入重载后真实调用仍通。
 
+H-4 遗留收敛（`feat/config-plane-followups`）：priority 越界在写入器与设置页两处拦截
+（0–1000000，清空回默认 100，前端拦在提交前、网关返回 400 且原文件字节不变）；
+新增 `GET /settings/raw` 原文预览——读也要回环 + 同源，`secrets.yaml` 永不预览，
+键名带 key / secret / token / password 的值与 `api_keys` / `credentials` 段内的值一律盖掉，
+`${secret:NAME}` 引用原样保留；请求级覆盖扩 `timeout_s` 与 `vendor` 透传字段；
+前端新增会话级覆盖面板（按会话 id 存本地，未建会话先存暂存键、会话创建后迁移）。
+隔离网关实测：原文预览保住手写注释且明文 key 不外泄；界面发起的真实调用在事件流留下
+`timeout_s: 30.0`、`request_vendor: {'enable_thinking': False}`、`credential_providers: ['zhipu']`。
+遗留：保存仍会冲掉手写注释（原文件留 `.bak`，预览只让人改之前看得见）；其余写端点的鉴权
+留给 M1 `auth-session`；顶栏在窄于 1280 的窗口仍可能横向溢出。
+
 ### 后续
 
 - [ ] M1 对话体验完整

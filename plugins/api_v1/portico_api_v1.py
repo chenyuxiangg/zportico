@@ -17,7 +17,7 @@ import re
 import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -115,6 +115,18 @@ _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 #: 凭证只接受 `${secret:NAME}` 引用；明文一律拒绝。
 _SECRET_REF_RE = re.compile(r"\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}")
+
+#: 请求级超时的上限（秒）：再长就该让用户看到界面，而不是让连接挂着。
+_MAX_REQUEST_TIMEOUT_S = 3600.0
+
+
+class _ResolvedOverrides(NamedTuple):
+    """请求级覆盖解析后的形状（凭证已是明文，交给管线后包进 SecretStr）。"""
+
+    deployment: Deployment | None
+    credentials: dict[str, SecretStr]
+    timeout_s: float | None
+    vendor: dict[str, Any]
 
 
 def _host_name(host_header: str) -> str:
@@ -268,6 +280,10 @@ class RequestOverrides(BaseModel):
     base_url: str | None = None
     #: 厂商 → `${secret:NAME}`。
     credentials: dict[str, str] = Field(default_factory=dict)
+    #: 请求级超时（秒）；不给就用适配器的默认值。
+    timeout_s: float | None = None
+    #: 透传给厂商的额外字段（进 `extra_body`）。
+    vendor: dict[str, Any] = Field(default_factory=dict)
 
 
 class ChatRequest(BaseModel):
@@ -354,6 +370,15 @@ class SettingsWriteOut(BaseModel):
 
     write: dict[str, Any] = Field(default_factory=dict)
     applied: dict[str, Any] = Field(default_factory=dict)
+
+
+class SettingsRawOut(BaseModel):
+    """配置文件原文（已脱敏）。`redacted` 是被盖掉的疑似密钥处数。"""
+
+    path: str
+    exists: bool = True
+    text: str = ""
+    redacted: int = 0
 
 
 class PluginCounts(BaseModel):
@@ -891,6 +916,23 @@ class Plugin(PluginBase):
             except SettingsError as exc:
                 raise InvalidRequest(str(exc)) from exc
 
+        @router.get(
+            "/settings/raw",
+            response_model=SettingsRawOut,
+            summary="配置文件原文（脱敏，只读）",
+            responses=ERROR_RESPONSES,
+        )
+        async def get_settings_raw(
+            request: Request,
+            file: str = Query(default="config", description="config 或 models"),
+        ) -> SettingsRawOut:
+            # 原文比快照敏感（注释里可能有账号、端点），所以读也要过同源校验。
+            _require_local_origin(request)
+            try:
+                return SettingsRawOut(**runtime.settings().raw(file))
+            except SettingsError as exc:
+                raise InvalidRequest(str(exc)) from exc
+
         @router.put(
             "/settings/vendors",
             response_model=SettingsWriteOut,
@@ -1042,16 +1084,14 @@ class Plugin(PluginBase):
                 runtime.close_approval(call.call_id, session_id=session_id)
         return closed
 
-    def _resolve_overrides(
-        self, overrides: RequestOverrides | None
-    ) -> tuple[Deployment | None, dict[str, SecretStr]]:
+    def _resolve_overrides(self, overrides: RequestOverrides | None) -> _ResolvedOverrides:
         """请求级配置与凭证 → 管线认的形状。
 
         凭证在这里解析成明文并包进 SecretStr：之后只有适配器能取到，
         事件流、请求留痕与错误信息拿到的都是星号。
         """
         if overrides is None:
-            return None, {}
+            return _ResolvedOverrides(None, {}, None, {})
         provider = (overrides.provider or "").strip()
         model = (overrides.model or "").strip()
         base_url = (overrides.base_url or "").strip() or None
@@ -1061,6 +1101,12 @@ class Plugin(PluginBase):
             deployment = Deployment(provider=provider, model=model, base_url=base_url)
         elif provider or model or base_url:
             raise InvalidRequest("请求级部署覆盖要同时给出 provider 与 model（base_url 可选）")
+
+        timeout_s = overrides.timeout_s
+        if timeout_s is not None and not 0 < timeout_s <= _MAX_REQUEST_TIMEOUT_S:
+            raise InvalidRequest(
+                f"请求级超时要落在 (0, {_MAX_REQUEST_TIMEOUT_S:g}] 秒之间，收到 {timeout_s}"
+            )
 
         store = self._ctx.runtime.secrets
         credentials: dict[str, SecretStr] = {}
@@ -1076,7 +1122,7 @@ class Plugin(PluginBase):
             if not value:
                 raise InvalidRequest(f"密钥 {secret_name} 未配置，先在设置页写入")
             credentials[name] = SecretStr(value)
-        return deployment, credentials
+        return _ResolvedOverrides(deployment, credentials, timeout_s, dict(overrides.vendor))
 
     async def _chat_stream(self, request: Request, body: ChatRequest) -> Response:
         runtime = self._ctx.runtime
@@ -1087,7 +1133,7 @@ class Plugin(PluginBase):
         # 别的网站拿不到密钥明文，但能借用户的额度发请求。
         if body.overrides is not None:
             _require_local_origin(request)
-        override, credentials = self._resolve_overrides(body.overrides)
+        resolved = self._resolve_overrides(body.overrides)
 
         session_id = (body.session_id or "").strip()
         if session_id:
@@ -1154,8 +1200,10 @@ class Plugin(PluginBase):
             stream=True,
             required_caps=set(body.required_caps),
             metadata=metadata,
-            deployment_override=override,
-            credentials=credentials,
+            deployment_override=resolved.deployment,
+            credentials=resolved.credentials,
+            timeout_s=resolved.timeout_s,
+            request_vendor=resolved.vendor,
         )
         rc = RequestContext(
             request_id=request_id,

@@ -17,6 +17,7 @@ import type {
   Page,
   PluginInfo,
   Session,
+  SettingsRaw,
   SettingsSnapshot,
   SettingsWriteResponse,
   ToolApproval,
@@ -168,6 +169,10 @@ export const api = {
 
   /** 当前配置（脱敏：密钥只给名字与是否已配置）。 */
   settings: () => request<SettingsSnapshot>('/settings'),
+
+  /** 配置文件原文（已脱敏）；file 只能是 config 或 models，密钥文件不预览。 */
+  settingsRaw: (file: 'config' | 'models') =>
+    request<SettingsRaw>(`/settings/raw?file=${encodeURIComponent(file)}`),
 
   /** 整体替换厂商表。 */
   putVendors: (vendors: VendorSetting[]) =>

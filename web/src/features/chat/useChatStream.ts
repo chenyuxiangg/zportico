@@ -3,7 +3,12 @@ import { useCallback, useEffect, useReducer, useRef } from 'react'
 import { ApiError, api } from '../../api/client'
 import { decodeFrame } from '../../api/sse'
 import { streamChatWithResume, type StreamCursor } from '../../api/stream'
-import type { ApprovalDecision, ChatStreamRequest, ToolSpec } from '../../api/types'
+import type {
+  ApprovalDecision,
+  ChatStreamRequest,
+  RequestOverrides,
+  ToolSpec,
+} from '../../api/types'
 import { scheduleFrame } from '../../lib/schedule'
 import { initialStreamState, streamReducer } from './streamReducer'
 
@@ -13,6 +18,8 @@ export interface SendOptions {
   model?: string | null
   /** 本次请求带上哪些工具（网关已注册的）。 */
   tools?: ToolSpec[]
+  /** 本会话的请求级配置与凭证；null 表示不带。 */
+  overrides?: RequestOverrides | null
 }
 
 export interface UseChatStreamOptions {
@@ -25,6 +32,7 @@ export interface DecideOptions {
   sessionId?: string | null
   model?: string | null
   tools?: ToolSpec[]
+  overrides?: RequestOverrides | null
 }
 
 /**
@@ -126,13 +134,14 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
   )
 
   const send = useCallback(
-    async ({ text, sessionId, model, tools }: SendOptions) => {
+    async ({ text, sessionId, model, tools, overrides }: SendOptions) => {
       const controller = new AbortController()
       controllerRef.current = controller
       const request: ChatStreamRequest = {
         ...(sessionId ? { session_id: sessionId } : {}),
         ...(model ? { model } : {}),
         ...(tools && tools.length > 0 ? { tools } : {}),
+        ...(overrides ? { overrides } : {}),
         items: [{ type: 'message', role: 'user', content: [{ type: 'text', text }] }],
       }
       await run(request, controller)
@@ -148,7 +157,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
    */
   const decideTool = useCallback(
     async (callId: string, decision: ApprovalDecision, options: DecideOptions = {}) => {
-      const { sessionId, model, tools } = options
+      const { sessionId, model, tools, overrides } = options
       if (!sessionId || controllerRef.current) return
       const controller = new AbortController()
       controllerRef.current = controller
@@ -170,6 +179,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
           session_id: sessionId,
           ...(model ? { model } : {}),
           ...(tools && tools.length > 0 ? { tools } : {}),
+          ...(overrides ? { overrides } : {}),
           tool_decisions: { [callId]: decision },
         },
         controller,

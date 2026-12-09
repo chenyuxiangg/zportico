@@ -572,6 +572,8 @@ class LiteLLMProvider:
             extra_body.update(vendor)
         if params.vendor:
             extra_body.update(params.vendor)
+        if req.request_vendor:
+            extra_body.update(req.request_vendor)
         if extra_body:
             kwargs["extra_body"] = extra_body
 
@@ -584,7 +586,7 @@ class LiteLLMProvider:
         if api_key:
             kwargs["api_key"] = api_key
 
-        kwargs["timeout"] = self._cfg.timeout_s
+        kwargs["timeout"] = req.timeout_s if req.timeout_s is not None else self._cfg.timeout_s
         kwargs["drop_params"] = self._cfg.drop_params
 
         if stream:

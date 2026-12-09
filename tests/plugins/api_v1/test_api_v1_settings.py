@@ -226,3 +226,60 @@ async def test_apply_endpoint_is_available(client):
     response = await http.post("/api/v1/settings/apply")
     assert response.status_code == 200
     assert "aliases" in response.json()
+
+
+# ---------- 配置原文预览 ----------
+
+
+async def test_raw_endpoint_returns_the_file_text(client):
+    http, _, config_path = client
+    body = (await http.get("/api/v1/settings/raw", params={"file": "config"})).json()
+
+    assert body["path"] == str(config_path)
+    assert body["exists"] is True
+    assert "手写注释" in body["text"]
+    assert "${secret:ZHIPUAI_API_KEY}" in body["text"]
+
+
+async def test_raw_endpoint_covers_models_file(client):
+    http, _, _ = client
+    body = (await http.get("/api/v1/settings/raw", params={"file": "models"})).json()
+    assert "smart" in body["text"]
+
+
+async def test_raw_endpoint_hides_plaintext_keys(client):
+    """手写配置里的明文 key 不能顺着预览接口漏出去。"""
+    http, _, config_path = client
+    config_path.write_text(
+        "root: /x\n"
+        "vendors:\n"
+        "  - provider: zhipu\n"
+        "    key: sk-plaintext-leak\n"
+        "plugins:\n"
+        "  llm.litellm:\n"
+        "    config:\n"
+        "      api_keys:\n"
+        "        openai: sk-another-leak\n",
+        encoding="utf-8",
+    )
+
+    body = (await http.get("/api/v1/settings/raw", params={"file": "config"})).json()
+
+    assert "sk-plaintext-leak" not in body["text"]
+    assert "sk-another-leak" not in body["text"]
+    assert body["redacted"] == 2
+
+
+async def test_raw_endpoint_refuses_the_secrets_file(client):
+    http, _, _ = client
+    response = await http.get("/api/v1/settings/raw", params={"file": "secrets"})
+    assert response.status_code == 400
+
+
+async def test_raw_endpoint_needs_loopback(client):
+    """原文比快照敏感（注释里可能有账号与端点），读也要过同源校验。"""
+    http, _, _ = client
+    response = await http.get(
+        "/api/v1/settings/raw", params={"file": "config"}, headers={"host": "192.168.1.20:8787"}
+    )
+    assert response.status_code == 403

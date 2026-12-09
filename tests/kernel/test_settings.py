@@ -273,3 +273,93 @@ def test_no_staged_files_are_left_behind(writer: SettingsWriter) -> None:
     writer.write_models({"smart": [{"provider": "zhipu", "model": "glm-4.7"}]})
     leftovers = [p.name for p in writer._config_path.parent.iterdir() if p.suffix in {".staged", ".tmp"}]
     assert leftovers == []
+
+
+# ---------- priority 范围 ----------
+
+
+def test_priority_out_of_range_is_rejected(writer: SettingsWriter) -> None:
+    before = writer._models_path.read_bytes()
+    with pytest.raises(SettingsError) as excinfo:
+        writer.write_models({"smart": [{"provider": "zhipu", "model": "glm-4.7", "priority": -1}]})
+    assert "priority" in str(excinfo.value)
+    assert writer._models_path.read_bytes() == before
+
+
+def test_priority_above_max_is_rejected(writer: SettingsWriter) -> None:
+    with pytest.raises(SettingsError):
+        writer.write_models(
+            {"smart": [{"provider": "zhipu", "model": "glm-4.7", "priority": 10_000_000}]}
+        )
+
+
+def test_priority_bounds_are_accepted(writer: SettingsWriter) -> None:
+    writer.write_models(
+        {
+            "smart": [
+                {"provider": "zhipu", "model": "glm-4.7", "priority": 0},
+                {"provider": "zhipu", "model": "glm-4.6", "priority": 1_000_000},
+            ]
+        }
+    )
+    registry = ModelRegistry(writer._models_path)
+    registry.load()
+    described = registry.describe()
+    assert [d["priority"] for d in described["aliases"]["smart"]] == [0, 1_000_000]
+
+
+# ---------- 原文预览 ----------
+
+
+def test_raw_returns_the_file_text_with_comments(writer: SettingsWriter) -> None:
+    raw = writer.raw("config")
+    assert raw["exists"] is True
+    assert raw["path"] == str(writer._config_path)
+    assert "手写注释" in raw["text"]
+    assert "${secret:ZHIPUAI_API_KEY}" in raw["text"]
+
+
+def test_raw_keeps_secret_references_but_hides_plaintext(tmp_path: Path) -> None:
+    config_path = tmp_path / "portico.yaml"
+    config_path.write_text(
+        "root: /x\n"
+        "vendors:\n"
+        "  - provider: zhipu\n"
+        "    key: sk-plaintext-leak\n"
+        "  - { provider: deepseek, key: ${secret:DEEPSEEK_API_KEY} }\n"
+        "plugins:\n"
+        "  llm.litellm:\n"
+        "    config:\n"
+        "      api_keys:\n"
+        "        openai: sk-another-leak\n"
+        "secrets_backend: file\n",
+        encoding="utf-8",
+    )
+    writer = SettingsWriter(
+        config_path=config_path,
+        models_path=None,
+        secrets=FileSecretStore(tmp_path / "secrets.yaml"),
+        secrets_path=tmp_path / "secrets.yaml",
+    )
+
+    raw = writer.raw("config")
+
+    assert "sk-plaintext-leak" not in raw["text"]
+    assert "sk-another-leak" not in raw["text"]
+    assert "${secret:DEEPSEEK_API_KEY}" in raw["text"]
+    assert raw["redacted"] == 2
+    # 非密钥的键名不能被误伤
+    assert "secrets_backend: file" in raw["text"]
+
+
+def test_raw_rejects_anything_but_config_and_models(writer: SettingsWriter) -> None:
+    for which in ("secrets", "secrets.yaml", "", "../portico.yaml"):
+        with pytest.raises(SettingsError):
+            writer.raw(which)
+
+
+def test_raw_reports_missing_file(writer: SettingsWriter) -> None:
+    writer._models_path.unlink()
+    raw = writer.raw("models")
+    assert raw["exists"] is False
+    assert raw["text"] == ""

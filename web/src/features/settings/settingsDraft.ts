@@ -68,6 +68,10 @@ export function vendorsPayload(drafts: VendorDraft[]): VendorSetting[] {
   return drafts.map(fromVendorDraft).filter((vendor) => vendor.provider.length > 0)
 }
 
+/** 优先级的合法范围（与内核写入器一致）。 */
+export const PRIORITY_MIN = 0
+export const PRIORITY_MAX = 1_000_000
+
 /** 优先级兜底：清空、非数字、缺失都算没填。空串要单独判——`Number('')` 是 0。 */
 function normalizePriority(value: unknown): number {
   if (value === null || value === undefined) return 100
@@ -75,6 +79,22 @@ function normalizePriority(value: unknown): number {
   if (text === '') return 100
   const parsed = Number(text)
   return Number.isFinite(parsed) ? parsed : 100
+}
+
+/** 找出第一个越界的 priority；没问题返回 null。提交前先问一句，别让写入器去报错。 */
+export function findPriorityProblem(models: Record<string, DeploymentSetting[]>): string | null {
+  for (const [alias, deployments] of Object.entries(models)) {
+    for (const deployment of deployments) {
+      const provider = (deployment.provider ?? '').trim()
+      const model = (deployment.model ?? '').trim()
+      if (!provider || !model) continue // 空行提交前会被丢掉，不算问题
+      const priority = normalizePriority(deployment.priority)
+      if (priority < PRIORITY_MIN || priority > PRIORITY_MAX) {
+        return `别名 ${alias} 的 ${provider}/${model} 的 priority 是 ${priority}，要在 ${PRIORITY_MIN}–${PRIORITY_MAX} 之间`
+      }
+    }
+  }
+  return null
 }
 
 /** 草稿 → 提交给网关的别名表：没填 provider 或 model 的部署丢掉，priority 兜底。 */

@@ -219,3 +219,44 @@ async def test_plain_request_is_unaffected_by_origin_check(remote_client) -> Non
 
     assert response.status_code == 200
     assert harness.fake_llm.requests[-1].deployment.model == "fake-model"
+
+
+# ---------- 请求级超时与透传字段 ----------
+
+
+async def test_request_timeout_and_vendor_reach_provider(client) -> None:
+    http, harness = client
+    response = await _chat(
+        http,
+        overrides={
+            "provider": "zhipu",
+            "model": "glm-4.7",
+            "timeout_s": 5.0,
+            "vendor": {"enable_thinking": True},
+        },
+    )
+
+    assert response.status_code == 200
+    bound = harness.fake_llm.requests[-1]
+    assert bound.timeout_s == 5.0
+    assert bound.request_vendor == {"enable_thinking": True}
+
+
+async def test_timeout_out_of_range_is_rejected(client) -> None:
+    http, harness = client
+    for value in (0, -1, 4000):
+        response = await _chat(http, overrides={"timeout_s": value})
+        assert response.status_code == 400, value
+    assert harness.fake_llm.requests == []
+
+
+async def test_timeout_lands_in_the_event_trace(client) -> None:
+    """留痕要能看出这一轮用了请求级超时。"""
+    http, _ = client
+    response = await _chat(http, overrides={"timeout_s": 12.0})
+    session_id = parse_sse(response.content)[0]["data"]["generation_id"].split(":")[0]
+
+    events = (await http.get(f"/api/v1/sessions/{session_id}/events")).json()
+    rows = events["items"] if isinstance(events, dict) else events
+    context = next(r for r in rows if r["type"] == "turn.context")
+    assert context["payload"]["request"]["timeout_s"] == 12.0

@@ -74,6 +74,8 @@ def summarize_request(req: CanonicalRequest, *, requested_model: str | None = No
             req.deployment_override.model_dump(mode="json") if req.deployment_override else None
         ),
         "credential_providers": sorted(req.credentials),
+        "timeout_s": req.timeout_s,
+        "request_vendor": req.request_vendor,
         "system_blocks": [block.model_dump(mode="json") for block in req.system_blocks],
         "tools": [
             {

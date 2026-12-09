@@ -9,12 +9,15 @@ import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
-import type { DeploymentSetting, SettingsWriteResponse } from '../../api/types'
+import type { DeploymentSetting, SettingsRaw, SettingsWriteResponse } from '../../api/types'
 import { Button } from '../../components/Button'
 import {
+  PRIORITY_MAX,
+  PRIORITY_MIN,
   aliasNames,
   draftsFromSnapshot,
   emptyVendorDraft,
+  findPriorityProblem,
   modelsPayload,
   vendorsPayload,
   type VendorDraft,
@@ -29,10 +32,14 @@ interface FieldProps {
   onChange: (value: string) => void
   placeholder?: string
   type?: string
+  /** 关联的 datalist id（候选下拉）。 */
+  list?: string
+  min?: number
+  max?: number
 }
 
 /** 带标签的输入框。 */
-function Field({ label, value, onChange, placeholder, type = 'text' }: FieldProps) {
+function Field({ label, value, onChange, placeholder, type = 'text', list, min, max }: FieldProps) {
   return (
     <label className="flex flex-col gap-1 text-xs text-slate-500">
       {label}
@@ -41,6 +48,9 @@ function Field({ label, value, onChange, placeholder, type = 'text' }: FieldProp
         type={type}
         value={value}
         placeholder={placeholder}
+        list={list}
+        min={min}
+        max={max}
         onChange={(event) => onChange(event.target.value)}
       />
     </label>
@@ -58,6 +68,7 @@ function describe(result: SettingsWriteResponse): string {
 export function SettingsPage({ onClose }: { onClose: () => void }) {
   const queryClient = useQueryClient()
   const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.settings })
+  const catalogQuery = useQuery({ queryKey: ['catalog'], queryFn: api.catalog, staleTime: 60_000 })
 
   const [vendors, setVendors] = useState<VendorDraft[] | null>(null)
   const [models, setModels] = useState<Record<string, DeploymentSetting[]> | null>(null)
@@ -68,6 +79,33 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [rawOpen, setRawOpen] = useState<'config' | 'models' | null>(null)
+  const [raw, setRaw] = useState<SettingsRaw | null>(null)
+  const [rawError, setRawError] = useState<string | null>(null)
+
+  // 目录里这个厂商在售的型号：给「补充型号」当候选
+  const extraModelCandidates = (provider: string): string[] => {
+    const vendor = (catalogQuery.data?.vendors ?? []).find(
+      (item) => item.provider === provider.trim(),
+    )
+    return (vendor?.models ?? []).map((model) => model.id)
+  }
+
+  const toggleRaw = async (file: 'config' | 'models') => {
+    if (rawOpen === file) {
+      setRawOpen(null)
+      setRaw(null)
+      return
+    }
+    setRawOpen(file)
+    setRawError(null)
+    try {
+      setRaw(await api.settingsRaw(file))
+    } catch (err) {
+      setRaw(null)
+      setRawError(err instanceof Error ? err.message : '读取原文失败')
+    }
+  }
 
   // 快照第一次到达时把草稿填上；之后以用户编辑为准，不被轮询覆盖
   useEffect(() => {
@@ -116,6 +154,29 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
         保存会直接改写配置文件：手写注释会被冲掉，原文件留在同目录的 <code>.bak</code> 里。
         密钥写进 <code>secrets.yaml</code>（0600），提交后不再回显。
       </p>
+
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-slate-500">改之前先看原文：</span>
+          <Button onClick={() => void toggleRaw('config')}>
+            {rawOpen === 'config' ? '收起 portico.yaml' : '看 portico.yaml 原文'}
+          </Button>
+          <Button onClick={() => void toggleRaw('models')}>
+            {rawOpen === 'models' ? '收起 models.yaml' : '看 models.yaml 原文'}
+          </Button>
+          {raw?.redacted ? (
+            <span className="text-xs text-amber-700">
+              原文里有 {raw.redacted} 处疑似明文密钥，已盖成 ***
+            </span>
+          ) : null}
+        </div>
+        {rawError ? <p className="text-sm text-red-600">读取原文失败：{rawError}</p> : null}
+        {rawOpen && raw ? (
+          <pre className="max-h-80 overflow-auto rounded-lg border border-slate-200 bg-slate-900 p-3 text-xs leading-relaxed text-slate-100">
+            {raw.exists ? raw.text : '（这个文件还不存在）'}
+          </pre>
+        ) : null}
+      </div>
 
       {error ? (
         <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
@@ -197,6 +258,7 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
                   <Field
                     label="补充型号（逗号分隔）"
                     value={vendor.extra_models}
+                    list={`extra-models-${index}`}
                     onChange={(value) =>
                       setVendors((list) =>
                         (list ?? []).map((item, i) => (i === index ? { ...item, extra_models: value } : item)),
@@ -204,6 +266,11 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
                     }
                     placeholder="glm-4, glm-4-air"
                   />
+                  <datalist id={`extra-models-${index}`}>
+                    {extraModelCandidates(vendor.provider).map((id) => (
+                      <option key={id} value={id} />
+                    ))}
+                  </datalist>
                   <div className="sm:col-span-2">
                     <Field
                       label="备注"
@@ -307,13 +374,19 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
                       }
                     />
                     <Field
-                      label="priority"
+                      label={`priority（${PRIORITY_MIN}–${PRIORITY_MAX}，越小越优先）`}
+                      type="number"
+                      min={PRIORITY_MIN}
+                      max={PRIORITY_MAX}
                       value={String(deployment.priority ?? 100)}
                       onChange={(value) =>
                         setModels((current) => ({
                           ...(current ?? {}),
                           [alias]: (current?.[alias] ?? []).map((item, i) =>
-                            i === index ? { ...item, priority: Number(value) } : item,
+                            i === index
+                              ? // 清空等于没填：回到默认 100，别变成 0 顶到最前面
+                                { ...item, priority: value.trim() === '' ? 100 : Number(value) }
+                              : item,
                           ),
                         }))
                       }
@@ -383,13 +456,19 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
               <Button
                 variant="primary"
                 disabled={busy}
-                onClick={() =>
-                  run(async () =>
+                onClick={() => {
+                  const problem = findPriorityProblem(models)
+                  if (problem) {
+                    setError(problem)
+                    setNotice(null)
+                    return
+                  }
+                  void run(async () =>
                     describe(
                       await api.putModels(modelsPayload(models), { default: defaultAlias || null }),
                     ),
                   )
-                }
+                }}
               >
                 保存别名与路由
               </Button>
