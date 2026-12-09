@@ -101,6 +101,15 @@ export interface SettingsSnapshot {
   secrets: { name: string; configured: boolean }[]
 }
 
+/** GET /api/v1/settings/raw 的响应：配置文件原文（已脱敏）。 */
+export interface SettingsRaw {
+  path: string
+  exists: boolean
+  text: string
+  /** 被盖成 `***` 的疑似密钥处数。 */
+  redacted: number
+}
+
 /** 写设置的结果：写了哪个文件、备份在哪、怎么生效的。 */
 export interface SettingsWriteResponse {
   write: { path: string; backup: string | null; changed: boolean }
@@ -251,6 +260,18 @@ export interface ToolApprovalListResponse {
   items: ToolApproval[]
 }
 
+/** 请求级配置与凭证（`POST /chat/stream` 的 `overrides`）：只在这一轮生效。 */
+export interface RequestOverrides {
+  provider?: string
+  model?: string
+  base_url?: string
+  /** 厂商 → `${secret:NAME}`；写明文会被网关拒绝。 */
+  credentials?: Record<string, string>
+  timeout_s?: number
+  /** 透传给厂商的额外字段。 */
+  vendor?: Record<string, unknown>
+}
+
 /** POST /api/v1/chat/stream 的请求体。 */
 export interface ChatStreamRequest {
   session_id?: string
@@ -269,6 +290,8 @@ export interface ChatStreamRequest {
    * 带上了就不再带 items，网关会跳过首轮模型调用，直接处理历史末尾的调用。
    */
   tool_decisions?: Record<string, ApprovalDecision>
+  /** 请求级配置与凭证；带上它网关会要求同源。 */
+  overrides?: RequestOverrides
 }
 
 // ---------------------------------------------------------------------------
