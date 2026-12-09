@@ -16,6 +16,7 @@ from typing import Any
 from .compaction import COMPACTOR_CAPABILITY, CompactionResult, CompactionTrigger
 from .errors import CapabilityNotFound, Conflict, GatewayError, NoCandidate, UpstreamError
 from .hooks import DROP
+from .tooling import TOOL_RUNTIME_CAPABILITY, ToolCall, denied_item, pending_calls, tool_result_item
 from .types import (
     CanonicalRequest,
     CanonicalResponse,
@@ -162,6 +163,67 @@ class _RunState:
         self.tool_calls.clear()
         self.usage = Usage()
         self.finish_reason = None
+
+    def clear_content(self) -> None:
+        """只清内容、保留用量与首字节耗时（工具循环进入下一轮模型回合前用）。"""
+        self.texts.clear()
+        self.reasonings.clear()
+        self.tool_calls.clear()
+
+
+@dataclass
+class _Turn:
+    """一次请求里「模型回合 → 工具回合」循环的累积产出。"""
+
+    #: 本次请求新产出的条目，按发生顺序（助手正文、工具调用、工具结果）。
+    items: list[Item] = field(default_factory=list)
+    #: 各轮上游用量之和。
+    usage: Usage = field(default_factory=Usage)
+    #: 有工具调用在等人工确认。
+    suspended: bool = False
+    #: 已经跑了几轮模型回合。
+    rounds: int = 0
+    #: 最后一轮真正发给模型的请求（压缩之后）。
+    bound: CanonicalRequest | None = None
+
+
+@dataclass
+class _ToolPhase:
+    """一轮工具处理的产出。"""
+
+    suspended: bool = False
+    outputs: list[Item] = field(default_factory=list)
+    #: 这一轮网关完全不接管（存在没注册的工具）：调用只转发给客户端。
+    passthrough: bool = False
+
+
+#: 工具循环跑满轮次后，最后一轮的调用要收口，否则历史里会留下悬空的 tool_calls。
+_EXHAUSTED_REASON = "工具调用轮次已达上限，本次未执行。"
+
+
+def _merge_usage(total: Usage, delta: Usage) -> Usage:
+    """把一轮的用量并进总数（工具循环里每一轮都是一次独立的上游调用）。"""
+    return Usage(
+        input_tokens=total.input_tokens + delta.input_tokens,
+        output_tokens=total.output_tokens + delta.output_tokens,
+        reasoning_tokens=total.reasoning_tokens + delta.reasoning_tokens,
+        cached_tokens=total.cached_tokens + delta.cached_tokens,
+        cache_write_tokens=total.cache_write_tokens + delta.cache_write_tokens,
+        source=delta.source or total.source,
+        cost_usd=(
+            (total.cost_usd or 0.0) + (delta.cost_usd or 0.0)
+            if total.cost_usd is not None or delta.cost_usd is not None
+            else None
+        ),
+        price_version=delta.price_version or total.price_version,
+        injected_memory_tokens=total.injected_memory_tokens + delta.injected_memory_tokens,
+        injected_kb_tokens=total.injected_kb_tokens + delta.injected_kb_tokens,
+    )
+
+
+def _append_items(req: CanonicalRequest, extra: list[Item]) -> CanonicalRequest:
+    """在请求末尾追加条目，返回新请求（原对象不动：它可能已经被交给厂商）。"""
+    return req.model_copy(update={"items": [*req.items, *extra]})
 
 
 class ChatPipeline:
@@ -348,6 +410,234 @@ class ChatPipeline:
                     {"conversation_id": req.conversation_id, "request_id": req.id},
                 )
 
+    # ---------- 工具运行时 ----------
+
+    async def _tool_phase(
+        self,
+        bound: CanonicalRequest,
+        runtime: Any,
+        calls: list[ToolCall],
+        *,
+        req: CanonicalRequest,
+        seq: Any,
+        phase: _ToolPhase,
+    ) -> AsyncIterator[StreamEvent]:
+        """判定并执行一批工具调用，结果条目收进 `phase.outputs`。
+
+        两条「整批不动」的规则，都是为了不留下悬空的调用：
+
+        - 只要有一个调用没在网关注册，整批都不执行：这一轮归客户端，行为与 H-3
+          之前完全一致。混着执行会让模型看到一半结果、另一半没有下文。
+        - 只要有一个调用要等人工确认，整批都不执行：部分执行后恢复时，说不清
+          哪些已经做过。
+        """
+        if not calls:
+            return
+        session_id = req.conversation_id or ""
+        requested = {tool.name: tool.requires_approval for tool in bound.tools}
+        decisions = []
+        for call in calls:
+            decisions.append(
+                (
+                    call,
+                    await runtime.decide(
+                        call,
+                        session_id=session_id,
+                        request_id=req.id,
+                        requested_approval=bool(requested.get(call.name)),
+                    ),
+                )
+            )
+
+        if any(d.action == "passthrough" for _, d in decisions):
+            phase.passthrough = True
+            return
+
+        suspends = [(call, d) for call, d in decisions if d.action == "suspend"]
+        if suspends:
+            for call, decision in suspends:
+                await self._k.events.publish(
+                    "tool.approval_required",
+                    {
+                        "request_id": req.id,
+                        "trace_id": req.trace_id,
+                        "conversation_id": req.conversation_id,
+                        "call_id": call.call_id,
+                        "name": call.name,
+                        "arguments": call.arguments,
+                        "reason": decision.reason,
+                        "approval": decision.approval.model_dump(mode="json") if decision.approval else None,
+                    },
+                )
+                yield StreamEvent(
+                    type="tool.approval_required",
+                    seq=next(seq),
+                    request_id=req.id,
+                    call_id=call.call_id,
+                    name=call.name,
+                    arguments=call.arguments,
+                    status="pending",
+                    message=decision.reason,
+                )
+            phase.suspended = True
+            return
+
+        for call, decision in decisions:
+            if decision.action == "passthrough":
+                continue  # 上面已经整批返回了，这里只是防御
+            outcome = await runtime.execute(call, session_id=session_id, request_id=req.id)
+            item = tool_result_item(outcome)
+            phase.outputs.append(item)
+            await self._k.events.publish(
+                "tool.completed",
+                {
+                    "request_id": req.id,
+                    "trace_id": req.trace_id,
+                    "conversation_id": req.conversation_id,
+                    "call_id": outcome.call_id,
+                    "name": outcome.name,
+                    "status": outcome.status,
+                    "duration_ms": outcome.duration_ms,
+                    "truncated": outcome.truncated,
+                },
+            )
+            yield StreamEvent(
+                type="tool_result",
+                seq=next(seq),
+                request_id=req.id,
+                call_id=outcome.call_id,
+                name=outcome.name,
+                output=outcome.output,
+                status=outcome.status,
+            )
+
+    async def _run_rounds(
+        self,
+        *,
+        bound: CanonicalRequest,
+        provider: Any,
+        deployment: Deployment,
+        runtime: Any,
+        req: CanonicalRequest,
+        state: _RunState,
+        seq: Any,
+        started: float,
+        turn: _Turn,
+        resume: bool,
+    ) -> AsyncIterator[StreamEvent]:
+        """跑完「模型回合 → 工具回合」的循环。
+
+        `resume` 为真时跳过第一轮模型调用：历史末尾挂着没拿到结果的工具调用，
+        先把它们处理掉（执行或回填拒绝），再让模型接着往下想。
+        """
+        turn.bound = bound
+        if resume and runtime is not None:
+            phase = _ToolPhase()
+            async for ev in self._tool_phase(
+                bound, runtime, pending_calls(bound.items), req=req, seq=seq, phase=phase
+            ):
+                yield ev
+            turn.items.extend(phase.outputs)
+            if phase.suspended:
+                turn.suspended = True
+                return
+            if phase.outputs:
+                bound = _append_items(bound, phase.outputs)
+                turn.bound = bound
+
+        max_rounds = max(1, int(getattr(runtime, "max_rounds", 1) or 1)) if runtime is not None else 1
+        while True:
+            # 每一轮都重新压一次：工具结果会把上下文顶上去，上一轮的预算早就不作数了。
+            compaction = await self._compact(bound, deployment, trigger="pressure")
+            if compaction is not None and compaction.compacted:
+                bound = compaction.request
+            turn.bound = bound
+            await self._publish_compaction(bound, compaction)
+            await self._publish_bound(bound, req)
+            try:
+                upstream = self._consume_upstream(provider, bound, req, state, seq, started)
+                try:
+                    async for ev in upstream:
+                        yield ev
+                finally:
+                    await upstream.aclose()
+            except GatewayError as err:
+                # 上游说上下文装不下：压缩得更狠一点再试。
+                # 已经吐过正文就不能重试了——客户端会收到两段内容。
+                if not self._is_context_overflow(err) or state.texts:
+                    raise
+                for attempt in range(self._OVERFLOW_MAX_ATTEMPTS):
+                    retry = await self._compact(bound, deployment, trigger="context-overflow")
+                    if retry is None or not retry.compacted:
+                        raise
+                    bound = retry.request
+                    turn.bound = bound
+                    await self._publish_compaction(bound, retry)
+                    await self._publish_bound(bound, req)
+                    state.reset()
+                    try:
+                        upstream = self._consume_upstream(provider, bound, req, state, seq, started)
+                        try:
+                            async for ev in upstream:
+                                yield ev
+                        finally:
+                            await upstream.aclose()
+                        break
+                    except GatewayError as retry_err:
+                        if not self._is_context_overflow(retry_err) or state.texts:
+                            raise
+                        if attempt == self._OVERFLOW_MAX_ATTEMPTS - 1:
+                            raise
+
+            round_items = state.items()
+            turn.usage = _merge_usage(turn.usage, state.usage)
+            turn.rounds += 1
+            calls = [
+                ToolCall(call_id=item.call_id, name=item.name or "", arguments=item.arguments or {})
+                for item in round_items
+                if item.type == "function_call" and item.call_id
+            ]
+            state.clear_content()
+
+            if runtime is None or not calls:
+                turn.items.extend(round_items)
+                return
+            if turn.rounds >= max_rounds:
+                # 跑满轮次：最后一轮的调用必须收口，否则历史里留下悬空的 tool_calls，
+                # 下一次请求厂商会直接 400。
+                turn.items.extend(round_items)
+                turn.items.extend(denied_item(call, _EXHAUSTED_REASON) for call in calls)
+                await self._k.events.publish(
+                    "tool.loop_exhausted",
+                    {
+                        "request_id": req.id,
+                        "trace_id": req.trace_id,
+                        "conversation_id": req.conversation_id,
+                        "rounds": turn.rounds,
+                        "calls": [c.name for c in calls],
+                    },
+                )
+                return
+
+            phase = _ToolPhase()
+            async for ev in self._tool_phase(bound, runtime, calls, req=req, seq=seq, phase=phase):
+                yield ev
+            if phase.passthrough:
+                # 这一轮归客户端：调用不进 turn.items，客户端自己执行、自己回填结果。
+                turn.items.extend(item for item in round_items if item.type != "function_call")
+                return
+            turn.items.extend(round_items)
+            turn.items.extend(phase.outputs)
+            if phase.suspended:
+                turn.suspended = True
+                return
+            if not phase.outputs:
+                return
+            # 下一轮模型要看到「助手这轮的正文与工具调用 + 工具结果」，用新请求承载，
+            # 不就地改已经交给厂商的那个对象。
+            bound = _append_items(bound, [*round_items, *phase.outputs])
+            turn.bound = bound
+
     # ---------- 流式 ----------
 
     async def stream(self, req: CanonicalRequest, rc: RequestContext) -> AsyncIterator[StreamEvent]:
@@ -355,6 +645,7 @@ class ChatPipeline:
         seq = itertools.count(1)
         started = time.monotonic()
         state = _RunState()
+        turn = _Turn()
         bound = req
         status = "completed"
         error: dict[str, Any] | None = None
@@ -378,47 +669,24 @@ class ChatPipeline:
                 deployment = await self._route(bound)
                 provider = self._provider_for(deployment)
                 bound = bound.for_deployment(deployment)
-                # 上下文压缩：压力触发（预估快满了就压）。压缩结果留痕，不进模型。
-                compaction = await self._compact(bound, deployment, trigger="pressure")
-                if compaction is not None and compaction.compacted:
-                    bound = compaction.request
-                await self._publish_compaction(bound, compaction)
-                await self._publish_bound(bound, req)
+                runtime = kernel.capabilities.get(TOOL_RUNTIME_CAPABILITY)
+                rounds = self._run_rounds(
+                    bound=bound,
+                    provider=provider,
+                    deployment=deployment,
+                    runtime=runtime,
+                    req=req,
+                    state=state,
+                    seq=seq,
+                    started=started,
+                    turn=turn,
+                    resume=runtime is not None and bool(bound.metadata.get("tool_resume")),
+                )
                 try:
-                    # 显式持有子生成器：外层被关闭时 finally 里的 aclose 一定会执行，
-                    # 上游流随之取消（async for 不会自动关闭被中断的子生成器）。
-                    upstream = self._consume_upstream(provider, bound, req, state, seq, started)
-                    try:
-                        async for ev in upstream:
-                            yield ev
-                    finally:
-                        await upstream.aclose()
-                except GatewayError as err:
-                    # 上游说上下文装不下：压缩得更狠一点再试。
-                    # 已经吐过正文就不能重试了——客户端会收到两段内容。
-                    if not self._is_context_overflow(err) or state.texts:
-                        raise
-                    for attempt in range(self._OVERFLOW_MAX_ATTEMPTS):
-                        retry = await self._compact(bound, deployment, trigger="context-overflow")
-                        if retry is None or not retry.compacted:
-                            raise
-                        bound = retry.request
-                        await self._publish_compaction(bound, retry)
-                        await self._publish_bound(bound, req)
-                        state.reset()
-                        try:
-                            upstream = self._consume_upstream(provider, bound, req, state, seq, started)
-                            try:
-                                async for ev in upstream:
-                                    yield ev
-                            finally:
-                                await upstream.aclose()
-                            break
-                        except GatewayError as retry_err:
-                            if not self._is_context_overflow(retry_err) or state.texts:
-                                raise
-                            if attempt == self._OVERFLOW_MAX_ATTEMPTS - 1:
-                                raise
+                    async for ev in rounds:
+                        yield ev
+                finally:
+                    await rounds.aclose()
                 completed = True
         except GatewayError as err:
             status, error = "failed", err.to_dict(req.id)["error"]
@@ -435,7 +703,11 @@ class ChatPipeline:
             for ev in self._error_events(err, seq, req.id):
                 yield ev
         finally:
-            deployment = bound.deployment
+            final_bound = turn.bound or bound
+            deployment = final_bound.deployment
+            finish_reason = state.finish_reason
+            if turn.suspended:
+                finish_reason = "tool_calls"
             resp = CanonicalResponse(
                 request_id=req.id,
                 trace_id=req.trace_id,
@@ -443,19 +715,20 @@ class ChatPipeline:
                 alias=req.model or None,
                 provider=deployment.provider if deployment else None,
                 model=deployment.model if deployment else None,
-                items=state.items() if status != "failed" else [],
-                usage=state.usage,
-                finish_reason=state.finish_reason or (None if completed else status),
+                items=turn.items if status != "failed" else [],
+                usage=turn.usage,
+                finish_reason=finish_reason or (None if completed else status),
                 status=status,  # type: ignore[arg-type]
                 ttft_ms=state.ttft_ms,
                 latency_ms=int((time.monotonic() - started) * 1000),
                 error=error,
             )
             if completed:
-                await self._finalize(bound, resp, rc)
+                await self._finalize(final_bound, resp, rc)
             else:
                 # 取消或失败时用后台任务收尾，保证"已产生的 token 照常记账"
-                kernel.track(asyncio.create_task(self._finalize(bound, resp, rc)))
+                kernel.track(asyncio.create_task(self._finalize(final_bound, resp, rc)))
+
 
     # ---------- 非流式 ----------
 

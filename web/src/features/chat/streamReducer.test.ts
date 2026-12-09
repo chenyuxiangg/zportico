@@ -133,6 +133,72 @@ describe('streamReducer', () => {
     expect(state.citations[0].doc_id).toBe('d1')
   })
 
+  it('挂起的工具调用进入待确认状态', () => {
+    const state = streamReducer(initialStreamState, {
+      type: 'event',
+      event: {
+        type: 'tool.approval_required',
+        data: {
+          call_id: 'c1',
+          name: 'read_text_file',
+          arguments: { path: 'a.md' },
+          status: 'pending',
+          reason: '等待人工确认',
+        },
+      },
+    })
+    expect(state.tools).toHaveLength(1)
+    expect(state.tools[0].awaitingApproval).toBe(true)
+    expect(state.tools[0].requires_approval).toBe(true)
+    expect(state.tools[0].reason).toBe('等待人工确认')
+    expect(state.tools[0].arguments).toBe('{"path":"a.md"}')
+  })
+
+  it('结果回来后清掉待确认标记', () => {
+    let state = streamReducer(initialStreamState, {
+      type: 'event',
+      event: {
+        type: 'tool.approval_required',
+        data: {
+          call_id: 'c1',
+          name: 'read_text_file',
+          arguments: { path: 'a.md' },
+          status: 'pending',
+          reason: '等待人工确认',
+        },
+      },
+    })
+    state = streamReducer(state, {
+      type: 'event',
+      event: {
+        type: 'tool_result',
+        data: { call_id: 'c1', name: 'read_text_file', output: '内容', status: 'ok' },
+      },
+    })
+    expect(state.tools[0].awaitingApproval).toBe(false)
+    expect(state.tools[0].status).toBe('ok')
+    expect(state.tools[0].output).toBe('内容')
+  })
+
+  it('用户做了决定就把按钮收起来', () => {
+    let state = streamReducer(initialStreamState, {
+      type: 'event',
+      event: {
+        type: 'tool.approval_required',
+        data: {
+          call_id: 'c1',
+          name: 'read_text_file',
+          arguments: {},
+          status: 'pending',
+          reason: '',
+        },
+      },
+    })
+    state = streamReducer(state, { type: 'toolDecided', callId: 'c1', decision: 'deny' })
+    expect(state.tools[0].awaitingApproval).toBe(false)
+    expect(state.tools[0].status).toBe('已拒绝')
+  })
+
   it('连接断了给出可重试的失败', () => {
     const state = streamReducer(initialStreamState, {
       type: 'fail',

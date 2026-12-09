@@ -1,4 +1,4 @@
-import type { Message } from '../../api/types'
+import type { ApprovalDecision, Message } from '../../api/types'
 import { Markdown } from '../../components/Markdown'
 import { ErrorBar } from './ErrorBar'
 import { ReasoningBlock } from './ReasoningBlock'
@@ -13,19 +13,68 @@ export function messageText(message: Message): string {
     .join('')
 }
 
+/** 这条消息在界面上有没有东西可显示（工具条目要按 item_type 单独渲染）。 */
+export function isRenderable(message: Message): boolean {
+  if (message.item_type && message.item_type !== 'message') return true
+  return message.content.some((part) => part.type === 'text' || part.type === 'reasoning')
+}
+
 interface MessageBubbleProps {
   message: Message
   onRetry?: () => void
+  /** 这条调用对应的结果条目（库里是另一条记录，界面上并成一张卡片）。 */
+  outputItem?: Message
+  /** 还在等确认的 call_id：历史里的工具卡片据此显示审批按钮（刷新后也管用）。 */
+  pendingCallIds?: Set<string>
+  onDecideTool?: (callId: string, decision: ApprovalDecision) => void
+  decidingTool?: boolean
 }
 
 /** 历史消息：用户消息右对齐，助手消息左对齐并渲染推理、工具与计量。 */
-export function MessageBubble({ message, onRetry }: MessageBubbleProps) {
+export function MessageBubble({
+  message,
+  onRetry,
+  outputItem,
+  pendingCallIds,
+  onDecideTool,
+  decidingTool,
+}: MessageBubbleProps) {
   if (message.role === 'user') {
     return (
       <div className="flex justify-end">
         <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-portico-600 px-4 py-2.5 text-sm leading-relaxed text-white">
           {messageText(message)}
         </div>
+      </div>
+    )
+  }
+
+  // 工具调用与结果在库里是独立条目（item_type），内容区是空的
+  if (message.item_type === 'function_call' || message.item_type === 'function_call_output') {
+    const meta = message.meta ?? {}
+    const callId = String(meta.call_id ?? message.id)
+    // 结果要么是自己（单独渲染的结果条目），要么是配对的另一条记录
+    const result = message.item_type === 'function_call_output' ? message : outputItem
+    const resultMeta = result?.meta ?? {}
+    const vendor = resultMeta.vendor as Record<string, unknown> | undefined
+    // 已经有结果就不再给按钮：审批记录是按 5 秒轮询的，可能慢一拍才更新
+    const awaiting = !result && Boolean(pendingCallIds?.has(callId))
+    return (
+      <div className="flex flex-col gap-1">
+        <ToolCallCard
+          tool={{
+            call_id: callId,
+            name: String(meta.name ?? resultMeta.name ?? '工具调用'),
+            arguments: safeStringify(meta.arguments),
+            requires_approval: awaiting,
+            awaitingApproval: awaiting,
+            reason: '这个工具需要你确认后才会执行。',
+            output: result ? messageText(result) : undefined,
+            status: result ? String(vendor?.status ?? 'ok') : awaiting ? '待确认' : undefined,
+          }}
+          onDecide={onDecideTool}
+          deciding={decidingTool}
+        />
       </div>
     )
   }

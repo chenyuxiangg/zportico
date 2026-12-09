@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react'
 
-import { ApiError } from '../../api/client'
+import { ApiError, api } from '../../api/client'
 import { decodeFrame } from '../../api/sse'
 import { streamChatWithResume, type StreamCursor } from '../../api/stream'
-import type { ChatStreamRequest } from '../../api/types'
+import type { ApprovalDecision, ChatStreamRequest, ToolSpec } from '../../api/types'
 import { scheduleFrame } from '../../lib/schedule'
 import { initialStreamState, streamReducer } from './streamReducer'
 
@@ -11,11 +11,20 @@ export interface SendOptions {
   text: string
   sessionId?: string | null
   model?: string | null
+  /** 本次请求带上哪些工具（网关已注册的）。 */
+  tools?: ToolSpec[]
 }
 
 export interface UseChatStreamOptions {
   /** 一次生成结束（成功、失败或被停止）时调用。 */
   onSettled?: () => void
+}
+
+/** 提交审批决定时要带上的上下文：恢复请求第二轮仍然要用同一个模型与工具表。 */
+export interface DecideOptions {
+  sessionId?: string | null
+  model?: string | null
+  tools?: ToolSpec[]
 }
 
 /**
@@ -58,19 +67,11 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     })
   }, [flush])
 
-  const send = useCallback(
-    async ({ text, sessionId, model }: SendOptions) => {
-      const controller = new AbortController()
-      controllerRef.current = controller
+  /** 跑一次流式请求（普通提问与审批恢复共用）。 */
+  const run = useCallback(
+    async (request: ChatStreamRequest, controller: AbortController) => {
       cursorRef.current = {}
       dispatch({ type: 'start' })
-
-      const request: ChatStreamRequest = {
-        ...(sessionId ? { session_id: sessionId } : {}),
-        ...(model ? { model } : {}),
-        items: [{ type: 'message', role: 'user', content: [{ type: 'text', text }] }],
-      }
-
       try {
         const result = await streamChatWithResume({
           body: request,
@@ -124,6 +125,59 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     [flush, schedule],
   )
 
+  const send = useCallback(
+    async ({ text, sessionId, model, tools }: SendOptions) => {
+      const controller = new AbortController()
+      controllerRef.current = controller
+      const request: ChatStreamRequest = {
+        ...(sessionId ? { session_id: sessionId } : {}),
+        ...(model ? { model } : {}),
+        ...(tools && tools.length > 0 ? { tools } : {}),
+        items: [{ type: 'message', role: 'user', content: [{ type: 'text', text }] }],
+      }
+      await run(request, controller)
+    },
+    [run],
+  )
+
+  /**
+   * 对挂起的工具调用做决定，然后接着把这一轮跑完。
+   *
+   * 先走审批端点落库（同一个决定重复提交是幂等的），再发一次带 `tool_decisions`
+   * 的请求——网关会跳过首轮模型调用，直接处理历史末尾那条没结果的调用。
+   */
+  const decideTool = useCallback(
+    async (callId: string, decision: ApprovalDecision, options: DecideOptions = {}) => {
+      const { sessionId, model, tools } = options
+      if (!sessionId || controllerRef.current) return
+      const controller = new AbortController()
+      controllerRef.current = controller
+      dispatch({ type: 'toolDecided', callId, decision })
+      try {
+        await api.decideToolApproval(sessionId, callId, decision)
+      } catch (err) {
+        controllerRef.current = null
+        dispatch({
+          type: 'fail',
+          code: err instanceof ApiError ? err.code : 'approval_failed',
+          message: err instanceof Error ? err.message : '提交审批失败',
+          retryable: false,
+        })
+        return
+      }
+      await run(
+        {
+          session_id: sessionId,
+          ...(model ? { model } : {}),
+          ...(tools && tools.length > 0 ? { tools } : {}),
+          tool_decisions: { [callId]: decision },
+        },
+        controller,
+      )
+    },
+    [run],
+  )
+
   /** 停止：断开 fetch，网关会取消上游请求。 */
   const stop = useCallback(() => {
     controllerRef.current?.abort()
@@ -141,6 +195,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
   return {
     state,
     send,
+    decideTool,
     stop,
     reset,
     isStreaming: state.status === 'streaming',

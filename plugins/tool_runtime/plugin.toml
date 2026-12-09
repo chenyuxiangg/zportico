@@ -1,0 +1,12 @@
+[plugin]
+id = "tool.runtime"
+name = "Tool Runtime"
+version = "0.1.0"
+api = "1"
+entry = "portico_tool_runtime:Plugin"
+provides = ["tool_runtime", "tool_provider"]
+requires = []
+depends = []
+optional = []
+isolation = "inproc"
+permissions = ["storage:sqlite", "fs.read:workspace"]

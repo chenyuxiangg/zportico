@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api, defaultAlias, modelAliases } from '../../api/client'
+import type { ApprovalDecision } from '../../api/types'
 import { Button } from '../../components/Button'
 import { MenuIcon } from '../../components/icons'
 import { draftKey, useUiStore } from '../../lib/uiStore'
@@ -30,6 +31,8 @@ export function ChatPage() {
   const [restError, setRestError] = useState<string | null>(null)
   const [pendingUser, setPendingUser] = useState<string | null>(null)
   const [view, setView] = useState<'chat' | 'events'>('chat')
+  const [toolsOn, setToolsOn] = useState(true)
+  const [decidingTool, setDecidingTool] = useState(false)
 
   const sessionsQuery = useQuery({
     queryKey: ['sessions'],
@@ -56,16 +59,38 @@ export function ChatPage() {
     queryFn: () => api.listMessages(activeSessionId ?? '', { limit: 200 }),
     enabled: Boolean(activeSessionId),
   })
+  // 没装 tool.runtime 插件时这个接口返回 501：不当错误处理，只是没有工具可用。
+  const toolsQuery = useQuery({
+    queryKey: ['tools'],
+    queryFn: api.tools,
+    staleTime: 60_000,
+    retry: false,
+  })
+  // 还在等确认的工具调用：刷新页面后历史里的卡片也要能批准，所以单独轮询。
+  const approvalsQuery = useQuery({
+    queryKey: ['tool-approvals', activeSessionId],
+    queryFn: () => api.listToolApprovals(activeSessionId ?? '', 'pending'),
+    enabled: Boolean(activeSessionId),
+    refetchInterval: 5_000,
+    retry: false,
+  })
 
-  const { state, send, stop, reset, isStreaming } = useChatStream({
+  const { state, send, decideTool, stop, reset, isStreaming } = useChatStream({
     onSettled: () => {
       void queryClient.invalidateQueries({ queryKey: ['messages'] })
       void queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      void queryClient.invalidateQueries({ queryKey: ['tool-approvals'] })
     },
   })
 
   const sessions = sessionsQuery.data?.items ?? []
   const messages = messagesQuery.data?.items ?? []
+  const tools = toolsQuery.data?.items ?? []
+  const activeTools = toolsOn ? tools : []
+  const pendingCallIds = useMemo(
+    () => new Set((approvalsQuery.data?.items ?? []).map((item) => item.call_id)),
+    [approvalsQuery.data],
+  )
 
   // 没有选中模型时，用网关的默认别名兜底
   useEffect(() => {
@@ -146,15 +171,45 @@ export function ChatPage() {
     if (!text || isStreaming) return
     setDraft(activeSessionId, '')
     setPendingUser(text)
-    await send({ text, sessionId: activeSessionId, model: selectedModel })
-  }, [draft, isStreaming, activeSessionId, selectedModel, setDraft, send])
+    await send({ text, sessionId: activeSessionId, model: selectedModel, tools: activeTools })
+  }, [draft, isStreaming, activeSessionId, selectedModel, activeTools, setDraft, send])
 
   const handleRetry = useCallback(() => {
     const text = draft.trim() || messages.slice(-1)[0]?.content?.[0]?.text || ''
     if (!text || isStreaming) return
     setPendingUser(text)
-    void send({ text, sessionId: activeSessionId, model: selectedModel })
-  }, [draft, messages, isStreaming, activeSessionId, selectedModel, send])
+    void send({ text, sessionId: activeSessionId, model: selectedModel, tools: activeTools })
+  }, [draft, messages, isStreaming, activeSessionId, selectedModel, activeTools, send])
+
+  const handleDecideTool = useCallback(
+    async (callId: string, decision: ApprovalDecision) => {
+      if (decidingTool || isStreaming) return
+      setDecidingTool(true)
+      setRestError(null)
+      try {
+        await decideTool(callId, decision, {
+          sessionId: activeSessionId ?? state.sessionId,
+          model: selectedModel,
+          tools: activeTools,
+        })
+        await queryClient.invalidateQueries({ queryKey: ['tool-approvals'] })
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '提交审批失败')
+      } finally {
+        setDecidingTool(false)
+      }
+    },
+    [
+      decidingTool,
+      isStreaming,
+      decideTool,
+      activeSessionId,
+      state.sessionId,
+      selectedModel,
+      activeTools,
+      queryClient,
+    ],
+  )
 
   const healthText = healthQuery.isError
     ? '网关未就绪'
@@ -193,6 +248,16 @@ export function ChatPage() {
           />
           <ReloadButton />
           <div className="ml-auto flex items-center gap-2">
+            {tools.length > 0 ? (
+              <Button
+                variant={toolsOn ? 'secondary' : 'ghost'}
+                onClick={() => setToolsOn((on) => !on)}
+                aria-pressed={toolsOn}
+                title={tools.map((tool) => tool.name).join('、')}
+              >
+                工具（{tools.length}）
+              </Button>
+            ) : null}
             <Button
               variant={view === 'chat' ? 'secondary' : 'ghost'}
               onClick={() => setView('chat')}
@@ -226,6 +291,9 @@ export function ChatPage() {
             pendingUser={pendingUser}
             stream={state}
             onRetry={handleRetry}
+            onDecideTool={handleDecideTool}
+            decidingTool={decidingTool}
+            pendingCallIds={pendingCallIds}
           />
         ) : (
           <EventStream sessionId={activeSessionId} />

@@ -29,6 +29,13 @@ from starlette.exceptions import HTTPException
 from portico import __version__
 from portico.kernel.errors import GatewayError, InvalidRequest, NotFound
 from portico.kernel.storage import migrate
+from portico.kernel.tooling import (
+    TOOL_RUNTIME_CAPABILITY,
+    ApprovalDecision,
+    ToolApproval,
+    ToolSpec,
+    close_dangling_calls,
+)
 from portico.sdk import (
     CanonicalRequest,
     ContentPart,
@@ -42,6 +49,13 @@ from portico.sdk import (
 
 PREFIX = "/api/v1"
 LOGGER = logging.getLogger("portico.plugin.api.v1")
+
+#: 用户没管审批就发了新消息时，悬空的工具调用收口成这句话。
+DANGLING_REASON = "这次工具调用没有等到确认，已取消。"
+
+#: 工具循环里后续各轮的请求留痕用这个序号起点：事件流的 seq 与 SSE 帧 id 对齐
+#: （从 1 递增），这些行排在全部响应事件之后，按轮次升序，回放时不会打乱顺序。
+LATE_EVENT_SEQ_BASE = 1_000_000
 
 # ---------- 通用小工具 ----------
 
@@ -158,6 +172,30 @@ def _normalize_summary(raw: Any, group_by: str) -> dict[str, Any]:
     return {"items": [], "totals": {}}
 
 
+def _approval_out(approval: ToolApproval) -> ApprovalOut:
+    return ApprovalOut(
+        call_id=approval.call_id,
+        session_id=approval.session_id,
+        request_id=approval.request_id,
+        name=approval.name,
+        arguments=approval.arguments,
+        status=approval.status,
+        decision=approval.decision,
+        created_at=approval.created_at,
+        decided_at=approval.decided_at,
+    )
+
+
+def _tool_out(spec: ToolSpec) -> ToolOut:
+    return ToolOut(
+        name=spec.name,
+        description=spec.description,
+        parameters=spec.parameters,
+        requires_approval=spec.requires_approval,
+        provider=spec.provider,
+    )
+
+
 # ---------- 请求与响应模型 ----------
 
 
@@ -182,6 +220,41 @@ class ChatRequest(BaseModel):
     resume: bool = False
     generation_id: str | None = None
     last_event_id: int | None = None
+    #: 恢复挂起的工具调用：call_id → approve / deny / always。
+    #: 非空时本请求跳过首轮模型调用，直接处理历史末尾没拿到结果的调用。
+    tool_decisions: dict[str, str] = Field(default_factory=dict)
+
+
+class ApprovalRequest(BaseModel):
+    decision: ApprovalDecision
+
+
+class ToolOut(BaseModel):
+    name: str
+    description: str = ""
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    requires_approval: bool = False
+    provider: str = ""
+
+
+class ToolListOut(BaseModel):
+    items: list[ToolOut] = Field(default_factory=list)
+
+
+class ApprovalOut(BaseModel):
+    call_id: str
+    session_id: str
+    request_id: str = ""
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    status: str
+    decision: str | None = None
+    created_at: str = ""
+    decided_at: str | None = None
+
+
+class ApprovalListOut(BaseModel):
+    items: list[ApprovalOut] = Field(default_factory=list)
 
 
 class StopRequest(BaseModel):
@@ -228,6 +301,10 @@ class MessageOut(BaseModel):
     usage: Usage | None = None
     status: str
     created_at: str
+    #: 条目种类：message / function_call / function_call_output。
+    item_type: str = "message"
+    #: 工具条目的附加信息（call_id / name / arguments / vendor）。
+    meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class MessageListOut(BaseModel):
@@ -399,30 +476,70 @@ class Plugin(PluginBase):
     # ---------- 助手消息落库 ----------
 
     async def _on_llm_completed(self, name: str, payload: dict[str, Any]) -> None:
-        """按 request_id 把助手消息写回会话（失败与取消也要落库）。"""
+        """按 request_id 把这一轮产出的条目写回会话（失败与取消也要落库）。
+
+        条目按发生顺序落：助手正文、工具调用、工具结果。工具调用与结果必须成对，
+        否则下一次请求厂商会直接 400。推理内容不落库——正文里已经有了。
+        """
         request_id = str(payload.get("request_id") or "")
         pending = self._pending.pop(request_id, None)
         if pending is None:
             return
-        content: list[dict[str, Any]] = []
-        for item in payload.get("items") or []:
-            if isinstance(item, dict) and item.get("type") == "message":
-                content.extend(item.get("content") or [])
         usage = payload.get("usage")
         status = str(payload.get("status") or "completed")
+        parent_id = pending.get("parent_id")
+        written = False
         try:
-            self.store.add_message(
-                session_id=pending["session_id"],
-                role="assistant",
-                content=content,
-                parent_id=pending.get("parent_id"),
-                usage=usage,
-                status=status,
-                message_id=pending["message_id"],
-            )
+            for raw in payload.get("items") or []:
+                if not isinstance(raw, dict):
+                    continue
+                kind = str(raw.get("type") or "message")
+                if kind == "message":
+                    ident = pending["message_id"] if not pending.get("assistant_written") else None
+                    pending["assistant_written"] = True
+                    self.store.add_item(
+                        session_id=pending["session_id"],
+                        item_type="message",
+                        role=str(raw.get("role") or "assistant"),
+                        content=list(raw.get("content") or []),
+                        parent_id=parent_id,
+                        usage=usage,
+                        status=status,
+                        message_id=ident,
+                    )
+                    written = True
+                elif kind in ("function_call", "function_call_output"):
+                    self.store.add_item(
+                        session_id=pending["session_id"],
+                        item_type=kind,
+                        role="assistant" if kind == "function_call" else "tool",
+                        content=list(raw.get("content") or []),
+                        meta={
+                            "call_id": raw.get("call_id"),
+                            "name": raw.get("name"),
+                            "arguments": raw.get("arguments"),
+                            "vendor": raw.get("vendor") or {},
+                        },
+                        parent_id=parent_id,
+                        status=status,
+                    )
+                    written = True
+            if not written:
+                # 取消或失败的一轮可能一个条目都没产出，但仍然要留一条记录：
+                # 否则「这一轮开始了却没结果」在会话里完全看不见。
+                self.store.add_item(
+                    session_id=pending["session_id"],
+                    item_type="message",
+                    role="assistant",
+                    content=[],
+                    parent_id=parent_id,
+                    usage=usage,
+                    status=status,
+                    message_id=pending["message_id"],
+                )
             self.store.touch_session(pending["session_id"])
         except Exception as exc:  # noqa: BLE001
-            LOGGER.warning("写入助手消息失败：%s", exc)
+            LOGGER.warning("写入助手条目失败：%s", exc)
 
     # ---------- 路由 ----------
 
@@ -670,7 +787,57 @@ class Plugin(PluginBase):
                 default=routing.get("default"),
             )
 
+        @router.get("/tools", response_model=ToolListOut, summary="已注册的工具")
+        async def list_tools(request: Request) -> ToolListOut:
+            runtime = self._tool_runtime()
+            return ToolListOut(
+                items=[
+                    ToolOut(
+                        name=spec.name,
+                        description=spec.description,
+                        parameters=spec.parameters,
+                        requires_approval=spec.requires_approval,
+                        provider=spec.provider,
+                    )
+                    for spec in runtime.list_tools()
+                ]
+            )
+
+        @router.get(
+            "/sessions/{session_id}/tool-approvals",
+            response_model=ApprovalListOut,
+            summary="工具审批记录",
+            responses=ERROR_RESPONSES,
+        )
+        async def list_approvals(
+            request: Request,
+            session_id: str,
+            status: str | None = Query(default=None, description="按状态过滤，如 pending"),
+        ) -> ApprovalListOut:
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            runtime = self._tool_runtime()
+            records = runtime.list_approvals(session_id=session_id, status=status)
+            return ApprovalListOut(items=[_approval_out(a) for a in records])
+
+        @router.post(
+            "/sessions/{session_id}/tool-approvals/{call_id}",
+            response_model=ApprovalOut,
+            summary="批准 / 拒绝一次工具调用",
+            responses=ERROR_RESPONSES,
+        )
+        async def decide_approval(
+            request: Request, session_id: str, call_id: str, body: ApprovalRequest
+        ) -> ApprovalOut:
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            runtime = self._tool_runtime()
+            return _approval_out(
+                runtime.decide_approval(call_id, session_id=session_id, decision=body.decision)
+            )
+
         @router.get("/usage", response_model=UsageOut, summary="用量汇总", responses=ERROR_RESPONSES)
+
         async def usage(
             request: Request,
             since: str | None = Query(default=None, description="起始时间（ISO8601）"),
@@ -685,6 +852,42 @@ class Plugin(PluginBase):
         return router
 
     # ---------- 对话流 ----------
+
+    def _tool_runtime(self) -> Any:
+        runtime = self._ctx.capabilities.get(TOOL_RUNTIME_CAPABILITY)
+        if runtime is None:
+            raise GatewayError(
+                "工具运行时未启用（tool.runtime 插件未启动）", code="not_implemented", status=501
+            )
+        return runtime
+
+    def _close_dangling(self, session_id: str, items: list[Item]) -> list[Item]:
+        """把历史里没拿到结果的工具调用收口成「已取消」。
+
+        用户没管审批就发了新消息时必须这么做：模型侧不接受「有 tool_calls 却没有
+        tool 结果」的历史，厂商会直接 400，整段会话就废了。
+        """
+        closed, dangling = close_dangling_calls(items, reason=DANGLING_REASON)
+        if not dangling:
+            return closed
+        runtime = self._ctx.capabilities.get(TOOL_RUNTIME_CAPABILITY)
+        for extra in closed[len(items) :]:
+            self.store.add_item(
+                session_id=session_id,
+                item_type=str(extra.type),
+                role="tool",
+                content=[part.model_dump() for part in extra.content],
+                meta={
+                    "call_id": extra.call_id,
+                    "name": extra.name,
+                    "arguments": extra.arguments,
+                    "vendor": extra.vendor,
+                },
+            )
+        for call in dangling:
+            if runtime is not None:
+                runtime.close_approval(call.call_id, session_id=session_id)
+        return closed
 
     async def _chat_stream(self, request: Request, body: ChatRequest) -> Response:
         runtime = self._ctx.runtime
@@ -705,8 +908,19 @@ class Plugin(PluginBase):
         if body.resume:
             return self._resume(request, encoder, generation_id, body, request_id)
 
-        # 历史消息（本次请求之前落库的部分）+ 本次条目
-        history = self.store.history_items(session_id)
+        resuming = bool(body.tool_decisions)
+        if resuming and body.items:
+            raise InvalidRequest("带 tool_decisions 的恢复请求不能再带新的 items")
+
+        if resuming:
+            tool_runtime = self._tool_runtime()
+            for call_id, decision in body.tool_decisions.items():
+                tool_runtime.decide_approval(
+                    call_id, session_id=session_id, decision=decision  # type: ignore[arg-type]
+                )
+
+        # 历史条目（本次请求之前落库的部分）+ 本次条目
+        history = [Item(**entry) for entry in self.store.history_items(session_id)]
         parent_id = self.store.last_message_id(session_id)
         first_user: Item | None = None
         for item in body.items:
@@ -727,16 +941,12 @@ class Plugin(PluginBase):
 
         alias = body.model or session.get("model") or self._default_model()
         model = alias or ""
-        items = [
-            Item(
-                type="message",
-                role=entry["role"],
-                content=[ContentPart(**part) for part in entry["content"]],
-            )
-            for entry in history
-        ]
+        items = history if resuming else self._close_dangling(session_id, history)
         items.extend(body.items)
 
+        metadata = dict(body.metadata)
+        if resuming:
+            metadata["tool_resume"] = True
         trace_id = new_trace_id()
         req = CanonicalRequest(
             id=request_id,
@@ -748,7 +958,7 @@ class Plugin(PluginBase):
             params=body.params,
             stream=True,
             required_caps=set(body.required_caps),
-            metadata=dict(body.metadata),
+            metadata=metadata,
         )
         rc = RequestContext(
             request_id=request_id,
@@ -765,6 +975,7 @@ class Plugin(PluginBase):
             "session_id": session_id,
             "message_id": message_id,
             "parent_id": parent_id,
+            "turn_id": generation_id,
         }
 
         events = runtime.stream_chat(req, rc)
@@ -812,17 +1023,22 @@ class Plugin(PluginBase):
         wrote_context = False
 
         def write_context() -> None:
+            bounds = list(pending.get("bound") or [])
             payload = {
                 "session_id": session_id,
                 "turn_id": turn_id,
                 "message_id": context.get("message_id"),
                 "alias": context.get("alias"),
-                "request": pending.pop("bound", None),
-                "compactions": pending.pop("compactions", []),
+                # 只记第一轮：写这一行时后面的模型回合还没开始。
+                # 工具循环里后续各轮各自落一行 `request.bound`（带 round 序号）。
+                "round": 1,
+                "request": bounds[0] if bounds else None,
+                "compactions": list(pending.get("compactions") or []),
             }
             store.append_event(
                 session_id=session_id, turn_id=turn_id, seq=0, type="turn.context", payload=payload
             )
+            pending["context_written"] = True
 
         try:
             async for ev in events:
@@ -846,14 +1062,35 @@ class Plugin(PluginBase):
                     await close()
 
     def _on_request_bound(self, name: str, payload: dict[str, Any]) -> None:
-        """收下管线发来的「模型这一轮实际收到什么」，写事件流时并进 turn.context。"""
+        """收下管线发来的「模型这一轮实际收到什么」。
+
+        工具循环会跑好几轮模型回合，每轮发一次。第一轮并进 `turn.context`；
+        之后的各轮单独落一行 `request.bound`（seq 取负数，排在响应事件之前），
+        否则回放时只看得到其中一轮，排查「模型到底看没看到工具结果」就无从下手。
+        """
         request_id = payload.get("request_id")
         if not request_id:
             return
         pending = self._pending.get(request_id)
         if pending is None:
             return
-        pending["bound"] = payload.get("request")
+        bound = payload.get("request")
+        bounds = pending.setdefault("bound", [])
+        bounds.append(bound)
+        if not pending.get("context_written"):
+            return
+        try:
+            # turn.context 占了 seq 0，响应事件从 1 开始；后续各轮排在响应之后。
+            self.store.append_event(
+                session_id=pending["session_id"],
+                turn_id=pending["turn_id"],
+                seq=LATE_EVENT_SEQ_BASE + len(bounds),
+                type="request.bound",
+                payload={"round": len(bounds), "request": bound},
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("写入请求留痕失败：%s", exc)
+
 
     def _on_context_compacted(self, name: str, payload: dict[str, Any]) -> None:
         """收下压缩留痕：被裁掉的内容模型这一轮没看到，但用户要能查到。"""

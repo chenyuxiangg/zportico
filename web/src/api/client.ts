@@ -7,6 +7,7 @@
 
 import type {
   ApiErrorBody,
+  ApprovalDecision,
   CatalogResponse,
   EventListResponse,
   HealthResponse,
@@ -15,6 +16,9 @@ import type {
   Page,
   PluginInfo,
   Session,
+  ToolApproval,
+  ToolApprovalListResponse,
+  ToolListResponse,
   TurnResponse,
 } from './types'
 
@@ -139,6 +143,22 @@ export const api = {
   /** 重载插件：重跑 setup，改完 secrets.yaml 不用重启网关。 */
   reloadPlugin: (id: string) =>
     request<PluginInfo>(`/plugins/${encodeURIComponent(id)}/reload`, { method: 'POST' }),
+
+  /** 网关已注册的工具（没装 tool.runtime 插件时返回 501）。 */
+  tools: () => request<ToolListResponse>('/tools'),
+
+  /** 会话里的工具审批记录。 */
+  listToolApprovals: (sessionId: string, status?: string) =>
+    request<ToolApprovalListResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/tool-approvals${query({ status })}`,
+    ),
+
+  /** 批准 / 拒绝一次工具调用；同一个决定重复提交是幂等的。 */
+  decideToolApproval: (sessionId: string, callId: string, decision: ApprovalDecision) =>
+    request<ToolApproval>(
+      `/sessions/${encodeURIComponent(sessionId)}/tool-approvals/${encodeURIComponent(callId)}`,
+      { method: 'POST', body: JSON.stringify({ decision }) },
+    ),
 }
 
 /** 会话列表里所有可选的模型别名。 */
