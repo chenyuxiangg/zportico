@@ -111,6 +111,30 @@ export interface CatalogResponse {
   vendors: CatalogVendor[]
 }
 
+/** 事件流里的一条记录（列表接口返回的是瘦身载荷）。 */
+export interface SessionEvent {
+  id: string
+  session_id: string
+  turn_id: string
+  seq: number
+  type: string
+  payload: Record<string, unknown>
+  created_at: string
+}
+
+/** GET /api/v1/sessions/{id}/events 的响应。 */
+export interface EventListResponse {
+  items: SessionEvent[]
+  next_cursor: string | null
+}
+
+/** GET /api/v1/sessions/{id}/turns/{turn_id} 的响应。 */
+export interface TurnResponse {
+  turn_id: string
+  session_id: string
+  events: SessionEvent[]
+}
+
 /** GET /api/v1/health 的响应。 */
 export interface HealthResponse {
   status: string

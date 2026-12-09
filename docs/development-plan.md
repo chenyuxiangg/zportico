@@ -231,9 +231,11 @@ MiniMax（订阅 Key）与智谱 GLM（标准 Key）各型号均已实测可流�
 
 ### 机制层 H（2026-12-09 起，转向 agent harness）
 
-- [x] H-1 会话事件流（`feat/session-event-stream`）：事件流只追加落库（`session_events`），
-      每轮记 turn 上下文，事件 seq 与 SSE 帧 id 对齐；`GET /sessions/{id}/events` 与
-      `GET /sessions/{id}/turns/{turn_id}` 两个接口
+- [x] H-1 会话事件流（`feat/session-event-stream`、`feat/session-event-stream-request-side`）：
+      事件流只追加落库（`session_events`），每轮记 turn 上下文，事件 seq 与 SSE 帧 id 对齐；
+      `GET /sessions/{id}/events` 与 `GET /sessions/{id}/turns/{turn_id}` 两个接口；
+      管线在 on_llm_pre 之后发 `request.bound`，请求侧（系统块、工具定义、路由结果、
+      消息条目）一并留痕；界面顶栏有「对话 / 事件流」切换，展开某轮可看完整事件与请求摘要
 - [ ] H-2 上下文压缩与溢出恢复
 - [ ] H-3 工具运行时与审批门
 - [ ] H-4 配置平面（设置页）
@@ -241,7 +243,8 @@ MiniMax（订阅 Key）与智谱 GLM（标准 Key）各型号均已实测可流�
 
 H-1 实测：存量库上增量迁移生效；一次 MiniMax-M4 的生成在事件流里留下 9 条事件
 （含 3 条推理增量、正文、usage、end），按轮次回放 seq 连续且与 SSE 帧 id 一一对应。
-推理内容只在事件流留痕，消息表仍只存正文。
+推理内容只在事件流留痕，消息表仍只存正文。请求侧摘要记着这一轮模型实际收到的
+系统块、工具定义、路由结果与消息条目（含 on_llm_pre 钩子注入的内容），上下文注入可审计。
 
 ### 后续
 

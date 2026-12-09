@@ -6,6 +6,7 @@ import { Button } from '../../components/Button'
 import { MenuIcon } from '../../components/icons'
 import { draftKey, useUiStore } from '../../lib/uiStore'
 import { Composer } from './Composer'
+import { EventStream } from './EventStream'
 import { MessageList } from './MessageList'
 import { messageText } from './MessageBubble'
 import { ModelPicker } from './ModelPicker'
@@ -28,6 +29,7 @@ export function ChatPage() {
 
   const [restError, setRestError] = useState<string | null>(null)
   const [pendingUser, setPendingUser] = useState<string | null>(null)
+  const [view, setView] = useState<'chat' | 'events'>('chat')
 
   const sessionsQuery = useQuery({
     queryKey: ['sessions'],
@@ -190,7 +192,23 @@ export function ChatPage() {
             onChange={setSelectedModel}
           />
           <ReloadButton />
-          <span className="ml-auto text-xs text-slate-400">{healthText}</span>
+          <div className="ml-auto flex items-center gap-2">
+            <Button
+              variant={view === 'chat' ? 'secondary' : 'ghost'}
+              onClick={() => setView('chat')}
+              aria-pressed={view === 'chat'}
+            >
+              对话
+            </Button>
+            <Button
+              variant={view === 'events' ? 'secondary' : 'ghost'}
+              onClick={() => setView('events')}
+              aria-pressed={view === 'events'}
+            >
+              事件流
+            </Button>
+            <span className="text-xs text-slate-400">{healthText}</span>
+          </div>
         </header>
 
         {restError ? (
@@ -202,12 +220,16 @@ export function ChatPage() {
           </div>
         ) : null}
 
-        <MessageList
-          messages={messages}
-          pendingUser={pendingUser}
-          stream={state}
-          onRetry={handleRetry}
-        />
+        {view === 'chat' ? (
+          <MessageList
+            messages={messages}
+            pendingUser={pendingUser}
+            stream={state}
+            onRetry={handleRetry}
+          />
+        ) : (
+          <EventStream sessionId={activeSessionId} />
+        )}
 
         <Composer
           value={draft}

@@ -26,6 +26,61 @@ from .types import (
     Usage,
 )
 
+# 单条消息在请求摘要里最多留多少字符；超了截断并标记。
+_MAX_ITEM_TEXT = 8000
+
+
+def summarize_item(item: Item) -> dict[str, Any]:
+    """一条消息的摘要：模型这一轮实际收到的内容。"""
+    parts: list[dict[str, Any]] = []
+    for part in item.content:
+        text = part.text or ""
+        truncated = len(text) > _MAX_ITEM_TEXT
+        parts.append(
+            {
+                "type": part.type,
+                "chars": len(text),
+                "text": text[:_MAX_ITEM_TEXT],
+                "truncated": truncated,
+                "mime_type": part.mime_type,
+            }
+        )
+    return {
+        "type": item.type,
+        "role": item.role,
+        "name": item.name,
+        "call_id": item.call_id,
+        "parts": parts,
+    }
+
+
+def summarize_request(req: CanonicalRequest, *, requested_model: str | None = None) -> dict[str, Any]:
+    """请求摘要：模型这一轮实际收到的东西。
+
+    记的是「模型看到了什么」：系统块、工具定义、路由结果、以及每条消息的内容。
+    on_llm_pre 钩子注入的东西也在里面，所以上下文注入是可审计的。
+    requested_model 是客户端要的别名，model 是路由之后真正用的部署。
+    """
+    return {
+        "requested_model": requested_model,
+        "model": req.model,
+        "deployment": req.deployment.model_dump(mode="json") if req.deployment else None,
+        "system_blocks": [block.model_dump(mode="json") for block in req.system_blocks],
+        "tools": [
+            {
+                "name": tool.name,
+                "description": tool.description,
+                "requires_approval": tool.requires_approval,
+                "parameters": tool.parameters,
+            }
+            for tool in req.tools
+        ],
+        "items": [summarize_item(item) for item in req.items],
+        "params": req.params.model_dump(mode="json"),
+        "required_caps": sorted(req.required_caps),
+        "metadata": req.metadata,
+    }
+
 
 class ConcurrencyGate:
     """全局并发槽（超出排队）+ 同一会话只允许一个生成。"""
@@ -194,6 +249,15 @@ class ChatPipeline:
                 deployment = await self._route(bound)
                 provider = self._provider_for(deployment)
                 bound = bound.for_deployment(deployment)
+                # 请求侧留痕：模型这一轮实际收到的东西（系统块、工具、消息、路由结果）
+                await kernel.events.publish(
+                    "request.bound",
+                    {
+                        "request_id": bound.id,
+                        "conversation_id": bound.conversation_id,
+                        "request": summarize_request(bound, requested_model=req.model),
+                    },
+                )
                 upstream = provider.stream(bound).__aiter__()
                 try:
                     async for ev in upstream:
