@@ -1,0 +1,228 @@
+"""契约测试：api.v1 的配置平面（`/settings`）。
+
+三条底线：
+
+1. 写进去的东西立刻生效（厂商表、别名、密钥）；
+2. 校验不过时原文件不变，接口给 400;
+3. 写设置只接受本机界面发来的请求——网关还没有鉴权。
+"""
+
+from __future__ import annotations
+
+import stat
+from pathlib import Path
+
+import httpx
+import pytest
+
+from portico.kernel.app import create_app
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+PLUGIN_DIR = REPO_ROOT / "plugins" / "api_v1"
+
+CONFIG = """\
+# 手写注释
+root: {root}
+data_dir: {root}/data
+vendors:
+  - provider: zhipu
+    name: 智谱
+    base_url: https://open.bigmodel.cn/api/paas/v4
+    key: ${{secret:ZHIPUAI_API_KEY}}
+"""
+
+
+@pytest.fixture
+async def client(make_harness, tmp_path: Path):
+    harness = make_harness()
+    config_path = tmp_path / "portico.yaml"
+    config_path.write_text(CONFIG.format(root=tmp_path), encoding="utf-8")
+    harness.kernel.config_path = config_path
+
+    app = create_app(kernel=harness.kernel)
+    async with app.router.lifespan_context(app):
+        await harness.load(PLUGIN_DIR)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://127.0.0.1:8787"
+        ) as http:
+            yield http, harness, config_path
+    await harness.stop()
+
+
+# ---------- 读 ----------
+
+
+async def test_settings_snapshot_is_redacted(client):
+    http, _, config_path = client
+    body = (await http.get("/api/v1/settings")).json()
+    assert body["config_path"] == str(config_path)
+    assert body["vendors"][0]["provider"] == "zhipu"
+    assert body["vendors"][0]["key"] == "${secret:ZHIPUAI_API_KEY}"
+    assert body["vendors"][0]["key_configured"] is False
+    assert body["secrets"] == []
+    assert "smart" in body["models"]
+
+
+async def test_snapshot_never_contains_a_secret_value(client):
+    http, _, _ = client
+    await http.put("/api/v1/settings/secrets/ZHIPUAI_API_KEY", json={"value": "sk-secret"})
+    body = (await http.get("/api/v1/settings")).json()
+    assert "sk-secret" not in str(body)
+    assert body["vendors"][0]["key_configured"] is True
+
+
+# ---------- 写厂商 ----------
+
+
+async def test_put_vendors_writes_and_takes_effect(client):
+    http, harness, config_path = client
+    response = await http.put(
+        "/api/v1/settings/vendors",
+        json={
+            "vendors": [
+                {
+                    "provider": "zhipu",
+                    "name": "智谱 GLM",
+                    "base_url": "https://open.bigmodel.cn/api/paas/v4",
+                    "key": "${secret:ZHIPUAI_API_KEY}",
+                },
+                {"provider": "deepseek", "base_url": "https://api.deepseek.com"},
+            ]
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["write"]["backup"].endswith("portico.yaml.bak")
+    assert [v.provider for v in harness.kernel.config.vendors] == ["zhipu", "deepseek"]
+    assert "手写注释" not in config_path.read_text(encoding="utf-8")
+    assert "手写注释" in config_path.with_name("portico.yaml.bak").read_text(encoding="utf-8")
+
+
+async def test_invalid_vendors_return_400_and_change_nothing(client):
+    http, _, config_path = client
+    before = config_path.read_bytes()
+    response = await http.put(
+        "/api/v1/settings/vendors", json={"vendors": [{"provider": "zhipu"}]}
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "invalid_request"
+    assert config_path.read_bytes() == before
+
+
+async def test_plaintext_key_in_vendor_is_rejected(client):
+    http, _, config_path = client
+    before = config_path.read_bytes()
+    response = await http.put(
+        "/api/v1/settings/vendors",
+        json={"vendors": [{"provider": "zhipu", "base_url": "https://x", "key": "sk-plain"}]},
+    )
+    assert response.status_code == 400
+    assert config_path.read_bytes() == before
+
+
+# ---------- 写别名 ----------
+
+
+async def test_put_models_takes_effect_immediately(client):
+    http, harness, _ = client
+    response = await http.put(
+        "/api/v1/settings/models",
+        json={
+            "models": {"only": [{"provider": "zhipu", "model": "glm-4.7", "priority": 1}]},
+            "routing": {"default": "only"},
+        },
+    )
+    assert response.status_code == 200
+    assert harness.kernel.registry.aliases() == ["only"]
+    models = (await http.get("/api/v1/models")).json()
+    assert models["default"] == "only"
+
+
+async def test_invalid_models_return_400(client):
+    http, _, _ = client
+    response = await http.put("/api/v1/settings/models", json={"models": {"only": []}})
+    assert response.status_code == 400
+
+
+# ---------- 写密钥 ----------
+
+
+async def test_put_secret_is_0600_and_never_echoed(client):
+    http, harness, _ = client
+    response = await http.put(
+        "/api/v1/settings/secrets/ZHIPUAI_API_KEY", json={"value": "sk-secret"}
+    )
+    assert response.status_code == 200
+    assert "sk-secret" not in response.text
+    path = harness.kernel.config.base_dir / "secrets.yaml"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert harness.kernel.secrets.get("ZHIPUAI_API_KEY") == "sk-secret"
+
+
+async def test_delete_secret_removes_it(client):
+    http, harness, _ = client
+    await http.put("/api/v1/settings/secrets/A_KEY", json={"value": "sk-1"})
+    response = await http.delete("/api/v1/settings/secrets/A_KEY")
+    assert response.status_code == 200
+    assert harness.kernel.secrets.get("A_KEY") is None
+
+
+async def test_invalid_secret_name_returns_400(client):
+    http, _, _ = client
+    response = await http.put("/api/v1/settings/secrets/1BAD", json={"value": "sk-1"})
+    assert response.status_code == 400
+
+
+# ---------- 同源校验 ----------
+
+
+async def test_non_loopback_host_is_refused(client):
+    http, _, _ = client
+    response = await http.put(
+        "/api/v1/settings/vendors",
+        json={"vendors": []},
+        headers={"host": "192.168.1.20:8787"},
+    )
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "permission_denied"
+
+
+async def test_cross_site_origin_is_refused(client):
+    http, _, _ = client
+    response = await http.put(
+        "/api/v1/settings/vendors",
+        json={"vendors": []},
+        headers={"origin": "http://evil.example"},
+    )
+    assert response.status_code == 403
+
+
+async def test_same_origin_is_accepted(client):
+    http, _, _ = client
+    response = await http.put(
+        "/api/v1/settings/vendors",
+        json={"vendors": []},
+        headers={"origin": "http://127.0.0.1:8787"},
+    )
+    assert response.status_code == 200
+
+
+async def test_local_cli_without_origin_is_accepted(client):
+    """curl 不带 Origin：本地命令行要能用。"""
+    http, _, _ = client
+    response = await http.put("/api/v1/settings/vendors", json={"vendors": []})
+    assert response.status_code == 200
+
+
+async def test_reading_settings_needs_no_origin_check(client):
+    http, _, _ = client
+    response = await http.get("/api/v1/settings", headers={"host": "192.168.1.20:8787"})
+    assert response.status_code == 200
+
+
+async def test_apply_endpoint_is_available(client):
+    http, _, _ = client
+    response = await http.post("/api/v1/settings/apply")
+    assert response.status_code == 200
+    assert "aliases" in response.json()

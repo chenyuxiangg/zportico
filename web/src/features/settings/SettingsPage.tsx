@@ -1,0 +1,465 @@
+/**
+ * 设置页：厂商、模型别名、密钥的可视化编辑。
+ *
+ * 写配置只有一条路——网关的写入器；这里只负责收集草稿、提交、如实显示结果。
+ * 密钥值提交后永不回显（网关的响应里也没有）。
+ */
+
+import { useEffect, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+
+import { api } from '../../api/client'
+import type { DeploymentSetting, SettingsWriteResponse } from '../../api/types'
+import { Button } from '../../components/Button'
+import {
+  aliasNames,
+  draftsFromSnapshot,
+  emptyVendorDraft,
+  modelsPayload,
+  vendorsPayload,
+  type VendorDraft,
+} from './settingsDraft'
+
+const INPUT =
+  'w-full rounded-md border border-slate-300 px-2 py-1 text-sm text-slate-800 focus:border-portico-500 focus:outline-none'
+
+interface FieldProps {
+  label: string
+  value: string
+  onChange: (value: string) => void
+  placeholder?: string
+  type?: string
+}
+
+/** 带标签的输入框。 */
+function Field({ label, value, onChange, placeholder, type = 'text' }: FieldProps) {
+  return (
+    <label className="flex flex-col gap-1 text-xs text-slate-500">
+      {label}
+      <input
+        className={INPUT}
+        type={type}
+        value={value}
+        placeholder={placeholder}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </label>
+  )
+}
+
+function describe(result: SettingsWriteResponse): string {
+  const parts = [`已写入 ${result.write.path}`]
+  if (result.write.backup) parts.push(`原文件备份在 ${result.write.backup}`)
+  if (result.applied.reloaded.length > 0) parts.push(`已重载 ${result.applied.reloaded.join('、')}`)
+  if (result.applied.skipped.length > 0) parts.push(`未生效：${result.applied.skipped.join('；')}`)
+  return parts.join('；')
+}
+
+export function SettingsPage({ onClose }: { onClose: () => void }) {
+  const queryClient = useQueryClient()
+  const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.settings })
+
+  const [vendors, setVendors] = useState<VendorDraft[] | null>(null)
+  const [models, setModels] = useState<Record<string, DeploymentSetting[]> | null>(null)
+  const [defaultAlias, setDefaultAlias] = useState('')
+  const [newAlias, setNewAlias] = useState('')
+  const [secretName, setSecretName] = useState('')
+  const [secretValue, setSecretValue] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  // 快照第一次到达时把草稿填上；之后以用户编辑为准，不被轮询覆盖
+  useEffect(() => {
+    if (!settingsQuery.data || vendors !== null) return
+    const drafts = draftsFromSnapshot(settingsQuery.data)
+    setVendors(drafts.vendors)
+    setModels(drafts.models)
+    setDefaultAlias(drafts.defaultAlias)
+  }, [settingsQuery.data, vendors])
+
+  const refresh = async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['settings'] }),
+      queryClient.invalidateQueries({ queryKey: ['models'] }),
+      queryClient.invalidateQueries({ queryKey: ['catalog'] }),
+    ])
+  }
+
+  const run = async (action: () => Promise<string>) => {
+    if (busy) return
+    setBusy(true)
+    setError(null)
+    setNotice(null)
+    try {
+      setNotice(await action())
+      await refresh()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '操作失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const snapshot = settingsQuery.data
+
+  return (
+    <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col gap-6 overflow-y-auto px-5 py-6">
+      <div className="flex items-center gap-3">
+        <h1 className="text-lg font-semibold text-slate-800">设置</h1>
+        <Button variant="ghost" onClick={onClose}>
+          返回对话
+        </Button>
+      </div>
+
+      <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+        保存会直接改写配置文件：手写注释会被冲掉，原文件留在同目录的 <code>.bak</code> 里。
+        密钥写进 <code>secrets.yaml</code>（0600），提交后不再回显。
+      </p>
+
+      {error ? (
+        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+          {error}
+        </div>
+      ) : null}
+      {notice ? (
+        <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
+          {notice}
+        </div>
+      ) : null}
+
+      {settingsQuery.isLoading ? <p className="text-sm text-slate-400">正在读取配置…</p> : null}
+      {settingsQuery.isError ? (
+        <p className="text-sm text-red-600">读取配置失败：{settingsQuery.error.message}</p>
+      ) : null}
+
+      {vendors && models ? (
+        <>
+          {/* ---------- 厂商 ---------- */}
+          <section className="flex flex-col gap-3">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-slate-700">厂商</h2>
+              <span className="text-xs text-slate-400">{snapshot?.config_path}</span>
+            </div>
+
+            {vendors.map((vendor, index) => (
+              <div key={index} className="rounded-lg border border-slate-200 bg-white p-3">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <Field
+                    label="provider（LiteLLM 认的名字）"
+                    value={vendor.provider}
+                    onChange={(value) =>
+                      setVendors((list) =>
+                        (list ?? []).map((item, i) => (i === index ? { ...item, provider: value } : item)),
+                      )
+                    }
+                    placeholder="zhipu"
+                  />
+                  <Field
+                    label="显示名"
+                    value={vendor.name}
+                    onChange={(value) =>
+                      setVendors((list) =>
+                        (list ?? []).map((item, i) => (i === index ? { ...item, name: value } : item)),
+                      )
+                    }
+                    placeholder="智谱 GLM"
+                  />
+                  <Field
+                    label="base_url"
+                    value={vendor.base_url}
+                    onChange={(value) =>
+                      setVendors((list) =>
+                        (list ?? []).map((item, i) => (i === index ? { ...item, base_url: value } : item)),
+                      )
+                    }
+                    placeholder="https://open.bigmodel.cn/api/paas/v4"
+                  />
+                  <Field
+                    label="models_url（留空取 base_url/models）"
+                    value={vendor.models_url}
+                    onChange={(value) =>
+                      setVendors((list) =>
+                        (list ?? []).map((item, i) => (i === index ? { ...item, models_url: value } : item)),
+                      )
+                    }
+                  />
+                  <Field
+                    label="key（${secret:NAME}，别写明文）"
+                    value={vendor.key}
+                    onChange={(value) =>
+                      setVendors((list) =>
+                        (list ?? []).map((item, i) => (i === index ? { ...item, key: value } : item)),
+                      )
+                    }
+                    placeholder="${secret:ZHIPUAI_API_KEY}"
+                  />
+                  <Field
+                    label="补充型号（逗号分隔）"
+                    value={vendor.extra_models}
+                    onChange={(value) =>
+                      setVendors((list) =>
+                        (list ?? []).map((item, i) => (i === index ? { ...item, extra_models: value } : item)),
+                      )
+                    }
+                    placeholder="glm-4, glm-4-air"
+                  />
+                  <div className="sm:col-span-2">
+                    <Field
+                      label="备注"
+                      value={vendor.note}
+                      onChange={(value) =>
+                        setVendors((list) =>
+                          (list ?? []).map((item, i) => (i === index ? { ...item, note: value } : item)),
+                        )
+                      }
+                    />
+                  </div>
+                </div>
+                <div className="mt-2 flex items-center gap-2">
+                  <Button
+                    variant="danger"
+                    onClick={() => setVendors((list) => (list ?? []).filter((_, i) => i !== index))}
+                  >
+                    删除这个厂商
+                  </Button>
+                  {(() => {
+                    // 按 provider 认人：草稿可以删行、改名，用下标会指着别的厂商。
+                    const saved = snapshot?.vendors.find(
+                      (item) => item.provider === vendor.provider.trim(),
+                    )
+                    if (!saved?.key) return null
+                    return (
+                      <span className="text-xs text-slate-400">
+                        密钥{saved.key_configured ? '已配置' : '未配置'}
+                      </span>
+                    )
+                  })()}
+                </div>
+              </div>
+            ))}
+
+            <div className="flex gap-2">
+              <Button onClick={() => setVendors((list) => [...(list ?? []), emptyVendorDraft()])}>
+                添加厂商
+              </Button>
+              <Button
+                variant="primary"
+                disabled={busy}
+                onClick={() =>
+                  run(async () => describe(await api.putVendors(vendorsPayload(vendors))))
+                }
+              >
+                保存厂商表
+              </Button>
+            </div>
+          </section>
+
+          {/* ---------- 模型别名 ---------- */}
+          <section className="flex flex-col gap-3">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-slate-700">模型别名</h2>
+              <span className="text-xs text-slate-400">{snapshot?.models_path}</span>
+            </div>
+
+            {aliasNames(models).map((alias) => (
+              <div key={alias} className="rounded-lg border border-slate-200 bg-white p-3">
+                <div className="mb-2 flex items-center gap-2">
+                  <span className="font-mono text-sm text-slate-700">{alias}</span>
+                  <Button
+                    variant="danger"
+                    onClick={() =>
+                      setModels((current) => {
+                        const next = { ...(current ?? {}) }
+                        delete next[alias]
+                        return next
+                      })
+                    }
+                  >
+                    删除别名
+                  </Button>
+                </div>
+
+                {(models[alias] ?? []).map((deployment, index) => (
+                  <div key={index} className="mb-2 grid grid-cols-1 gap-2 sm:grid-cols-4">
+                    <Field
+                      label="provider"
+                      value={deployment.provider}
+                      onChange={(value) =>
+                        setModels((current) => ({
+                          ...(current ?? {}),
+                          [alias]: (current?.[alias] ?? []).map((item, i) =>
+                            i === index ? { ...item, provider: value } : item,
+                          ),
+                        }))
+                      }
+                    />
+                    <Field
+                      label="model"
+                      value={deployment.model}
+                      onChange={(value) =>
+                        setModels((current) => ({
+                          ...(current ?? {}),
+                          [alias]: (current?.[alias] ?? []).map((item, i) =>
+                            i === index ? { ...item, model: value } : item,
+                          ),
+                        }))
+                      }
+                    />
+                    <Field
+                      label="priority"
+                      value={String(deployment.priority ?? 100)}
+                      onChange={(value) =>
+                        setModels((current) => ({
+                          ...(current ?? {}),
+                          [alias]: (current?.[alias] ?? []).map((item, i) =>
+                            i === index ? { ...item, priority: Number(value) } : item,
+                          ),
+                        }))
+                      }
+                    />
+                    <Field
+                      label="base_url（可空）"
+                      value={deployment.base_url ?? ''}
+                      onChange={(value) =>
+                        setModels((current) => ({
+                          ...(current ?? {}),
+                          [alias]: (current?.[alias] ?? []).map((item, i) =>
+                            i === index ? { ...item, base_url: value || null } : item,
+                          ),
+                        }))
+                      }
+                    />
+                  </div>
+                ))}
+
+                <Button
+                  onClick={() =>
+                    setModels((current) => ({
+                      ...(current ?? {}),
+                      [alias]: [
+                        ...(current?.[alias] ?? []),
+                        { provider: '', model: '', priority: 100 },
+                      ],
+                    }))
+                  }
+                >
+                  添加部署
+                </Button>
+              </div>
+            ))}
+
+            <div className="flex flex-wrap items-end gap-2">
+              <div className="w-48">
+                <Field label="新别名" value={newAlias} onChange={setNewAlias} placeholder="smart" />
+              </div>
+              <Button
+                onClick={() => {
+                  const name = newAlias.trim()
+                  if (!name) return
+                  setModels((current) => ({ ...(current ?? {}), [name]: [] }))
+                  setNewAlias('')
+                }}
+              >
+                添加别名
+              </Button>
+              <div className="w-48">
+                <label className="flex flex-col gap-1 text-xs text-slate-500">
+                  默认别名
+                  <select
+                    className={INPUT}
+                    value={defaultAlias}
+                    onChange={(event) => setDefaultAlias(event.target.value)}
+                  >
+                    <option value="">（不设）</option>
+                    {aliasNames(models).map((alias) => (
+                      <option key={alias} value={alias}>
+                        {alias}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <Button
+                variant="primary"
+                disabled={busy}
+                onClick={() =>
+                  run(async () =>
+                    describe(
+                      await api.putModels(modelsPayload(models), { default: defaultAlias || null }),
+                    ),
+                  )
+                }
+              >
+                保存别名与路由
+              </Button>
+            </div>
+          </section>
+
+          {/* ---------- 密钥 ---------- */}
+          <section className="flex flex-col gap-3">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-slate-700">密钥</h2>
+              <span className="text-xs text-slate-400">{snapshot?.secrets_path}</span>
+            </div>
+
+            <ul className="flex flex-col gap-1">
+              {(snapshot?.secrets ?? []).map((secret) => (
+                <li
+                  key={secret.name}
+                  className="flex items-center gap-2 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm"
+                >
+                  <span className="font-mono text-slate-700">{secret.name}</span>
+                  <span className="text-xs text-slate-400">已配置</span>
+                  <Button
+                    variant="danger"
+                    className="ml-auto"
+                    disabled={busy}
+                    onClick={() =>
+                      run(async () => describe(await api.deleteSecret(secret.name)))
+                    }
+                  >
+                    删除
+                  </Button>
+                </li>
+              ))}
+              {(snapshot?.secrets ?? []).length === 0 ? (
+                <li className="text-sm text-slate-400">还没有配置任何密钥。</li>
+              ) : null}
+            </ul>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <Field
+                label="密钥名"
+                value={secretName}
+                onChange={setSecretName}
+                placeholder="ZHIPUAI_API_KEY"
+              />
+              <Field
+                label="密钥值（提交后不再显示）"
+                value={secretValue}
+                onChange={setSecretValue}
+                type="password"
+              />
+              <div className="flex items-end">
+                <Button
+                  variant="primary"
+                  disabled={busy || !secretName.trim() || !secretValue}
+                  onClick={() =>
+                    run(async () => {
+                      const result = await api.putSecret(secretName.trim(), secretValue)
+                      setSecretValue('')
+                      return describe(result)
+                    })
+                  }
+                >
+                  写入密钥
+                </Button>
+              </div>
+            </div>
+          </section>
+        </>
+      ) : null}
+    </div>
+  )
+}

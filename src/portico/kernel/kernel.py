@@ -6,16 +6,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import sys
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import pluggy
 
 from .capabilities import CapabilityRegistry
 from .catalog import ModelCatalog
-from .config import KernelConfig
+from .config import KernelConfig, load_config
 from .errors import Conflict
 from .events import EventBus
 from .hooks import HookPipeline, KernelHooks
@@ -23,6 +25,7 @@ from .pipeline import ChatPipeline, ConcurrencyGate
 from .plugins import PluginManager
 from .registry import ModelRegistry
 from .secrets import build_secret_store
+from .settings import SettingsWriter
 from .storage import StorageFactory
 from .types import CanonicalRequest, CanonicalResponse, RequestContext, StreamEvent
 
@@ -40,8 +43,16 @@ def build_logger(level: str = "INFO") -> logging.Logger:
 
 
 class Kernel:
-    def __init__(self, config: KernelConfig, *, logger: logging.Logger | None = None) -> None:
+    def __init__(
+        self,
+        config: KernelConfig,
+        *,
+        config_path: str | Path | None = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
         self.config = config
+        # 配置平面要写回同一个文件，所以得记住它是从哪读来的。
+        self.config_path = Path(config_path).expanduser() if config_path else None
         self.logger = logger or build_logger(config.log_level)
         self.events = EventBus(self.logger)
         self.capabilities = CapabilityRegistry(config.capabilities, logger=self.logger)
@@ -73,6 +84,7 @@ class Kernel:
         self.pipeline = ChatPipeline(self)
         self.catalog = ModelCatalog(logger=self.logger)
         self._vendor_keys: dict[str, str] = {}
+        self._settings: SettingsWriter | None = None
         self.app: Any | None = None
         self.started = False
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -189,6 +201,55 @@ class Kernel:
         """重读模型注册表：改完 models.yaml 不用重启网关。"""
         self.registry.reload()
         return self.registry.describe()
+
+    # ---------- 配置平面 ----------
+
+    def settings(self) -> SettingsWriter:
+        """三个 YAML 的唯一写入口（懒建）。"""
+        if self._settings is None:
+            path = self.config_path or os.environ.get("PORTICO_CONFIG") or Path(
+                "~/.portico/portico.yaml"
+            )
+            self._settings = SettingsWriter(
+                config_path=path,
+                models_path=self.config.models_file,
+                secrets=self.secrets,
+                secrets_path=self.config.base_dir / "secrets.yaml",
+                logger=self.logger,
+            )
+        return self._settings
+
+    async def apply_settings(self) -> dict[str, Any]:
+        """让刚写进磁盘的配置生效。
+
+        内核侧立即生效：厂商表、模型注册表、模型目录。
+        `llm.litellm` 在 setup 时解析一次密钥与厂商表，所以要重载它；
+        有插件硬依赖它时不重载（那会级联停用别人），只在结果里报告出来。
+        """
+        fresh = load_config(self.config_path) if self.config_path else load_config()
+        self.config.vendors = fresh.vendors
+        self.registry.load(self.config.models_file)
+        await self.refresh_catalog()
+
+        reloaded: list[str] = []
+        skipped: list[str] = []
+        for plugin_id in ("llm.litellm",):
+            if not self.plugins.is_active(plugin_id):
+                continue
+            if self.plugins.hard_dependents(plugin_id):
+                skipped.append(f"{plugin_id}：有插件硬依赖它，重载会级联停用，请重启网关")
+                continue
+            try:
+                await self.reload_plugin(plugin_id)
+                reloaded.append(plugin_id)
+            except Exception as exc:  # noqa: BLE001 - 生效失败要如实报告，不能打断写入结果
+                skipped.append(f"{plugin_id}：{exc}")
+        return {
+            "vendors": len(self.config.vendors),
+            "aliases": self.registry.aliases(),
+            "reloaded": reloaded,
+            "skipped": skipped,
+        }
 
     def _info(self, record: Any) -> dict[str, Any]:
         return next(i for i in self.plugins.infos() if i["id"] == record.manifest.id)

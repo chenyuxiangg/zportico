@@ -19,7 +19,7 @@ def create_app(
     config_path: str | Path | None = None,
     kernel: Kernel | None = None,
 ) -> FastAPI:
-    kernel = kernel or Kernel(config or load_config(config_path))
+    kernel = kernel or Kernel(config or load_config(config_path), config_path=config_path)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

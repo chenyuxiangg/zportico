@@ -14,6 +14,7 @@ import { ModelPicker } from './ModelPicker'
 import { ReloadButton } from './ReloadButton'
 import { SessionSidebar } from './SessionSidebar'
 import { useChatStream } from './useChatStream'
+import { SettingsPage } from '../settings/SettingsPage'
 
 /** 对话页：左侧会话列表，中间消息流，底部输入框，顶栏模型选择器。 */
 export function ChatPage() {
@@ -30,7 +31,7 @@ export function ChatPage() {
 
   const [restError, setRestError] = useState<string | null>(null)
   const [pendingUser, setPendingUser] = useState<string | null>(null)
-  const [view, setView] = useState<'chat' | 'events'>('chat')
+  const [view, setView] = useState<'chat' | 'events' | 'settings'>('chat')
   const [toolsOn, setToolsOn] = useState(true)
   const [decidingTool, setDecidingTool] = useState(false)
 
@@ -272,6 +273,13 @@ export function ChatPage() {
             >
               事件流
             </Button>
+            <Button
+              variant={view === 'settings' ? 'secondary' : 'ghost'}
+              onClick={() => setView('settings')}
+              aria-pressed={view === 'settings'}
+            >
+              设置
+            </Button>
             <span className="text-xs text-slate-400">{healthText}</span>
           </div>
         </header>
@@ -295,17 +303,21 @@ export function ChatPage() {
             decidingTool={decidingTool}
             pendingCallIds={pendingCallIds}
           />
-        ) : (
+        ) : view === 'events' ? (
           <EventStream sessionId={activeSessionId} />
+        ) : (
+          <SettingsPage onClose={() => setView('chat')} />
         )}
 
-        <Composer
-          value={draft}
-          onChange={(value) => setDraft(activeSessionId, value)}
-          onSend={handleSend}
-          onStop={stop}
-          streaming={isStreaming}
-        />
+        {view === 'settings' ? null : (
+          <Composer
+            value={draft}
+            onChange={(value) => setDraft(activeSessionId, value)}
+            onSend={handleSend}
+            onStop={stop}
+            streaming={isStreaming}
+          />
+        )}
       </div>
     </div>
   )

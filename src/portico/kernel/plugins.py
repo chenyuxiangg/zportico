@@ -485,6 +485,10 @@ class PluginManager:
                     break
         return out
 
+    def hard_dependents(self, plugin_id: str) -> list[str]:
+        """哪些插件硬依赖它：depends 里有它，或它独占提供了别人 requires 的能力。"""
+        return self._hard_dependents(plugin_id)
+
     async def disable(self, plugin_id: str, *, force: bool = False, reason: str = "disabled") -> PluginRecord:
         self.get(plugin_id)  # 未知插件直接抛错
         dependents = self._hard_dependents(plugin_id)

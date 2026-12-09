@@ -64,6 +64,54 @@ export interface Deployment {
   [key: string]: unknown
 }
 
+/** 设置页里的一条厂商配置（`portico.yaml` 的 `vendors` 段）。 */
+export interface VendorSetting {
+  provider: string
+  name: string
+  base_url: string
+  models_url: string
+  /** 只会是 `${secret:NAME}` 或空串；密钥本体不在这里。 */
+  key: string
+  extra_models: string[]
+  note: string
+  /** 快照里才有：引用的密钥是否已经填了值。 */
+  key_configured?: boolean
+}
+
+/** 设置页里的一个部署（`models.yaml` 的别名条目）。 */
+export interface DeploymentSetting {
+  provider: string
+  model: string
+  priority: number
+  tags?: string[]
+  adapter?: string | null
+  base_url?: string | null
+  caps?: Record<string, unknown> | null
+  enabled?: boolean
+}
+
+/** GET /api/v1/settings 的响应：脱敏后的配置快照。 */
+export interface SettingsSnapshot {
+  config_path: string
+  models_path: string | null
+  secrets_path: string
+  vendors: VendorSetting[]
+  models: Record<string, DeploymentSetting[]>
+  routing: { default?: string | null; [key: string]: unknown }
+  secrets: { name: string; configured: boolean }[]
+}
+
+/** 写设置的结果：写了哪个文件、备份在哪、怎么生效的。 */
+export interface SettingsWriteResponse {
+  write: { path: string; backup: string | null; changed: boolean }
+  applied: {
+    vendors: number
+    aliases: string[]
+    reloaded: string[]
+    skipped: string[]
+  }
+}
+
 /** GET /api/v1/models 的响应。 */
 export interface ModelsResponse {
   aliases: Record<string, Deployment[]>

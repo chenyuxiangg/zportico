@@ -13,6 +13,7 @@ import contextlib
 import inspect
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -23,11 +24,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from portico_api_v1_store import SessionStore, new_id
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.exceptions import HTTPException
 
 from portico import __version__
-from portico.kernel.errors import GatewayError, InvalidRequest, NotFound
+from portico.kernel.errors import GatewayError, InvalidRequest, NotFound, PermissionDenied
+from portico.kernel.settings import SettingsError
 from portico.kernel.storage import migrate
 from portico.kernel.tooling import (
     TOOL_RUNTIME_CAPABILITY,
@@ -39,6 +41,7 @@ from portico.kernel.tooling import (
 from portico.sdk import (
     CanonicalRequest,
     ContentPart,
+    Deployment,
     Item,
     PluginBase,
     RequestContext,
@@ -105,6 +108,47 @@ def _format_validation_error(exc: RequestValidationError) -> str:
         location = ".".join(str(x) for x in item.get("loc", ()))
         parts.append(f"{location}: {item.get('msg')}")
     return "请求参数非法：" + "；".join(parts) if parts else "请求参数非法"
+
+
+#: 写设置只允许走本机回环地址（网关还没有鉴权，auth 排在 M1）。
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+#: 凭证只接受 `${secret:NAME}` 引用；明文一律拒绝。
+_SECRET_REF_RE = re.compile(r"\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def _host_name(host_header: str) -> str:
+    host = (host_header or "").strip()
+    if host.startswith("["):  # [::1]:8787
+        return host.split("]", 1)[0].lstrip("[").lower()
+    return host.rsplit(":", 1)[0].lower() if ":" in host else host.lower()
+
+
+def _require_local_origin(request: Request) -> None:
+    """写配置与密钥的端点只接受本机界面发来的请求。
+
+    浏览器发起的跨站请求一定带 `Origin`，本机命令行（curl）不带——所以规则是：
+    `Host` 必须是回环地址；带了 `Origin` 就必须与 `Host` 同源。
+    """
+    host = request.headers.get("host") or ""
+    name = _host_name(host)
+    if name not in _LOOPBACK_HOSTS and not name.startswith("127."):
+        raise PermissionDenied("写设置只允许通过本机回环地址访问（127.0.0.1 / localhost）")
+    origin = request.headers.get("origin")
+    if origin:
+        expected = f"{request.url.scheme}://{host}"
+        if origin.rstrip("/") != expected.rstrip("/"):
+            raise PermissionDenied(f"跨站请求被拒绝：Origin {origin} 与 Host {host} 不一致")
+
+
+async def _write_settings(runtime: Any, action: Any) -> SettingsWriteOut:
+    """写盘 + 生效。写入器拒绝时原文件不变，这里翻译成 400。"""
+    try:
+        result = action(runtime.settings())
+    except SettingsError as exc:
+        raise InvalidRequest(str(exc)) from exc
+    applied = await runtime.apply_settings()
+    return SettingsWriteOut(write=result.to_dict(), applied=applied)
 
 
 def _aggregate_rows(rows: list[Any], group_by: str) -> dict[str, Any]:
@@ -209,6 +253,23 @@ class SessionPatch(BaseModel):
     model: str | None = None
 
 
+class RequestOverrides(BaseModel):
+    """请求级配置与凭证：只在这一轮生效。
+
+    不写回配置文件，也不改会话上记的别名——下一轮不带 overrides 就回到全局配置。
+    凭证只接受 `${secret:NAME}` 引用，由服务端解析；明文一律拒绝：
+    请求体会进日志、会话库与事件流，明文进去就等于泄露。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str | None = None
+    model: str | None = None
+    base_url: str | None = None
+    #: 厂商 → `${secret:NAME}`。
+    credentials: dict[str, str] = Field(default_factory=dict)
+
+
 class ChatRequest(BaseModel):
     session_id: str | None = None
     model: str | None = None
@@ -223,6 +284,8 @@ class ChatRequest(BaseModel):
     #: 恢复挂起的工具调用：call_id → approve / deny / always。
     #: 非空时本请求跳过首轮模型调用，直接处理历史末尾没拿到结果的调用。
     tool_decisions: dict[str, str] = Field(default_factory=dict)
+    #: 请求级配置与凭证（见 RequestOverrides）。
+    overrides: RequestOverrides | None = None
 
 
 class ApprovalRequest(BaseModel):
@@ -259,6 +322,38 @@ class ApprovalListOut(BaseModel):
 
 class StopRequest(BaseModel):
     session_id: str | None = None
+
+
+class VendorsUpdate(BaseModel):
+    """整体替换厂商表。字段合法性由内核写入器校验。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    vendors: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ModelsUpdate(BaseModel):
+    """整体替换模型别名（与可选的 routing 段）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    models: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    routing: dict[str, Any] | None = None
+
+
+class SecretUpdate(BaseModel):
+    """写入一个密钥。响应里只有名字，值永不回显。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    value: str
+
+
+class SettingsWriteOut(BaseModel):
+    """一次配置写入的结果：写了哪个文件、备份在哪、怎么生效的。"""
+
+    write: dict[str, Any] = Field(default_factory=dict)
+    applied: dict[str, Any] = Field(default_factory=dict)
 
 
 class PluginCounts(BaseModel):
@@ -787,6 +882,64 @@ class Plugin(PluginBase):
                 default=routing.get("default"),
             )
 
+        # ---------- 配置平面 ----------
+
+        @router.get("/settings", summary="当前配置（脱敏，密钥只给名字）")
+        async def get_settings(request: Request) -> dict[str, Any]:
+            try:
+                return runtime.settings().snapshot()
+            except SettingsError as exc:
+                raise InvalidRequest(str(exc)) from exc
+
+        @router.put(
+            "/settings/vendors",
+            response_model=SettingsWriteOut,
+            summary="替换厂商表",
+            responses=ERROR_RESPONSES,
+        )
+        async def put_vendors(request: Request, body: VendorsUpdate) -> SettingsWriteOut:
+            _require_local_origin(request)
+            return await _write_settings(runtime, lambda w: w.write_vendors(body.vendors))
+
+        @router.put(
+            "/settings/models",
+            response_model=SettingsWriteOut,
+            summary="替换模型别名与路由",
+            responses=ERROR_RESPONSES,
+        )
+        async def put_models(request: Request, body: ModelsUpdate) -> SettingsWriteOut:
+            _require_local_origin(request)
+            return await _write_settings(
+                runtime, lambda w: w.write_models(body.models, body.routing)
+            )
+
+        @router.put(
+            "/settings/secrets/{name}",
+            response_model=SettingsWriteOut,
+            summary="写入一个密钥（值不回显）",
+            responses=ERROR_RESPONSES,
+        )
+        async def put_secret(
+            request: Request, name: str, body: SecretUpdate
+        ) -> SettingsWriteOut:
+            _require_local_origin(request)
+            return await _write_settings(runtime, lambda w: w.write_secret(name, body.value))
+
+        @router.delete(
+            "/settings/secrets/{name}",
+            response_model=SettingsWriteOut,
+            summary="删除一个密钥",
+            responses=ERROR_RESPONSES,
+        )
+        async def delete_secret(request: Request, name: str) -> SettingsWriteOut:
+            _require_local_origin(request)
+            return await _write_settings(runtime, lambda w: w.delete_secret(name))
+
+        @router.post("/settings/apply", summary="让磁盘上的配置重新生效")
+        async def apply_settings(request: Request) -> dict[str, Any]:
+            _require_local_origin(request)
+            return await runtime.apply_settings()
+
         @router.get("/tools", response_model=ToolListOut, summary="已注册的工具")
         async def list_tools(request: Request) -> ToolListOut:
             runtime = self._tool_runtime()
@@ -889,10 +1042,52 @@ class Plugin(PluginBase):
                 runtime.close_approval(call.call_id, session_id=session_id)
         return closed
 
+    def _resolve_overrides(
+        self, overrides: RequestOverrides | None
+    ) -> tuple[Deployment | None, dict[str, SecretStr]]:
+        """请求级配置与凭证 → 管线认的形状。
+
+        凭证在这里解析成明文并包进 SecretStr：之后只有适配器能取到，
+        事件流、请求留痕与错误信息拿到的都是星号。
+        """
+        if overrides is None:
+            return None, {}
+        provider = (overrides.provider or "").strip()
+        model = (overrides.model or "").strip()
+        base_url = (overrides.base_url or "").strip() or None
+
+        deployment: Deployment | None = None
+        if provider and model:
+            deployment = Deployment(provider=provider, model=model, base_url=base_url)
+        elif provider or model or base_url:
+            raise InvalidRequest("请求级部署覆盖要同时给出 provider 与 model（base_url 可选）")
+
+        store = self._ctx.runtime.secrets
+        credentials: dict[str, SecretStr] = {}
+        for vendor, reference in overrides.credentials.items():
+            name = (vendor or "").strip()
+            if not name:
+                raise InvalidRequest("凭证的厂商名不能为空")
+            match = _SECRET_REF_RE.fullmatch((reference or "").strip())
+            if match is None:
+                raise InvalidRequest(f"厂商 {name} 的凭证只能写 ${{secret:NAME}} 引用，不能写明文")
+            secret_name = match.group(1)
+            value = store.get(secret_name)
+            if not value:
+                raise InvalidRequest(f"密钥 {secret_name} 未配置，先在设置页写入")
+            credentials[name] = SecretStr(value)
+        return deployment, credentials
+
     async def _chat_stream(self, request: Request, body: ChatRequest) -> Response:
         runtime = self._ctx.runtime
         request_id = getattr(request.state, "portico_request_id", None) or new_request_id()
         encoder = self._ctx.capabilities.require("stream_encoder")
+
+        # 带请求级配置与凭证的请求等于「用某把钥匙调某个部署」，跟写设置一样只允许本机界面发起：
+        # 别的网站拿不到密钥明文，但能借用户的额度发请求。
+        if body.overrides is not None:
+            _require_local_origin(request)
+        override, credentials = self._resolve_overrides(body.overrides)
 
         session_id = (body.session_id or "").strip()
         if session_id:
@@ -959,6 +1154,8 @@ class Plugin(PluginBase):
             stream=True,
             required_caps=set(body.required_caps),
             metadata=metadata,
+            deployment_override=override,
+            credentials=credentials,
         )
         rc = RequestContext(
             request_id=request_id,

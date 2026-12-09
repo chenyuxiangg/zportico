@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 
 def utcnow() -> datetime:
@@ -132,6 +132,13 @@ class CanonicalRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
     system_blocks: list[SystemBlock] = Field(default_factory=list)
     deployment: Deployment | None = None
+    #: 请求级配置：直接指定这一轮用哪个部署，不查注册表别名。
+    #: 只在本次请求内有效，不写回配置，也不改会话上记的别名。
+    deployment_override: Deployment | None = None
+    #: 请求级凭证：厂商 → 已解析的密钥明文。
+    #: 用 SecretStr 包住：`str()` 与 `model_dump(mode="json")` 都是星号，
+    #: 只有显式 `get_secret_value()` 才拿得到，所以留痕、序列化、日志都不会带出明文。
+    credentials: dict[str, SecretStr] = Field(default_factory=dict)
 
     def last_user_text(self) -> str:
         for item in reversed(self.items):
