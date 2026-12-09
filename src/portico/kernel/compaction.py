@@ -93,6 +93,9 @@ _IMAGE_TOKEN_ESTIMATE = 1500
 _AUDIO_TOKEN_ESTIMATE = 1000
 _FILE_TOKEN_ESTIMATE = 1000
 
+#: 一个中文字约多少 token：实测智谱 glm-4.7 约 0.60（早期按 1.0 估，高估 1.5~1.7 倍）。
+_CJK_TOKENS_PER_CHAR = 0.6
+
 
 def _is_cjk(ch: str) -> bool:
     code = ord(ch)
@@ -108,8 +111,16 @@ def _is_cjk(ch: str) -> bool:
 def estimate_text_tokens(text: str) -> int:
     """粗估一段文本的 token 数。
 
-    与 `meter.sqlite` 的兜底估算保持同一套口径：CJK 逐字 1 token，
-    其余非 ASCII 1 token，ASCII 每 4 字符 1 token。
+    系数是**实测标定**出来的（对智谱 glm-4.7 的真实 usage 比值）：
+
+    - 中文：真实约 0.60 token/字（GLM 的分词器对中文比英文 denser）；
+    - ASCII：约 1 token / 4 字符。
+
+    早期版本按「CJK 逐字 1 token」估，对中文高估约 1.5~1.7 倍——
+    压缩会因此过度裁剪，把还能装下的历史丢掉。按真实比例估更贴近厂商口径。
+
+    与 `meter.sqlite` 的兜底估算**故意不同口径**：计量那边宁可高估也别少算钱，
+    压缩这边估准才不会白丢上下文。两边各按自己的用途取系数。
     """
     if not text:
         return 0
@@ -123,7 +134,7 @@ def estimate_text_tokens(text: str) -> int:
             cjk += 1
         else:
             other += 1
-    return int(math.ceil(cjk + other + ascii_chars / 4))
+    return int(math.ceil(cjk * _CJK_TOKENS_PER_CHAR + other + ascii_chars / 4))
 
 
 def estimate_part_tokens(part: ContentPart) -> int:

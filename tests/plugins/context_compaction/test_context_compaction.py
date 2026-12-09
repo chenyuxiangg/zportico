@@ -62,11 +62,34 @@ def _msg(role: str, text: str) -> Item:
 
 
 def test_estimate_text_tokens_counts_cjk_per_char():
-    """CJK 逐字 1 token，ASCII 每 4 字符 1 token。"""
+    """CJK 与 ASCII 的估算口径（标定值见下方注释）。"""
     assert estimate_text_tokens("") == 0
-    assert estimate_text_tokens("你好世界") == 4
+    assert estimate_text_tokens("你好世界") == 3
     assert estimate_text_tokens("abcd") == 1
     assert estimate_text_tokens("abcdefgh") == 2
+
+
+def test_estimate_text_tokens_matches_measured_vendor_ratio():
+    """估算要贴近厂商真实口径。
+
+    实测（智谱 glm-4.7，真实 usage 对比估算），样本与标定时完全一致：
+    7000 中文字 → 真实 4218 token；48800 ASCII 字符 → 真实 11308 token。
+    估算应当落在真实值的 0.9~1.3 倍内：估高了会白丢上下文，估低了会撞窗口。
+    """
+    chinese = "上下文压缩是把超出模型窗口的历史折叠成更短的表示，并保留最近几轮原文。" * 200
+    estimated = estimate_text_tokens(chinese)
+    real = 4218
+    assert 0.9 * real <= estimated <= 1.3 * real, f"估算 {estimated} 与真实 {real} 偏离过多"
+
+    english = (
+        "Context compaction folds history beyond the model context window into a shorter form "
+        "while keeping recent turns verbatim. " * 400
+    )
+    estimated_en = estimate_text_tokens(english)
+    real_en = 11308
+    assert 0.9 * real_en <= estimated_en <= 1.3 * real_en, (
+        f"英文估算 {estimated_en} 与真实 {real_en} 偏离过多"
+    )
 
 
 def test_estimate_request_tokens_includes_system_blocks_and_tools():
@@ -75,8 +98,8 @@ def test_estimate_request_tokens_includes_system_blocks_and_tools():
         system_blocks=[{"name": "s", "text": "一二三四五"}],
         tools=[{"name": "t", "description": "abcdefgh"}],
     )
-    # 消息 4 + 系统块 5 + 工具名 1 + 描述 2
-    assert estimate_request_tokens(req) == 12
+    # 消息 3（4 个中文字 × 0.6）+ 系统块 3 + 工具名 1 + 描述 2
+    assert estimate_request_tokens(req) == 9
 
 
 def test_estimate_item_tokens_counts_image_parts_heavily():
@@ -304,6 +327,27 @@ async def test_plugin_overflow_trigger_compacts_harder(tmp_path):
         await harness.stop()
 
 
+async def test_plugin_overflow_shrinks_by_current_size_not_configured_window(tmp_path):
+    """溢出时按当前请求的实际大小收敛，不信配置里的窗口。
+
+    配置的窗口可能本来就填错了（实测智谱官方 128K，配置写成 500K 时
+    网关以为装得下，上游直接拒绝）。这时只有按实际量收敛才救得回来。
+    """
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [_msg("user", "旧消息" * 1000) for _ in range(20)]
+        req = make_request(items=items)
+        # 窗口故意配得很大：按配置不该压，但上游已经报溢出了
+        deployment = Deployment(provider="fake", model="fake-small", caps=ModelCaps(context_window=500000))
+
+        result = await compactor.compact(req, deployment=deployment, trigger="context-overflow")
+        assert result.compacted is True
+        # 目标：压到原来的一半以内（overflow_shrink_ratio 默认 0.5）
+        assert result.estimated_tokens_after <= result.estimated_tokens_before * 0.5 + 1
+    finally:
+        await harness.stop()
+
+
 async def test_plugin_uses_configured_context_window_override(tmp_path):
     """LiteLLM 查不到的型号靠配置写窗口。"""
     harness, compactor = await _boot(
@@ -420,6 +464,69 @@ async def test_pipeline_does_not_retry_when_content_already_streamed(tmp_path):
 
         assert len(calls) == 1, "吐过正文就不该重试"
         assert any(ev.type == "error" for ev in events)
+    finally:
+        await harness.stop()
+
+
+async def test_pipeline_retries_repeatedly_until_it_fits(tmp_path):
+    """上游连续报溢出时要多压几次，每次压得更狠，直到装得下。
+
+    实测（智谱 glm-4.5-air，官方窗口 128K）：配错窗口时第一次压完仍超，
+    第二次压完上游才接受——只压一次是不够的。
+    """
+    harness, _ = await _boot(tmp_path)
+    try:
+        fake = harness.fake_llm
+        calls: list[int] = []
+
+        async def stream(req):
+            calls.append(len(req.items))
+            # 前两次报溢出，第三次放行
+            if len(calls) <= 2:
+                raise UpstreamError("Prompt exceeds max length")
+            for ev in fake.script:
+                yield ev.model_copy(deep=True)
+
+        fake.stream = stream  # type: ignore[method-assign]
+
+        items = [_msg("user", "旧消息" * 300) for _ in range(20)]
+        req = make_request(items=items, model="small")
+        events = await collect(harness.kernel.stream_chat(req, make_rc()))
+
+        assert len(calls) == 3, f"应当重试到第三次才成功，实际调用 {len(calls)} 次"
+        assert any(ev.type == "end" for ev in events)
+        assert not any(ev.type == "error" for ev in events)
+    finally:
+        await harness.stop()
+
+
+async def test_pipeline_recognizes_real_vendor_overflow_wording(tmp_path):
+    """上游各家措辞不同：智谱说的是 `Prompt exceeds max length`。
+
+    漏认这个措辞，本该恢复的请求就会直接失败。
+    """
+    harness, _ = await _boot(tmp_path)
+    try:
+        fake = harness.fake_llm
+        calls: list[int] = []
+
+        async def stream(req):
+            calls.append(len(req.items))
+            if len(calls) == 1:
+                raise UpstreamError(
+                    "litellm.BadRequestError: ZaiException - Prompt exceeds max length"
+                )
+            for ev in fake.script:
+                yield ev.model_copy(deep=True)
+
+        fake.stream = stream  # type: ignore[method-assign]
+
+        items = [_msg("user", "旧消息" * 300) for _ in range(20)]
+        req = make_request(items=items, model="small")
+        events = await collect(harness.kernel.stream_chat(req, make_rc()))
+
+        assert len(calls) == 2, "识别到溢出就应当压缩后重试"
+        assert any(ev.type == "end" for ev in events)
     finally:
         await harness.stop()
 
