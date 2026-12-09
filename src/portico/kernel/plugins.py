@@ -350,8 +350,10 @@ class PluginManager:
             http=build_http_client(egress, plugin_id=manifest.id),
             fs=ScopedFS(
                 data_dir=self._config.base_dir,
-                read=[Path(p.split(":", 2)[2]) for p in perms if p.startswith("fs.read:")],
-                write=[Path(p.split(":", 2)[2]) for p in perms if p.startswith("fs.write:")],
+                # 权限形如 `fs.read:<路径>`：路径是第一个冒号之后的全部内容
+                # （绝对路径里还会再出现冒号），不能按固定段数切。
+                read=[Path(p.split(":", 1)[1]) for p in perms if p.startswith("fs.read:")],
+                write=[Path(p.split(":", 1)[1]) for p in perms if p.startswith("fs.write:")],
                 plugin_id=manifest.id,
             ),
             storage=self._storage,
