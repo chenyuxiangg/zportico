@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from helpers import write_plugin
 
-from portico.kernel.errors import ManifestError
+from portico.kernel.errors import ManifestError, PermissionDenied
 from portico.kernel.plugins import PluginState
 
 OK_CODE = "from portico.sdk import PluginBase\n\n\nclass Plugin(PluginBase):\n    pass\n"
@@ -76,4 +76,41 @@ async def test_unknown_dependency_is_rejected(make_harness, plugins_dir):
     record = h.kernel.plugins.get("demo.lonely")
     assert record.state is PluginState.FAILED
     assert "demo.ghost" in (record.error or "")
+    await h.stop()
+
+
+FS_CODE = """
+from portico.sdk import PluginBase
+
+
+class Plugin(PluginBase):
+    def __init__(self):
+        self.fs = None
+
+    async def setup(self, ctx):
+        self.fs = ctx.fs
+"""
+
+
+async def test_fs_permission_path_is_parsed_from_the_manifest(make_harness, plugins_dir):
+    """清单里的 `fs.read:<路径>` 要能落到 ScopedFS 的读根上。
+
+    路径取的是第一个冒号之后的全部内容——绝对路径里还会再出现冒号，
+    按固定段数切会直接 IndexError（现有插件都没声明 fs 权限，所以一直没暴露）。
+    """
+    write_plugin(
+        plugins_dir,
+        "demo.fs",
+        manifest='permissions = ["fs.read:allowed", "fs.write:allowed"]',
+        code=FS_CODE,
+    )
+    h = make_harness()
+    await h.start()
+    record = h.kernel.plugins.get("demo.fs")
+    assert record.state is PluginState.ACTIVE, record.error
+    fs = record.instance.fs
+    fs.write_text("allowed/a.txt", "x")
+    assert fs.read_text("allowed/a.txt") == "x"
+    with pytest.raises(PermissionDenied):
+        fs.read_text("elsewhere/a.txt")
     await h.stop()
