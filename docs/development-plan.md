@@ -3,6 +3,7 @@
 > 依据：《Portico · 个人大模型网关方案设计》v2.0（2026-12-07），已随仓库存于 `docs/design/portico-design-v2.0.html`
 > 仓库：<https://github.com/chenyuxiangg/zportico>
 > 计划版本：v1.0（2026-12-07）
+> 对标分析：<https://github.com/deepseek-ai/deepseek-harness> 的差距见 `docs/gap-analysis-deepseek-harness.md`
 
 ## 1. 起点与前提
 
