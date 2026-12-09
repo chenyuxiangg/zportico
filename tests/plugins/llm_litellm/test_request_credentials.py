@@ -12,7 +12,7 @@ from portico_llm_litellm import Config, LiteLLMProvider
 from pydantic import SecretStr
 
 from portico.kernel.errors import UpstreamError
-from portico.kernel.types import CanonicalRequest, ContentPart, Deployment, Item
+from portico.kernel.types import CanonicalRequest, ContentPart, Deployment, Item, SamplingParams
 
 REQUEST_SECRET = "sk-request-level-123456"
 GLOBAL_SECRET = "sk-global-key-654321"
@@ -79,3 +79,28 @@ def test_error_message_redacts_request_level_key(adapter: LiteLLMProvider) -> No
 def test_error_message_redacts_global_key_without_request(adapter: LiteLLMProvider) -> None:
     mapped = adapter._error(RuntimeError(f"bad key {GLOBAL_SECRET}"))
     assert GLOBAL_SECRET not in mapped.message
+
+
+# ---------- 请求级超时与透传字段 ----------
+
+
+def test_request_timeout_overrides_plugin_config(adapter: LiteLLMProvider) -> None:
+    req = make_req(timeout_s=3.5)
+    assert adapter.build_kwargs(req, stream=False)["timeout"] == 3.5
+
+
+def test_plugin_timeout_used_without_request_timeout(adapter: LiteLLMProvider) -> None:
+    assert adapter.build_kwargs(make_req(), stream=False)["timeout"] == 10.0
+
+
+def test_request_vendor_merges_into_extra_body(adapter: LiteLLMProvider) -> None:
+    req = make_req(
+        params=SamplingParams(vendor={"top_k": 5}),
+        metadata={"vendor": {"enable_search": True}},
+        request_vendor={"enable_thinking": True},
+    )
+    assert adapter.build_kwargs(req, stream=False)["extra_body"] == {
+        "enable_search": True,
+        "top_k": 5,
+        "enable_thinking": True,
+    }

@@ -36,6 +36,96 @@ from .types import Deployment
 SECRET_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SECRET_REF_RE = re.compile(r"^\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}$")
 
+#: 部署优先级的合法范围（越小越优先）。内核给目录发现的型号用 0，所以下限是 0。
+PRIORITY_MIN = 0
+PRIORITY_MAX = 1_000_000
+
+#: 预览原文时只要键名里带这些字样，值就按敏感处理——宁可多盖，不能漏。
+_SENSITIVE_KEY_RE = re.compile(
+    r"([A-Za-z0-9_]*(?:key|secret|token|password)[A-Za-z0-9_]*)\s*:\s*"
+    r"(\"[^\"]*\"|'[^']*'|[^,}\]\s][^,}\]]*)",
+    re.IGNORECASE,
+)
+#: 这些键名虽然带敏感字样，但值不是密钥（是后端名、路径、状态标记），别误伤。
+_SAFE_KEY_NAMES = frozenset(
+    {"secrets_backend", "secrets_file", "secrets_path", "key_configured", "key_name"}
+)
+#: 这些段下面的子键是厂商名（`openai:`），不含敏感字样，但值就是密钥——整段强制盖掉。
+_SECRET_BLOCK_RE = re.compile(
+    r"^(\s*(?:-\s*)?)([A-Za-z0-9_]*(?:api_keys|credentials)[A-Za-z0-9_]*)\s*:\s*(.*)$",
+    re.IGNORECASE,
+)
+#: 块内的一行：`  openai: sk-xxx`。
+_BLOCK_LINE_RE = re.compile(r"^(\s*(?:-\s*)?[A-Za-z0-9_.\-]+\s*:\s*)(.+?)\s*$")
+#: 正文里的 `${secret:NAME}` 引用：先换成占位符，脱敏完再换回来，
+#: 否则引用里的 `secret:` 会被当成敏感键，值里的 `}` 还会把行内映射的边界搞乱。
+_SECRET_REF_ANY_RE = re.compile(r"\$\{secret:[A-Za-z_][A-Za-z0-9_]*\}")
+_PLACEHOLDER_PREFIX = "\x00ref"
+_EMPTY_VALUES = frozenset({"", "''", '""', "{}", "[]", "~", "null", "None"})
+
+
+def _is_reference(value: str) -> bool:
+    """值是不是 `${secret:NAME}` 引用或占位符——是的话原样保留。"""
+    bare = value.strip().strip("'\"")
+    return bool(bare) and (_SECRET_REF_RE.fullmatch(bare) is not None or bare.startswith(_PLACEHOLDER_PREFIX))
+
+
+def redact_raw_text(text: str) -> tuple[str, int]:
+    """把配置原文里疑似明文密钥的值换成 `***`，返回（脱敏后的文本，替换处数）。
+
+    原文预览要让人看见手写注释，但手写的配置里 `key:` 后面未必是 `${secret:NAME}`，
+    `api_keys:` 段下面的子键更是厂商名（`openai:`）——键名里没有敏感字样，值却是密钥。
+    所以规则是：键名带 key/secret/token/password 的值一律盖掉；`api_keys` 与
+    `credentials` 段内的值一律盖掉；`${secret:NAME}` 引用原样保留。
+    """
+    refs: list[str] = []
+
+    def stash(match: re.Match[str]) -> str:
+        refs.append(match.group(0))
+        return f"{_PLACEHOLDER_PREFIX}{len(refs) - 1}\x00"
+
+    protected = _SECRET_REF_ANY_RE.sub(stash, text)
+    redacted = 0
+    out: list[str] = []
+    block_indent: int | None = None
+
+    for line in protected.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if block_indent is not None and stripped and indent <= block_indent:
+            block_indent = None  # 缩进回到段级别：这段结束了
+
+        header = _SECRET_BLOCK_RE.match(line) if block_indent is None else None
+        if header is not None:
+            block_indent = indent
+            head, key, value = header.group(1), header.group(2), header.group(3)
+            if value.strip() and not _is_reference(value) and value.strip() not in _EMPTY_VALUES:
+                line, redacted = f"{head}{key}: ***", redacted + 1
+        elif block_indent is not None:
+            entry = _BLOCK_LINE_RE.match(line)
+            if entry is not None:
+                head, value = entry.group(1), entry.group(2)
+                if not _is_reference(value) and value.strip() not in _EMPTY_VALUES:
+                    line, redacted = f"{head}***", redacted + 1
+        else:
+            def replace(match: re.Match[str]) -> str:
+                nonlocal redacted
+                key, value = match.group(1), match.group(2)
+                if key.lower() in _SAFE_KEY_NAMES or _is_reference(value):
+                    return match.group(0)
+                if value.strip().strip("'\"") in _EMPTY_VALUES:
+                    return match.group(0)
+                redacted += 1
+                return f"{key}: ***"
+
+            line = _SENSITIVE_KEY_RE.sub(replace, line)
+        out.append(line)
+
+    result = "\n".join(out) + ("\n" if text.endswith("\n") else "")
+    for index, reference in enumerate(refs):
+        result = result.replace(f"{_PLACEHOLDER_PREFIX}{index}\x00", reference)
+    return result, redacted
+
 
 class SettingsError(ConfigError):
     """配置写入被拒绝：内容不合法，或原文件本身读不懂。"""
@@ -114,6 +204,31 @@ class SettingsWriter:
             return False
         return self._secrets.get(match.group(1)) is not None
 
+    # ---------- 读：配置原文（脱敏） ----------
+
+    #: 只能预览这两个文件；`secrets.yaml` 是密钥本体，任何界面都不该看到它。
+    _RAW_FILES = ("config", "models")
+
+    def raw(self, which: str) -> dict[str, Any]:
+        """配置文件原文（已脱敏），给界面预览与保存前核对用。
+
+        预览的意义在于看见手写注释——写回时注释会被冲掉，用户得先知道原文件长什么样。
+        """
+        name = (which or "").strip().lower()
+        if name not in self._RAW_FILES:
+            raise SettingsError(f"只能预览 config 或 models，收到 {which!r}")
+        path = self._config_path if name == "config" else self._models_path
+        if path is None:
+            raise SettingsError("没有配置 models_file，无法预览模型注册表")
+        if not path.exists():
+            return {"path": str(path), "exists": False, "text": "", "redacted": 0}
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise SettingsError(f"读不到 {path.name}：{exc}") from exc
+        redacted_text, count = redact_raw_text(text)
+        return {"path": str(path), "exists": True, "text": redacted_text, "redacted": count}
+
     # ---------- 写：厂商表 ----------
 
     def write_vendors(self, vendors: list[dict[str, Any]]) -> WriteResult:
@@ -168,6 +283,11 @@ class SettingsWriter:
                     deployment = Deployment.model_validate(item)
                 except ValidationError as exc:
                     raise SettingsError(f"别名 {name} 的第 {index + 1} 个部署非法：{exc}") from exc
+                if not PRIORITY_MIN <= deployment.priority <= PRIORITY_MAX:
+                    raise SettingsError(
+                        f"别名 {name} 的第 {index + 1} 个部署的 priority 超出范围："
+                        f"{deployment.priority}（允许 {PRIORITY_MIN}–{PRIORITY_MAX}，越小越优先）"
+                    )
                 deployments.append(deployment.model_dump(exclude_none=True))
             cleaned[name] = deployments
 

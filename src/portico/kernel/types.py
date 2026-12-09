@@ -139,6 +139,10 @@ class CanonicalRequest(BaseModel):
     #: 用 SecretStr 包住：`str()` 与 `model_dump(mode="json")` 都是星号，
     #: 只有显式 `get_secret_value()` 才拿得到，所以留痕、序列化、日志都不会带出明文。
     credentials: dict[str, SecretStr] = Field(default_factory=dict)
+    #: 请求级超时（秒）；None 表示用适配器自己的默认值。
+    timeout_s: float | None = None
+    #: 请求级透传字段：合并进厂商请求体（`extra_body`）。
+    request_vendor: dict[str, Any] = Field(default_factory=dict)
 
     def last_user_text(self) -> str:
         for item in reversed(self.items):
