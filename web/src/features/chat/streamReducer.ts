@@ -21,6 +21,10 @@ export interface ToolCallState {
   /** 参数的 JSON 文本（流式拼接或服务端给的对象序列化而来）。 */
   arguments: string
   requires_approval: boolean
+  /** 正在等人工确认：网关已经挂起，等用户点批准或拒绝。 */
+  awaitingApproval?: boolean
+  /** 挂起原因（服务端给的说明）。 */
+  reason?: string
   output?: unknown
   status?: string
 }
@@ -79,6 +83,8 @@ export type StreamAction =
   | { type: 'abort' }
   /** 连接彻底断了，提示重新生成。 */
   | { type: 'fail'; code: string; message: string; retryable: boolean }
+  /** 用户对挂起的工具调用做了决定（本地先把按钮收起来）。 */
+  | { type: 'toolDecided'; callId: string; decision: 'approve' | 'deny' | 'always' }
   /** 清空。 */
   | { type: 'reset' }
 
@@ -128,6 +134,16 @@ export function streamReducer(state: StreamState, action: StreamAction): StreamS
       if (state.status !== 'streaming') return state
       return { ...state, status: 'stopped', stopped: true }
 
+    case 'toolDecided':
+      return {
+        ...state,
+        tools: state.tools.map((tool) =>
+          tool.call_id === action.callId
+            ? { ...tool, awaitingApproval: false, status: `已${DECISION_LABEL[action.decision]}` }
+            : tool,
+        ),
+      }
+
     case 'fail':
       return {
         ...state,
@@ -141,6 +157,12 @@ export function streamReducer(state: StreamState, action: StreamAction): StreamS
     default:
       return state
   }
+}
+
+const DECISION_LABEL: Record<'approve' | 'deny' | 'always', string> = {
+  approve: '批准',
+  deny: '拒绝',
+  always: '始终允许',
 }
 
 /** 把一个事件合并进状态。 */
@@ -190,17 +212,35 @@ export function applyEvent(state: StreamState, event: StreamEvent): StreamState 
         }),
       }
 
+    case 'tool.approval_required':
+      return {
+        ...state,
+        tools: upsertTool(state.tools, {
+          call_id: event.data.call_id,
+          name: event.data.name,
+          arguments: toText(event.data.arguments),
+          requires_approval: true,
+          awaitingApproval: true,
+          reason: event.data.reason,
+          status: '待确认',
+        }),
+      }
+
     case 'tool_result':
       return {
         ...state,
         status: 'streaming',
         tools: upsertTool(state.tools, {
           call_id: event.data.call_id,
-          name: state.tools.find((t) => t.call_id === event.data.call_id)?.name ?? '',
+          name:
+            event.data.name ??
+            state.tools.find((t) => t.call_id === event.data.call_id)?.name ??
+            '',
           arguments:
             state.tools.find((t) => t.call_id === event.data.call_id)?.arguments ?? '',
           requires_approval:
             state.tools.find((t) => t.call_id === event.data.call_id)?.requires_approval ?? false,
+          awaitingApproval: false,
           output: event.data.output,
           status: event.data.status,
         }),

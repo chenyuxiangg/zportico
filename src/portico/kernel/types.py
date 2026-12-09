@@ -176,6 +176,7 @@ EventType = Literal[
     "reasoning.done",
     "tool_call.delta",
     "tool_call.done",
+    "tool.approval_required",
     "tool_result",
     "usage",
     "citation",

@@ -53,6 +53,7 @@ def _session_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _message_dict(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "session_id": row["session_id"],
@@ -62,6 +63,19 @@ def _message_dict(row: sqlite3.Row) -> dict[str, Any]:
         "usage": json.loads(row["usage_json"]) if row["usage_json"] else None,
         "status": row["status"],
         "created_at": row["created_at"],
+        "item_type": row["item_type"] if "item_type" in keys else "message",
+        "meta": json.loads(row["meta_json"] or "{}") if "meta_json" in keys else {},
+    }
+
+
+def _item_dict(row: sqlite3.Row) -> dict[str, Any]:
+    """一行 → 规范条目的字典（`Item(**d)` 能直接吃）。"""
+    meta = json.loads(row["meta_json"] or "{}") if "meta_json" in row.keys() else {}
+    return {
+        "type": row["item_type"] if "item_type" in row.keys() else "message",
+        "role": row["role"],
+        "content": json.loads(row["content_json"] or "[]"),
+        **meta,
     }
 
 
@@ -193,7 +207,63 @@ class SessionStore:
                 (utcnow_iso(), session_id),
             )
 
-    # ---------- 消息 ----------
+    # ---------- 消息与条目 ----------
+
+    def _next_seq(self, session_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS last FROM messages WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        return int(row["last"]) + 1
+
+    def add_item(
+        self,
+        *,
+        session_id: str,
+        item_type: str = "message",
+        role: str | None = None,
+        content: list[dict[str, Any]] | None = None,
+        meta: dict[str, Any] | None = None,
+        parent_id: str | None = None,
+        usage: dict[str, Any] | None = None,
+        status: str = "completed",
+        message_id: str | None = None,
+    ) -> dict[str, Any]:
+        """追加一条会话条目。条目种类由 `item_type` 区分（message / function_call / …）。"""
+        ident = message_id or new_id("msg")
+        now = utcnow_iso()
+        seq = self._next_seq(session_id)
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO messages"
+                " (id, session_id, parent_id, role, content_json, usage_json, status, created_at,"
+                "  item_type, meta_json, seq)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    ident,
+                    session_id,
+                    parent_id,
+                    role or "assistant",
+                    json.dumps(content or [], ensure_ascii=False),
+                    json.dumps(usage, ensure_ascii=False) if usage is not None else None,
+                    status,
+                    now,
+                    item_type,
+                    json.dumps(meta or {}, ensure_ascii=False),
+                    seq,
+                ),
+            )
+        return {
+            "id": ident,
+            "session_id": session_id,
+            "parent_id": parent_id,
+            "role": role or "assistant",
+            "content": content or [],
+            "usage": usage,
+            "status": status,
+            "created_at": now,
+            "item_type": item_type,
+            "seq": seq,
+        }
 
     def add_message(
         self,
@@ -206,82 +276,58 @@ class SessionStore:
         status: str = "completed",
         message_id: str | None = None,
     ) -> dict[str, Any]:
-        ident = message_id or new_id("msg")
-        now = utcnow_iso()
-        with self._conn:
-            self._conn.execute(
-                "INSERT INTO messages"
-                " (id, session_id, parent_id, role, content_json, usage_json, status, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    ident,
-                    session_id,
-                    parent_id,
-                    role,
-                    json.dumps(content, ensure_ascii=False),
-                    json.dumps(usage, ensure_ascii=False) if usage is not None else None,
-                    status,
-                    now,
-                ),
-            )
-        return {
-            "id": ident,
-            "session_id": session_id,
-            "parent_id": parent_id,
-            "role": role,
-            "content": content,
-            "usage": usage,
-            "status": status,
-            "created_at": now,
-        }
+        return self.add_item(
+            session_id=session_id,
+            item_type="message",
+            role=role,
+            content=content,
+            parent_id=parent_id,
+            usage=usage,
+            status=status,
+            message_id=message_id,
+        )
 
     def list_messages(
         self, *, session_id: str, cursor: str | None = None, limit: int = 100
     ) -> tuple[list[dict[str, Any]], str | None]:
-        """按创建时间升序返回消息，游标分页。"""
+        """按会话内序号升序返回消息，游标分页。"""
         sql = "SELECT * FROM messages WHERE session_id = ?"
         params: list[Any] = [session_id]
         if cursor:
-            created_at, ident = decode_cursor(cursor)
-            sql += " AND (created_at > ? OR (created_at = ? AND id > ?))"
-            params += [created_at, created_at, ident]
-        sql += " ORDER BY created_at ASC, id ASC LIMIT ?"
+            last_seq, ident = decode_cursor(cursor)
+            try:
+                seq_value = int(last_seq)
+            except ValueError as exc:
+                raise InvalidRequest(f"游标非法：{cursor}") from exc
+            sql += " AND (seq > ? OR (seq = ? AND id > ?))"
+            params += [seq_value, seq_value, ident]
+        sql += " ORDER BY seq ASC, id ASC LIMIT ?"
         params.append(limit + 1)
         rows = self._conn.execute(sql, params).fetchall()
         items = [_message_dict(row) for row in rows[:limit]]
         next_cursor = None
         if len(rows) > limit and items:
-            last = items[-1]
-            next_cursor = encode_cursor(last["created_at"], last["id"])
+            last = rows[limit - 1]
+            next_cursor = encode_cursor(str(last["seq"]), last["id"])
         return items, next_cursor
 
     def last_message_id(self, session_id: str) -> str | None:
         row = self._conn.execute(
-            "SELECT id FROM messages WHERE session_id = ?"
-            " ORDER BY created_at DESC, id DESC LIMIT 1",
+            "SELECT id FROM messages WHERE session_id = ? ORDER BY seq DESC, id DESC LIMIT 1",
             (session_id,),
         ).fetchone()
         return row["id"] if row is not None else None
 
     def history_items(self, session_id: str) -> list[dict[str, Any]]:
-        """会话历史消息，按时间升序；用于拼装下一次请求的 items。"""
+        """会话历史条目，按序号升序；用于拼装下一次请求的 items。
+
+        工具调用与结果也在里面：它们必须成对地回到模型面前，否则厂商直接 400。
+        """
         rows = self._conn.execute(
-            "SELECT role, content_json FROM messages WHERE session_id = ?"
-            " ORDER BY created_at ASC, id ASC",
+            "SELECT * FROM messages WHERE session_id = ? ORDER BY seq ASC, id ASC",
             (session_id,),
         ).fetchall()
-        items: list[dict[str, Any]] = []
-        for row in rows:
-            if row["role"] not in ROLES:
-                continue
-            items.append(
-                {
-                    "type": "message",
-                    "role": row["role"],
-                    "content": json.loads(row["content_json"] or "[]"),
-                }
-            )
-        return items
+        return [_item_dict(row) for row in rows]
 
     # ---------- 事件流 ----------
 

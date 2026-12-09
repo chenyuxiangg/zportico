@@ -15,6 +15,7 @@ import type {
   TextDeltaEvent,
   ToolCallDeltaEvent,
   ToolCallDoneEvent,
+  ToolApprovalRequiredEvent,
   ToolResultEvent,
   UsageEvent,
 } from './types'
@@ -159,6 +160,11 @@ export function decodeFrame(frame: SSEFrame): StreamEvent | null {
       return { type: 'tool_call.delta', data: data as unknown as ToolCallDeltaEvent }
     case 'tool_call.done':
       return { type: 'tool_call.done', data: data as unknown as ToolCallDoneEvent }
+    case 'tool.approval_required':
+      return {
+        type: 'tool.approval_required',
+        data: data as unknown as ToolApprovalRequiredEvent,
+      }
     case 'tool_result':
       return { type: 'tool_result', data: data as unknown as ToolResultEvent }
     case 'citation':

@@ -34,6 +34,10 @@ export interface Message {
   usage: Usage | null
   status: string
   created_at: string
+  /** 条目种类：message / function_call / function_call_output。 */
+  item_type?: string
+  /** 工具条目的附加信息（call_id / name / arguments / vendor）。 */
+  meta?: Record<string, unknown>
 }
 
 /** 一个会话。 */
@@ -164,17 +168,59 @@ export interface ChatRequestItem {
   content: ChatRequestContent[]
 }
 
+/** 网关已注册的工具。 */
+export interface ToolSpec {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+  requires_approval: boolean
+  provider: string
+}
+
+/** GET /api/v1/tools 的响应。 */
+export interface ToolListResponse {
+  items: ToolSpec[]
+}
+
+/** 审批决定。 */
+export type ApprovalDecision = 'approve' | 'deny' | 'always'
+
+/** 一条工具审批记录。 */
+export interface ToolApproval {
+  call_id: string
+  session_id: string
+  request_id: string
+  name: string
+  arguments: Record<string, unknown>
+  status: string
+  decision: ApprovalDecision | null
+  created_at: string
+  decided_at: string | null
+}
+
+/** GET /api/v1/sessions/{id}/tool-approvals 的响应。 */
+export interface ToolApprovalListResponse {
+  items: ToolApproval[]
+}
+
 /** POST /api/v1/chat/stream 的请求体。 */
 export interface ChatStreamRequest {
   session_id?: string
   model?: string
-  items: ChatRequestItem[]
+  /** 恢复挂起的工具调用时不带 items。 */
+  items?: ChatRequestItem[]
+  tools?: ToolSpec[]
   params?: Record<string, unknown>
   metadata?: Record<string, unknown>
   /** 断线续传：重连时带上。 */
   resume?: boolean
   /** 断线续传：本次生成的服务端标识。 */
   generation_id?: string
+  /**
+   * 恢复挂起的工具调用：call_id → 决定。
+   * 带上了就不再带 items，网关会跳过首轮模型调用，直接处理历史末尾的调用。
+   */
+  tool_decisions?: Record<string, ApprovalDecision>
 }
 
 // ---------------------------------------------------------------------------
@@ -211,8 +257,18 @@ export interface ToolCallDoneEvent {
 
 export interface ToolResultEvent {
   call_id: string
+  name?: string
   output: unknown
   status: string
+}
+
+/** 工具调用在等人工确认。 */
+export interface ToolApprovalRequiredEvent {
+  call_id: string
+  name: string
+  arguments: Record<string, unknown>
+  status: string
+  reason: string
 }
 
 export interface CitationEvent {
@@ -253,6 +309,7 @@ export type StreamEvent =
   | { type: 'reasoning.delta'; data: TextDeltaEvent }
   | { type: 'tool_call.delta'; data: ToolCallDeltaEvent }
   | { type: 'tool_call.done'; data: ToolCallDoneEvent }
+  | { type: 'tool.approval_required'; data: ToolApprovalRequiredEvent }
   | { type: 'tool_result'; data: ToolResultEvent }
   | { type: 'citation'; data: CitationEvent }
   | { type: 'usage'; data: UsageEvent }
