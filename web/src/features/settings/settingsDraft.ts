@@ -1,0 +1,110 @@
+/**
+ * 设置页的草稿转换。
+ *
+ * 界面上的厂商表单把 `extra_models` 当成一行逗号分隔的文本来编辑，
+ * 提交前再转回数组；空行（没填 provider / model）直接丢掉，别让写入器去报错。
+ */
+
+import type { DeploymentSetting, SettingsSnapshot, VendorSetting } from '../../api/types'
+
+/** 界面里的厂商草稿。 */
+export interface VendorDraft {
+  provider: string
+  name: string
+  base_url: string
+  models_url: string
+  key: string
+  /** 逗号分隔的补充型号。 */
+  extra_models: string
+  note: string
+}
+
+export function toVendorDraft(vendor: VendorSetting): VendorDraft {
+  return {
+    provider: vendor.provider ?? '',
+    name: vendor.name ?? '',
+    base_url: vendor.base_url ?? '',
+    models_url: vendor.models_url ?? '',
+    key: vendor.key ?? '',
+    extra_models: (vendor.extra_models ?? []).join(', '),
+    note: vendor.note ?? '',
+  }
+}
+
+export function emptyVendorDraft(): VendorDraft {
+  return {
+    provider: '',
+    name: '',
+    base_url: '',
+    models_url: '',
+    key: '',
+    extra_models: '',
+    note: '',
+  }
+}
+
+/** 「a, b ,c」→ ['a', 'b', 'c']；空串 → []。 */
+export function parseList(text: string): string[] {
+  return text
+    .split(/[,\n]/)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+}
+
+export function fromVendorDraft(draft: VendorDraft): VendorSetting {
+  return {
+    provider: draft.provider.trim(),
+    name: draft.name.trim(),
+    base_url: draft.base_url.trim(),
+    models_url: draft.models_url.trim(),
+    key: draft.key.trim(),
+    extra_models: parseList(draft.extra_models),
+    note: draft.note.trim(),
+  }
+}
+
+/** 草稿 → 提交给网关的厂商表：没填 provider 的行丢掉。 */
+export function vendorsPayload(drafts: VendorDraft[]): VendorSetting[] {
+  return drafts.map(fromVendorDraft).filter((vendor) => vendor.provider.length > 0)
+}
+
+/** 草稿 → 提交给网关的别名表：没填 provider 或 model 的部署丢掉，priority 兜底。 */
+export function modelsPayload(
+  models: Record<string, DeploymentSetting[]>,
+): Record<string, DeploymentSetting[]> {
+  const out: Record<string, DeploymentSetting[]> = {}
+  for (const [alias, deployments] of Object.entries(models)) {
+    const name = alias.trim()
+    if (!name) continue
+    const cleaned = deployments
+      .map((deployment) => ({
+        ...deployment,
+        provider: (deployment.provider ?? '').trim(),
+        model: (deployment.model ?? '').trim(),
+        priority: Number.isFinite(Number(deployment.priority))
+          ? Number(deployment.priority)
+          : 100,
+      }))
+      .filter((deployment) => deployment.provider.length > 0 && deployment.model.length > 0)
+    if (cleaned.length > 0) out[name] = cleaned
+  }
+  return out
+}
+
+/** 别名列表（给「默认别名」下拉用），按字母序。 */
+export function aliasNames(models: Record<string, DeploymentSetting[]>): string[] {
+  return Object.keys(models).sort()
+}
+
+/** 快照 → 草稿：厂商与别名各一份。 */
+export function draftsFromSnapshot(snapshot: SettingsSnapshot): {
+  vendors: VendorDraft[]
+  models: Record<string, DeploymentSetting[]>
+  defaultAlias: string
+} {
+  return {
+    vendors: (snapshot.vendors ?? []).map(toVendorDraft),
+    models: snapshot.models ?? {},
+    defaultAlias: snapshot.routing?.default ?? '',
+  }
+}

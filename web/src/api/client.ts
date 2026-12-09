@@ -9,6 +9,7 @@ import type {
   ApiErrorBody,
   ApprovalDecision,
   CatalogResponse,
+  DeploymentSetting,
   EventListResponse,
   HealthResponse,
   Message,
@@ -16,10 +17,13 @@ import type {
   Page,
   PluginInfo,
   Session,
+  SettingsSnapshot,
+  SettingsWriteResponse,
   ToolApproval,
   ToolApprovalListResponse,
   ToolListResponse,
   TurnResponse,
+  VendorSetting,
 } from './types'
 
 const BASE = '/api/v1'
@@ -159,6 +163,41 @@ export const api = {
       `/sessions/${encodeURIComponent(sessionId)}/tool-approvals/${encodeURIComponent(callId)}`,
       { method: 'POST', body: JSON.stringify({ decision }) },
     ),
+
+  // ---------- 配置平面 ----------
+
+  /** 当前配置（脱敏：密钥只给名字与是否已配置）。 */
+  settings: () => request<SettingsSnapshot>('/settings'),
+
+  /** 整体替换厂商表。 */
+  putVendors: (vendors: VendorSetting[]) =>
+    request<SettingsWriteResponse>('/settings/vendors', {
+      method: 'PUT',
+      body: JSON.stringify({ vendors }),
+    }),
+
+  /** 整体替换模型别名与路由。 */
+  putModels: (models: Record<string, DeploymentSetting[]>, routing?: Record<string, unknown>) =>
+    request<SettingsWriteResponse>('/settings/models', {
+      method: 'PUT',
+      body: JSON.stringify({ models, routing }),
+    }),
+
+  /** 写入一个密钥；响应里只有名字，值永不回显。 */
+  putSecret: (name: string, value: string) =>
+    request<SettingsWriteResponse>(`/settings/secrets/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ value }),
+    }),
+
+  deleteSecret: (name: string) =>
+    request<SettingsWriteResponse>(`/settings/secrets/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+
+  /** 让磁盘上的配置重新生效。 */
+  applySettings: () =>
+    request<SettingsWriteResponse['applied']>('/settings/apply', { method: 'POST' }),
 }
 
 /** 会话列表里所有可选的模型别名。 */
