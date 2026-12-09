@@ -29,7 +29,6 @@ from pydantic import BaseModel, ConfigDict
 from portico.kernel.errors import Conflict, InvalidRequest, NotFound
 from portico.kernel.storage import migrate
 from portico.kernel.tooling import (
-    APPROVAL_TTL_S,
     TOOL_PROVIDER_CAPABILITY,
     TOOL_RUNTIME_CAPABILITY,
     ApprovalDecision,
@@ -45,8 +44,8 @@ from portico.sdk import PluginBase
 
 LOGGER = logging.getLogger("portico.plugin.tool.runtime")
 
-#: 挂起的调用没人管时回填给模型的话。
-EXPIRED_REASON = "工具调用等待审批超时，已取消。"
+#: 挂起的调用被新消息顶掉（悬空收口）时回填给模型的话。
+EXPIRED_REASON = "这次工具调用没有等到确认就被新的消息顶掉了，已取消。"
 DENIED_REASON = "用户拒绝了这次工具调用。"
 #: 内置读文件工具的工作区（相对 data_dir，与清单里的 `fs.read:workspace` 对应）。
 WORKSPACE_DIR = Path("workspace")
@@ -54,14 +53,6 @@ WORKSPACE_DIR = Path("workspace")
 
 def utcnow_iso() -> str:
     return datetime.now(UTC).isoformat()
-
-
-def _parse_iso(value: str) -> datetime | None:
-    try:
-        parsed = datetime.fromisoformat(value)
-    except (TypeError, ValueError):
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 class Config(BaseModel):
@@ -231,21 +222,6 @@ class ApprovalStore:
                 (session_id, name, utcnow_iso()),
             )
 
-    def expire_stale(self, *, ttl_s: float = APPROVAL_TTL_S) -> int:
-        """把超时的 pending 记录标记为 expired，返回条数。"""
-        rows = self._conn.execute(
-            "SELECT call_id, created_at FROM tool_approvals WHERE status = 'pending'"
-        ).fetchall()
-        now = datetime.now(UTC)
-        stale = []
-        for row in rows:
-            created = _parse_iso(row["created_at"])
-            if created is not None and (now - created).total_seconds() > ttl_s:
-                stale.append(row["call_id"])
-        for call_id in stale:
-            self.set_status(call_id, status="expired", decision=None)
-        return len(stale)
-
 
 # ---------- 运行时 ----------
 
@@ -325,7 +301,6 @@ class ToolRuntime:
         if not self._needs_approval(spec, session_id, requested_approval):
             return ToolDecision(action="execute", reason="无需审批")
 
-        self._store.expire_stale()
         approval = self._store.get(call.call_id)
         if approval is None:
             approval = self._store.create(
@@ -428,7 +403,7 @@ class ToolRuntime:
     # ----- 审批面（给 api.v1 用） -----
 
     def list_approvals(self, *, session_id: str, status: str | None = None) -> list[ToolApproval]:
-        self._store.expire_stale()
+        # 审批不设过期时间：pending 记录一直等到用户决定，或被新消息顶掉（close_approval）。
         return self._store.list(session_id=session_id, status=status)
 
     def decide_approval(
