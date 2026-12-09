@@ -258,7 +258,45 @@ async def test_request_side_records_what_the_model_saw(client):
         await http.get(f"/api/v1/sessions/{session['id']}/turns/{context['turn_id']}")
     ).json()
     full = turn["events"][0]["payload"]
+
     assert full["request"]["items"][-1]["parts"][0]["text"] == USER_ITEMS[0]["content"][0]["text"]
+
+
+async def test_compaction_trace_is_auditable(client):
+    """压缩留痕要进事件流：模型这轮没看到的内容，用户得能查到。"""
+    http, harness = client
+    await harness.load(REPO_ROOT / "plugins" / "context_compaction")
+
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    # 先灌几轮长历史，再用小窗口的模型触发裁剪
+    for _ in range(3):
+        await http.post(
+            "/api/v1/chat/stream",
+            json={
+                "session_id": session["id"],
+                "model": "small",
+                "items": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "text", "text": "旧消息" * 500}],
+                    }
+                ],
+            },
+        )
+
+    events = (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()["items"]
+    contexts = [e for e in events if e["type"] == "turn.context"]
+    assert contexts, "应当有轮次上下文"
+    compactions = contexts[-1]["payload"].get("compactions")
+    assert compactions, "最后一轮应当有压缩留痕"
+    trace = compactions[-1]
+    assert trace["trigger"] == "pressure"
+    assert trace["dropped_count"] > 0
+    assert trace["estimated_tokens_after"] < trace["estimated_tokens_before"]
+    # 留痕要能说清裁掉了什么
+    assert trace["dropped"][0]["role"] == "user"
+    assert trace["dropped"][0]["estimated_tokens"] > 0
 
 
 async def test_hook_injected_context_is_auditable(client):

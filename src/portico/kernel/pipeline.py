@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+from .compaction import COMPACTOR_CAPABILITY, CompactionResult, CompactionTrigger
 from .errors import CapabilityNotFound, Conflict, GatewayError, NoCandidate, UpstreamError
 from .hooks import DROP
 from .types import (
@@ -154,6 +155,14 @@ class _RunState:
             items.append(Item(type="function_call", call_id=call_id, name=call.get("name"), arguments=args or {}))
         return items
 
+    def reset(self) -> None:
+        """清空已吸收的内容（溢出重试前用：上一轮的内容不算数）。"""
+        self.texts.clear()
+        self.reasonings.clear()
+        self.tool_calls.clear()
+        self.usage = Usage()
+        self.finish_reason = None
+
 
 class ChatPipeline:
     def __init__(self, kernel: Any) -> None:
@@ -183,6 +192,112 @@ class ChatPipeline:
                 raise CapabilityNotFound(f"部署指定的适配器 {deployment.adapter} 不可用")
             return impl
         return self._k.capabilities.require("llm_provider")
+
+    # ---------- 上下文压缩 ----------
+
+    async def _compact(
+        self,
+        req: CanonicalRequest,
+        deployment: Deployment,
+        *,
+        trigger: CompactionTrigger,
+    ) -> CompactionResult | None:
+        """调用压缩能力；没装压缩插件时返回 None（请求原样发给模型）。
+
+        压缩是可选能力：能力缺失、插件停用、或插件认为不需要压，都不动请求。
+        """
+        compactor = self._k.capabilities.get(COMPACTOR_CAPABILITY)
+        if compactor is None:
+            return None
+        result = await compactor.compact(req, deployment=deployment, trigger=trigger)
+        return result if isinstance(result, CompactionResult) else None
+
+    async def _publish_compaction(
+        self,
+        req: CanonicalRequest,
+        result: CompactionResult | None,
+    ) -> None:
+        """压缩留痕：被裁掉的内容进事件流，不进模型。"""
+        if result is None or not result.compacted:
+            return
+        await self._k.events.publish(
+            "context.compacted",
+            {
+                "request_id": req.id,
+                "trace_id": req.trace_id,
+                "conversation_id": req.conversation_id,
+                **result.summary(),
+            },
+        )
+
+    @staticmethod
+    def _is_context_overflow(err: GatewayError) -> bool:
+        """判断上游错误是不是"上下文装不下"。
+
+        上游对这类错误的说法不统一：LiteLLM 映射成不可重试的 `upstream_error`，
+        消息里带着 context length / too many tokens 之类的字样。这里按消息识别，
+        识别到了就换成"压缩后重试"这条路，而不是直接把错误抛给用户。
+        """
+        if err.code == "context_overflow":
+            return True
+        message = (err.message or "").lower()
+        markers = (
+            "context length",
+            "context_length",
+            "maximum context",
+            "context window",
+            "too many tokens",
+            "prompt is too long",
+            "reduce the length",
+            "上下文超长",
+            "上下文长度",
+            "超过最大长度",
+        )
+        return any(marker in message for marker in markers)
+
+    async def _publish_bound(self, bound: CanonicalRequest, req: CanonicalRequest) -> None:
+        """请求侧留痕：模型这一轮实际收到的东西（系统块、工具、消息、路由结果）。"""
+        await self._k.events.publish(
+            "request.bound",
+            {
+                "request_id": bound.id,
+                "conversation_id": bound.conversation_id,
+                "request": summarize_request(bound, requested_model=req.model),
+            },
+        )
+
+    async def _consume_upstream(
+        self,
+        provider: Any,
+        bound: CanonicalRequest,
+        req: CanonicalRequest,
+        state: _RunState,
+        seq: Any,
+        started: float,
+    ) -> AsyncIterator[StreamEvent]:
+        """消费上游流：过钩子、记账、发事件、往外吐。"""
+        kernel = self._k
+        upstream = provider.stream(bound).__aiter__()
+        try:
+            async for ev in upstream:
+                if state.ttft_ms is None and ev.type != "start":
+                    state.ttft_ms = int((time.monotonic() - started) * 1000)
+                result = await kernel.hooks.transform("on_stream_event", ev, req=bound, ev=ev)
+                if result is DROP:
+                    continue
+                ev = result
+                state.absorb(ev)
+                ev.seq = next(seq)
+                ev.request_id = req.id
+                await kernel.events.publish(
+                    "llm.chunk",
+                    {"request_id": req.id, "trace_id": req.trace_id, "event": ev.model_dump()},
+                )
+                yield ev
+        finally:
+            aclose = getattr(upstream, "aclose", None)
+            if aclose is not None:
+                await aclose()
 
     @staticmethod
     def _error_events(err: GatewayError, seq: itertools.count, request_id: str) -> list[StreamEvent]:
@@ -249,36 +364,39 @@ class ChatPipeline:
                 deployment = await self._route(bound)
                 provider = self._provider_for(deployment)
                 bound = bound.for_deployment(deployment)
-                # 请求侧留痕：模型这一轮实际收到的东西（系统块、工具、消息、路由结果）
-                await kernel.events.publish(
-                    "request.bound",
-                    {
-                        "request_id": bound.id,
-                        "conversation_id": bound.conversation_id,
-                        "request": summarize_request(bound, requested_model=req.model),
-                    },
-                )
-                upstream = provider.stream(bound).__aiter__()
+                # 上下文压缩：压力触发（预估快满了就压）。压缩结果留痕，不进模型。
+                compaction = await self._compact(bound, deployment, trigger="pressure")
+                if compaction is not None and compaction.compacted:
+                    bound = compaction.request
+                await self._publish_compaction(bound, compaction)
+                await self._publish_bound(bound, req)
                 try:
-                    async for ev in upstream:
-                        if state.ttft_ms is None and ev.type != "start":
-                            state.ttft_ms = int((time.monotonic() - started) * 1000)
-                        result = await kernel.hooks.transform("on_stream_event", ev, req=bound, ev=ev)
-                        if result is DROP:
-                            continue
-                        ev = result
-                        state.absorb(ev)
-                        ev.seq = next(seq)
-                        ev.request_id = req.id
-                        await kernel.events.publish(
-                            "llm.chunk",
-                            {"request_id": req.id, "trace_id": req.trace_id, "event": ev.model_dump()},
-                        )
-                        yield ev
-                finally:
-                    aclose = getattr(upstream, "aclose", None)
-                    if aclose is not None:
-                        await aclose()
+                    # 显式持有子生成器：外层被关闭时 finally 里的 aclose 一定会执行，
+                    # 上游流随之取消（async for 不会自动关闭被中断的子生成器）。
+                    upstream = self._consume_upstream(provider, bound, req, state, seq, started)
+                    try:
+                        async for ev in upstream:
+                            yield ev
+                    finally:
+                        await upstream.aclose()
+                except GatewayError as err:
+                    # 上游说上下文装不下：压缩得更狠一点再试一次。
+                    # 已经吐过正文就不能重试了——客户端会收到两段内容。
+                    if not self._is_context_overflow(err) or state.texts:
+                        raise
+                    retry = await self._compact(bound, deployment, trigger="context-overflow")
+                    if retry is None or not retry.compacted:
+                        raise
+                    bound = retry.request
+                    await self._publish_compaction(bound, retry)
+                    await self._publish_bound(bound, req)
+                    state.reset()
+                    upstream = self._consume_upstream(provider, bound, req, state, seq, started)
+                    try:
+                        async for ev in upstream:
+                            yield ev
+                    finally:
+                        await upstream.aclose()
                 completed = True
         except GatewayError as err:
             status, error = "failed", err.to_dict(req.id)["error"]
@@ -337,7 +455,25 @@ class ChatPipeline:
                 deployment = await self._route(bound)
                 provider = self._provider_for(deployment)
                 bound = bound.for_deployment(deployment)
-                result = await provider.complete(bound)
+                # 上下文压缩：压力触发（预估快满了就压）。压缩结果留痕，不进模型。
+                compaction = await self._compact(bound, deployment, trigger="pressure")
+                if compaction is not None and compaction.compacted:
+                    bound = compaction.request
+                await self._publish_compaction(bound, compaction)
+                await self._publish_bound(bound, req)
+                try:
+                    result = await provider.complete(bound)
+                except GatewayError as err:
+                    # 上游说上下文装不下：压缩得更狠一点再试一次。
+                    if not self._is_context_overflow(err):
+                        raise
+                    retry = await self._compact(bound, deployment, trigger="context-overflow")
+                    if retry is None or not retry.compacted:
+                        raise
+                    bound = retry.request
+                    await self._publish_compaction(bound, retry)
+                    await self._publish_bound(bound, req)
+                    result = await provider.complete(bound)
                 resp = result.model_copy(
                     update={
                         "request_id": req.id,

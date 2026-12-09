@@ -368,6 +368,8 @@ class Plugin(PluginBase):
         ctx.events.subscribe("llm.completed", self._on_llm_completed)
         # 请求侧留痕：管线在 on_llm_pre 之后、真正发给模型之前发布的
         ctx.events.subscribe("request.bound", self._on_request_bound)
+        # 压缩留痕：被裁掉的内容模型这一轮没看到，但要能查到
+        ctx.events.subscribe("context.compacted", self._on_context_compacted)
 
     async def teardown(self) -> None:
         self._pending.clear()
@@ -816,6 +818,7 @@ class Plugin(PluginBase):
                 "message_id": context.get("message_id"),
                 "alias": context.get("alias"),
                 "request": pending.pop("bound", None),
+                "compactions": pending.pop("compactions", []),
             }
             store.append_event(
                 session_id=session_id, turn_id=turn_id, seq=0, type="turn.context", payload=payload
@@ -851,6 +854,27 @@ class Plugin(PluginBase):
         if pending is None:
             return
         pending["bound"] = payload.get("request")
+
+    def _on_context_compacted(self, name: str, payload: dict[str, Any]) -> None:
+        """收下压缩留痕：被裁掉的内容模型这一轮没看到，但用户要能查到。"""
+        request_id = payload.get("request_id")
+        if not request_id:
+            return
+        pending = self._pending.get(request_id)
+        if pending is None:
+            return
+        records = pending.setdefault("compactions", [])
+        records.append(
+            {
+                "trigger": payload.get("trigger"),
+                "dropped_count": payload.get("dropped_count"),
+                "kept_items": payload.get("kept_items"),
+                "estimated_tokens_before": payload.get("estimated_tokens_before"),
+                "estimated_tokens_after": payload.get("estimated_tokens_after"),
+                "context_window": payload.get("context_window"),
+                "dropped": payload.get("dropped") or [],
+            }
+        )
 
     def _resume(
         self,

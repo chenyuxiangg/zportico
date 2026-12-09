@@ -236,7 +236,13 @@ MiniMax（订阅 Key）与智谱 GLM（标准 Key）各型号均已实测可流�
       `GET /sessions/{id}/events` 与 `GET /sessions/{id}/turns/{turn_id}` 两个接口；
       管线在 on_llm_pre 之后发 `request.bound`，请求侧（系统块、工具定义、路由结果、
       消息条目）一并留痕；界面顶栏有「对话 / 事件流」切换，展开某轮可看完整事件与请求摘要
-- [ ] H-2 上下文压缩与溢出恢复
+- [x] H-2 上下文压缩与溢出恢复（`feat/context-compaction`）：
+      新增 `context.compaction` 插件与内核契约 `kernel/compaction.py`；
+      压缩是可选能力（`context_compactor`），没装插件时管线行为不变；
+      两种触发——`pressure`（预估超窗口 75% 就裁）与 `context-overflow`
+      （上游确认溢出，裁得更狠）；裁剪只动请求的 items，系统块与工具定义原样保留，
+      工具调用与结果强制成对；被裁内容只写事件流（`context.compacted`）不进模型；
+      溢出后自动压缩并重试一次，已吐过正文则不重试（避免客户端收到两段内容）
 - [ ] H-3 工具运行时与审批门
 - [ ] H-4 配置平面（设置页）
 - [ ] H-5 机制层细节（类型化 ID / 工具结果外置 / 文件上下文事件门 / 增量 Markdown 渲染）

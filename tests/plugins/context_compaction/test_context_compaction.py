@@ -1,0 +1,441 @@
+"""契约测试：上下文压缩与溢出恢复。
+
+分两层：
+
+- 内核层（`portico.kernel.compaction`）：预算计算、保留区间选择、工具配对；
+- 插件层（`context.compaction`）：按预算裁剪、被裁内容留痕、溢出后重试。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from helpers import collect, make_rc, make_request
+
+from portico.kernel.compaction import (
+    CompactionPolicy,
+    CompactionResult,
+    dropped_records,
+    estimate_item_tokens,
+    estimate_request_tokens,
+    estimate_text_tokens,
+    select_keep_slice,
+    truncate_oversized_items,
+)
+from portico.kernel.errors import UpstreamError
+from portico.kernel.harness import PluginHarness
+from portico.kernel.plugins import PluginState
+from portico.kernel.types import ContentPart, Deployment, Item, ModelCaps
+
+PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins" / "context_compaction"
+
+MODELS = """
+models:
+  small:
+    - { provider: fake, model: fake-small, priority: 1, caps: { context_window: 1000 } }
+  big:
+    - { provider: fake, model: fake-big, priority: 1, caps: { context_window: 200000 } }
+routing:
+  default: big
+"""
+
+
+async def _boot(tmp_path: Path, *, models: str = MODELS, **config):
+    """起内核并加载 context.compaction，返回 (harness, 压缩能力)。"""
+    models_path = tmp_path / "models.yaml"
+    models_path.write_text(models, encoding="utf-8")
+    harness = PluginHarness(root=tmp_path)
+    harness.kernel.config.models_file = models_path
+    await harness.start()
+    record = await harness.load(PLUGIN_DIR, config=config or None)
+    assert record.state is PluginState.ACTIVE, record.error
+    compactor = harness.kernel.capabilities.get("context_compactor")
+    assert compactor is not None
+    return harness, compactor
+
+
+def _msg(role: str, text: str) -> Item:
+    return Item(type="message", role=role, content=[ContentPart(type="text", text=text)])
+
+
+# ---------- 内核：token 估算 ----------
+
+
+def test_estimate_text_tokens_counts_cjk_per_char():
+    """CJK 逐字 1 token，ASCII 每 4 字符 1 token。"""
+    assert estimate_text_tokens("") == 0
+    assert estimate_text_tokens("你好世界") == 4
+    assert estimate_text_tokens("abcd") == 1
+    assert estimate_text_tokens("abcdefgh") == 2
+
+
+def test_estimate_request_tokens_includes_system_blocks_and_tools():
+    req = make_request(
+        items=[_msg("user", "你好世界")],
+        system_blocks=[{"name": "s", "text": "一二三四五"}],
+        tools=[{"name": "t", "description": "abcdefgh"}],
+    )
+    # 消息 4 + 系统块 5 + 工具名 1 + 描述 2
+    assert estimate_request_tokens(req) == 12
+
+
+def test_estimate_item_tokens_counts_image_parts_heavily():
+    """图片比文字贵得多，不能按字符数算。"""
+    text_item = _msg("user", "x" * 100)
+    image_item = Item(type="message", role="user", content=[ContentPart(type="image", url="http://x/y.png")])
+    assert estimate_item_tokens(image_item) > estimate_item_tokens(text_item)
+
+
+# ---------- 内核：保留区间 ----------
+
+
+def test_select_keep_slice_keeps_recent_items():
+    """超预算时从最旧的开始丢，保住最近的。"""
+    items = [_msg("user", "x" * 100) for _ in range(20)]
+    # 每条约 25 token，20 条共 500；预算 250 装不下全部。
+    start, tokens = select_keep_slice(items, budget=250, keep_recent_items=4, min_kept_items=2)
+    assert start > 0
+    assert len(items) - start >= 2
+    assert tokens <= 250 + estimate_item_tokens(items[0])
+
+
+def test_select_keep_slice_keeps_everything_when_within_budget():
+    """没超预算就一条都不丢。"""
+    items = [_msg("user", "x" * 100) for _ in range(20)]
+    start, tokens = select_keep_slice(items, budget=500, keep_recent_items=4, min_kept_items=2)
+    assert start == 0
+    assert tokens == 20 * estimate_item_tokens(items[0])
+
+
+def test_select_keep_slice_respects_min_kept_items():
+    """压得太狠时至少留下 min_kept_items 条。"""
+    items = [_msg("user", "x" * 100) for _ in range(10)]
+    start, _ = select_keep_slice(items, budget=1, keep_recent_items=2, min_kept_items=4)
+    assert len(items) - start >= 4
+
+
+def test_select_keep_slice_keeps_tool_call_and_result_together():
+    """工具调用与结果必须成对：切点不能把它们分开。"""
+    items = [
+        _msg("user", "旧消息" * 50),
+        Item(type="function_call", call_id="c1", name="search", arguments={"q": "x"}),
+        Item(type="function_call_output", call_id="c1", content=[ContentPart(type="text", text="结果" * 50)]),
+        _msg("user", "最新问题"),
+    ]
+    start, _ = select_keep_slice(items, budget=10, keep_recent_items=1, min_kept_items=1)
+    kept = items[start:]
+    # 留下来的部分里，function_call 与它的结果要么都在，要么都不在。
+    call_ids = {i.call_id for i in kept if i.type == "function_call"}
+    out_ids = {i.call_id for i in kept if i.type == "function_call_output"}
+    assert call_ids == out_ids
+
+
+def test_select_keep_slice_never_leaves_orphan_tool_call():
+    """穷举各种布局：留下的部分里不能有落单的 function_call。
+
+    上游收到没有对应结果的 function_call 会直接报错，所以这个不变式必须成立。
+    """
+
+    def call(cid: str = "c1") -> Item:
+        return Item(type="function_call", call_id=cid, name="search", arguments={"q": "x"})
+
+    def out(cid: str = "c1") -> Item:
+        return Item(type="function_call_output", call_id=cid, content=[ContentPart(type="text", text="结果")])
+
+    layouts = {
+        "调用在前": [call(), out()],
+        "结果在前": [out(), call()],
+        "调用单独在后": [out(), _msg("user", "中间"), call()],
+        "调用单独在前": [call(), _msg("user", "中间"), out()],
+    }
+    for label, pair in layouts.items():
+        for prefix in range(3):
+            for budget in (1, 3, 10, 50):
+                items = [_msg("user", "旧" * 200) for _ in range(prefix)] + pair + [_msg("user", "最新")]
+                start, _ = select_keep_slice(
+                    items, budget=budget, keep_recent_items=1, min_kept_items=1
+                )
+                kept = items[start:]
+                call_ids = {i.call_id for i in kept if i.type == "function_call"}
+                out_ids = {i.call_id for i in kept if i.type == "function_call_output"}
+                assert call_ids == out_ids, f"{label} prefix={prefix} budget={budget} 切出了落单的工具调用"
+
+
+def test_dropped_records_describe_what_was_cut():
+    """留痕要能说清裁掉了什么。"""
+    items = [_msg("user", "第一段"), _msg("assistant", "第二段"), _msg("user", "第三段")]
+    records = dropped_records(items, 2)
+    assert len(records) == 2
+    assert records[0]["action"] == "drop"
+    assert records[0]["index"] == 0
+    assert records[0]["role"] == "user"
+    assert records[0]["chars"] == 3
+    assert records[0]["estimated_tokens"] > 0
+
+
+def test_policy_budget_reserves_room_for_output():
+    policy = CompactionPolicy(output_reserve_ratio=0.2)
+    assert policy.budget_for(1000) == 800
+
+
+def test_policy_should_compact_only_above_threshold():
+    policy = CompactionPolicy(pressure_ratio=0.75)
+    assert policy.should_compact(750, 1000) is True
+    assert policy.should_compact(700, 1000) is False
+    assert policy.should_compact(0, 1000) is False
+    assert policy.should_compact(100, 0) is False
+
+
+# ---------- 内核：超长消息截断 ----------
+
+
+def test_truncate_oversized_items_cuts_message_bigger_than_window():
+    """单条消息比整个窗口还大时，丢历史也没用，只能截它的正文。"""
+    items = [
+        _msg("user", "旧" * 50000),
+        _msg("assistant", "答"),
+        _msg("user", "最新"),
+    ]
+    out, truncated = truncate_oversized_items(items, budget=1000, keep_tail_items=2)
+    assert truncated, "超长消息应当被截断"
+    assert estimate_request_tokens(make_request(items=out)) <= 1000
+    # 留痕要说清截了多少
+    assert truncated[0]["chars_before"] > truncated[0]["chars_after"]
+    assert truncated[0]["estimated_tokens_after"] < truncated[0]["estimated_tokens_before"]
+
+
+def test_truncate_oversized_items_leaves_small_messages_alone():
+    """都装得下时不动任何东西。"""
+    items = [_msg("user", "小一"), _msg("assistant", "小二")]
+    out, truncated = truncate_oversized_items(items, budget=1000, keep_tail_items=2)
+    assert truncated == []
+    assert out == items
+
+
+def test_truncate_oversized_items_keeps_recent_turn_intact():
+    """最近的一条（用户刚问的）不能被截掉。"""
+    items = [
+        _msg("user", "旧" * 50000),
+        _msg("user", "这个问题请认真回答"),
+    ]
+    out, _ = truncate_oversized_items(items, budget=1000, keep_tail_items=1)
+    assert out[-1].text() == "这个问题请认真回答"
+
+
+# ---------- 插件：按预算裁剪 ----------
+
+
+async def test_plugin_registers_compactor_capability(tmp_path):
+    harness, _ = await _boot(tmp_path)
+    try:
+        providers = harness.kernel.capabilities.providers("context_compactor")
+        assert providers and providers[0].plugin_id == "context.compaction"
+    finally:
+        await harness.stop()
+
+
+async def test_plugin_leaves_short_requests_untouched(tmp_path):
+    """没超预算就不裁。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        req = make_request(items=[_msg("user", "你好")])
+        result = await compactor.compact(req, deployment=None, trigger="pressure")
+        assert isinstance(result, CompactionResult)
+        assert result.compacted is False
+        assert result.dropped == []
+        assert len(result.request.items) == len(req.items)
+    finally:
+        await harness.stop()
+
+
+async def test_plugin_trims_old_items_when_over_budget(tmp_path):
+    """超预算时裁掉最旧的消息，保住最近的。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [_msg("user", "旧消息" * 200) for _ in range(20)]
+        items.append(_msg("user", "最新问题"))
+        req = make_request(items=items)
+        deployment = Deployment(provider="fake", model="fake-small", caps=ModelCaps(context_window=1000))
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted is True
+        assert len(result.dropped) > 0
+        # 最近的这条必须留着
+        assert result.request.items[-1].text() == "最新问题"
+        assert result.estimated_tokens_after < result.estimated_tokens_before
+        assert result.context_window == 1000
+    finally:
+        await harness.stop()
+
+
+async def test_plugin_keeps_system_blocks_and_tools(tmp_path):
+    """裁剪只动消息：系统块与工具定义原样保留。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [_msg("user", "旧消息" * 200) for _ in range(20)]
+        req = make_request(
+            items=items,
+            system_blocks=[{"name": "mem", "text": "记住这条"}],
+            tools=[{"name": "search", "description": "搜"}],
+        )
+        deployment = Deployment(provider="fake", model="fake-small", caps=ModelCaps(context_window=1000))
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted is True
+        assert result.request.system_blocks[0].text == "记住这条"
+        assert result.request.tools[0].name == "search"
+    finally:
+        await harness.stop()
+
+
+async def test_plugin_overflow_trigger_compacts_harder(tmp_path):
+    """溢出触发比压力触发更激进：留得更少。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [_msg("user", "旧消息" * 100) for _ in range(20)]
+        items.append(_msg("user", "最新问题"))
+        req = make_request(items=items)
+        deployment = Deployment(provider="fake", model="fake-small", caps=ModelCaps(context_window=1000))
+
+        pressure = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        overflow = await compactor.compact(req, deployment=deployment, trigger="context-overflow")
+        assert overflow.trigger == "context-overflow"
+        assert overflow.compacted is True
+        assert len(overflow.request.items) <= len(pressure.request.items)
+    finally:
+        await harness.stop()
+
+
+async def test_plugin_uses_configured_context_window_override(tmp_path):
+    """LiteLLM 查不到的型号靠配置写窗口。"""
+    harness, compactor = await _boot(
+        tmp_path,
+        context_windows={"minimax/MiniMax-M4": 1000000},
+    )
+    try:
+        deployment = Deployment(provider="minimax", model="MiniMax-M4")
+        req = make_request(items=[_msg("user", "你好")])
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.context_window == 1000000
+    finally:
+        await harness.stop()
+
+
+async def test_plugin_falls_back_when_window_unknown(tmp_path):
+    """窗口查不到时用兜底值，不会崩。"""
+    harness, compactor = await _boot(tmp_path, fallback_context_window=64000)
+    try:
+        deployment = Deployment(provider="mystery", model="unknown-model")
+        req = make_request(items=[_msg("user", "你好")])
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.context_window == 64000
+    finally:
+        await harness.stop()
+
+
+async def test_plugin_disabled_does_not_compact(tmp_path):
+    """插件关掉就不压。"""
+    harness, compactor = await _boot(tmp_path, enabled=False)
+    try:
+        items = [_msg("user", "旧消息" * 500) for _ in range(20)]
+        req = make_request(items=items)
+        deployment = Deployment(provider="fake", model="fake-small", caps=ModelCaps(context_window=1000))
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted is False
+        assert len(result.request.items) == len(items)
+    finally:
+        await harness.stop()
+
+
+# ---------- 管线集成：溢出恢复 ----------
+
+
+async def test_pipeline_publishes_compaction_trace(tmp_path):
+    """被裁内容进事件流（只写日志，不进模型）。"""
+    harness, _ = await _boot(tmp_path)
+    try:
+        seen: list[dict] = []
+        harness.kernel.events.subscribe("context.compacted", lambda name, payload: seen.append(payload))
+
+        items = [_msg("user", "旧消息" * 300) for _ in range(20)]
+        items.append(_msg("user", "最新问题"))
+        req = make_request(items=items, model="small")
+        await collect(harness.kernel.stream_chat(req, make_rc()))
+
+        assert seen, "应当发布压缩留痕"
+        payload = seen[-1]
+        assert payload["trigger"] == "pressure"
+        assert payload["dropped_count"] > 0
+        assert payload["kept_items"] > 0
+        assert payload["estimated_tokens_after"] < payload["estimated_tokens_before"]
+    finally:
+        await harness.stop()
+
+
+async def test_pipeline_retries_after_context_overflow(tmp_path):
+    """上游报上下文溢出时，压缩后重试一次并成功。"""
+    harness, _ = await _boot(tmp_path)
+    try:
+        fake = harness.fake_llm
+        calls: list[int] = []
+
+        async def stream(req):
+            calls.append(len(req.items))
+            if len(calls) == 1:
+                raise UpstreamError("maximum context length exceeded")
+            for ev in fake.script:
+                yield ev.model_copy(deep=True)
+
+        fake.stream = stream  # type: ignore[method-assign]
+
+        items = [_msg("user", "旧消息" * 300) for _ in range(20)]
+        items.append(_msg("user", "最新问题"))
+        req = make_request(items=items, model="small")
+        events = await collect(harness.kernel.stream_chat(req, make_rc()))
+
+        assert len(calls) == 2, "应当压缩后重试一次"
+        assert calls[1] < calls[0], "重试时带的消息应当更少"
+        assert any(ev.type == "end" for ev in events)
+        assert not any(ev.type == "error" for ev in events)
+    finally:
+        await harness.stop()
+
+
+async def test_pipeline_does_not_retry_when_content_already_streamed(tmp_path):
+    """已经吐过正文就不重试：客户端会收到两段内容。"""
+    harness, _ = await _boot(tmp_path)
+    try:
+        fake = harness.fake_llm
+        calls: list[int] = []
+
+        async def stream(req):
+            calls.append(len(req.items))
+            yield fake.script[0]  # start
+            yield fake.script[1]  # text.delta
+            raise UpstreamError("maximum context length exceeded")
+
+        fake.stream = stream  # type: ignore[method-assign]
+
+        items = [_msg("user", "旧消息" * 300) for _ in range(20)]
+        req = make_request(items=items, model="small")
+        events = await collect(harness.kernel.stream_chat(req, make_rc()))
+
+        assert len(calls) == 1, "吐过正文就不该重试"
+        assert any(ev.type == "error" for ev in events)
+    finally:
+        await harness.stop()
+
+
+async def test_pipeline_passes_through_when_no_compactor_installed(tmp_path):
+    """没装压缩插件时，管线行为不变（长请求照发）。"""
+    models_path = tmp_path / "models.yaml"
+    models_path.write_text(MODELS, encoding="utf-8")
+    harness = PluginHarness(root=tmp_path)
+    harness.kernel.config.models_file = models_path
+    await harness.start()
+    try:
+        items = [_msg("user", "旧消息" * 300) for _ in range(20)]
+        req = make_request(items=items, model="small")
+        events = await collect(harness.kernel.stream_chat(req, make_rc()))
+        assert any(ev.type == "end" for ev in events)
+        assert harness.fake_llm.requests[0].items == items
+    finally:
+        await harness.stop()
