@@ -24,16 +24,14 @@ TOOL_PROVIDER_CAPABILITY = "tool_provider"
 
 #: 审批决定。`always` = 批准这一次，并且本会话内同名工具不再问。
 ApprovalDecision = Literal["approve", "deny", "always"]
-#: 审批记录的状态。
+#: 审批记录的状态。`expired` 不是时间过期：审批不设过期时间，
+#: 它只表示「用户没管就发了新消息，这条悬空的调用被收口作废」。
 ApprovalStatus = Literal["pending", "approved", "denied", "expired"]
 #: 一次工具执行的结果状态。
 ToolStatus = Literal["ok", "error", "invalid", "denied", "timeout"]
 
 #: 网关对一次调用采取的动作。
 ToolAction = Literal["execute", "suspend", "passthrough"]
-
-#: 审批记录过期时间（秒）：挂起太久没人管，就当放弃。
-APPROVAL_TTL_S = 900.0
 
 
 class ToolSpec(BaseModel):
@@ -365,7 +363,6 @@ def close_dangling_calls(items: list[Item], *, reason: str) -> tuple[list[Item],
 
 
 __all__ = [
-    "APPROVAL_TTL_S",
     "TOOL_PROVIDER_CAPABILITY",
     "TOOL_RUNTIME_CAPABILITY",
     "ApprovalDecision",

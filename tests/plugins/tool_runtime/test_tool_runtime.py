@@ -213,14 +213,37 @@ async def test_another_session_cannot_decide(runtime):
         runtime.decide_approval("c1", session_id="s2", decision="approve")
 
 
-async def test_stale_pending_approvals_expire(runtime):
+async def test_pending_approvals_never_expire(runtime):
+    """审批不设过期时间：挂起多久都还在等确认，随时可以批。"""
     call = ToolCall(call_id="c1", name="read_text_file", arguments={"path": "a.md"})
     await runtime.decide(call, session_id="s1")
-    runtime._store.expire_stale(ttl_s=-1)  # noqa: SLF001 - 过期判定要能钉住
+    # 把这条记录的时间戳改成很久以前：按时间过期的实现会在这里把它收走
+    runtime._store._conn.execute(  # noqa: SLF001 - 判定要能钉住
+        "UPDATE tool_approvals SET created_at = '2000-01-01T00:00:00+00:00' WHERE call_id = 'c1'"
+    )
+    runtime._store._conn.commit()  # noqa: SLF001
+
+    pending = runtime.list_approvals(session_id="s1", status="pending")
+    assert [approval.call_id for approval in pending] == ["c1"]
+
+    approval = runtime.decide_approval("c1", session_id="s1", decision="approve")
+    assert approval.status == "approved"
+    outcome = await runtime.execute(call, session_id="s1")
+    assert outcome.status != "denied"
+
+
+async def test_dangling_approval_is_closed_when_a_new_message_arrives(runtime):
+    """用户没管审批就发新消息：悬空的调用必须收口，之后不能再批。"""
+    call = ToolCall(call_id="c1", name="read_text_file", arguments={"path": "a.md"})
+    await runtime.decide(call, session_id="s1")
+    runtime.close_approval("c1", session_id="s1")
+
     assert runtime.list_approvals(session_id="s1", status="pending") == []
     outcome = await runtime.execute(call, session_id="s1")
     assert outcome.status == "denied"
-    assert "超时" in outcome.output
+    assert "超时" not in outcome.output
+    with pytest.raises(Conflict):
+        runtime.decide_approval("c1", session_id="s1", decision="approve")
 
 
 # ---------- 执行 ----------
