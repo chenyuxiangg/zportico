@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
 import json
@@ -29,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.exceptions import HTTPException
 
 from portico import __version__
-from portico.kernel.errors import GatewayError, InvalidRequest, NotFound, PermissionDenied
+from portico.kernel.errors import Conflict, GatewayError, InvalidRequest, NotFound, PermissionDenied
 from portico.kernel.fs import is_sensitive_path
 from portico.kernel.prompt import build_system_blocks
 from portico.kernel.settings import SettingsError
@@ -42,6 +43,7 @@ from portico.kernel.tooling import (
     close_dangling_calls,
 )
 from portico.kernel.types import SystemBlock
+from portico.kernel.worktree import WorktreeConflict, WorktreeError, WorktreeService
 from portico.sdk import (
     CanonicalRequest,
     ContentPart,
@@ -489,6 +491,30 @@ class WorkspacesOut(BaseModel):
     default: str | None = None
 
 
+class WorktreeFileOut(BaseModel):
+    path: str
+    added: int = 0
+    removed: int = 0
+
+
+class WorktreeStatusOut(BaseModel):
+    session_id: str
+    branch: str
+    base_ref: str
+    worktree: str
+    status: str
+    dirty: bool = False
+    commits_ahead: int = 0
+    files: list[WorktreeFileOut] = Field(default_factory=list)
+
+
+class MergeOut(BaseModel):
+    session_id: str
+    target: str
+    branch: str
+    summary: str = ""
+
+
 class SessionListOut(BaseModel):
     items: list[SessionOut] = Field(default_factory=list)
     next_cursor: str | None = None
@@ -622,6 +648,7 @@ class Plugin(PluginBase):
         self._store: SessionStore | None = None
         self._conn: sqlite3.Connection | None = None
         self._pending: dict[str, dict[str, Any]] = {}
+        self._worktrees: WorktreeService | None = None
 
     # ---------- 生命周期 ----------
 
@@ -642,6 +669,11 @@ class Plugin(PluginBase):
             raise
         self._conn = conn
         self._store = SessionStore(conn)
+        agent_cfg = getattr(ctx.runtime.config, "agent", None)
+        self._worktrees = WorktreeService(
+            worktrees_root=getattr(agent_cfg, "worktrees_root", ".ade/worktrees")
+            or ".ade/worktrees"
+        )
 
         ctx.capabilities.provide("endpoint", self)
         ctx.events.subscribe("llm.completed", self._on_llm_completed)
@@ -674,6 +706,52 @@ class Plugin(PluginBase):
     def _default_model(self) -> str | None:
         routing = self._ctx.runtime.registry.routing()
         return routing.default
+
+    @property
+    def worktrees(self) -> WorktreeService:
+        if self._worktrees is None:
+            raise GatewayError("worktree 服务尚未初始化", code="not_ready", status=503)
+        return self._worktrees
+
+    def _require_worktree_session(self, session_id: str) -> dict[str, Any]:
+        """取一个 worktree 处于 active 状态的会话记录；否则给出明确错误。"""
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise NotFound(f"未知会话：{session_id}")
+        if (
+            session.get("worktree_status") != "active"
+            or not session.get("repo")
+            or not session.get("branch")
+        ):
+            raise Conflict(
+                f"会话 {session_id} 没有活跃的 worktree（状态：{session.get('worktree_status')}）"
+            )
+        return session
+
+    async def _setup_worktree(
+        self, session_id: str, *, repo: Path, base_ref: str | None
+    ) -> dict[str, Any]:
+        """给绑定仓库的会话开 worktree；失败降级为目录工作区（状态 degraded）。"""
+        try:
+            info = await asyncio.to_thread(
+                self.worktrees.create, repo=repo, session_id=session_id, base_ref=base_ref
+            )
+        except (WorktreeError, WorktreeConflict, InvalidRequest) as exc:
+            LOGGER.warning("会话 %s 的 worktree 创建失败，降级为目录工作区：%s", session_id, exc)
+            return self.store.set_worktree(
+                session_id,
+                workspace=str(repo),
+                branch=None,
+                base_ref=base_ref,
+                worktree_status="degraded",
+            )  # type: ignore[return-value]
+        return self.store.set_worktree(  # type: ignore[return-value]
+            session_id,
+            workspace=info.worktree,
+            branch=info.branch,
+            base_ref=info.base_ref,
+            worktree_status="active",
+        )
 
     # ---------- 助手消息落库 ----------
 
@@ -855,7 +933,6 @@ class Plugin(PluginBase):
                     raise InvalidRequest(f"绑定的目录不是 git 仓库：{body.repo}")
                 repo = str(repo_path)
             elif workspace and is_git_repo(Path(workspace)):
-                # 选了仓库目录当工作区：ADE 的 worktree 在 M2 落地，先记录绑定关系。
                 repo = workspace
             session = self.store.create_session(
                 title=body.title,
@@ -864,6 +941,11 @@ class Plugin(PluginBase):
                 repo=repo,
                 base_ref=body.base_ref,
             )
+            if repo:
+                # ADE：绑定仓库的会话自动开 worktree；失败降级为目录工作区并在状态里标出。
+                session = await self._setup_worktree(
+                    session["id"], repo=Path(repo), base_ref=body.base_ref
+                )
             return SessionOut(**session)
 
         @router.get(
@@ -877,6 +959,51 @@ class Plugin(PluginBase):
             if session is None:
                 raise NotFound(f"未知会话：{session_id}")
             return SessionOut(**session)
+
+        @router.get(
+            "/sessions/{session_id}/worktree",
+            response_model=WorktreeStatusOut,
+            summary="会话的 worktree 状态（分支 / 脏标记 / diff 统计）",
+            responses=ERROR_RESPONSES,
+        )
+        async def get_worktree_status(request: Request, session_id: str) -> WorktreeStatusOut:
+            session = self._require_worktree_session(session_id)
+            status = await asyncio.to_thread(
+                self.worktrees.status,
+                repo=Path(session["repo"]),
+                session_id=session_id,
+                branch=session["branch"],
+                base_ref=session.get("base_ref") or "HEAD",
+            )
+            return WorktreeStatusOut(
+                session_id=session_id,
+                branch=status.branch,
+                base_ref=status.base_ref,
+                worktree=status.worktree,
+                status=status.status,
+                dirty=status.dirty,
+                commits_ahead=status.commits_ahead,
+                files=[WorktreeFileOut(**f) for f in status.files],
+            )
+
+        @router.post(
+            "/sessions/{session_id}/merge",
+            response_model=MergeOut,
+            summary="把会话分支 --no-ff 合并回主仓库（需用户确认，质量门在 M6 接入）",
+            responses=ERROR_RESPONSES,
+        )
+        async def merge_session(request: Request, session_id: str) -> MergeOut:
+            session = self._require_worktree_session(session_id)
+            result = await asyncio.to_thread(
+                self.worktrees.merge, repo=Path(session["repo"]), branch=session["branch"]
+            )
+            self.store.set_worktree(session_id, worktree_status="merged")
+            return MergeOut(
+                session_id=session_id,
+                target=result["target"],
+                branch=result["branch"],
+                summary=result["summary"],
+            )
 
         @router.patch(
             "/sessions/{session_id}",
@@ -911,9 +1038,34 @@ class Plugin(PluginBase):
         async def delete_session(
             request: Request,
             session_id: str,
+            confirm: bool = Query(default=False, description="存在未合并提交时需确认"),
             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         ) -> Response:
             del idempotency_key  # M0 忽略幂等键
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise NotFound(f"未知会话：{session_id}")
+            if (
+                session.get("worktree_status") == "active"
+                and session.get("repo")
+                and session.get("branch")
+            ):
+                repo = Path(session["repo"])
+                merged = await asyncio.to_thread(
+                    self.worktrees.branch_is_merged,
+                    repo=repo,
+                    branch=session["branch"],
+                    base_ref=session.get("base_ref") or "HEAD",
+                )
+                if not merged and not confirm:
+                    raise WorktreeConflict(
+                        f"会话的分支 {session['branch']} 还有未合并的提交，"
+                        "删除会连带丢弃工作区；确认无保留价值请带 confirm=true 重试。"
+                    )
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(
+                        self.worktrees.remove, repo=repo, session_id=session_id, force=confirm
+                    )
             if not self.store.delete_session(session_id):
                 raise NotFound(f"未知会话：{session_id}")
             return Response(status_code=204)

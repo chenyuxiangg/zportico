@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import httpx
@@ -17,6 +18,29 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 PLUGIN_DIR = REPO_ROOT / "plugins" / "api_v1"
 
 
+def make_repo(path: Path) -> Path:
+    """真实 git 仓库（带一次空提交），worktree 创建才不会降级。"""
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(path),
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "init",
+        ],
+        check=True,
+    )
+    return path
+
+
 @pytest.fixture
 def code_root(tmp_path: Path) -> Path:
     root = tmp_path / "code"
@@ -26,10 +50,7 @@ def code_root(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def demo_repo(code_root: Path) -> Path:
-    repo = code_root / "demo"
-    (repo / ".git").mkdir(parents=True)
-    (repo / "main.py").write_text("print('hi')\n", encoding="utf-8")
-    return repo
+    return make_repo(code_root / "demo")
 
 
 @pytest.fixture
@@ -76,10 +97,12 @@ async def test_create_session_with_workspace_inside_root(client, demo_repo: Path
     resp = await http.post("/api/v1/sessions", json={"workspace": str(demo_repo)})
     assert resp.status_code == 201, resp.text
     session = resp.json()
-    assert session["workspace"] == str(demo_repo)
-    # 绑定的目录是 git 仓库：记录 repo（worktree 创建在 M2 落地）
+    # ADE：绑定 git 仓库的会话自动开 worktree（分支 ade/<sid>），工作区指向 worktree
+    assert session["worktree_status"] == "active"
+    assert session["branch"] == f"ade/{session['id']}"
+    assert session["workspace"] == str(demo_repo / ".ade" / "worktrees" / session["id"])
+    assert Path(session["workspace"]).is_dir()
     assert session["repo"] == str(demo_repo)
-    assert session["worktree_status"] == "none"
 
 
 async def test_create_session_default_workspace(client, demo_repo: Path):
@@ -132,7 +155,9 @@ async def test_session_detail_roundtrips_workspace(client, demo_repo: Path):
         await http.post("/api/v1/sessions", json={"workspace": str(demo_repo), "base_ref": "main"})
     ).json()
     detail = (await http.get(f"/api/v1/sessions/{created['id']}")).json()
-    assert detail["workspace"] == str(demo_repo)
+    assert detail["worktree_status"] == "active"
+    assert detail["workspace"] == str(demo_repo / ".ade" / "worktrees" / created["id"])
     assert detail["base_ref"] == "main"
+    assert detail["branch"] == f"ade/{created['id']}"
     listing = (await http.get("/api/v1/sessions")).json()
-    assert listing["items"][0]["workspace"] == str(demo_repo)
+    assert listing["items"][0]["workspace"] == detail["workspace"]
