@@ -122,7 +122,10 @@
 - [x] M1-b 工具执行上下文（`feat/ade-tool-context`，2026-12-10）：`ToolResult`/`ToolOutcome.meta` 契约；运行时把管线组装的会话上下文（session_id + workspace）透传给提供者；api.v1 服务端注入会话工作区并剔除客户端伪造值；`tool.completed` 事件与 SSE `tool_result` 帧携带 meta；meta 落进 `messages.meta_json`。实测 443 项通过
 - [x] M1-c tools.code 插件（`feat/ade-tools-code`，2026-12-10）：六工具（read/glob/grep/write/edit/bash）Python 执行器——zgraph 上限常量、统一 diff 进 meta、唯一匹配、env 收敛、进程组 SIGTERM→SIGKILL、敏感文件默认拒绝；write/edit/bash 走 tool.runtime 审批门；`process:spawn` 权限入内核正则。实测 470 项通过、plugin check 9 个插件全绿
 - [x] M1-d zgraph 辅助二进制——Portico 侧（`feat/ade-tools-code-zgraph`，2026-12-10）：`tools_code_zgraph` 后端按 L1 协议（JSON stdin/stdout、`--list`、`--version`）调用 zgraph-tool-exec，版本校验防协议漂移；`write/edit` 的 diff 仍由 Portico 侧计算；helper 缺失或探测失败时回退 Python 执行器（fail-open 到回退，不阻塞启动）。用假 helper 完成 16 项契约测试。**zgraph 仓内的 Rust crate（`crates/zgraph-tool-exec`）待在 zgraph 仓库落地**（本地 `~/lczyzs/code/zgraph`，Portico 仓外）
-- [ ] M1-e 系统提示词
+- [x] M1-e 系统提示词（`feat/ade-prompt`，2026-12-10）：`kernel/prompt.py` 纯函数组装 role / workspace / tool_rules / instructions 四个缺省块（`AGENTS.md`/`CLAUDE.md` 取第一个、8 KiB 上限、稳定排序命中提示缓存）；api.v1 在会话绑定工作区且请求未自带系统块时注入，注入进请求侧留痕可审计。实测 497 项通过
+
+**M1 里程碑（沙箱与工具就位）完成**：工作区模型、工具执行上下文、六工具、zgraph 后端适配、系统提示词全部落地，质量门全绿。
+
 - [ ] M2 worktree
 - [ ] M3 UI v2
 - [ ] M4 轨迹/用量/移动端
