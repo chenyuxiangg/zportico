@@ -7,6 +7,7 @@
 「转发给前端就完事」，而是要经过「判定 → 校验 → 执行 → 回填」四步，其中判定这一步
 可能挂起等人工确认。
 """
+
 from __future__ import annotations
 
 import json
@@ -61,7 +62,12 @@ class ToolCall(BaseModel):
 
 
 class ToolOutcome(BaseModel):
-    """一次工具执行的结果。`output` 是回灌给模型的文本。"""
+    """一次工具执行的结果。`output` 是回灌给模型的文本。
+
+    `meta` 是**给界面看的展示元数据**（path / diff / exit_code / duration_ms /
+    sha256 …），不回灌给模型；它随结果条目落到 `messages.meta_json`，
+    刷新后工具卡还能按它渲染。
+    """
 
     call_id: str
     name: str
@@ -70,6 +76,17 @@ class ToolOutcome(BaseModel):
     error: str | None = None
     duration_ms: int = 0
     truncated: bool = False
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolResult(BaseModel):
+    """工具提供者的返回包装：`value` 回灌给模型，`meta` 只给界面。
+
+    提供者也可以直接返回裸值（字符串 / dict），等价于没有 meta 的 ToolResult。
+    """
+
+    value: Any = None
+    meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class ToolApproval(BaseModel):
@@ -242,7 +259,9 @@ def _validate_array(schema: dict[str, Any], value: list[Any], path: str, errors:
             _validate(item_schema, item, f"{path}[{index}]", errors)
 
 
-def _validate_object(schema: dict[str, Any], value: dict[str, Any], path: str, errors: list[str]) -> None:
+def _validate_object(
+    schema: dict[str, Any], value: dict[str, Any], path: str, errors: list[str]
+) -> None:
     properties = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
     required = schema.get("required") if isinstance(schema.get("required"), list) else []
     for name in required:
@@ -316,20 +335,30 @@ def render_output(value: Any, *, max_chars: int = 20000) -> tuple[str, bool]:
 
 
 def tool_result_item(outcome: ToolOutcome) -> Item:
-    """结果 → 回灌给模型的条目（`function_call_output`）。"""
+    """结果 → 回灌给模型的条目（`function_call_output`）。
+
+    `meta` 只进条目的 `vendor`（给界面与事件流），不进正文——模型不需要 diff。
+    """
+    vendor: dict[str, Any] = {"status": outcome.status}
+    if outcome.error:
+        vendor["error"] = outcome.error
+    if outcome.meta:
+        vendor["meta"] = outcome.meta
     return Item(
         type="function_call_output",
         call_id=outcome.call_id,
         name=outcome.name,
         content=[ContentPart(type="text", text=outcome.output)],
-        vendor={"status": outcome.status, "error": outcome.error} if outcome.error else {"status": outcome.status},
+        vendor=vendor,
     )
 
 
 def denied_item(call: ToolCall, reason: str) -> Item:
     """调用被拒绝时回填的条目：模型要知道「没执行」，否则会一直重试。"""
     return tool_result_item(
-        ToolOutcome(call_id=call.call_id, name=call.name, status="denied", output=reason, error=reason)
+        ToolOutcome(
+            call_id=call.call_id, name=call.name, status="denied", output=reason, error=reason
+        )
     )
 
 
@@ -340,7 +369,9 @@ def pending_calls(items: list[Item]) -> list[ToolCall]:
     这里只认「还没配对」的那些——恢复挂起的回合、以及把悬空调用收口时都用它。
     先扫一遍结果再看调用：结果总是排在调用后面，边走边记会把已配对的也当成待处理。
     """
-    answered = {item.call_id for item in items if item.type == "function_call_output" and item.call_id}
+    answered = {
+        item.call_id for item in items if item.type == "function_call_output" and item.call_id
+    }
     return [
         ToolCall(call_id=item.call_id, name=item.name or "", arguments=item.arguments or {})
         for item in items
@@ -372,6 +403,7 @@ __all__ = [
     "ToolCall",
     "ToolDecision",
     "ToolOutcome",
+    "ToolResult",
     "ToolSpec",
     "ToolStatus",
     "close_dangling_calls",
