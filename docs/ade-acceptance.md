@@ -7,7 +7,7 @@
 
 | # | 验收项 | 状态 | 证据 / 缺口 |
 |---|---|---|---|
-| 1 | 沙箱：工作区外读写拒绝、未批准命令不执行、bash 超时可杀 | 部分 | `WorkspaceFS` 围栏（`tests/kernel/test_workspace_fs.py` 26 例）、审批门（`tests/plugins/api_v1/test_api_v1_tools.py`）、环境收敛与进程组 SIGTERM→SIGKILL（`tests/plugins/tools_code`）；OS 级 Seatbelt 依赖 zgraph 仓的 `zgraph-tool-exec`，Portico 侧适配器与假 helper 契约已就绪（`tests/plugins/tools_code/test_zgraph_backend.py`），Rust crate 未落地 |
+| 1 | 沙箱：工作区外读写拒绝、未批准命令不执行、bash 超时可杀 | 部分 | `WorkspaceFS` 围栏（`tests/kernel/test_workspace_fs.py` 26 例）、审批门（`tests/plugins/api_v1/test_api_v1_tools.py`）；zgraph-tool-exec 已构建并随包分发（`plugins/tools_code/bin/`，v0.5.0，SHA256 `477b3690…`），真实集成测试验证 version/list、read/glob/grep、write/edit 与 jail 逃逸拒绝（`test_zgraph_real.py`）；bash 的 Seatbelt 用例需要**非沙箱宿主**：当前开发会话本身跑在 Seatbelt 里，嵌套沙箱下 helper 不注册 bash（测试自动 skip），用户在普通终端启动网关即可实测 |
 | 2 | Web：浏览器完成全部操作，无需命令行 | 通过 | 对话/审批/diff/文件树/Worktree/合并/设置/轨迹/用量全部在 Web；`docs/assets/ade-ui-*.png` |
 | 3 | UI：与效果图一致、light/dark 可切、深色开关由 ADE 自己实现 | 部分 | v2 token + 三栏壳 + 工具卡 + 审批 + 设置页截图验收；主题开关已实现（`web/src/lib/theme.ts`、设置页「外观」）；「ADE 改出深色开关」作为自闭环演示待真实模型跑 |
 | 4 | 轨迹：任意任务可按 turn/step 回放，工具耗时与 token 可查 | 通过 | 事件 `turn.start/step.start/step.end/tool.call/tool.result/turn.end`（`tests/plugins/api_v1/test_api_v1_trajectory.py` 7 例）；轨迹页截图 `docs/assets/ade-ui-trajectory.png` |
@@ -50,7 +50,7 @@ cd web && npx tsc --noEmit && npx vitest run && npm run build
 
 ## 5. 已知限制（诚实清单）
 
-- zgraph `zgraph-tool-exec`（Seatbelt 沙箱）尚未在该仓库实现；当前 bash 靠「审批 + cwd 围栏 + env 收敛 + 超时杀进程组」，没有 OS 沙箱。
+- zgraph `zgraph-tool-exec` 已构建（v0.5.0，随包 macOS arm64 二进制），文件工具与 jail 已用真实二进制验证；bash 的 Seatbelt 需要在**非沙箱宿主**上启动网关验证（嵌套 Seatbelt 下 bash 不可用，helper 会明确报 `sandbox_unavailable`）。
 - 质量门命令来自 `agent.quality_gate_commands`，默认为空（不设门禁）；自闭环仓库需自行配置。
 - 合并只做 `merge --no-ff`，不自动 push；内核改动需要重启进程，前端改动需要重新构建。
 - 技能目录每次请求重新扫描（没有文件监听/热更新）；技能正文截断到 32 KiB。

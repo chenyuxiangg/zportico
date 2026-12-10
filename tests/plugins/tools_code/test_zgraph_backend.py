@@ -182,11 +182,17 @@ async def test_codetools_fallback_without_backend(ws: Path):
 # ---------- 解析与回退 ----------
 
 
-def test_resolve_helper_bin_explicit(tmp_path: Path):
+def test_resolve_helper_bin_explicit(tmp_path: Path, monkeypatch):
+    import plugins.tools_code.tools_code_zgraph as zg
+
+    monkeypatch.setattr(zg, "BUNDLED_BIN", tmp_path / "no-bundled")
     assert resolve_helper_bin(str(tmp_path / "nope"), None) is None
     existing = tmp_path / "bin"
     existing.write_text("#!/bin/sh\n", encoding="utf-8")
     assert resolve_helper_bin(str(existing), None) == str(existing)
+    # 随包二进制存在时作为回退
+    monkeypatch.setattr(zg, "BUNDLED_BIN", existing)
+    assert resolve_helper_bin(None, None) == str(existing)
 
 
 def test_resolve_helper_bin_agent_fallback(tmp_path: Path):
@@ -195,7 +201,10 @@ def test_resolve_helper_bin_agent_fallback(tmp_path: Path):
     assert resolve_helper_bin(None, str(existing)) == str(existing)
 
 
-def test_resolve_helper_bin_logs_when_configured_missing(tmp_path: Path, caplog):
+def test_resolve_helper_bin_logs_when_configured_missing(tmp_path: Path, caplog, monkeypatch):
+    import plugins.tools_code.tools_code_zgraph as zg
+
+    monkeypatch.setattr(zg, "BUNDLED_BIN", tmp_path / "no-bundled")
     logging.getLogger().setLevel(logging.WARNING)
     with caplog.at_level(logging.WARNING, logger="portico.plugin.tools.code"):
         logger = logging.getLogger("portico.plugin.tools.code")
@@ -226,13 +235,44 @@ async def test_plugin_falls_back_when_helper_missing(make_harness, tmp_path: Pat
     harness.register_fakes()
     harness.kernel.config.agent.allowed_roots = [str(tmp_path)]
     await harness.load(TOOL_RUNTIME_DIR)
-    await harness.load(
-        TOOLS_DIR, config={"use_zgraph": True, "zgraph_tool_bin": str(tmp_path / "gone")}
-    )
+    # 版本要求故意写错：探测失败 → 回退 Python 执行器
+    await harness.load(TOOLS_DIR, config={"use_zgraph": True, "zgraph_version": "9.9.9"})
     binding = [
         b
         for b in harness.kernel.capabilities.providers("tool_provider")
         if getattr(b.impl, "plugin_id", "") == "tools.code"
     ]
     assert binding and binding[0].impl.backend is None
+    await harness.stop()
+
+
+async def test_plugin_omits_bash_when_helper_lacks_it(make_harness, tmp_path: Path):
+    """helper 的 --list 不含 bash（嵌套沙箱）时，插件不注册 bash 工具。"""
+    helper = tmp_path / "no-bash-helper"
+    helper.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+if "--version" in sys.argv:
+    print(json.dumps({"version": "0.5.0"})); sys.exit(0)
+if "--list" in sys.argv:
+    print(json.dumps([{"name": "builtin__read", "description": "read"}])); sys.exit(0)
+print(json.dumps({"ok": True, "content": {"output": "hi"}}))
+""",
+        encoding="utf-8",
+    )
+    helper.chmod(0o755)
+    harness = make_harness()
+    harness.register_fakes()
+    harness.kernel.config.agent.allowed_roots = [str(tmp_path)]
+    await harness.load(TOOL_RUNTIME_DIR)
+    await harness.load(TOOLS_DIR, config={"use_zgraph": True, "zgraph_tool_bin": str(helper)})
+    binding = [
+        b
+        for b in harness.kernel.capabilities.providers("tool_provider")
+        if getattr(b.impl, "plugin_id", "") == "tools.code"
+    ]
+    assert binding
+    names = {spec.name for spec in binding[0].impl.tools()}
+    assert "read" in names
+    assert "bash" not in names
     await harness.stop()
