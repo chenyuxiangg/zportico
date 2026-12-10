@@ -128,7 +128,10 @@
 
 - [x] M2-a worktree 管理（`feat/ade-worktree`，2026-12-10）：`kernel/worktree.py` 的 `WorktreeService`——`git worktree add <repo>/.ade/worktrees/<session> -b ade/<session> [base_ref]`，`.ade/` 写进 `.git/info/exclude` 本地忽略；失败降级为目录工作区（`worktree_status=degraded`）；状态接口返回脏标记、领先提交数与 numstat diff；绑定仓库的会话在 api.v1 建会话时自动开 worktree
 - [x] M2-b 合并流（`feat/ade-worktree`，2026-12-10）：`GET /sessions/{id}/worktree`（分支/变更文件/提交数）、`POST /sessions/{id}/merge`（主仓库脏则 409，`merge --no-ff`，合并后置 `merged`）、`DELETE /sessions/{id}` 对未合并分支要求 `confirm=true` 并移除 worktree（分支保留）。实测 509 项通过、plugin check 9 个插件全绿
-- [ ] M3 UI v2
+- [x] M3-a 设计 token（`main` 直提，2026-12-10）：v2 语义 token（light/dark、单一强调色、4 档字号、圆角/阴影/间距）、theme store（system/light/dark + localStorage + 跟随系统）、lucide 图标、Markdown/diff 样式、Button v2。vitest 5 例、tsc/build 通过（流程偏差：直接在 main 提交，后续里程碑都走分支）
+- [x] M3-b 三栏壳与对话（`feat/ade-ui-shell`，2026-12-10）：左单行会话列表（搜索/hover 删除/相对时间）、瘦身顶栏（标题+分支+模型+三 tab+设置）、底部输入条（模型/工具/覆盖/黑色主操作）、单行可展开工具卡（diff 高亮、退出码、耗时）、审批内嵌行、用量页（会话总计+每条计量）、会话选择与模型持久化、`?session/?panel/?view/?settings/?theme` 深链
+- [x] M3-c 文件面板（`feat/ade-ui-shell`）：新后端 `GET /sessions/{id}/files`、`GET /sessions/{id}/file`（WorkspaceFS 围栏、敏感与噪声跳过、二进制与 1 MiB 限制）+ 右栏文件树与文本预览、Worktree tab（分支/提交数/diff 统计/合并主操作）
+- [x] M3-d 设置页（`feat/ade-ui-shell`）：外观（system/light/dark 开关）与沙箱与 agent 只读视图（新后端 `GET /settings/agent`）；厂商/别名/密钥沿用 H-4。实测 519 项通过、vitest 80 项、隔离网关逐页截图验收
 - [ ] M4 轨迹/用量/移动端
 - [ ] M5 技能
 - [ ] M6 自闭环
