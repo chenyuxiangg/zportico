@@ -1,0 +1,383 @@
+import { useMemo, useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
+
+import { api } from '../../api/client'
+import type { SessionEvent } from '../../api/types'
+import { ChevronIcon } from '../../components/icons'
+import { formatTokens } from '../../lib/format'
+
+interface TrajectoryViewProps {
+  sessionId: string | null
+}
+
+interface StepRow {
+  kind: 'step'
+  round: number
+  durationMs: number | null
+  ttftMs: number | null
+  input: number
+  output: number
+  textChars: number
+  tools: number
+  finish: string | null
+  payload: Record<string, unknown>
+}
+
+interface ToolRow {
+  kind: 'tool'
+  callId: string
+  name: string
+  arguments: Record<string, unknown>
+  status: string
+  durationMs: number | null
+  exitCode: number | null
+  path: string | null
+  added: number | null
+  removed: number | null
+  round: number
+  payload: Record<string, unknown>
+}
+
+type Row = StepRow | ToolRow
+
+interface TurnView {
+  turnId: string
+  index: number
+  startedAt: string
+  status: string
+  durationMs: number | null
+  rounds: number | null
+  input: number
+  output: number
+  cost: number
+  rows: Row[]
+  contextPayload?: Record<string, unknown>
+}
+
+function nested(payload: Record<string, unknown>, key: string): Record<string, unknown> {
+  const value = payload[key]
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+}
+
+function numberOr(value: unknown, fallback: number | null): number | null {
+  return typeof value === 'number' ? value : fallback
+}
+
+/** 把事件流折成「turn → step → tool」的账本（M4-b）。 */
+function buildTurns(events: SessionEvent[]): TurnView[] {
+  const buckets = new Map<string, SessionEvent[]>()
+  for (const event of events) {
+    const list = buckets.get(event.turn_id) ?? []
+    list.push(event)
+    buckets.set(event.turn_id, list)
+  }
+  const turns: TurnView[] = []
+  let index = 0
+  for (const [turnId, rawList] of buckets) {
+    // 同一轮内按 seq 排：context(0) → 响应事件(1..N) → 请求留痕 → 轨迹账本(1e6+)
+    const list = [...rawList].sort((a, b) => a.seq - b.seq)
+    index += 1
+    const turn: TurnView = {
+      turnId,
+      index,
+      startedAt: list[0]?.created_at ?? '',
+      status: 'completed',
+      durationMs: null,
+      rounds: null,
+      input: 0,
+      output: 0,
+      cost: 0,
+      rows: [],
+    }
+    const toolRows = new Map<string, ToolRow>()
+    for (const event of list) {
+      const payload = event.payload ?? {}
+      switch (event.type) {
+        case 'turn.context':
+          turn.contextPayload = payload
+          break
+        case 'turn.end':
+          turn.status = String(payload.status ?? turn.status)
+          turn.durationMs = numberOr(payload.duration_ms, turn.durationMs)
+          turn.rounds = numberOr(payload.rounds, turn.rounds)
+          break
+        case 'step.end': {
+          const usage = nested(payload, 'usage')
+          const input = Number(usage.input_tokens ?? 0)
+          const output = Number(usage.output_tokens ?? 0)
+          turn.input += input
+          turn.output += output
+          turn.rows.push({
+            kind: 'step',
+            round: Number(payload.round ?? turn.rows.length + 1),
+            durationMs: numberOr(payload.duration_ms, null),
+            ttftMs: numberOr(payload.ttft_ms, null),
+            input,
+            output,
+            textChars: Number(payload.text_chars ?? 0),
+            tools: Number(payload.tool_calls ?? 0),
+            finish: payload.finish_reason ? String(payload.finish_reason) : null,
+            payload,
+          })
+          break
+        }
+        case 'tool.call': {
+          const row: ToolRow = {
+            kind: 'tool',
+            callId: String(payload.call_id ?? ''),
+            name: String(payload.name ?? '工具'),
+            arguments: nested(payload, 'arguments'),
+            status: 'pending',
+            durationMs: null,
+            exitCode: null,
+            path: null,
+            added: null,
+            removed: null,
+            round: Number(payload.round ?? 0),
+            payload,
+          }
+          toolRows.set(row.callId, row)
+          turn.rows.push(row)
+          break
+        }
+        case 'tool.result': {
+          const existing = toolRows.get(String(payload.call_id ?? ''))
+          const meta = nested(payload, 'meta')
+          const row: ToolRow = existing ?? {
+            kind: 'tool',
+            callId: String(payload.call_id ?? ''),
+            name: String(payload.name ?? '工具'),
+            arguments: {},
+            status: 'ok',
+            durationMs: null,
+            exitCode: null,
+            path: null,
+            added: null,
+            removed: null,
+            round: Number(payload.round ?? 0),
+            payload,
+          }
+          if (!existing) turn.rows.push(row)
+          row.status = String(payload.status ?? 'ok')
+          row.durationMs = numberOr(payload.duration_ms ?? meta.duration_ms, null)
+          row.exitCode = numberOr(meta.exit_code, null)
+          row.path = typeof meta.path === 'string' ? meta.path : null
+          row.added = numberOr(meta.added, null)
+          row.removed = numberOr(meta.removed, null)
+          row.payload = payload
+          break
+        }
+        default:
+          break
+      }
+    }
+    turns.push(turn)
+  }
+  return turns
+}
+
+/** 轨迹（v2）：turn/step 账本 + 计时总览 + 记录检查器（点行展开）。 */
+export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
+  const [openRow, setOpenRow] = useState<string | null>(null)
+  const eventsQuery = useQuery({
+    queryKey: ['trajectory', sessionId],
+    queryFn: async () => {
+      // 接口单页上限 200：翻页取全量（最多 5 页），轨迹才有完整账本
+      const items: import('../../api/types').SessionEvent[] = []
+      let cursor: string | undefined
+      for (let page = 0; page < 5; page += 1) {
+        const data = await api.listEvents(sessionId ?? '', { limit: 200, cursor })
+        items.push(...data.items)
+        if (!data.next_cursor) break
+        cursor = data.next_cursor
+      }
+      return { items }
+    },
+    enabled: Boolean(sessionId),
+    retry: false,
+  })
+  const turns = useMemo(() => buildTurns(eventsQuery.data?.items ?? []), [eventsQuery.data])
+
+  const summary = useMemo(() => {
+    let llmMs = 0
+    let toolMs = 0
+    let ttftSum = 0
+    let ttftCount = 0
+    for (const turn of turns) {
+      for (const row of turn.rows) {
+        if (row.kind === 'step') {
+          llmMs += row.durationMs ?? 0
+          if (row.ttftMs !== null) {
+            ttftSum += row.ttftMs
+            ttftCount += 1
+          }
+        } else {
+          toolMs += row.durationMs ?? 0
+        }
+      }
+    }
+    return { llmMs, toolMs, ttft: ttftCount ? Math.round(ttftSum / ttftCount) : 0 }
+  }, [turns])
+
+  if (!sessionId) {
+    return <p className="flex flex-1 items-center justify-center text-13 text-ink-3">先选一个会话。</p>
+  }
+  if (eventsQuery.isLoading) {
+    return <p className="flex flex-1 items-center justify-center text-13 text-ink-3">正在读取轨迹…</p>
+  }
+  if (eventsQuery.isError) {
+    return (
+      <p className="flex flex-1 items-center justify-center text-13 text-bad">
+        {eventsQuery.error instanceof Error ? eventsQuery.error.message : '读取轨迹失败'}
+      </p>
+    )
+  }
+  if (turns.length === 0) {
+    return (
+      <p className="flex flex-1 items-center justify-center text-13 text-ink-3">
+        这个会话还没有生成记录。
+      </p>
+    )
+  }
+
+  return (
+    <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 overflow-y-auto px-5 py-4">
+      <div className="grid grid-cols-3 gap-2">
+        <Stat label="LLM 时间" value={formatDuration(summary.llmMs)} />
+        <Stat label="工具时间" value={formatDuration(summary.toolMs)} />
+        <Stat label="平均首字节" value={formatDuration(summary.ttft)} />
+      </div>
+
+      {turns.map((turn) => (
+        <section key={turn.turnId} className="flex flex-col">
+          <div className="flex items-center gap-2 py-1 text-[11px] text-ink-3">
+            <span className="h-px flex-1 bg-line" />
+            <span className="tnum">
+              Turn {turn.index} · {formatDuration(turn.durationMs)} ·{' '}
+              <span className={turn.status === 'completed' ? 'text-ok' : 'text-warn'}>
+                {statusLabel(turn.status)}
+              </span>
+            </span>
+            <span className="h-px flex-1 bg-line" />
+          </div>
+          <div className="overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface">
+            {turn.rows.length === 0 ? (
+              <p className="px-3 py-2 text-13 text-ink-3">这一轮没有 step 记录。</p>
+            ) : (
+              turn.rows.map((row) => {
+                const key = `${turn.turnId}:${row.kind}:${row.kind === 'step' ? row.round : row.callId}`
+                const open = openRow === key
+                return (
+                  <div key={key} className="border-b border-line last:border-b-0">
+                    <button
+                      type="button"
+                      onClick={() => setOpenRow(open ? null : key)}
+                      aria-expanded={open}
+                      className="flex min-h-9 w-full items-center gap-2 px-3 py-1.5 text-left text-13 hover:bg-surface-2"
+                    >
+                      <span className="tnum w-14 shrink-0 text-[11px] text-ink-3">
+                        {row.kind === 'step' ? `step ${row.round}` : 'tool'}
+                      </span>
+                      {row.kind === 'step' ? (
+                        <>
+                          <span className="min-w-0 flex-1 truncate text-ink-2">LLM 请求</span>
+                          <span className="tnum shrink-0 text-[11px] text-ink-3">
+                            {formatDuration(row.durationMs)}
+                            {row.ttftMs !== null ? ` · ttft ${formatDuration(row.ttftMs)}` : ''}
+                            {` · ${formatTokens(row.input)}→${formatTokens(row.output)}`}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <span className="shrink-0 font-medium text-ink">{row.name}</span>
+                          <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-3">
+                            {row.path ?? primaryArg(row.arguments)}
+                          </span>
+                          {row.added !== null ? (
+                            <span className="tnum shrink-0 text-[11px] text-ok">+{row.added}</span>
+                          ) : null}
+                          {row.removed !== null ? (
+                            <span className="tnum shrink-0 text-[11px] text-bad">−{row.removed}</span>
+                          ) : null}
+                          {row.exitCode !== null ? (
+                            <span
+                              className={`tnum shrink-0 text-[11px] ${
+                                row.exitCode === 0 ? 'text-ok' : 'text-bad'
+                              }`}
+                            >
+                              exit {row.exitCode}
+                            </span>
+                          ) : null}
+                          <span className="tnum shrink-0 text-[11px] text-ink-3">
+                            {formatDuration(row.durationMs)}
+                          </span>
+                          <span
+                            className={`shrink-0 text-[11px] ${
+                              row.status === 'ok' ? 'text-ok' : row.status === 'pending' ? 'text-warn' : 'text-bad'
+                            }`}
+                          >
+                            {row.status}
+                          </span>
+                        </>
+                      )}
+                      <ChevronIcon
+                        className={`h-3.5 w-3.5 shrink-0 text-ink-3 transition-transform duration-150 ${
+                          open ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </button>
+                    {open ? (
+                      <div className="border-t border-line bg-surface-2 px-3 py-2">
+                        <p className="mb-1 text-[11px] text-ink-3">记录检查器</p>
+                        <pre className="ade-diff max-h-64 overflow-auto text-ink-2">
+                          {JSON.stringify(row.payload, null, 2)}
+                        </pre>
+                      </div>
+                    ) : null}
+                  </div>
+                )
+              })
+            )}
+          </div>
+          <p className="tnum px-1 py-1 text-right text-[11px] text-ink-3">
+            本轮 {formatTokens(turn.input)} in · {formatTokens(turn.output)} out
+            {turn.rounds ? ` · ${turn.rounds} 步` : ''}
+          </p>
+        </section>
+      ))}
+    </div>
+  )
+}
+
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-[var(--radius-card)] border border-line bg-surface px-3 py-2">
+      <div className="text-[11px] text-ink-3">{label}</div>
+      <div className="tnum text-15 font-semibold text-ink">{value}</div>
+    </div>
+  )
+}
+
+function statusLabel(status: string): string {
+  if (status === 'completed') return '完成'
+  if (status === 'failed') return '失败'
+  if (status === 'cancelled') return '已取消'
+  return status
+}
+
+function formatDuration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return '—'
+  if (ms < 1000) return `${ms}ms`
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+function primaryArg(arguments_: Record<string, unknown>): string {
+  for (const key of ['path', 'command', 'pattern']) {
+    const value = arguments_[key]
+    if (typeof value === 'string') {
+      return value.length > 48 ? `${value.slice(0, 48)}…` : value
+    }
+  }
+  return ''
+}
+

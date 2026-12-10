@@ -1,4 +1,5 @@
 import type { ApprovalDecision, Message } from '../../api/types'
+import { formatTime } from '../../lib/format'
 import { Markdown } from '../../components/Markdown'
 import { ErrorBar } from './ErrorBar'
 import { MessageBubble, isRenderable } from './MessageBubble'
@@ -23,6 +24,17 @@ interface MessageListProps {
   pendingCallIds?: Set<string>
 }
 
+/** 第几轮：按出现顺序数 turn_id（首次出现即一轮）。 */
+function turnNumber(messages: Message[], turnId: string | null | undefined): number {
+  if (!turnId) return 0
+  const seen: string[] = []
+  for (const message of messages) {
+    if (message.turn_id && !seen.includes(message.turn_id)) seen.push(message.turn_id)
+    if (message.turn_id === turnId) break
+  }
+  return Math.max(1, seen.indexOf(turnId) + 1)
+}
+
 /** 中间的消息流。 */
 export function MessageList({
   messages,
@@ -39,7 +51,7 @@ export function MessageList({
   const visible = messages.filter((message) => isRenderable(message) && !merged.has(message.id))
 
   return (
-    <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-5 overflow-y-auto px-5 py-6">
+    <div className="mx-auto flex w-full min-w-0 max-w-3xl flex-1 flex-col gap-5 overflow-y-auto px-3 py-4 md:px-5 md:py-6">
       {empty ? (
         <div className="mx-auto mt-16 max-w-md text-center text-13 text-ink-3">
           <p className="mb-1 text-15 font-medium text-ink">开始一段对话</p>
@@ -47,19 +59,34 @@ export function MessageList({
         </div>
       ) : null}
 
-      {visible.map((message) => (
-        <MessageBubble
-          key={message.id}
-          message={message}
-          onRetry={onRetry}
-          outputItem={
-            message.item_type === 'function_call' ? outputs.get(callIdOf(message)) : undefined
-          }
-          pendingCallIds={pendingCallIds}
-          onDecideTool={onDecideTool}
-          decidingTool={decidingTool}
-        />
-      ))}
+      {visible.map((message, index) => {
+        // 按轮分组：turn_id 变了就插一条「第 N 轮 · 时间」分隔
+        const previousTurn = index > 0 ? visible[index - 1].turn_id : null
+        const showTurnLabel = Boolean(message.turn_id) && message.turn_id !== previousTurn
+        return (
+          <div key={message.id} className="flex flex-col gap-2">
+            {showTurnLabel ? (
+              <div className="flex items-center gap-2 text-[11px] text-ink-3">
+                <span className="h-px flex-1 bg-line" />
+                <span className="tnum">
+                  第 {turnNumber(visible, message.turn_id)} 轮 · {formatTime(message.created_at)}
+                </span>
+                <span className="h-px flex-1 bg-line" />
+              </div>
+            ) : null}
+            <MessageBubble
+              message={message}
+              onRetry={onRetry}
+              outputItem={
+                message.item_type === 'function_call' ? outputs.get(callIdOf(message)) : undefined
+              }
+              pendingCallIds={pendingCallIds}
+              onDecideTool={onDecideTool}
+              decidingTool={decidingTool}
+            />
+          </div>
+        )
+      })}
 
       {pendingUser ? (
         <div className="flex justify-end">

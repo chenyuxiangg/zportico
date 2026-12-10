@@ -22,6 +22,7 @@ import type {
   MergeResponse,
   FileListResponse,
   FileContentResponse,
+  UsageTurnsResponse,
   SettingsRaw,
   SettingsSnapshot,
   SettingsWriteResponse,
@@ -140,6 +141,10 @@ export const api = {
     request<FileListResponse>(
       `/sessions/${encodeURIComponent(id)}/files?path=${encodeURIComponent(path)}`,
     ),
+
+  /** 每轮用量（M4-c）：token / 费用 / step 数 + 会话总计。 */
+  usageTurns: (id: string) =>
+    request<UsageTurnsResponse>(`/sessions/${encodeURIComponent(id)}/usage/turns`),
 
   /** 读工作区里的文本文件（≤1 MiB，二进制拒绝）。 */
   readFile: (id: string, path: string) =>

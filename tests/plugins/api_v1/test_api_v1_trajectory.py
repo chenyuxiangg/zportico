@@ -1,0 +1,258 @@
+"""契约测试：轨迹事件（ADE M4-a）。
+
+一轮生成在事件流里留下完整账本：turn.start → step.start/step.end（每个模型回合）
+→ tool.call/tool.result（每次工具）→ turn.end；消息带 turn_id，可按轮分组回放。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from portico.kernel.app import create_app
+from portico.kernel.harness import FakeLLMProvider
+from portico.kernel.types import StreamEvent, Usage
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+PLUGIN_DIR = REPO_ROOT / "plugins" / "api_v1"
+SSE_DIR = REPO_ROOT / "plugins" / "stream_sse"
+TOOL_DIR = REPO_ROOT / "plugins" / "tool_runtime"
+
+USER_ITEMS = [{"type": "message", "role": "user", "content": [{"type": "text", "text": "你好"}]}]
+
+
+class ScriptedLLM(FakeLLMProvider):
+    def __init__(self) -> None:
+        super().__init__()
+        self.scripts: list[list[StreamEvent]] = []
+        self.rounds = 0
+
+    async def stream(self, req):  # type: ignore[override]
+        self.requests.append(req)
+        script = self.scripts[min(self.rounds, len(self.scripts) - 1)]
+        self.rounds += 1
+        for ev in script:
+            yield ev.model_copy(deep=True)
+
+
+def tool_call_script(call_id: str, name: str, arguments: dict[str, Any]) -> list[StreamEvent]:
+    return [
+        StreamEvent(type="start", model="fake-model", provider="fake"),
+        StreamEvent(type="tool_call.done", call_id=call_id, name=name, arguments=arguments),
+        StreamEvent(type="usage", usage=Usage(input_tokens=5, output_tokens=1)),
+        StreamEvent(type="end", finish_reason="tool_calls"),
+    ]
+
+
+def text_script(text: str, usage: Usage | None = None) -> list[StreamEvent]:
+    return [
+        StreamEvent(type="start", model="fake-model", provider="fake"),
+        StreamEvent(type="text.delta", index=0, text=text),
+        StreamEvent(type="usage", usage=usage or Usage(input_tokens=7, output_tokens=3)),
+        StreamEvent(type="end", finish_reason="stop"),
+    ]
+
+
+def parse_sse(raw: bytes) -> list[dict[str, Any]]:
+    frames: list[dict[str, Any]] = []
+    for block in raw.decode("utf-8").split("\n\n"):
+        if not block.strip() or block.lstrip().startswith(":"):
+            continue
+        frame: dict[str, Any] = {"data": {}}
+        for line in block.splitlines():
+            if line.startswith("id: "):
+                frame["id"] = int(line[4:])
+            elif line.startswith("event: "):
+                frame["event"] = line[7:]
+            elif line.startswith("data: "):
+                frame["data"] = json.loads(line[6:])
+        frames.append(frame)
+    return frames
+
+
+@pytest.fixture
+async def client(make_harness):
+    harness = make_harness()
+    harness.fake_llm = ScriptedLLM()
+    harness.register_fakes()
+    app = create_app(kernel=harness.kernel)
+    async with app.router.lifespan_context(app):
+        await harness.load(SSE_DIR)
+        await harness.load(PLUGIN_DIR)
+        await harness.load(TOOL_DIR)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            yield http, harness
+    await harness.stop()
+
+
+async def _run(http: httpx.AsyncClient, harness, *, items: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    response = await http.post(
+        "/api/v1/chat/stream", json={"session_id": session["id"], "items": items or USER_ITEMS}
+    )
+    assert response.status_code == 200, response.text
+    events = (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()["items"]
+    return {"session_id": session["id"], "events": events, "harness": harness}
+
+
+TRAJECTORY_TYPES = {"turn.start", "step.start", "step.end", "tool.call", "tool.result", "turn.end"}
+
+
+def types_of(events: list[dict[str, Any]]) -> list[str]:
+    return [event["type"] for event in events]
+
+
+def trajectory_of(events: list[dict[str, Any]]) -> list[str]:
+    """只取轨迹事件（request.bound 也排在轮末，但它不是账本行）。"""
+    return [event["type"] for event in events if event["type"] in TRAJECTORY_TYPES]
+
+
+async def test_single_turn_has_start_step_and_end(client):
+    http, harness = client
+    harness.fake_llm.scripts = [text_script("你好")]
+    result = await _run(http, harness)
+    types = types_of(result["events"])
+    assert types.count("turn.start") == 1
+    assert types.count("turn.end") == 1
+    assert types.count("step.start") == 1
+    assert types.count("step.end") == 1
+    # 轨迹行都在轮末区间，且顺序与真实发生一致
+    assert trajectory_of(result["events"]) == ["turn.start", "step.start", "step.end", "turn.end"]
+
+
+async def test_step_end_carries_timing_and_usage(client):
+    http, harness = client
+    harness.fake_llm.scripts = [text_script("你好", Usage(input_tokens=11, output_tokens=4, cached_tokens=2))]
+    result = await _run(http, harness)
+    step_end = next(e for e in result["events"] if e["type"] == "step.end")
+    payload = step_end["payload"]
+    assert payload["round"] == 1
+    assert payload["duration_ms"] >= 0
+    assert payload["usage"]["input_tokens"] == 11
+    assert payload["usage"]["output_tokens"] == 4
+    assert payload["text_chars"] == 2
+    assert payload["tool_calls"] == 0
+
+
+async def test_tool_loop_records_steps_and_tool_events(client):
+    """两轮模型 + 一次工具：step 从 1 起编号，tool.call/result 落在两步之间。"""
+    http, harness = client
+    harness.fake_llm.scripts = [
+        tool_call_script("call_1", "echo", {"text": "hi"}),
+        text_script("完成"),
+    ]
+    result = await _run(http, harness)
+    types = types_of(result["events"])
+    assert types.count("step.start") == 2
+    assert types.count("step.end") == 2
+    assert types.count("tool.call") == 1
+    assert types.count("tool.result") == 1
+
+    steps = [e["payload"]["round"] for e in result["events"] if e["type"] == "step.start"]
+    assert steps == [1, 2]
+    tool_call = next(e for e in result["events"] if e["type"] == "tool.call")
+    assert tool_call["payload"]["name"] == "echo"
+    assert tool_call["payload"]["round"] == 1
+    tool_result = next(e for e in result["events"] if e["type"] == "tool.result")
+    assert tool_result["payload"]["status"] == "ok"
+    assert tool_result["payload"]["round"] == 1
+    # 顺序：step1.end → tool.call → tool.result → step2.start → turn.end
+    assert trajectory_of(result["events"]) == [
+        "turn.start",
+        "step.start",
+        "step.end",
+        "tool.call",
+        "tool.result",
+        "step.start",
+        "step.end",
+        "turn.end",
+    ]
+
+
+async def test_turn_end_carries_status_and_totals(client):
+    http, harness = client
+    harness.fake_llm.scripts = [tool_call_script("call_1", "echo", {"text": "hi"}), text_script("完成")]
+    result = await _run(http, harness)
+    turn_end = next(e for e in result["events"] if e["type"] == "turn.end")
+    payload = turn_end["payload"]
+    assert payload["status"] == "completed"
+    assert payload["rounds"] == 2
+    assert payload["usage"]["input_tokens"] == 12  # 5 + 7
+    assert payload["usage"]["output_tokens"] == 4  # 1 + 3
+    assert payload["duration_ms"] >= 0
+
+
+async def test_messages_carry_turn_id_and_group_by_turn(client):
+    http, harness = client
+    harness.fake_llm.scripts = [text_script("第一轮"), text_script("第二轮")]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    for text in ("问题一", "问题二"):
+        await http.post(
+            "/api/v1/chat/stream",
+            json={
+                "session_id": session["id"],
+                "items": [
+                    {"type": "message", "role": "user", "content": [{"type": "text", "text": text}]}
+                ],
+            },
+        )
+    messages = (await http.get(f"/api/v1/sessions/{session['id']}/messages")).json()["items"]
+    turn_ids = [message["turn_id"] for message in messages if message["role"] == "user"]
+    assert len(turn_ids) == 2
+    assert turn_ids[0] != turn_ids[1]
+    # 每条消息都有 turn_id（工具条目也一样）
+    assert all(message["turn_id"] for message in messages)
+    # 两轮的用户/助手消息各自成组
+    groups: dict[str, int] = {}
+    for message in messages:
+        groups[message["turn_id"]] = groups.get(message["turn_id"], 0) + 1
+    assert len(groups) == 2
+    assert all(count >= 2 for count in groups.values())
+
+
+async def test_turn_context_records_round_and_request(client):
+    http, harness = client
+    harness.fake_llm.scripts = [text_script("好")]
+    result = await _run(http, harness)
+    context = next(e for e in result["events"] if e["type"] == "turn.context")
+    assert context["payload"]["round"] == 1
+    assert context["payload"]["request"] is not None
+    request = context["payload"]["request"]
+    assert "system_blocks" in request
+    assert "tools" in request
+
+
+async def test_usage_by_turn_aggregates_messages_and_steps(client):
+    """用量页数据：每轮 token/费用 + 该轮的 step 数 + 会话总计。"""
+    http, harness = client
+    harness.fake_llm.scripts = [
+        text_script("一", Usage(input_tokens=100, output_tokens=10, cost_usd=0.01)),
+        text_script("二", Usage(input_tokens=200, output_tokens=20, cost_usd=0.02)),
+    ]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    for text in ("问题一", "问题二"):
+        await http.post(
+            "/api/v1/chat/stream",
+            json={
+                "session_id": session["id"],
+                "items": [
+                    {"type": "message", "role": "user", "content": [{"type": "text", "text": text}]}
+                ],
+            },
+        )
+    data = (await http.get(f"/api/v1/sessions/{session['id']}/usage/turns")).json()
+    assert len(data["items"]) == 2
+    first = data["items"][0]
+    assert first["input_tokens"] == 100
+    assert first["output_tokens"] == 10
+    assert first["cost_usd"] == pytest.approx(0.01)
+    assert first["steps"] == 1
+    assert data["totals"]["input_tokens"] == 300
+    assert data["totals"]["output_tokens"] == 30
+    assert data["totals"]["turns"] == 2
+    assert data["totals"]["cost_usd"] == pytest.approx(0.03)

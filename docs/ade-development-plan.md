@@ -132,7 +132,10 @@
 - [x] M3-b 三栏壳与对话（`feat/ade-ui-shell`，2026-12-10）：左单行会话列表（搜索/hover 删除/相对时间）、瘦身顶栏（标题+分支+模型+三 tab+设置）、底部输入条（模型/工具/覆盖/黑色主操作）、单行可展开工具卡（diff 高亮、退出码、耗时）、审批内嵌行、用量页（会话总计+每条计量）、会话选择与模型持久化、`?session/?panel/?view/?settings/?theme` 深链
 - [x] M3-c 文件面板（`feat/ade-ui-shell`）：新后端 `GET /sessions/{id}/files`、`GET /sessions/{id}/file`（WorkspaceFS 围栏、敏感与噪声跳过、二进制与 1 MiB 限制）+ 右栏文件树与文本预览、Worktree tab（分支/提交数/diff 统计/合并主操作）
 - [x] M3-d 设置页（`feat/ade-ui-shell`）：外观（system/light/dark 开关）与沙箱与 agent 只读视图（新后端 `GET /settings/agent`）；厂商/别名/密钥沿用 H-4。实测 519 项通过、vitest 80 项、隔离网关逐页截图验收
-- [ ] M4 轨迹/用量/移动端
+- [x] M4-a turn/step 事件（2026-12-10）：管线发布 `turn.start` / `step.start` / `step.end`（含耗时、TTFT、本轮用量、文本量、工具数）/ `tool.call` / `tool.result` / `turn.end`（状态、时长、总用量）；api.v1 把轨迹事件在轮末按 seq 批量落库（`TRAJECTORY_SEQ_BASE`），取消/异常打断时补一条 `turn.end`；迁移 004 给 `messages` 加 `turn_id` 并回填用户/助手/工具条目；`list_events` 同毫秒落库按 seq 排序
+- [x] M4-b 轨迹页（2026-12-10）：`TrajectoryView` 把事件流折成 turn → step → tool 账本：计时总览（LLM 时间/工具时间/平均首字节）、每轮标题与状态、step 行（耗时/TTFT/input→output）、tool 行（名称/路径/+−/exit code/耗时/状态）、点行展开记录检查器（完整 payload）；事件分页取全量（接口单页 200）
+- [x] M4-c 用量页（2026-12-10）：新端点 `GET /sessions/{id}/usage/turns`（按 turn 聚合消息用量 + step 数，含会话总计）；用量页改为每 turn 一行（N 步 · in · out · 费用）与四个数值块；上下文环在目录能匹配到模型窗口时显示（别名/未发现时隐藏）；对话按轮分组显示「第 N 轮」分隔
+- [x] M4-d 移动端（2026-12-10）：<768px 单列——会话列表为左抽屉、文件/Worktree 为右抽屉（点击遮罩关闭）、顶栏两行（标题行 + 分支与视图 tab 行）、输入框 16px 防聚焦缩放、触控目标 ≥44px、safe-area 底部留白、`viewport-fit=cover`；CDP 以 393×852（DPR2, mobile）实机视口验证无横向溢出
 - [ ] M5 技能
 - [ ] M6 自闭环
 

@@ -63,7 +63,7 @@ export function Composer({
             placeholder="输入需求，Enter 发送 · Shift+Enter 换行"
             onChange={(event) => onChange(event.target.value)}
             onKeyDown={handleKeyDown}
-            className="max-h-48 w-full resize-none border-0 bg-transparent text-14 leading-relaxed text-ink placeholder:text-ink-3 focus:outline-none disabled:text-ink-3"
+            className="max-h-48 w-full resize-none border-0 bg-transparent text-[16px] leading-relaxed text-ink placeholder:text-ink-3 focus:outline-none disabled:text-ink-3 md:text-14"
           />
         </div>
         <div className="mt-2 flex items-center gap-2">
@@ -113,7 +113,7 @@ export function Composer({
               type="button"
               onClick={onSend}
               disabled={disabled || !value.trim()}
-              className="flex h-8 items-center gap-1.5 rounded-[var(--radius-control)] bg-[#16181d] px-3.5 text-13 font-medium text-white transition-colors duration-150 hover:bg-[#26292e] disabled:cursor-not-allowed disabled:bg-[color-mix(in_srgb,var(--ade-ink)_12%,transparent)] disabled:text-ink-3"
+              className="flex h-11 items-center gap-1.5 rounded-[var(--radius-control)] bg-[#16181d] px-3.5 text-13 font-medium text-white transition-colors duration-150 hover:bg-[#26292e] disabled:cursor-not-allowed disabled:bg-[color-mix(in_srgb,var(--ade-ink)_12%,transparent)] disabled:text-ink-3 md:h-8"
             >
               <SendIcon className="h-3.5 w-3.5" />
               发送 ⏎

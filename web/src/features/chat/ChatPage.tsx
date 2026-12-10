@@ -4,8 +4,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, defaultAlias, modelAliases } from '../../api/client'
 import type { ApprovalDecision, RequestOverrides } from '../../api/types'
 import { draftKey, useUiStore } from '../../lib/uiStore'
+import { useMediaQuery, MOBILE_QUERY } from '../../lib/useMediaQuery'
 import { Composer } from './Composer'
-import { EventStream } from './EventStream'
+import { TrajectoryView } from './TrajectoryView'
 import { MessageList } from './MessageList'
 import { messageText } from './MessageBubble'
 import { RightPanel } from './RightPanel'
@@ -37,6 +38,7 @@ export function ChatPage() {
 
   const activeSessionId = useUiStore((state) => state.activeSessionId)
   const setActiveSessionId = useUiStore((state) => state.setActiveSessionId)
+  const setSidebarOpen = useUiStore((state) => state.setSidebarOpen)
   const sidebarOpen = useUiStore((state) => state.sidebarOpen)
   const toggleSidebar = useUiStore((state) => state.toggleSidebar)
   const selectedModel = useUiStore((state) => state.selectedModel)
@@ -63,6 +65,13 @@ export function ChatPage() {
   const [overrideDraft, setOverrideDraft] = useState<OverrideDraft>(emptyDraft())
   const [overrideError, setOverrideError] = useState<string | null>(null)
   const [activeOverride, setActiveOverride] = useState<RequestOverrides | null>(null)
+  const isMobile = useMediaQuery(MOBILE_QUERY)
+  const [panelOpen, setPanelOpen] = useState(false)
+
+  // 手机上会话列表是抽屉：进入窄屏时先收起（桌面偏好可能把它持久化成 true）
+  useEffect(() => {
+    if (isMobile) setSidebarOpen(false)
+  }, [isMobile, setSidebarOpen])
 
   const sessionsQuery = useQuery({
     queryKey: ['sessions'],
@@ -345,7 +354,37 @@ export function ChatPage() {
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-bg text-ink">
-      {sidebarOpen ? (
+      {sidebarOpen && isMobile ? (
+        <div className="fixed inset-0 z-40">
+          <button
+            type="button"
+            aria-label="关闭会话列表"
+            onClick={() => toggleSidebar()}
+            className="absolute inset-0 bg-black/30"
+          />
+          <div className="ade-drawer ade-safe-top absolute inset-y-0 left-0 w-[86%] max-w-[320px] shadow-pop [&>aside]:w-full [&>aside]:border-r-0">
+            <SessionSidebar
+              sessions={sessions}
+              activeId={activeSessionId}
+              loading={sessionsQuery.isLoading}
+              onSelect={(id) => {
+                handleSelect(id)
+                toggleSidebar()
+              }}
+              onCreate={() => {
+                void handleCreate()
+                toggleSidebar()
+              }}
+              onDelete={handleDelete}
+              onOpenSettings={() => {
+                setSettingsOpen(true)
+                toggleSidebar()
+              }}
+              workspaceLabel={workspaceLabel}
+            />
+          </div>
+        </div>
+      ) : sidebarOpen ? (
         <SessionSidebar
           sessions={sessions}
           activeId={activeSessionId}
@@ -376,6 +415,8 @@ export function ChatPage() {
               sidebarOpen={sidebarOpen}
               onToggleSidebar={toggleSidebar}
               onOpenSettings={() => setSettingsOpen(true)}
+              mobile={isMobile}
+              onOpenPanel={() => setPanelOpen(true)}
             />
 
             {restError ? (
@@ -412,13 +453,14 @@ export function ChatPage() {
                 pendingCallIds={pendingCallIds}
               />
             ) : view === 'events' ? (
-              <EventStream sessionId={activeSessionId} />
+              <TrajectoryView sessionId={activeSessionId} />
             ) : (
-              <UsageView messages={messages} />
+              <UsageView sessionId={activeSessionId} model={selectedModel ?? activeSession?.model ?? null} />
             )}
 
-            <Composer
-              value={draft}
+            <div className="ade-safe-bottom">
+              <Composer
+                value={draft}
               onChange={(value) => setDraft(activeSessionId, value)}
               onSend={handleSend}
               onStop={stop}
@@ -429,13 +471,27 @@ export function ChatPage() {
               onToggleTools={() => setToolsOn((on) => !on)}
               overrideLabel={describeOverrides(activeOverride) || overrideButtonLabel(activeOverride)}
               overrideActive={activeOverride !== null || overrideOpen}
-              onToggleOverride={() => setOverrideOpen((open) => !open)}
-            />
+                onToggleOverride={() => setOverrideOpen((open) => !open)}
+              />
+            </div>
           </>
         )}
       </div>
 
-      {!settingsOpen ? <RightPanel session={activeSession} /> : null}
+      {!settingsOpen && !isMobile ? <RightPanel session={activeSession} /> : null}
+      {!settingsOpen && isMobile && panelOpen ? (
+        <div className="fixed inset-0 z-40">
+          <button
+            type="button"
+            aria-label="关闭文件与 Worktree"
+            onClick={() => setPanelOpen(false)}
+            className="absolute inset-0 bg-black/30"
+          />
+          <div className="ade-drawer [&>aside]:w-full absolute inset-y-0 right-0 w-[86%] max-w-[340px] shadow-pop">
+            <RightPanel session={activeSession} />
+          </div>
+        </div>
+      ) : null}
     </div>
   )
 }

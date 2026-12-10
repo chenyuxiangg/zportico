@@ -275,3 +275,35 @@ body {
 .tnum {
   font-variant-numeric: tabular-nums;
 }
+
+/* ============ 移动端（<768px，设计 §4.7） ============ */
+
+.ade-safe-bottom {
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+}
+
+.ade-safe-top {
+  padding-top: env(safe-area-inset-top);
+}
+
+@media (max-width: 767px) {
+  /* iOS 聚焦输入框会放大页面：输入控件一律 ≥16px */
+  input,
+  textarea,
+  select {
+    font-size: 16px;
+  }
+  /* 触控目标 ≥44px */
+  button {
+    min-height: 44px;
+  }
+  .ade-tool-line {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 767px) and (prefers-reduced-motion: no-preference) {
+  .ade-drawer {
+    transition: transform 180ms ease-out;
+  }
+}
