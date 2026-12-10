@@ -65,6 +65,17 @@ DANGLING_REASON = "这次工具调用没有等到确认，已取消。"
 #: 工具循环里后续各轮的请求留痕用这个序号起点：事件流的 seq 与 SSE 帧 id 对齐
 #: （从 1 递增），这些行排在全部响应事件之后，按轮次升序，回放时不会打乱顺序。
 LATE_EVENT_SEQ_BASE = 1_000_000
+#: 轨迹事件（turn/step/tool）在轮末统一落库，seq 从这里往上排，避免与请求留痕撞号。
+TRAJECTORY_SEQ_BASE = LATE_EVENT_SEQ_BASE + 1_000
+#: 总线事件名 → 事件流类型（tool.completed 在轨迹里叫 tool.result）。
+TURN_EVENT_TYPES = {
+    "turn.start": "turn.start",
+    "step.start": "step.start",
+    "step.end": "step.end",
+    "tool.call": "tool.call",
+    "tool.completed": "tool.result",
+    "turn.end": "turn.end",
+}
 
 # ---------- 通用小工具 ----------
 
@@ -548,6 +559,22 @@ class FileContentOut(BaseModel):
     truncated: bool = False
 
 
+class TurnUsageOut(BaseModel):
+    turn_id: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    cached_tokens: int = 0
+    cost_usd: float = 0.0
+    steps: int = 0
+    created_at: str = ""
+
+
+class UsageTurnsOut(BaseModel):
+    items: list[TurnUsageOut] = Field(default_factory=list)
+    totals: dict[str, Any] = Field(default_factory=dict)
+
+
 class SessionListOut(BaseModel):
     items: list[SessionOut] = Field(default_factory=list)
     next_cursor: str | None = None
@@ -566,6 +593,8 @@ class MessageOut(BaseModel):
     item_type: str = "message"
     #: 工具条目的附加信息（call_id / name / arguments / vendor）。
     meta: dict[str, Any] = Field(default_factory=dict)
+    #: 这一条属于哪一轮（与 session_events.turn_id 同源）。
+    turn_id: str | None = None
 
 
 class MessageListOut(BaseModel):
@@ -712,6 +741,9 @@ class Plugin(PluginBase):
         ctx.events.subscribe("llm.completed", self._on_llm_completed)
         # 请求侧留痕：管线在 on_llm_pre 之后、真正发给模型之前发布的
         ctx.events.subscribe("request.bound", self._on_request_bound)
+        # 轨迹：turn/step/tool 事件先在内存里排队，轮末按序落库（见 _record_events）
+        for event_name in TURN_EVENT_TYPES:
+            ctx.events.subscribe(event_name, self._on_turn_event)
         # 压缩留痕：被裁掉的内容模型这一轮没看到，但要能查到
         ctx.events.subscribe("context.compacted", self._on_context_compacted)
 
@@ -795,7 +827,9 @@ class Plugin(PluginBase):
         否则下一次请求厂商会直接 400。推理内容不落库——正文里已经有了。
         """
         request_id = str(payload.get("request_id") or "")
-        pending = self._pending.pop(request_id, None)
+        # 不 pop：本轮结束后 _record_events 还要用 pending 里的轨迹事件与 turn_id；
+        # 真正的清理在那边 finally 里做。
+        pending = self._pending.get(request_id)
         if pending is None:
             return
         usage = payload.get("usage")
@@ -819,6 +853,7 @@ class Plugin(PluginBase):
                         usage=usage,
                         status=status,
                         message_id=ident,
+                        turn_id=pending.get("turn_id"),
                     )
                     written = True
                 elif kind in ("function_call", "function_call_output"):
@@ -835,6 +870,7 @@ class Plugin(PluginBase):
                         },
                         parent_id=parent_id,
                         status=status,
+                        turn_id=pending.get("turn_id"),
                     )
                     written = True
             if not written:
@@ -849,6 +885,7 @@ class Plugin(PluginBase):
                     usage=usage,
                     status=status,
                     message_id=pending["message_id"],
+                    turn_id=pending.get("turn_id"),
                 )
             self.store.touch_session(pending["session_id"])
         except Exception as exc:  # noqa: BLE001
@@ -1185,6 +1222,26 @@ class Plugin(PluginBase):
             if not self.store.delete_session(session_id):
                 raise NotFound(f"未知会话：{session_id}")
             return Response(status_code=204)
+
+        @router.get(
+            "/sessions/{session_id}/usage/turns",
+            response_model=UsageTurnsOut,
+            summary="按轮用量（ADE M4-c：每 turn 的 token 与费用）",
+            responses=ERROR_RESPONSES,
+        )
+        async def get_usage_turns(request: Request, session_id: str) -> UsageTurnsOut:
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            items = [TurnUsageOut(**row) for row in self.store.usage_by_turn(session_id)]
+            totals: dict[str, Any] = {
+                "input_tokens": sum(item.input_tokens for item in items),
+                "output_tokens": sum(item.output_tokens for item in items),
+                "reasoning_tokens": sum(item.reasoning_tokens for item in items),
+                "cached_tokens": sum(item.cached_tokens for item in items),
+                "cost_usd": sum(item.cost_usd for item in items),
+                "turns": len(items),
+            }
+            return UsageTurnsOut(items=items, totals=totals)
 
         @router.get(
             "/sessions/{session_id}/events",
@@ -1597,6 +1654,7 @@ class Plugin(PluginBase):
                     content=[part.model_dump() for part in item.content],
                     parent_id=parent_id,
                     status="completed",
+                    turn_id=generation_id,
                 )
                 parent_id = message["id"]
         if first_user is not None and not session.get("title"):
@@ -1707,6 +1765,9 @@ class Plugin(PluginBase):
         store = self.store
         pending = self._pending.get(request_id) or {}
         wrote_context = False
+        # 终止状态：轨迹事件缺席（取消/异常打断）时用它补一条 turn.end
+        last_finish: str | None = None
+        saw_error = False
 
         def write_context() -> None:
             bounds = list(pending.get("bound") or [])
@@ -1731,6 +1792,10 @@ class Plugin(PluginBase):
                 if not wrote_context:
                     wrote_context = True
                     write_context()
+                if ev.type == "end":
+                    last_finish = ev.finish_reason
+                elif ev.type == "error":
+                    saw_error = True
                 store.append_event(
                     session_id=session_id,
                     turn_id=turn_id,
@@ -1742,10 +1807,52 @@ class Plugin(PluginBase):
         finally:
             if not wrote_context:
                 write_context()
+            # 轨迹事件：轮末统一落库；缺 turn.end 时按看到的终止状态补一条
+            trajectory = list(self._pending.get(request_id, {}).get("turn_events") or [])
+            if not any(item["type"] == "turn.end" for item in trajectory):
+                status = "failed" if saw_error else ("cancelled" if last_finish == "cancelled" else "completed")
+                trajectory.append(
+                    {
+                        "type": "turn.end",
+                        "payload": {
+                            "session_id": session_id,
+                            "turn_id": turn_id,
+                            "request_id": request_id,
+                            "status": status,
+                            "synthesized": True,
+                        },
+                    }
+                )
+            for index, item in enumerate(trajectory):
+                store.append_event(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    seq=TRAJECTORY_SEQ_BASE + index,
+                    type=item["type"],
+                    payload=item["payload"],
+                )
+            # 与 _on_llm_completed 的分工：那边只写消息，这里收尾清理
+            self._pending.pop(request_id, None)
             close = getattr(events, "aclose", None)
             if close is not None:
                 with contextlib.suppress(BaseException):
                     await close()
+
+    def _on_turn_event(self, name: str, payload: dict[str, Any]) -> None:
+        """轨迹事件（turn / step / tool）先排队，轮末统一落库。
+
+        落库时机放在 `_record_events` 的 finally：turn.context 与 SSE 行要占掉
+        seq 0..N，轨迹事件从 TRAJECTORY_SEQ_BASE 起排，既不撞号也不打乱回放顺序。
+        """
+        request_id = payload.get("request_id")
+        if not request_id:
+            return
+        pending = self._pending.get(request_id)
+        if pending is None:
+            return
+        pending.setdefault("turn_events", []).append(
+            {"type": TURN_EVENT_TYPES.get(name, name), "payload": payload}
+        )
 
     def _on_request_bound(self, name: str, payload: dict[str, Any]) -> None:
         """收下管线发来的「模型这一轮实际收到什么」。

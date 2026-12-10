@@ -6,6 +6,7 @@ on_request → on_llm_pre → on_route → 适配器调用 → on_stream_event �
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import json
 import time
@@ -378,6 +379,22 @@ class ChatPipeline:
             },
         )
 
+    # ---------- 轨迹事件（ADE M4-a） ----------
+
+    async def _publish_turn_event(
+        self, event: str, req: CanonicalRequest, **payload: Any
+    ) -> None:
+        """turn/step/tool 轨迹事件：只给事件流与轨迹页，不影响模型请求。"""
+        await self._k.events.publish(
+            event,
+            {
+                "request_id": req.id,
+                "trace_id": req.trace_id,
+                "conversation_id": req.conversation_id,
+                **payload,
+            },
+        )
+
     async def _consume_upstream(
         self,
         provider: Any,
@@ -386,14 +403,20 @@ class ChatPipeline:
         state: _RunState,
         seq: Any,
         started: float,
+        clock: dict[str, int] | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        """消费上游流：过钩子、记账、发事件、往外吐。"""
+        """消费上游流：过钩子、记账、发事件、往外吐。
+
+        `clock` 记录这一轮的首字节耗时（TTFT），由 step.end 事件带出去。
+        """
         kernel = self._k
         upstream = provider.stream(bound).__aiter__()
         try:
             async for ev in upstream:
                 if state.ttft_ms is None and ev.type != "start":
                     state.ttft_ms = int((time.monotonic() - started) * 1000)
+                if clock is not None and "ttft_ms" not in clock and ev.type != "start":
+                    clock["ttft_ms"] = int((time.monotonic() - started) * 1000)
                 result = await kernel.hooks.transform("on_stream_event", ev, req=bound, ev=ev)
                 if result is DROP:
                     continue
@@ -461,6 +484,7 @@ class ChatPipeline:
         req: CanonicalRequest,
         seq: Any,
         phase: _ToolPhase,
+        round_no: int = 0,
     ) -> AsyncIterator[StreamEvent]:
         """判定并执行一批工具调用，结果条目收进 `phase.outputs`。
 
@@ -479,6 +503,16 @@ class ChatPipeline:
         workspace = str(req.metadata.get("workspace") or "")
         context = {"session_id": session_id, "workspace": workspace or None}
         requested = {tool.name: tool.requires_approval for tool in bound.tools}
+        # 轨迹：先记「要调什么」，再判定与执行；结果由 tool.completed 留痕。
+        for call in calls:
+            await self._publish_turn_event(
+                "tool.call",
+                req,
+                round=round_no,
+                call_id=call.call_id,
+                name=call.name,
+                arguments=call.arguments,
+            )
         decisions = []
         for call in calls:
             decisions.append(
@@ -542,6 +576,7 @@ class ChatPipeline:
                     "request_id": req.id,
                     "trace_id": req.trace_id,
                     "conversation_id": req.conversation_id,
+                    "round": round_no,
                     "call_id": outcome.call_id,
                     "name": outcome.name,
                     "status": outcome.status,
@@ -584,7 +619,13 @@ class ChatPipeline:
         if resume and runtime is not None:
             phase = _ToolPhase()
             async for ev in self._tool_phase(
-                bound, runtime, pending_calls(bound.items), req=req, seq=seq, phase=phase
+                bound,
+                runtime,
+                pending_calls(bound.items),
+                req=req,
+                seq=seq,
+                phase=phase,
+                round_no=0,
             ):
                 yield ev
             turn.items.extend(phase.outputs)
@@ -599,6 +640,10 @@ class ChatPipeline:
             max(1, int(getattr(runtime, "max_rounds", 1) or 1)) if runtime is not None else 1
         )
         while True:
+            round_no = turn.rounds + 1
+            round_started = time.monotonic()
+            clock: dict[str, int] = {}
+            await self._publish_turn_event("step.start", req, round=round_no)
             # 每一轮都重新压一次：工具结果会把上下文顶上去，上一轮的预算早就不作数了。
             compaction = await self._compact(bound, deployment, trigger="pressure")
             if compaction is not None and compaction.compacted:
@@ -607,7 +652,7 @@ class ChatPipeline:
             await self._publish_compaction(bound, compaction)
             await self._publish_bound(bound, req)
             try:
-                upstream = self._consume_upstream(provider, bound, req, state, seq, started)
+                upstream = self._consume_upstream(provider, bound, req, state, seq, started, clock=clock)
                 try:
                     async for ev in upstream:
                         yield ev
@@ -628,7 +673,7 @@ class ChatPipeline:
                     await self._publish_bound(bound, req)
                     state.reset()
                     try:
-                        upstream = self._consume_upstream(provider, bound, req, state, seq, started)
+                        upstream = self._consume_upstream(provider, bound, req, state, seq, started, clock=clock)
                         try:
                             async for ev in upstream:
                                 yield ev
@@ -642,6 +687,12 @@ class ChatPipeline:
                             raise
 
             round_items = state.items()
+            round_usage = state.usage.model_copy(deep=True)
+            text_chars = sum(
+                len("".join(part.text or "" for part in item.content))
+                for item in round_items
+                if item.type == "message"
+            )
             turn.usage = _merge_usage(turn.usage, state.usage)
             turn.rounds += 1
             calls = [
@@ -649,6 +700,17 @@ class ChatPipeline:
                 for item in round_items
                 if item.type == "function_call" and item.call_id
             ]
+            await self._publish_turn_event(
+                "step.end",
+                req,
+                round=round_no,
+                duration_ms=int((time.monotonic() - round_started) * 1000),
+                ttft_ms=clock.get("ttft_ms"),
+                usage=round_usage.model_dump(),
+                text_chars=text_chars,
+                tool_calls=len(calls),
+                finish_reason=state.finish_reason,
+            )
             state.clear_content()
 
             if runtime is None or not calls:
@@ -672,7 +734,9 @@ class ChatPipeline:
                 return
 
             phase = _ToolPhase()
-            async for ev in self._tool_phase(bound, runtime, calls, req=req, seq=seq, phase=phase):
+            async for ev in self._tool_phase(
+                bound, runtime, calls, req=req, seq=seq, phase=phase, round_no=round_no
+            ):
                 yield ev
             if phase.passthrough:
                 # 这一轮归客户端：调用不进 turn.items，客户端自己执行、自己回填结果。
@@ -712,6 +776,7 @@ class ChatPipeline:
                 "conversation_id": req.conversation_id,
             },
         )
+        await self._publish_turn_event("turn.start", req, alias=req.model, endpoint=rc.endpoint)
         try:
             async with kernel.gate.slot(req.conversation_id):
                 await kernel.hooks.serial("on_request", rc=rc)
@@ -780,6 +845,20 @@ class ChatPipeline:
             else:
                 # 取消或失败时用后台任务收尾，保证"已产生的 token 照常记账"
                 kernel.track(asyncio.create_task(self._finalize(final_bound, resp, rc)))
+            # 轨迹：一轮结束（取消时也尽量留痕，失败不影响主流程）
+            turn_end = self._publish_turn_event(
+                "turn.end",
+                req,
+                status=status,
+                duration_ms=int((time.monotonic() - started) * 1000),
+                rounds=turn.rounds,
+                suspended=turn.suspended,
+                usage=turn.usage.model_dump(),
+                finish_reason=finish_reason,
+            )
+            with contextlib.suppress(BaseException):
+                # 取消路径上 await 可能立刻被再次打断；轨迹事件缺席时 api.v1 会补一条
+                await turn_end
 
     # ---------- 非流式 ----------
 

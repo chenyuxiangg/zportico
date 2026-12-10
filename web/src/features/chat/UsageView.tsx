@@ -1,71 +1,132 @@
 import { useMemo } from 'react'
+import { useQuery } from '@tanstack/react-query'
 
-import type { Message } from '../../api/types'
-import { formatCost, formatTokens, formatUsage } from '../../lib/format'
+import { api } from '../../api/client'
+import { formatCost, formatTokens } from '../../lib/format'
 
 interface UsageViewProps {
-  messages: Message[]
+  sessionId: string | null
+  /** 当前模型（别名或 provider/model）：用于把输入 token 换算成上下文占用。 */
+  model?: string | null
 }
 
-/** 用量（v2 最小版）：会话总计 + 每条有计量的消息。M4 补每 turn 口径与上下文环。 */
-export function UsageView({ messages }: UsageViewProps) {
-  const rows = useMemo(() => messages.filter((message) => message.usage), [messages])
-  const totals = useMemo(
-    () =>
-      rows.reduce(
-        (acc, message) => {
-          const usage = message.usage!
-          return {
-            input: acc.input + (usage.input_tokens ?? 0),
-            output: acc.output + (usage.output_tokens ?? 0),
-            cached: acc.cached + (usage.cached_tokens ?? 0),
-            cost: acc.cost + (usage.cost_usd ?? 0),
-            requests: acc.requests + 1,
-          }
-        },
-        { input: 0, output: 0, cached: 0, cost: 0, requests: 0 },
-      ),
-    [rows],
-  )
+/** 用量（v2）：会话总计 + 每 turn 一行（token / 费用 / step 数）。 */
+export function UsageView({ sessionId, model }: UsageViewProps) {
+  const catalogQuery = useQuery({
+    queryKey: ['catalog'],
+    queryFn: api.catalog,
+    staleTime: 60_000,
+    retry: false,
+  })
+  // 目录里按 id / provider/model 找窗口大小；别名或未发现时不给环
+  const contextWindow = useMemo(() => {
+    if (!model) return null
+    for (const vendor of catalogQuery.data?.vendors ?? []) {
+      for (const item of vendor.models ?? []) {
+        if (item.id === model || `${vendor.provider}/${item.id}` === model) {
+          return item.context_window ?? null
+        }
+      }
+    }
+    return null
+  }, [catalogQuery.data, model])
+  const usageQuery = useQuery({
+    queryKey: ['usage-turns', sessionId],
+    queryFn: () => api.usageTurns(sessionId ?? ''),
+    enabled: Boolean(sessionId),
+    retry: false,
+  })
+  const lastInput = useMemo(() => {
+    const items = usageQuery.data?.items ?? []
+    return items.length ? items[items.length - 1].input_tokens : 0
+  }, [usageQuery.data])
 
-  if (rows.length === 0) {
+  if (!sessionId) {
+    return <p className="flex flex-1 items-center justify-center text-13 text-ink-3">先选一个会话。</p>
+  }
+  if (usageQuery.isLoading) {
+    return <p className="flex flex-1 items-center justify-center text-13 text-ink-3">正在读取用量…</p>
+  }
+  if (usageQuery.isError) {
     return (
-      <div className="flex flex-1 items-center justify-center">
-        <p className="text-13 text-ink-3">这个会话还没有计量数据。</p>
-      </div>
+      <p className="flex flex-1 items-center justify-center text-13 text-bad">
+        {usageQuery.error instanceof Error ? usageQuery.error.message : '读取用量失败'}
+      </p>
+    )
+  }
+  const items = usageQuery.data?.items ?? []
+  const totals = usageQuery.data?.totals
+
+  if (items.length === 0) {
+    return (
+      <p className="flex flex-1 items-center justify-center text-13 text-ink-3">
+        这个会话还没有计量数据。
+      </p>
     )
   }
 
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 overflow-y-auto px-5 py-5">
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-        <StatCell label="输入" value={formatTokens(totals.input)} />
-        <StatCell label="输出" value={formatTokens(totals.output)} />
-        <StatCell label="缓存读" value={formatTokens(totals.cached)} />
-        <StatCell label="费用" value={formatCost(totals.cost)} />
+        <StatCell label="输入" value={formatTokens(totals?.input_tokens)} />
+        <StatCell label="输出" value={formatTokens(totals?.output_tokens)} />
+        <StatCell label="缓存读" value={formatTokens(totals?.cached_tokens)} />
+        <StatCell label="费用" value={formatCost(totals?.cost_usd)} />
       </div>
+
+      {contextWindow && contextWindow > 0 ? (
+        <div className="flex items-center gap-3 rounded-[var(--radius-card)] border border-line bg-surface px-3 py-2">
+          <ContextRing ratio={lastInput / contextWindow} />
+          <div className="min-w-0">
+            <p className="tnum text-13 text-ink">最近一轮上下文 {Math.round((lastInput / contextWindow) * 100)}%</p>
+            <p className="tnum text-[11px] text-ink-3">
+              {formatTokens(lastInput)} / {formatTokens(contextWindow)} tokens
+            </p>
+          </div>
+        </div>
+      ) : null}
 
       <div className="overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface">
         <div className="flex items-center gap-2 border-b border-line bg-surface-2 px-3 py-1.5 text-[11px] text-ink-3">
-          <span>消息</span>
+          <span>每 turn</span>
           <span className="ml-auto">用量</span>
         </div>
-        {rows.map((message, index) => (
-          <div key={message.id} className="flex items-center gap-2 border-b border-line px-3 py-1.5 text-13 last:border-b-0">
-            <span className="truncate text-ink-2">
-              #{index + 1} · {message.role === 'assistant' ? '助手' : message.role}
+        {items.map((item, index) => (
+          <div
+            key={item.turn_id}
+            className="flex items-center gap-2 border-b border-line px-3 py-1.5 text-13 last:border-b-0"
+          >
+            <span className="shrink-0 text-ink-2">Turn {index + 1}</span>
+            <span className="tnum min-w-0 flex-1 truncate text-right text-[11.5px] text-ink-3">
+              {item.steps} step · {formatTokens(item.input_tokens)} in ·{' '}
+              {formatTokens(item.output_tokens)} out
             </span>
-            <span className="tnum ml-auto shrink-0 text-[11.5px] text-ink-3">
-              {formatUsage(message.usage)}
+            <span className="tnum w-16 shrink-0 text-right text-[11.5px] text-ink-2">
+              {formatCost(item.cost_usd)}
             </span>
           </div>
         ))}
       </div>
 
       <p className="tnum text-center text-[11px] text-ink-3">
-        会话总计 · {formatCost(totals.cost)} · {totals.requests} 次请求
+        会话总计 · {formatCost(totals?.cost_usd)} · {totals?.turns ?? 0} 轮
       </p>
     </div>
+  )
+}
+
+function ContextRing({ ratio }: { ratio: number }) {
+  const percent = Math.max(0, Math.min(1, ratio))
+  return (
+    <span
+      className="relative h-10 w-10 shrink-0 rounded-full"
+      style={{
+        background: `conic-gradient(var(--ade-accent) ${percent * 360}deg, var(--ade-line) 0deg)`,
+      }}
+      aria-hidden="true"
+    >
+      <span className="absolute inset-[4px] rounded-full bg-surface" />
+    </span>
   )
 }
 

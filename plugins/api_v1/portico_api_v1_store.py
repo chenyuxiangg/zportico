@@ -73,6 +73,7 @@ def _message_dict(row: sqlite3.Row) -> dict[str, Any]:
         "created_at": row["created_at"],
         "item_type": row["item_type"] if "item_type" in keys else "message",
         "meta": json.loads(row["meta_json"] or "{}") if "meta_json" in keys else {},
+        "turn_id": row["turn_id"] if "turn_id" in keys else None,
     }
 
 
@@ -286,6 +287,7 @@ class SessionStore:
         usage: dict[str, Any] | None = None,
         status: str = "completed",
         message_id: str | None = None,
+        turn_id: str | None = None,
     ) -> dict[str, Any]:
         """追加一条会话条目。条目种类由 `item_type` 区分（message / function_call / …）。"""
         ident = message_id or new_id("msg")
@@ -295,8 +297,8 @@ class SessionStore:
             self._conn.execute(
                 "INSERT INTO messages"
                 " (id, session_id, parent_id, role, content_json, usage_json, status, created_at,"
-                "  item_type, meta_json, seq)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "  item_type, meta_json, seq, turn_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     ident,
                     session_id,
@@ -309,6 +311,7 @@ class SessionStore:
                     item_type,
                     json.dumps(meta or {}, ensure_ascii=False),
                     seq,
+                    turn_id,
                 ),
             )
         return {
@@ -322,6 +325,7 @@ class SessionStore:
             "created_at": now,
             "item_type": item_type,
             "seq": seq,
+            "turn_id": turn_id,
         }
 
     def add_message(
@@ -334,6 +338,7 @@ class SessionStore:
         usage: dict[str, Any] | None = None,
         status: str = "completed",
         message_id: str | None = None,
+        turn_id: str | None = None,
     ) -> dict[str, Any]:
         return self.add_item(
             session_id=session_id,
@@ -344,6 +349,7 @@ class SessionStore:
             usage=usage,
             status=status,
             message_id=message_id,
+            turn_id=turn_id,
         )
 
     def list_messages(
@@ -387,6 +393,50 @@ class SessionStore:
             (session_id,),
         ).fetchall()
         return [_item_dict(row) for row in rows]
+
+    def usage_by_turn(self, session_id: str) -> list[dict[str, Any]]:
+        """按 turn 聚合用量（M4-c）：一条助手消息带的是这一轮的总用量。"""
+        rows = self._conn.execute(
+            "SELECT turn_id, usage_json, created_at FROM messages"
+            " WHERE session_id = ? AND usage_json IS NOT NULL AND turn_id IS NOT NULL"
+            " ORDER BY seq ASC",
+            (session_id,),
+        ).fetchall()
+        turns: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            turn_id = str(row["turn_id"])
+            bucket = turns.setdefault(
+                turn_id,
+                {
+                    "turn_id": turn_id,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "cached_tokens": 0,
+                    "cost_usd": 0.0,
+                    "steps": 0,
+                    "created_at": row["created_at"],
+                },
+            )
+            try:
+                usage = json.loads(row["usage_json"] or "{}")
+            except json.JSONDecodeError:
+                usage = {}
+            for key in ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens"):
+                bucket[key] += int(usage.get(key) or 0)
+            bucket["cost_usd"] += float(usage.get("cost_usd") or 0)
+        if turns:
+            step_rows = self._conn.execute(
+                "SELECT turn_id, COUNT(*) AS steps FROM session_events"
+                " WHERE session_id = ? AND type = 'step.end' GROUP BY turn_id",
+                (session_id,),
+            ).fetchall()
+            for row in step_rows:
+                bucket = turns.get(str(row["turn_id"]))
+                if bucket is not None:
+                    bucket["steps"] = int(row["steps"])
+        # 按轮次出现顺序（created_at 升序）
+        return sorted(turns.values(), key=lambda item: item["created_at"])
 
     # ---------- 事件流 ----------
 
@@ -437,7 +487,8 @@ class SessionStore:
             created_at, ident = decode_cursor(cursor)
             sql += " AND (created_at > ? OR (created_at = ? AND id > ?))"
             params += [created_at, created_at, ident]
-        sql += " ORDER BY created_at ASC, id ASC LIMIT ?"
+        # 同一毫秒落库的行（轨迹事件是批量写）按 seq 排，避免随机 id 打乱账本顺序
+        sql += " ORDER BY created_at ASC, seq ASC, id ASC LIMIT ?"
         params.append(limit + 1)
         rows = self._conn.execute(sql, params).fetchall()
         items = []

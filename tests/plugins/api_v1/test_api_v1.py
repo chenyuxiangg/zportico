@@ -165,10 +165,13 @@ async def test_events_are_recorded_for_each_turn(client):
     assert types[0] == "turn.context"
     assert "text.delta" in types
     assert "usage" in types
-    # seq 与 SSE 帧 id 一一对应（turn.context 的 seq 是 0，不参与）
+    # seq 与 SSE 帧 id 一一对应（turn.context 是 0；轨迹事件从 1e6 起排，不参与）
     frame_ids = sorted(frame["id"] for frame in frames if "id" in frame)
-    event_seqs = sorted(event["seq"] for event in events if event["seq"] > 0)
+    event_seqs = sorted(event["seq"] for event in events if 0 < event["seq"] < 1_000_000)
     assert event_seqs == frame_ids
+    # 轨迹事件：一轮有 start/end 与至少一个 step
+    assert "turn.start" in types and "turn.end" in types
+    assert "step.start" in types and "step.end" in types
     # 上下文记着这一轮的消息与别名
     context = events[0]["payload"]
     assert context["turn_id"] == turn_id

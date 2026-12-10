@@ -179,8 +179,14 @@ async def test_second_round_request_is_recorded_separately(client):
     late = next(e for e in turn["events"] if e["type"] == "request.bound")
     assert late["payload"]["round"] == 2
     assert late["payload"]["request"]["items"][-1]["type"] == "function_call_output"
-    # 后续各轮的留痕排在响应事件之后，回放顺序不乱
-    assert late["seq"] > max(e["seq"] for e in turn["events"] if e["type"] != "request.bound")
+    # 后续各轮的留痕排在响应事件之后、轨迹账本之前，回放顺序不乱
+    response_seqs = [
+        e["seq"]
+        for e in turn["events"]
+        if e["type"] != "request.bound" and 0 < e["seq"] < 1_000_000
+    ]
+    assert late["seq"] > max(response_seqs)
+    assert late["seq"] < 1_000_000 + 1_000
 
 
 # ---------- 审批挂起与恢复 ----------

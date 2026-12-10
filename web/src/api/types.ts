@@ -38,6 +38,8 @@ export interface Message {
   item_type?: string
   /** 工具条目的附加信息（call_id / name / arguments / vendor）。 */
   meta?: Record<string, unknown>
+  /** 这一条属于哪一轮（与事件流 turn_id 同源，用来按轮分组）。 */
+  turn_id?: string | null
 }
 
 /** 一个会话。 */
@@ -95,6 +97,30 @@ export interface FileEntry {
 export interface FileListResponse {
   path: string
   entries: FileEntry[]
+}
+
+/** 每轮用量（GET /sessions/{id}/usage/turns）。 */
+export interface TurnUsage {
+  turn_id: string
+  input_tokens: number
+  output_tokens: number
+  reasoning_tokens: number
+  cached_tokens: number
+  cost_usd: number
+  steps: number
+  created_at: string
+}
+
+export interface UsageTurnsResponse {
+  items: TurnUsage[]
+  totals: {
+    input_tokens: number
+    output_tokens: number
+    reasoning_tokens: number
+    cached_tokens: number
+    cost_usd: number
+    turns: number
+  }
 }
 
 export interface FileContentResponse {
