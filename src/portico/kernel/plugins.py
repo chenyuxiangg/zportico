@@ -5,6 +5,7 @@
 能力级启停不需要重启：停用时内核调用插件的 `teardown`，并注销它登记的
 能力、钩子、路由与事件订阅；连接、定时器与后台任务由插件自己的 teardown 释放。
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -36,7 +37,7 @@ from .storage import StorageFactory
 KERNEL_API = "1"
 _ID_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$")
 _PERM_RE = re.compile(
-    r"^(storage:(sqlite|vectors|duckdb)|secrets:read|network:(none|egress)|fs\.(read|write):.+)$"
+    r"^(storage:(sqlite|vectors|duckdb)|secrets:read|network:(none|egress)|fs\.(read|write):.+|process:spawn)$"
 )
 
 
@@ -178,14 +179,18 @@ class PluginManager:
     def _validate_manifest(self, manifest: PluginManifest) -> None:
         pid = manifest.id
         if manifest.api != KERNEL_API:
-            raise ManifestError(f"插件 {pid} 声明的内核 API 版本 {manifest.api} 与内核 {KERNEL_API} 不兼容")
+            raise ManifestError(
+                f"插件 {pid} 声明的内核 API 版本 {manifest.api} 与内核 {KERNEL_API} 不兼容"
+            )
         if not _ID_RE.match(pid):
             raise ManifestError(f"插件 id 非法：{pid}（应形如 domain.name）")
         module, _, class_name = manifest.entry.partition(":")
         if not module or not class_name:
             raise ManifestError(f"插件 {pid} 的 entry 必须是 '模块名:类名'")
         if manifest.isolation != "inproc":
-            raise ManifestError(f"插件 {pid} 的隔离级别 {manifest.isolation} 暂未支持（计划在 M5 补齐）")
+            raise ManifestError(
+                f"插件 {pid} 的隔离级别 {manifest.isolation} 暂未支持（计划在 M5 补齐）"
+            )
         for name in manifest.hooks:
             if name not in HOOK_METAS:
                 raise ManifestError(f"插件 {pid} 声明了未知钩子 {name}")
@@ -270,7 +275,9 @@ class PluginManager:
                 spec.loader.exec_module(module)
             except Exception as exc:
                 sys.modules.pop(module_name, None)
-                raise PluginLoadError(f"插件 {record.manifest.id} 的入口模块导入失败：{exc}") from exc
+                raise PluginLoadError(
+                    f"插件 {record.manifest.id} 的入口模块导入失败：{exc}"
+                ) from exc
             return module
         try:
             return importlib.import_module(module_name)
@@ -310,7 +317,9 @@ class PluginManager:
                 fn=fn,
                 priority=spec.priority if spec.priority is not None else DEFAULT_PRIORITY,
                 fail=spec.fail or meta.default_fail,
-                timeout_ms=spec.timeout_ms if spec.timeout_ms is not None else meta.default_timeout_ms,
+                timeout_ms=spec.timeout_ms
+                if spec.timeout_ms is not None
+                else meta.default_timeout_ms,
             )
             decl = manifest.hooks.get(spec.name)
             if decl is not None:
@@ -370,7 +379,9 @@ class PluginManager:
 
     def _missing_dependencies(self, record: PluginRecord) -> list[str]:
         missing = [dep for dep in record.manifest.depends if not self.is_active(dep)]
-        missing += [f"能力 {cap}" for cap in record.manifest.requires if self._capabilities.get(cap) is None]
+        missing += [
+            f"能力 {cap}" for cap in record.manifest.requires if self._capabilities.get(cap) is None
+        ]
         return missing
 
     async def start(self, plugin_id: str) -> PluginRecord:
@@ -386,7 +397,9 @@ class PluginManager:
             record.state = PluginState.LOADED
             record.instance = self._instantiate(record)
             record.ctx = self._build_context(record)
-            await asyncio.wait_for(record.instance.setup(record.ctx), timeout=self._config.setup_timeout_s)
+            await asyncio.wait_for(
+                record.instance.setup(record.ctx), timeout=self._config.setup_timeout_s
+            )
             record.setup_done = True
             unprovided = [cap for cap in record.manifest.provides if cap not in record.provided]
             if unprovided:
@@ -433,7 +446,9 @@ class PluginManager:
             record.relay = None
         if teardown and record.instance is not None:
             try:
-                await asyncio.wait_for(record.instance.teardown(), timeout=self._config.setup_timeout_s)
+                await asyncio.wait_for(
+                    record.instance.teardown(), timeout=self._config.setup_timeout_s
+                )
             except Exception as exc:  # noqa: BLE001
                 self._logger.warning("插件 %s 的 teardown 失败：%s", plugin_id, exc)
         self._capabilities.revoke_plugin(plugin_id)
@@ -464,7 +479,8 @@ class PluginManager:
         record.state = PluginState.DISABLED
         record.error = None if reason == "disabled" else reason
         await self._events.publish(
-            "plugin.state_changed", {"plugin_id": plugin_id, "state": record.state.value, "reason": reason}
+            "plugin.state_changed",
+            {"plugin_id": plugin_id, "state": record.state.value, "reason": reason},
         )
         return record
 
@@ -489,7 +505,9 @@ class PluginManager:
         """哪些插件硬依赖它：depends 里有它，或它独占提供了别人 requires 的能力。"""
         return self._hard_dependents(plugin_id)
 
-    async def disable(self, plugin_id: str, *, force: bool = False, reason: str = "disabled") -> PluginRecord:
+    async def disable(
+        self, plugin_id: str, *, force: bool = False, reason: str = "disabled"
+    ) -> PluginRecord:
         self.get(plugin_id)  # 未知插件直接抛错
         dependents = self._hard_dependents(plugin_id)
         if dependents and not force:
@@ -529,7 +547,11 @@ class PluginManager:
         self.validate()
         results: list[dict[str, Any]] = []
         for record in self.records():
-            item: dict[str, Any] = {"id": record.manifest.id, "ok": not record.invalid, "error": record.error}
+            item: dict[str, Any] = {
+                "id": record.manifest.id,
+                "ok": not record.invalid,
+                "error": record.error,
+            }
             if item["ok"]:
                 try:
                     record.instance = self._instantiate(record)

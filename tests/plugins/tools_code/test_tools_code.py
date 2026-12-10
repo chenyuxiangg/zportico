@@ -1,0 +1,365 @@
+"""契约测试：tools.code 的六个代码工具（ADE M1-c）。
+
+分两层：
+- 提供者直测：每个工具的语义、上限与围栏拒绝（context 里传会话工作区）；
+- 运行时契约：read 免审批直接执行、write 挂起等审批、批准后落盘。
+
+环境收敛与超时杀进程组在 bash 用例里验证；OS 沙箱（Seatbelt）归 M1-d 的
+zgraph 辅助二进制，这里只保证「未批准不执行 + 路径逃逸拒绝」。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from plugins.tools_code.portico_tools_code import CodeTools, Config
+from portico.kernel.tooling import ToolCall
+
+TOOLS_DIR = Path(__file__).resolve().parents[3] / "plugins" / "tools_code"
+SSE_DIR = Path(__file__).resolve().parents[3] / "plugins" / "stream_sse"
+TOOL_RUNTIME_DIR = Path(__file__).resolve().parents[3] / "plugins" / "tool_runtime"
+
+
+@pytest.fixture
+def ws(tmp_path: Path) -> Path:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "src").mkdir()
+    (root / "src" / "calc.py").write_text(
+        "def divide(a, b):\n    return a / b\n\n\ndef twice(x):\n    return x * 2\n",
+        encoding="utf-8",
+    )
+    return root
+
+
+@pytest.fixture
+def tools(ws: Path) -> CodeTools:
+    return CodeTools(Config(), allow_bash=True, logger=None)  # type: ignore[arg-type]
+
+
+def ctx(ws: Path) -> dict[str, object]:
+    return {"session_id": "sess_x", "workspace": str(ws)}
+
+
+def spec_names(tools: CodeTools) -> list[str]:
+    return [spec.name for spec in tools.tools()]
+
+
+def approval_map(tools: CodeTools) -> dict[str, bool]:
+    return {spec.name: spec.requires_approval for spec in tools.tools()}
+
+
+# ---------- 注册表 ----------
+
+
+def test_registers_six_tools(tools: CodeTools):
+    assert spec_names(tools) == ["read", "glob", "grep", "write", "edit", "bash"]
+
+
+def test_approval_semantics(tools: CodeTools):
+    approvals = approval_map(tools)
+    assert approvals["read"] is False
+    assert approvals["glob"] is False
+    assert approvals["grep"] is False
+    assert approvals["write"] is True
+    assert approvals["edit"] is True
+    assert approvals["bash"] is True
+
+
+def test_bash_can_be_disabled(tmp_path: Path):
+    tools = CodeTools(Config(enabled_tools=["read", "bash"]), allow_bash=False, logger=None)  # type: ignore[arg-type]
+    assert spec_names(tools) == ["read"]
+
+
+# ---------- read ----------
+
+
+async def test_read_returns_numbered_lines(tools: CodeTools, ws: Path):
+    result = await tools.execute("read", {"path": "src/calc.py"}, context=ctx(ws))
+    meta = result.meta
+    assert meta["path"] == "src/calc.py"
+    assert meta["lines"] == 6
+    assert "1\tdef divide" in result.value
+
+
+async def test_read_offset_and_limit(tools: CodeTools, ws: Path):
+    result = await tools.execute(
+        "read", {"path": "src/calc.py", "offset": 2, "limit": 2}, context=ctx(ws)
+    )
+    assert result.value.count("\n") == 1
+    assert result.meta["offset"] == 2
+    assert result.meta["truncated"] is True
+
+
+async def test_read_rejects_escape(tools: CodeTools, tmp_path: Path, ws: Path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    with pytest.raises(ValueError, match="path_escape"):
+        await tools.execute("read", {"path": str(outside)}, context=ctx(ws))
+
+
+async def test_read_rejects_sensitive(tools: CodeTools, ws: Path):
+    (ws / ".env").write_text("TOKEN=1", encoding="utf-8")
+    with pytest.raises(ValueError, match="sensitive"):
+        await tools.execute("read", {"path": ".env"}, context=ctx(ws))
+
+
+async def test_read_rejects_binary(tools: CodeTools, ws: Path):
+    (ws / "blob.bin").write_bytes(b"\0\1\2binary")
+    with pytest.raises(ValueError, match="binary_file"):
+        await tools.execute("read", {"path": "blob.bin"}, context=ctx(ws))
+
+
+async def test_requires_workspace(tools: CodeTools):
+    with pytest.raises(ValueError, match="no_workspace"):
+        await tools.execute("read", {"path": "x"}, context={"session_id": "s"})
+
+
+# ---------- glob / grep ----------
+
+
+async def test_glob_matches_and_prunes(tools: CodeTools, ws: Path):
+    (ws / "src" / "extra.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "node_modules").mkdir()
+    (ws / "node_modules" / "junk.py").write_text("junk\n", encoding="utf-8")
+    result = await tools.execute("glob", {"pattern": "**/*.py"}, context=ctx(ws))
+    matches = result.value.splitlines()
+    assert "src/calc.py" in matches
+    assert "src/extra.py" in matches
+    assert not any("node_modules" in m for m in matches)
+
+
+async def test_grep_returns_path_line_text(tools: CodeTools, ws: Path):
+    result = await tools.execute("grep", {"pattern": "return", "include": "*.py"}, context=ctx(ws))
+    assert "src/calc.py:2:     return a / b" in result.value
+    assert result.meta["files"] == 1
+
+
+async def test_grep_invalid_regex(tools: CodeTools, ws: Path):
+    with pytest.raises(ValueError, match="invalid_args"):
+        await tools.execute("grep", {"pattern": "(unclosed"}, context=ctx(ws))
+
+
+# ---------- write / edit ----------
+
+
+async def test_write_creates_file_with_diff_meta(tools: CodeTools, ws: Path):
+    result = await tools.execute(
+        "write", {"path": "docs/note.md", "content": "# hi\n"}, context=ctx(ws)
+    )
+    assert (ws / "docs" / "note.md").read_text(encoding="utf-8") == "# hi\n"
+    assert result.meta["path"] == "docs/note.md"
+    assert result.meta["added"] == 1
+    assert result.meta["removed"] == 0
+    assert "+# hi" in result.meta["diff"]
+
+
+async def test_write_overwrite_diff_counts(tools: CodeTools, ws: Path):
+    (ws / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    result = await tools.execute(
+        "write", {"path": "a.txt", "content": "one\nTWO\nthree\n"}, context=ctx(ws)
+    )
+    assert result.meta["added"] == 2
+    assert result.meta["removed"] == 1
+
+
+async def test_write_rejects_sensitive(tools: CodeTools, ws: Path):
+    with pytest.raises(ValueError, match="sensitive"):
+        await tools.execute(
+            "write", {"path": "certs/server.pem", "content": "key"}, context=ctx(ws)
+        )
+
+
+async def test_write_rejects_directory_target(tools: CodeTools, ws: Path):
+    with pytest.raises(ValueError, match="not_regular_file"):
+        await tools.execute("write", {"path": "src", "content": "x"}, context=ctx(ws))
+
+
+async def test_edit_unique_match(tools: CodeTools, ws: Path):
+    result = await tools.execute(
+        "edit",
+        {
+            "path": "src/calc.py",
+            "old_string": "return a / b",
+            "new_string": "return a / b if b else 0",
+        },
+        context=ctx(ws),
+    )
+    text = (ws / "src" / "calc.py").read_text(encoding="utf-8")
+    assert "return a / b if b else 0" in text
+    assert result.meta["replacements"] == 1
+
+
+async def test_edit_no_match(tools: CodeTools, ws: Path):
+    with pytest.raises(ValueError, match="no_match"):
+        await tools.execute(
+            "edit",
+            {"path": "src/calc.py", "old_string": "不存在", "new_string": "x"},
+            context=ctx(ws),
+        )
+
+
+async def test_edit_ambiguous_match_requires_replace_all(tools: CodeTools, ws: Path):
+    (ws / "dup.txt").write_text("ab ab\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="ambiguous_match"):
+        await tools.execute(
+            "edit", {"path": "dup.txt", "old_string": "ab", "new_string": "cd"}, context=ctx(ws)
+        )
+    result = await tools.execute(
+        "edit",
+        {"path": "dup.txt", "old_string": "ab", "new_string": "cd", "replace_all": True},
+        context=ctx(ws),
+    )
+    assert (ws / "dup.txt").read_text(encoding="utf-8") == "cd cd\n"
+    assert result.meta["replacements"] == 2
+
+
+# ---------- bash ----------
+
+
+async def test_bash_runs_in_workspace(tools: CodeTools, ws: Path):
+    (ws / "hello.txt").write_text("hi\n", encoding="utf-8")
+    result = await tools.execute("bash", {"command": "cat hello.txt && pwd"}, context=ctx(ws))
+    assert "hi" in result.value
+    assert result.meta["exit_code"] == 0
+    assert result.meta["cwd"] == str(ws)
+
+
+async def test_bash_exit_code_and_stderr(tools: CodeTools, ws: Path):
+    result = await tools.execute("bash", {"command": "echo boom >&2; exit 3"}, context=ctx(ws))
+    assert result.meta["exit_code"] == 3
+    assert "boom" in result.value
+
+
+async def test_bash_output_head_tail_truncation(tools: CodeTools, ws: Path):
+    result = await tools.execute(
+        "bash", {"command": "python3 -c \"print('x'*60000)\""}, context=ctx(ws)
+    )
+    assert len(result.value) < 40000
+    assert "输出已截断" in result.value
+
+
+async def test_bash_timeout_kills_process_group(tools: CodeTools, ws: Path):
+    result = await tools.execute(
+        "bash", {"command": "sleep 30 & wait", "timeout_s": 1}, context=ctx(ws)
+    )
+    assert result.meta["timed_out"] is True
+    assert result.meta["exit_code"] in (-9, -15, None)
+
+
+async def test_bash_command_too_long(tools: CodeTools, ws: Path):
+    with pytest.raises(ValueError, match="command_too_long"):
+        await tools.execute("bash", {"command": "echo " + "x" * 9000}, context=ctx(ws))
+
+
+async def test_bash_env_is_reduced(tools: CodeTools, ws: Path):
+    result = await tools.execute(
+        "bash",
+        {
+            "command": "python3 -c \"import os; print('HOME='+os.environ.get('HOME','')); print('MYVAR='+os.environ.get('MYVAR','unset'))\""
+        },
+        context=ctx(ws),
+    )
+    assert f"HOME={ws}" in result.value
+    assert "MYVAR=unset" in result.value
+
+
+# ---------- 运行时契约 ----------
+
+
+@pytest.fixture
+async def rt_client(make_harness):
+    """只装 tool.runtime + tools.code，走真实插件装配（含 depends 顺序）。"""
+    harness = make_harness()
+    harness.register_fakes()
+    await harness.load(TOOL_RUNTIME_DIR)
+    await harness.load(TOOLS_DIR)
+    try:
+        yield harness
+    finally:
+        await harness.stop()
+
+
+def _code_provider(harness) -> CodeTools:
+    providers = [
+        binding.impl
+        for binding in harness.kernel.capabilities.providers("tool_provider")
+        if getattr(binding.impl, "plugin_id", "") == "tools.code"
+    ]
+    assert providers, "tools.code 没有注册 tool_provider 能力"
+    return providers[0]
+
+
+async def test_runtime_approval_flow(rt_client, tmp_path: Path):
+    """write：先挂起 → 拒绝不落盘 → 批准后落盘并带 meta → always 后不再问。"""
+    harness = rt_client
+    workspace = tmp_path / "rt_ws"
+    workspace.mkdir()
+    runtime = harness.kernel.capabilities.require("tool_runtime")
+    provider = _code_provider(harness)
+    names = {spec.name for spec in provider.tools()}
+    assert "write" in names
+    assert {spec.name for spec in provider.tools() if spec.requires_approval} <= {
+        "write",
+        "edit",
+        "bash",
+    }
+
+    def call(cid: str) -> ToolCall:
+        return ToolCall(call_id=cid, name="write", arguments={"path": "a.txt", "content": "hello"})
+
+    # 1) 首次调用要挂起等审批
+    decision = await runtime.decide(call("call_1"), session_id="sess_rt", request_id="req_rt")
+    assert decision.action == "suspend"
+
+    # 2) 拒绝：结果回填 denied，文件没写
+    runtime.decide_approval("call_1", session_id="sess_rt", decision="deny")
+    outcome = await runtime.execute(
+        call("call_1"), session_id="sess_rt", context={"workspace": str(workspace)}
+    )
+    assert outcome.status == "denied"
+    assert not (workspace / "a.txt").exists()
+
+    # 3) 批准后执行：文件落盘，meta 带 path 与 diff
+    decision = await runtime.decide(call("call_2"), session_id="sess_rt", request_id="req_rt")
+    assert decision.action == "suspend"
+    runtime.decide_approval("call_2", session_id="sess_rt", decision="approve")
+    decision = await runtime.decide(call("call_2"), session_id="sess_rt", request_id="req_rt")
+    assert decision.action == "execute"
+    outcome = await runtime.execute(
+        call("call_2"), session_id="sess_rt", context={"workspace": str(workspace)}
+    )
+    assert outcome.status == "ok"
+    assert (workspace / "a.txt").read_text(encoding="utf-8") == "hello"
+    assert outcome.meta["path"] == "a.txt"
+    assert outcome.meta["added"] == 1
+
+    # 4) 单次批准不算会话授权：新调用仍要挂起
+    decision = await runtime.decide(call("call_3"), session_id="sess_rt", request_id="req_rt")
+    assert decision.action == "suspend"
+
+    # 5) always：写会话级授权后，同类调用直接执行
+    runtime.decide_approval("call_3", session_id="sess_rt", decision="always")
+    decision = await runtime.decide(call("call_4"), session_id="sess_rt", request_id="req_rt")
+    assert decision.action == "execute"
+
+
+async def test_runtime_executes_read_without_approval(rt_client, tmp_path: Path):
+    """read 免审批直接执行；路径按会话工作区解析。"""
+    harness = rt_client
+    workspace = tmp_path / "rt_ws2"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "src" / "m.py").write_text("print('ok')\n", encoding="utf-8")
+    runtime = harness.kernel.capabilities.require("tool_runtime")
+
+    call = ToolCall(call_id="call_r1", name="read", arguments={"path": "src/m.py"})
+    decision = await runtime.decide(call, session_id="sess_r", request_id="req_r")
+    assert decision.action == "execute"
+    outcome = await runtime.execute(
+        call, session_id="sess_r", context={"workspace": str(workspace)}
+    )
+    assert outcome.status == "ok"
+    assert "print('ok')" in outcome.output
+    assert outcome.meta["path"] == "src/m.py"
