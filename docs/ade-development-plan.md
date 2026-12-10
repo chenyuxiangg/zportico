@@ -126,7 +126,8 @@
 
 **M1 里程碑（沙箱与工具就位）完成**：工作区模型、工具执行上下文、六工具、zgraph 后端适配、系统提示词全部落地，质量门全绿。
 
-- [ ] M2 worktree
+- [x] M2-a worktree 管理（`feat/ade-worktree`，2026-12-10）：`kernel/worktree.py` 的 `WorktreeService`——`git worktree add <repo>/.ade/worktrees/<session> -b ade/<session> [base_ref]`，`.ade/` 写进 `.git/info/exclude` 本地忽略；失败降级为目录工作区（`worktree_status=degraded`）；状态接口返回脏标记、领先提交数与 numstat diff；绑定仓库的会话在 api.v1 建会话时自动开 worktree
+- [x] M2-b 合并流（`feat/ade-worktree`，2026-12-10）：`GET /sessions/{id}/worktree`（分支/变更文件/提交数）、`POST /sessions/{id}/merge`（主仓库脏则 409，`merge --no-ff`，合并后置 `merged`）、`DELETE /sessions/{id}` 对未合并分支要求 `confirm=true` 并移除 worktree（分支保留）。实测 509 项通过、plugin check 9 个插件全绿
 - [ ] M3 UI v2
 - [ ] M4 轨迹/用量/移动端
 - [ ] M5 技能
