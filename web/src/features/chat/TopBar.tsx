@@ -1,6 +1,4 @@
-import type { CatalogResponse, ModelsResponse } from '../../api/types'
 import { MenuIcon } from '../../components/icons'
-import { ModelPicker } from './ModelPicker'
 
 export type MainView = 'chat' | 'events' | 'usage'
 
@@ -8,10 +6,6 @@ interface TopBarProps {
   title: string
   branch?: string | null
   worktreeStatus?: string
-  models: ModelsResponse | undefined
-  catalog: CatalogResponse | undefined
-  model: string | null
-  onModelChange: (model: string) => void
   view: MainView
   onViewChange: (view: MainView) => void
   sidebarOpen: boolean
@@ -63,10 +57,6 @@ export function TopBar({
   title,
   branch,
   worktreeStatus,
-  models,
-  catalog,
-  model,
-  onModelChange,
   view,
   onViewChange,
   sidebarOpen,
@@ -104,12 +94,7 @@ export function TopBar({
           </span>
         ) : null}
         <div className="ml-auto flex shrink-0 items-center gap-2">
-          {mobile ? null : (
-            <>
-              <ModelPicker models={models} catalog={catalog} value={model} onChange={onModelChange} />
-              <Tabs view={view} onViewChange={onViewChange} />
-            </>
-          )}
+          {mobile ? null : <Tabs view={view} onViewChange={onViewChange} />}
           {mobile && onOpenPanel ? (
             <button
               type="button"

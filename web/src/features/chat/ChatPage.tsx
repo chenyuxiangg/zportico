@@ -8,6 +8,7 @@ import { useMediaQuery, MOBILE_QUERY } from '../../lib/useMediaQuery'
 import { Composer } from './Composer'
 import { TrajectoryView } from './TrajectoryView'
 import { MessageList } from './MessageList'
+import { ModelMenu } from './ModelMenu'
 import { messageText } from './MessageBubble'
 import { RightPanel } from './RightPanel'
 import { SessionOverridePanel } from './SessionOverridePanel'
@@ -339,6 +340,36 @@ export function ChatPage() {
     saveOverride(storage, activeSessionId, null)
   }, [activeSessionId, storage])
 
+  // 上下文环：有目录窗口信息时按最近一次请求的输入 token 计算（DSH 的 context meter）
+  const contextWindow = useMemo(() => {
+    if (!selectedModel) return null
+    for (const vendor of catalogQuery.data?.vendors ?? []) {
+      for (const item of vendor.models ?? []) {
+        if (item.id === selectedModel || `${vendor.provider}/${item.id}` === selectedModel) {
+          return item.context_window ?? null
+        }
+      }
+    }
+    // 别名：看它第一个部署
+    const deployment = modelsQuery.data?.aliases?.[selectedModel]?.[0]
+    if (deployment) {
+      for (const vendor of catalogQuery.data?.vendors ?? []) {
+        if (vendor.provider !== deployment.provider) continue
+        const item = vendor.models.find((model) => model.id === deployment.model)
+        if (item) return item.context_window ?? null
+      }
+    }
+    return null
+  }, [selectedModel, catalogQuery.data, modelsQuery.data])
+
+  const contextRatio = useMemo(() => {
+    if (!contextWindow) return null
+    const usage =
+      state.usage ?? [...messages].reverse().find((message) => message.usage)?.usage ?? null
+    if (!usage) return null
+    return Math.min(1, (usage.input_tokens ?? 0) / contextWindow)
+  }, [contextWindow, state.usage, messages])
+
   const workspaceLabel = useMemo(() => {
     const path = activeSession?.workspace ?? null
     if (!path) return null
@@ -406,10 +437,6 @@ export function ChatPage() {
               title={title}
               branch={activeSession?.branch}
               worktreeStatus={activeSession?.worktree_status}
-              models={modelsQuery.data}
-              catalog={catalogQuery.data}
-              model={selectedModel}
-              onModelChange={setSelectedModel}
               view={view}
               onViewChange={setView}
               sidebarOpen={sidebarOpen}
@@ -465,7 +492,15 @@ export function ChatPage() {
               onSend={handleSend}
               onStop={stop}
               streaming={isStreaming}
-              modelLabel={selectedModel ?? undefined}
+              modelControl={
+                <ModelMenu
+                  models={modelsQuery.data}
+                  catalog={catalogQuery.data}
+                  value={selectedModel}
+                  onChange={setSelectedModel}
+                />
+              }
+              contextRatio={contextRatio}
               toolsCount={tools.length}
               toolsOn={toolsOn}
               onToggleTools={() => setToolsOn((on) => !on)}

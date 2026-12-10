@@ -110,7 +110,7 @@ export function MessageList({
           ))}
 
           {stream.text ? (
-            <div className="max-w-[85%] text-14 leading-relaxed text-ink">
+            <div className="w-full text-14 leading-relaxed text-ink">
               <Markdown>{stream.text}</Markdown>
             </div>
           ) : stream.status === 'streaming' ? (
