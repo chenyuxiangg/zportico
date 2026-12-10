@@ -175,3 +175,12 @@
   `deploy/docker-entrypoint.sh` 首次种配置、`deploy/portico.container.yaml` 容器默认配置。
 - **文档**：`docs/docker.md`（部署、目录、远程访问回环限制、沙箱验证、特权取舍、原生 Linux）。
 - **验证**：在 Ubuntu 22.04 / Docker 29.9 的 `ali_hy` 上跑真机用例（见 acceptance §11）。
+
+## CI：tag 自动发布镜像（2026-12-11）
+
+- `.github/workflows/release-image.yml`：GitHub Actions，`push.tags: ['**']` 触发（跳过 tag 删除），
+  Buildx 构建 `linux/amd64`，打上 Git tag 与 `latest`，推送
+  `crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico`。
+- 使用 `ALIYUN_ACR_USERNAME` / `ALIYUN_ACR_PASSWORD` 两个仓库 Secret；GHA 缓存加速重复构建；
+  `provenance: false` 保持单 manifest。
+- 文档：[docs/ci.md](ci.md)（ACR 仓库前提、Secrets、发布与拉取命令、本地复现）。
