@@ -1,3 +1,5 @@
+import { Settings } from 'lucide-react'
+
 import { MenuIcon } from '../../components/icons'
 
 export type MainView = 'chat' | 'events' | 'usage'
@@ -111,9 +113,9 @@ export function TopBar({
             onClick={onOpenSettings}
             aria-label="设置"
             title="设置"
-            className="rounded p-1.5 text-ink-3 hover:bg-surface-2 hover:text-ink"
+            className="flex h-9 w-9 items-center justify-center rounded-[8px] text-ink-3 hover:bg-surface-2 hover:text-ink"
           >
-            ⚙
+            <Settings className="h-[20px] w-[20px]" strokeWidth={1.6} aria-hidden="true" />
           </button>
         </div>
       </div>
