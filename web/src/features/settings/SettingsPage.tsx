@@ -66,10 +66,21 @@ function describe(result: SettingsWriteResponse): string {
   return parts.join('；')
 }
 
-export function SettingsPage({ onClose }: { onClose: () => void }) {
+export function SettingsPage({
+  onClose,
+  sessionId,
+}: {
+  onClose: () => void
+  sessionId?: string | null
+}) {
   const queryClient = useQueryClient()
   const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.settings })
   const agentQuery = useQuery({ queryKey: ['settings-agent'], queryFn: api.agentSettings, retry: false })
+  const skillsQuery = useQuery({
+    queryKey: ['skills', sessionId],
+    queryFn: () => api.listSkills(sessionId ?? undefined),
+    retry: false,
+  })
   const catalogQuery = useQuery({ queryKey: ['catalog'], queryFn: api.catalog, staleTime: 60_000 })
   const themeMode = useThemeStore((state) => state.mode)
   const setThemeMode = useThemeStore((state) => state.setMode)
@@ -540,6 +551,60 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
                 </Button>
               </div>
             </div>
+          </section>
+
+          {/* ---------- 技能 ---------- */}
+          <section className="flex flex-col gap-3">
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-ink">技能</h2>
+              <span className="text-13 text-ink-3">
+                {skillsQuery.data && !skillsQuery.data.available
+                  ? 'skills 插件未启用'
+                  : 'SKILL.md · 目录注入 + 按需加载'}
+              </span>
+            </div>
+            {skillsQuery.isError ? (
+              <p className="text-13 text-bad">读取技能失败：{skillsQuery.error.message}</p>
+            ) : null}
+            {skillsQuery.data?.items.length ? (
+              <div className="overflow-hidden rounded-lg border border-line bg-surface">
+                {skillsQuery.data.items.map((skill) => (
+                  <div
+                    key={skill.name}
+                    className="flex items-start gap-3 border-b border-line px-3 py-2 last:border-b-0"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="text-13 font-medium text-ink">
+                        {skill.name}
+                        <span className="ml-2 font-normal text-ink-3">{skill.description}</span>
+                      </p>
+                      <p className="truncate text-[11px] text-ink-3" title={skill.path}>
+                        {skill.source}
+                        {skill.license ? ` · ${skill.license}` : ''} · {skill.path}
+                      </p>
+                    </div>
+                    <Button
+                      variant={skill.enabled ? 'secondary' : 'ghost'}
+                      size="sm"
+                      aria-pressed={skill.enabled}
+                      onClick={async () => {
+                        try {
+                          await api.setSkillEnabled(skill.name, !skill.enabled)
+                          await skillsQuery.refetch()
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : '切换技能失败')
+                        }
+                      }}
+                    >
+                      {skill.enabled ? '已启用' : '已停用'}
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+            {skillsQuery.data && skillsQuery.data.items.length === 0 ? (
+              <p className="text-13 text-ink-3">没有发现技能。放到 ~/.ade/skills 或工作区 .ade/skills 下。</p>
+            ) : null}
           </section>
 
           {/* ---------- 外观 ---------- */}

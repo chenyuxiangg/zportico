@@ -18,6 +18,7 @@ import type {
   Page,
   PluginInfo,
   Session,
+  SkillListResponse,
   WorktreeStatusResponse,
   MergeResponse,
   FileListResponse,
@@ -141,6 +142,19 @@ export const api = {
     request<FileListResponse>(
       `/sessions/${encodeURIComponent(id)}/files?path=${encodeURIComponent(path)}`,
     ),
+
+  /** 技能目录；传 sessionId 时按该会话工作区发现。 */
+  listSkills: (sessionId?: string) =>
+    request<SkillListResponse>(
+      `/skills${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''}`,
+    ),
+
+  /** 启用 / 停用技能。 */
+  setSkillEnabled: (name: string, enabled: boolean) =>
+    request<{ name: string; enabled: boolean }>(`/skills/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    }),
 
   /** 每轮用量（M4-c）：token / 费用 / step 数 + 会话总计。 */
   usageTurns: (id: string) =>

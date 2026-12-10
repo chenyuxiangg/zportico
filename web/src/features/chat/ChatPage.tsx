@@ -399,7 +399,7 @@ export function ChatPage() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         {settingsOpen ? (
-          <SettingsPage onClose={() => setSettingsOpen(false)} />
+          <SettingsPage onClose={() => setSettingsOpen(false)} sessionId={activeSessionId} />
         ) : (
           <>
             <TopBar

@@ -181,6 +181,21 @@ export interface SettingsSnapshot {
   secrets: { name: string; configured: boolean }[]
 }
 
+/** GET /api/v1/skills 的一项。 */
+export interface SkillInfo {
+  name: string
+  description: string
+  source: string
+  path: string
+  enabled: boolean
+  license: string
+}
+
+export interface SkillListResponse {
+  items: SkillInfo[]
+  available: boolean
+}
+
 /** GET /api/v1/settings/agent 的响应：agent 段只读视图。 */
 export interface AgentSettingsResponse {
   allowed_roots: string[]

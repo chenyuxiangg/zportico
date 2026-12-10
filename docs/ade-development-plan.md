@@ -136,7 +136,9 @@
 - [x] M4-b 轨迹页（2026-12-10）：`TrajectoryView` 把事件流折成 turn → step → tool 账本：计时总览（LLM 时间/工具时间/平均首字节）、每轮标题与状态、step 行（耗时/TTFT/input→output）、tool 行（名称/路径/+−/exit code/耗时/状态）、点行展开记录检查器（完整 payload）；事件分页取全量（接口单页 200）
 - [x] M4-c 用量页（2026-12-10）：新端点 `GET /sessions/{id}/usage/turns`（按 turn 聚合消息用量 + step 数，含会话总计）；用量页改为每 turn 一行（N 步 · in · out · 费用）与四个数值块；上下文环在目录能匹配到模型窗口时显示（别名/未发现时隐藏）；对话按轮分组显示「第 N 轮」分隔
 - [x] M4-d 移动端（2026-12-10）：<768px 单列——会话列表为左抽屉、文件/Worktree 为右抽屉（点击遮罩关闭）、顶栏两行（标题行 + 分支与视图 tab 行）、输入框 16px 防聚焦缩放、触控目标 ≥44px、safe-area 底部留白、`viewport-fit=cover`；CDP 以 393×852（DPR2, mobile）实机视口验证无横向溢出
-- [ ] M5 技能
+- [x] M5-a 技能运行时（`feat/ade-skills`，2026-12-10）：新增 `skills.ade` 插件——SKILL.md 解析（YAML frontmatter、kebab-case 名必须与目录一致、description ≤1024 字）、发现优先级 `<worktree>/.ade/skills` → `~/.ade/skills` → `agent.skills_dirs` → `bundled/skills`（单层不递归、同名先到先得）、目录注入（启用项、≤4096 字截断）、`skill` 工具按需加载正文（≤32 KiB 首尾截断）、启停覆盖存插件 SQLite；`on_llm_pre` 钩子注入 `skills` 系统块；api.v1 新增 `GET /skills` 与 `PUT /skills/{name}`（本机同源校验）
+- [x] M5-b 内置技能（`feat/ade-skills`）：7 个 bundled 技能——`ade-ui`（v2 token + 规则，references 收录 ibelick/ui-skills 与 jakubkrehel/skills 的 MIT 正文并附 ATTRIBUTION）、`ade-worktree`、`ade-test`、`office` / `office-docx` / `office-pptx` / `office-xlsx`
+- [x] M5-c 技能设置页（`feat/ade-skills`）：设置页「技能」区展示名称/描述/来源/许可/路径，一键启停（保存到插件库）并即时刷新
 - [ ] M6 自闭环
 
 ## 7. UI 验收截图（2026-12-10，隔离网关 + Chrome 无头）

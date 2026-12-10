@@ -22,6 +22,8 @@ from .types import ContentPart, Item
 TOOL_RUNTIME_CAPABILITY = "tool_runtime"
 #: 工具提供者的能力名：任何插件都能通过它把自己的一组工具交给运行时。
 TOOL_PROVIDER_CAPABILITY = "tool_provider"
+#: 技能目录的能力名：api.v1 与设置页靠它列技能、改启停；没装 skills 插件时为空。
+SKILLS_CAPABILITY = "skills"
 
 #: 审批决定。`always` = 批准这一次，并且本会话内同名工具不再问。
 ApprovalDecision = Literal["approve", "deny", "always"]
@@ -394,6 +396,7 @@ def close_dangling_calls(items: list[Item], *, reason: str) -> tuple[list[Item],
 
 
 __all__ = [
+    "SKILLS_CAPABILITY",
     "TOOL_PROVIDER_CAPABILITY",
     "TOOL_RUNTIME_CAPABILITY",
     "ApprovalDecision",
