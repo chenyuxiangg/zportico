@@ -16,24 +16,13 @@ import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
-import type { DeploymentSetting, SettingsRaw, SettingsWriteResponse, VendorSetting } from '../../api/types'
+import type { SettingsRaw, SettingsWriteResponse, VendorSetting } from '../../api/types'
 import { useThemeStore } from '../../lib/theme'
 import { Button } from '../../components/Button'
 import { ChevronIcon } from '../../components/icons'
-import {
-  PRIORITY_MAX,
-  PRIORITY_MIN,
-  aliasNames,
-  draftsFromSnapshot,
-  emptyVendorDraft,
-  findPriorityProblem,
-  modelsPayload,
-  vendorsPayload,
-  type VendorDraft,
-} from './settingsDraft'
+import { draftsFromSnapshot, emptyVendorDraft, vendorsPayload, type VendorDraft } from './settingsDraft'
 
 type Tab = 'models' | 'sandbox' | 'skills' | 'appearance' | 'advanced'
-type ModelTab = 'providers' | 'routing'
 
 const TABS: { key: Tab; label: string }[] = [
   { key: 'models', label: '模型' },
@@ -119,12 +108,6 @@ interface ProviderEditorState {
   advancedOpen: boolean
 }
 
-interface AliasEditorState {
-  alias: string
-  /** 是否是本次新加的别名（保存前允许改名字）。 */
-  isNew: boolean
-}
-
 interface SectionHeaderProps {
   title: string
   hint?: string | null
@@ -197,12 +180,7 @@ export function SettingsPage({
   const setThemeMode = useThemeStore((state) => state.setMode)
 
   const [tab, setTab] = useState<Tab>('models')
-  const [modelTab, setModelTab] = useState<ModelTab>('providers')
   const [vendors, setVendors] = useState<VendorDraft[] | null>(null)
-  const [models, setModels] = useState<Record<string, DeploymentSetting[]> | null>(null)
-  const [defaultAlias, setDefaultAlias] = useState('')
-  const [newAlias, setNewAlias] = useState('')
-  const [expandedAlias, setExpandedAlias] = useState<AliasEditorState | null>(null)
   const [providerEditor, setProviderEditor] = useState<ProviderEditorState | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null)
   const [busy, setBusy] = useState(false)
@@ -228,10 +206,7 @@ export function SettingsPage({
   // 快照第一次到达时把草稿填上；之后以用户编辑为准，不被轮询覆盖
   useEffect(() => {
     if (!settingsQuery.data || vendors !== null) return
-    const drafts = draftsFromSnapshot(settingsQuery.data)
-    setVendors(drafts.vendors)
-    setModels(drafts.models)
-    setDefaultAlias(drafts.defaultAlias)
+    setVendors(draftsFromSnapshot(settingsQuery.data).vendors)
   }, [settingsQuery.data, vendors])
 
   useEffect(() => {
@@ -369,31 +344,6 @@ export function SettingsPage({
     })()
   }
 
-  // ---------- 别名 ----------
-
-  const updateDeployment = (alias: string, index: number, patch: Partial<DeploymentSetting>) =>
-    setModels((current) => ({
-      ...(current ?? {}),
-      [alias]: (current?.[alias] ?? []).map((item, i) => (i === index ? { ...item, ...patch } : item)),
-    }))
-
-  const saveModels = () => {
-    if (!models) return
-    const problem = findPriorityProblem(models)
-    if (problem) {
-      setError(problem)
-      setNotice(null)
-      return
-    }
-    const payload = modelsPayload(models)
-    void (async () => {
-      const ok = await run(async () =>
-        describe(await api.putModels(payload, { default: defaultAlias || null })),
-      )
-      if (ok) setExpandedAlias(null)
-    })()
-  }
-
   const providerSaved = (provider: string): VendorSetting | undefined =>
     snapshot?.vendors.find((item) => item.provider === provider.trim())
 
@@ -412,8 +362,6 @@ export function SettingsPage({
       .split(',')
       .map((item) => item.trim())
       .filter(Boolean)
-    const refMatch = /^\$\{secret:([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(draft.key.trim())
-    const secretName = refMatch ? refMatch[1] : secretNameFor(draft.provider)
     return (
       <div className="flex flex-col gap-4 rounded-[var(--radius-card)] border border-line bg-surface p-4 shadow-card">
         <div className="flex items-center gap-2">
@@ -450,16 +398,6 @@ export function SettingsPage({
               setProviderEditor({ ...providerEditor, secretValue: event.target.value })
             }
           />
-          <span className="text-[11px] text-ink-3">
-            保存为 <code>{secretName}</code>，服务商引用{' '}
-            <code>{'${secret:' + secretName + '}'}</code>
-            {saved ? (
-              <span className={saved.key_configured ? 'text-ok' : 'text-warn'}>
-                {' · '}
-                {saved.key_configured ? '当前密钥已配置' : '当前引用未配置'}
-              </span>
-            ) : null}
-          </span>
           {saved ? (
             <label className="flex items-center gap-2 text-[11px] text-ink-3">
               <input
@@ -479,8 +417,8 @@ export function SettingsPage({
           <div className="flex items-center gap-2">
             <span className="text-13 font-medium text-ink">模型</span>
             <span className="text-[11px] text-ink-3">
-              目录发现 {discovered.length} 个 · 自定义 {extraRows.length} 个
-            </span>
+            {discovered.length + extraRows.length}
+          </span>
             <button
               type="button"
               className="ml-auto text-[11px] text-accent hover:underline"
@@ -497,7 +435,7 @@ export function SettingsPage({
                 <div key={modelIndex} className="flex items-center gap-2 border-b border-line px-2 py-1.5 last:border-b-0">
                   <input
                     value={model}
-                    placeholder="模型 id，如 glm-4.7"
+                    placeholder="模型 id"
                     onChange={(event) => {
                       const next = [...extraRows]
                       next[modelIndex] = event.target.value
@@ -520,16 +458,6 @@ export function SettingsPage({
                 </div>
               ))}
             </div>
-          ) : (
-            <p className="text-[11px] text-ink-3">
-              没有自定义模型；目录发现的型号会自动出现在模型选择器里。
-            </p>
-          )}
-          {discovered.length ? (
-            <p className="truncate text-[11px] text-ink-3" title={discovered.map((m) => m.id).join('、')}>
-              目录：{discovered.slice(0, 8).map((m) => m.id).join('、')}
-              {discovered.length > 8 ? ' …' : ''}
-            </p>
           ) : null}
         </div>
 
@@ -544,7 +472,6 @@ export function SettingsPage({
             className="flex w-full items-center gap-2 px-3 py-2 text-left text-13 text-ink-2 hover:bg-surface-2"
           >
             <span className="font-medium text-ink">自定义设置</span>
-            <span className="text-[11px] text-ink-3">base_url · models_url · 备注 · key 引用</span>
             <ChevronIcon
               className={`ml-auto h-3.5 w-3.5 text-ink-3 transition-transform duration-150 ${
                 providerEditor.advancedOpen ? 'rotate-180' : ''
@@ -554,7 +481,7 @@ export function SettingsPage({
           {providerEditor.advancedOpen ? (
             <div className="grid grid-cols-1 gap-3 border-t border-line bg-surface-2 px-3 py-3 sm:grid-cols-2">
               <Field
-                label="provider（LiteLLM 认的名字，保存后固定）"
+                label="provider"
                 value={draft.provider}
                 onChange={(value) => patchProviderDraft({ provider: value })}
                 placeholder="zhipu"
@@ -573,7 +500,7 @@ export function SettingsPage({
                 placeholder="https://open.bigmodel.cn/api/paas/v4"
               />
               <Field
-                label="models_url（留空取 base_url/models）"
+                label="models_url"
                 value={draft.models_url}
                 onChange={(value) => patchProviderDraft({ models_url: value })}
               />
@@ -583,7 +510,7 @@ export function SettingsPage({
                 onChange={(value) => patchProviderDraft({ note: value })}
               />
               <Field
-                label="key 引用（高级；一般由上面的 API Key 自动生成）"
+                label="key 引用"
                 value={draft.key}
                 onChange={(value) => patchProviderDraft({ key: value })}
                 placeholder="${secret:ZHIPU_API_KEY}"
@@ -597,7 +524,7 @@ export function SettingsPage({
 
   const renderProvidersPage = () => (
     <section className="flex flex-col gap-3">
-      <SectionHeader title="模型服务商" hint={snapshot?.config_path}>
+      <SectionHeader title="模型服务商">
         <Button variant="primary" size="sm" disabled={busy} onClick={() => openProviderEditor(null)}>
           ＋ 添加模型服务商
         </Button>
@@ -659,184 +586,7 @@ export function SettingsPage({
         })}
       </div>
       <p className="text-[11px] text-ink-3">
-        同一时间只打开一张编辑器卡片；保存会写入 portico.yaml 与 secrets.yaml（密钥 0600、不回显）。
       </p>
-    </section>
-  )
-
-  const renderRoutingPage = () => (
-    <section className="flex flex-col gap-3">
-      <SectionHeader title="路由别名" hint={snapshot?.models_path}>
-        <label className="flex items-center gap-1.5 text-[11px] text-ink-3">
-          默认
-          <select
-            className="h-7 rounded-[6px] border border-line-strong bg-surface px-1.5 text-13 text-ink focus:border-accent focus:outline-none"
-            value={defaultAlias}
-            onChange={(event) => setDefaultAlias(event.target.value)}
-          >
-            <option value="">（不设）</option>
-            {aliasNames(models ?? {}).map((alias) => (
-              <option key={alias} value={alias}>
-                {alias}
-              </option>
-            ))}
-          </select>
-        </label>
-        <Button variant="primary" size="sm" disabled={busy} onClick={saveModels}>
-          保存别名与路由
-        </Button>
-      </SectionHeader>
-
-      {expandedAlias ? (
-        <div className="flex flex-col gap-3 rounded-[var(--radius-card)] border border-line bg-surface p-4 shadow-card">
-          <div className="flex items-center gap-2">
-            <h3 className="text-15 font-semibold text-ink">
-              {expandedAlias.isNew ? '添加别名' : `编辑别名 ${expandedAlias.alias}`}
-            </h3>
-            <div className="ml-auto flex items-center gap-2">
-              <Button size="sm" onClick={() => setExpandedAlias(null)} disabled={busy}>
-                取消
-              </Button>
-              <Button variant="primary" size="sm" onClick={saveModels} disabled={busy}>
-                保存
-              </Button>
-            </div>
-          </div>
-          {(models?.[expandedAlias.alias] ?? []).map((deployment, index) => (
-            <div key={index} className="grid grid-cols-1 items-end gap-2 sm:grid-cols-[1fr_1fr_90px_1.4fr_auto]">
-              <Field
-                label="provider"
-                value={deployment.provider}
-                onChange={(value) => updateDeployment(expandedAlias.alias, index, { provider: value })}
-              />
-              <Field
-                label="model"
-                value={deployment.model}
-                onChange={(value) => updateDeployment(expandedAlias.alias, index, { model: value })}
-              />
-              <Field
-                label={`priority ${PRIORITY_MIN}–${PRIORITY_MAX}`}
-                type="number"
-                min={PRIORITY_MIN}
-                max={PRIORITY_MAX}
-                value={String(deployment.priority ?? 100)}
-                onChange={(value) =>
-                  updateDeployment(expandedAlias.alias, index, {
-                    priority: value.trim() === '' ? 100 : Number(value),
-                  })
-                }
-              />
-              <Field
-                label="base_url（可空）"
-                value={deployment.base_url ?? ''}
-                onChange={(value) => updateDeployment(expandedAlias.alias, index, { base_url: value || null })}
-              />
-              <Button
-                variant="ghost"
-                size="sm"
-                aria-label="删除这个部署"
-                onClick={() =>
-                  setModels((current) => ({
-                    ...(current ?? {}),
-                    [expandedAlias.alias]: (current?.[expandedAlias.alias] ?? []).filter((_, i) => i !== index),
-                  }))
-                }
-              >
-                ✕
-              </Button>
-            </div>
-          ))}
-          <div className="flex items-center gap-2">
-            <Button
-              size="sm"
-              onClick={() =>
-                setModels((current) => ({
-                  ...(current ?? {}),
-                  [expandedAlias.alias]: [
-                    ...(current?.[expandedAlias.alias] ?? []),
-                    { provider: '', model: '', priority: 100 },
-                  ],
-                }))
-              }
-            >
-              ＋ 添加部署
-            </Button>
-            <Button
-              variant="danger"
-              size="sm"
-              onClick={() => {
-                setModels((current) => {
-                  const next = { ...(current ?? {}) }
-                  delete next[expandedAlias.alias]
-                  return next
-                })
-                if (defaultAlias === expandedAlias.alias) setDefaultAlias('')
-                setExpandedAlias(null)
-              }}
-            >
-              删除别名
-            </Button>
-          </div>
-        </div>
-      ) : null}
-
-      <div className="overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface">
-        {aliasNames(models ?? {}).map((alias) => {
-          const deployments = models?.[alias] ?? []
-          return (
-            <ListRow
-              key={alias}
-              title={<span className="font-mono">{alias}</span>}
-              meta={
-                deployments.length
-                  ? deployments
-                      .slice(0, 2)
-                      .map((item) => `${item.provider}/${item.model}`)
-                      .join(' · ') + (deployments.length > 2 ? ` · +${deployments.length - 2}` : '')
-                  : '没有部署'
-              }
-              badges={
-                defaultAlias === alias ? (
-                  <span className="shrink-0 rounded bg-accent-soft px-1 py-px text-[10px] text-accent">
-                    默认
-                  </span>
-                ) : null
-              }
-              onClick={() => setExpandedAlias({ alias, isNew: false })}
-              actions={
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setExpandedAlias({ alias, isNew: false })}
-                >
-                  编辑
-                </Button>
-              }
-            />
-          )
-        })}
-        <div className="flex items-center gap-2 px-2.5 py-2">
-          <input
-            value={newAlias}
-            onChange={(event) => setNewAlias(event.target.value)}
-            placeholder="新别名，如 smart"
-            aria-label="新别名"
-            className="h-7 w-40 rounded-[6px] border border-line-strong bg-surface px-2 text-13 text-ink placeholder:text-ink-3 focus:border-accent focus:outline-none"
-          />
-          <Button
-            size="sm"
-            onClick={() => {
-              const name = newAlias.trim()
-              if (!name) return
-              setModels((current) => ({ ...(current ?? {}), [name]: [] }))
-              setExpandedAlias({ alias: name, isNew: true })
-              setNewAlias('')
-            }}
-          >
-            ＋ 添加别名
-          </Button>
-        </div>
-      </div>
     </section>
   )
 
@@ -871,9 +621,6 @@ export function SettingsPage({
             </button>
           ))}
         </nav>
-        <p className="mt-auto px-4 py-3 text-[10.5px] leading-relaxed text-ink-3">
-          写入器：配置落盘前会复核；密钥 0600、只写不回显。
-        </p>
       </aside>
 
       {/* 右内容 */}
@@ -902,41 +649,11 @@ export function SettingsPage({
               <p className="text-13 text-bad">读取配置失败：{settingsQuery.error.message}</p>
             ) : null}
 
-            {tab === 'models' ? (
-              <>
-                <div className="flex items-center gap-1 border-b border-line">
-                  {(
-                    [
-                      ['providers', '模型服务商'],
-                      ['routing', '路由别名'],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => setModelTab(key)}
-                      aria-current={modelTab === key ? 'page' : undefined}
-                      className={`-mb-px border-b-2 px-2.5 pb-1.5 text-13 ${
-                        modelTab === key
-                          ? 'border-accent font-medium text-ink'
-                          : 'border-transparent text-ink-3 hover:text-ink'
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                {vendors && models
-                  ? modelTab === 'providers'
-                    ? renderProvidersPage()
-                    : renderRoutingPage()
-                  : null}
-              </>
-            ) : null}
+            {tab === 'models' && vendors ? renderProvidersPage() : null}
 
             {tab === 'sandbox' ? (
               <section className="flex flex-col gap-3">
-                <SectionHeader title="沙箱与 agent" hint="写入 portico.yaml（.bak 保留）">
+                <SectionHeader title="沙箱与 agent">
                   <Button
                     variant="primary"
                     size="sm"
@@ -992,7 +709,7 @@ export function SettingsPage({
                   <div className="flex flex-col gap-3 rounded-[var(--radius-card)] border border-line bg-surface p-3">
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <label className="flex flex-col gap-1 text-[11px] text-ink-3">
-                        允许的目录（每行一个，必须存在）
+                        允许的目录
                         <textarea
                           rows={3}
                           value={agentDraft.rootsText}
@@ -1004,12 +721,12 @@ export function SettingsPage({
                       </label>
                       <div className="flex flex-col gap-2">
                         <Field
-                          label="默认工作区（须在允许目录内）"
+                          label="默认工作区"
                           value={agentDraft.defaultWorkspace}
                           onChange={(value) => setAgentDraft({ ...agentDraft, defaultWorkspace: value })}
                         />
                         <Field
-                          label="worktree 根（仓库内相对路径）"
+                          label="worktree 根"
                           value={agentDraft.worktreesRoot}
                           onChange={(value) => setAgentDraft({ ...agentDraft, worktreesRoot: value })}
                         />
@@ -1017,7 +734,7 @@ export function SettingsPage({
                     </div>
                     <div className="grid grid-cols-1 items-center gap-3 sm:grid-cols-2">
                       <Field
-                        label="工具循环上限（1–100 轮）"
+                        label="工具循环上限"
                         type="number"
                         min={1}
                         max={100}
@@ -1036,7 +753,7 @@ export function SettingsPage({
                       </label>
                     </div>
                     <label className="flex flex-col gap-1 text-[11px] text-ink-3">
-                      质量门命令（每行 name: command，顺序执行）
+                      质量门命令
                       <textarea
                         rows={3}
                         value={agentDraft.gateText}
@@ -1044,10 +761,9 @@ export function SettingsPage({
                         onChange={(event) => setAgentDraft({ ...agentDraft, gateText: event.target.value })}
                         className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:border-accent focus:outline-none"
                       />
-                      <span className="text-[11px] text-ink-3">在会话 worktree 里执行；任一失败会拒绝合并。</span>
                     </label>
                     <label className="flex flex-col gap-1 text-[11px] text-ink-3">
-                      额外技能目录（每行一个，可选）
+                      额外技能目录
                       <textarea
                         rows={2}
                         value={agentDraft.skillsText}
@@ -1055,9 +771,6 @@ export function SettingsPage({
                         className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:border-accent focus:outline-none"
                       />
                     </label>
-                    <p className="text-[11px] text-ink-3">
-                      helper：{agentQuery.data.zgraph_tool_bin || '随包 zgraph-tool-exec'} · 内核改动仍需重启
-                    </p>
                   </div>
                 ) : (
                   <p className="text-13 text-ink-3">读取中…</p>
@@ -1119,7 +832,7 @@ export function SettingsPage({
 
             {tab === 'appearance' ? (
               <section className="flex flex-col gap-3">
-                <SectionHeader title="外观" hint="保存在本机浏览器，不写进配置文件" />
+                <SectionHeader title="外观" />
                 <div className="flex flex-wrap items-center gap-2">
                   {(
                     [
@@ -1144,10 +857,7 @@ export function SettingsPage({
             {tab === 'advanced' ? (
               <section className="flex flex-col gap-4">
                 <div className="flex flex-col gap-2">
-                  <SectionHeader title="配置原文" hint="看原文 / 手写配置" />
-                  <p className="rounded-[var(--radius-card)] border border-line bg-surface-2 px-3 py-2 text-[11.5px] leading-relaxed text-warn">
-                    保存会重写文件：手写注释会被冲掉，原文件留在同目录的 <code>.bak</code> 里。
-                  </p>
+                  <SectionHeader title="配置原文" />
                   <div className="flex flex-wrap items-center gap-2">
                     <Button size="sm" onClick={() => void toggleRaw('config')}>
                       {rawOpen === 'config' ? '收起 portico.yaml' : '看 portico.yaml 原文'}
@@ -1155,11 +865,6 @@ export function SettingsPage({
                     <Button size="sm" onClick={() => void toggleRaw('models')}>
                       {rawOpen === 'models' ? '收起 models.yaml' : '看 models.yaml 原文'}
                     </Button>
-                    {raw?.redacted ? (
-                      <span className="text-[11px] text-warn">
-                        原文里有 {raw.redacted} 处疑似明文密钥，已盖成 ***
-                      </span>
-                    ) : null}
                   </div>
                   {rawError ? <p className="text-13 text-bad">读取原文失败：{rawError}</p> : null}
                   {rawOpen && raw ? (
@@ -1170,8 +875,7 @@ export function SettingsPage({
                 </div>
 
                 <div className="flex flex-col gap-2">
-                  <SectionHeader title="密钥" hint={snapshot?.secrets_path}>
-                    <span className="text-[11px] text-ink-3">0600 · 只写不回显</span>
+                  <SectionHeader title="密钥">
                   </SectionHeader>
                   <div className="overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface">
                     {(snapshot?.secrets ?? []).map((secret) => (
@@ -1197,7 +901,7 @@ export function SettingsPage({
                     <div className="grid grid-cols-1 gap-2 border-t border-line bg-surface-2 px-3 py-3 sm:grid-cols-[1fr_1.4fr_auto]">
                       <Field label="密钥名" value={secretName} onChange={setSecretName} placeholder="ZHIPU_API_KEY" />
                       <Field
-                        label="密钥值（提交后不再显示）"
+                        label="密钥值"
                         value={secretValue}
                         onChange={setSecretValue}
                         type="password"

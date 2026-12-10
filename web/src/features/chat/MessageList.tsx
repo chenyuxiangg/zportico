@@ -53,9 +53,8 @@ export function MessageList({
   return (
     <div className="mx-auto flex w-full min-w-0 max-w-3xl flex-1 flex-col gap-5 overflow-y-auto px-3 py-4 md:px-5 md:py-6">
       {empty ? (
-        <div className="mx-auto mt-16 max-w-md text-center text-13 text-ink-3">
-          <p className="mb-1 text-15 font-medium text-ink">开始一段对话</p>
-          <p>左侧选择或新建会话，顶栏挑一个模型，然后在下面提问。</p>
+        <div className="mx-auto mt-16 max-w-md text-center">
+          <p className="text-15 font-medium text-ink">开始一段对话</p>
         </div>
       ) : null}
 
