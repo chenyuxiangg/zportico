@@ -1,20 +1,91 @@
 @import "tailwindcss";
 
-@theme {
-  --color-portico-50: #eef4ff;
-  --color-portico-100: #d9e6ff;
-  --color-portico-200: #bcd3ff;
-  --color-portico-300: #8eb6ff;
-  --color-portico-400: #598eff;
-  --color-portico-500: #3366ff;
-  --color-portico-600: #1f47e5;
-  --color-portico-700: #1a37b8;
-  --color-portico-800: #1b3194;
-  --color-portico-900: #1b2d75;
-}
+/* ============ ADE 设计 token v2（docs/design/ade-design-v1.html §4.3） ============
+   规则：组件只引语义层；一个视图只有一个 accent（#4176e6）；
+   状态色只出现在状态文字上；字号 4 档 13/14/15/17；圆角 卡片 12 / 控件 8；阴影管层次、边框管结构。 */
 
 :root {
+  /* 中性 ramp：面 */
+  --ade-bg: #f5f6f7;
+  --ade-surface: #ffffff;
+  --ade-surface-2: #fafbfc;
+  --ade-line: rgb(0 0 0 / 0.07);
+  --ade-line-strong: #dfe2e6;
+  /* 中性 ramp：文字 */
+  --ade-ink: #1a1b1e;
+  --ade-ink-2: #5b6168;
+  --ade-ink-3: #71767f;
+  /* 唯一强调色 */
+  --ade-accent: #4176e6;
+  --ade-accent-soft: #eef4ff;
+  --ade-accent-strong: #2c5fd0;
+  --ade-selected: #e7eefa;
+  /* 状态色（只给状态文字） */
+  --ade-ok: #1a7f4b;
+  --ade-warn: #a05c00;
+  --ade-bad: #c03434;
+  --ade-warn-soft: #fdf3dd;
   color-scheme: light;
+}
+
+[data-theme='dark'] {
+  --ade-bg: #0f1115;
+  --ade-surface: #15181d;
+  --ade-surface-2: #1b1f25;
+  --ade-line: rgb(255 255 255 / 0.08);
+  --ade-line-strong: #2a2f37;
+  --ade-ink: #e8eaed;
+  --ade-ink-2: #a9b0b8;
+  --ade-ink-3: #7b828b;
+  --ade-accent: #7aaaFF;
+  --ade-accent-soft: #16233d;
+  --ade-accent-strong: #9cc0ff;
+  --ade-selected: #1c2b46;
+  --ade-ok: #3ba36d;
+  --ade-warn: #e5a63b;
+  --ade-bad: #e06c6c;
+  --ade-warn-soft: #2c2416;
+  color-scheme: dark;
+}
+
+@theme inline {
+  /* 语义色 → Tailwind 工具类（bg-surface / text-ink-2 / border-line …） */
+  --color-bg: var(--ade-bg);
+  --color-surface: var(--ade-surface);
+  --color-surface-2: var(--ade-surface-2);
+  --color-line: var(--ade-line);
+  --color-line-strong: var(--ade-line-strong);
+  --color-ink: var(--ade-ink);
+  --color-ink-2: var(--ade-ink-2);
+  --color-ink-3: var(--ade-ink-3);
+  --color-accent: var(--ade-accent);
+  --color-accent-soft: var(--ade-accent-soft);
+  --color-accent-strong: var(--ade-accent-strong);
+  --color-selected: var(--ade-selected);
+  --color-ok: var(--ade-ok);
+  --color-warn: var(--ade-warn);
+  --color-bad: var(--ade-bad);
+
+  /* 字号 4 档（行高 1.5–1.6） */
+  --text-13: 0.8125rem; /* 13px 辅助 */
+  --text-13--line-height: 1.55;
+  --text-14: 0.875rem; /* 14px 正文 */
+  --text-14--line-height: 1.6;
+  --text-15: 0.9375rem; /* 15px 小标题 */
+  --text-15--line-height: 1.5;
+  --text-17: 1.0625rem; /* 17px 标题 */
+  --text-17--line-height: 1.4;
+
+  /* 圆角：卡片 12 / 控件 8 / 胶囊 999 */
+  --radius-card: 12px;
+  --radius-control: 8px;
+
+  /* 阴影只用于层次（不用于结构） */
+  --shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 2px 8px rgb(16 24 40 / 0.03);
+  --shadow-pop: 0 8px 24px rgb(16 24 40 / 0.12);
+
+  /* 品牌字：Montserrat 随包后替换；缺失时回退系统字 */
+  --font-brand: Montserrat, ui-sans-serif, system-ui, sans-serif;
 }
 
 html,
@@ -25,17 +96,36 @@ body,
 
 body {
   margin: 0;
-  background-color: #f7f8fa;
-  color: #1f2937;
-  font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
-    "Microsoft YaHei", sans-serif;
+  background-color: var(--ade-bg);
+  color: var(--ade-ink);
+  font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', sans-serif;
+  font-size: 0.875rem;
+  line-height: 1.6;
   -webkit-font-smoothing: antialiased;
 }
 
-/* 流式内容与键盘可达性 */
+/* 焦点环：一个视图只有一个强调色 */
 *:focus-visible {
-  outline: 2px solid var(--color-portico-500);
+  outline: 2px solid var(--ade-accent);
   outline-offset: 2px;
+}
+
+/* 滚动条：细、低对比 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ade-line-strong) transparent;
+}
+
+@media (hover: hover) {
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--ade-line-strong);
+    border-radius: 999px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -45,7 +135,8 @@ body {
   }
 }
 
-/* 模型输出按 Markdown 渲染（react-markdown 禁用原始 HTML） */
+/* ============ 消息正文（Markdown） ============ */
+
 .markdown > *:first-child {
   margin-top: 0;
 }
@@ -64,7 +155,19 @@ body {
 .markdown h4 {
   margin: 0.75rem 0 0.25rem;
   font-weight: 600;
-  color: #1f2937;
+  color: var(--ade-ink);
+  line-height: 1.4;
+}
+
+.markdown h1 {
+  font-size: 1.0625rem;
+}
+.markdown h2 {
+  font-size: 0.9375rem;
+}
+.markdown h3,
+.markdown h4 {
+  font-size: 0.875rem;
 }
 
 .markdown ul {
@@ -84,9 +187,10 @@ body {
 }
 
 .markdown code {
-  background: #f1f5f9;
-  border-radius: 0.25rem;
-  padding: 0.1rem 0.3rem;
+  background: var(--ade-surface-2);
+  border: 1px solid var(--ade-line);
+  border-radius: 4px;
+  padding: 0.05rem 0.3rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.85em;
 }
@@ -94,27 +198,28 @@ body {
 .markdown pre {
   margin: 0.5rem 0;
   overflow-x: auto;
-  border: 1px solid #e2e8f0;
+  border: 1px solid var(--ade-line);
   border-radius: 0.5rem;
-  background: #f8fafc;
+  background: var(--ade-surface-2);
   padding: 0.75rem;
 }
 
 .markdown pre code {
   background: transparent;
+  border: none;
   padding: 0;
 }
 
 .markdown a {
-  color: #1f47e5;
+  color: var(--ade-accent);
   text-decoration: underline;
 }
 
 .markdown blockquote {
   margin: 0.5rem 0;
-  border-left: 3px solid #cbd5e1;
+  border-left: 3px solid var(--ade-line-strong);
   padding-left: 0.75rem;
-  color: #64748b;
+  color: var(--ade-ink-2);
 }
 
 .markdown table {
@@ -125,7 +230,48 @@ body {
 
 .markdown th,
 .markdown td {
-  border: 1px solid #e2e8f0;
+  border: 1px solid var(--ade-line);
   padding: 0.25rem 0.5rem;
   text-align: left;
+}
+
+/* ============ 工具卡与 diff（单行 + 展开） ============ */
+
+.ade-tool-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 0 10px;
+  font-size: 13px;
+  color: var(--ade-ink-2);
+}
+
+.ade-diff {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ade-diff .add {
+  display: block;
+  color: var(--ade-ok);
+  background: color-mix(in srgb, var(--ade-ok) 8%, transparent);
+}
+
+.ade-diff .del {
+  display: block;
+  color: var(--ade-bad);
+  background: color-mix(in srgb, var(--ade-bad) 8%, transparent);
+}
+
+.ade-diff .hunk {
+  color: var(--ade-ink-3);
+}
+
+/* 数值一律等宽数字，避免跳动（设计 §4.2 #8） */
+.tnum {
+  font-variant-numeric: tabular-nums;
 }
