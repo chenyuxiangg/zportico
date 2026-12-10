@@ -85,6 +85,10 @@ class AgentConfig(BaseModel):
     allow_bash_sandbox: bool = True
     skills_dirs: list[str] = Field(default_factory=list)
     self_dev: bool = False
+    #: 合并前的质量门（在 worktree 里按顺序跑；任一失败则拒绝合并）。
+    #: 每项形如 {name, command, timeout_s?}；留空表示不设门禁。
+    quality_gate_commands: list[dict[str, Any]] = Field(default_factory=list)
+    quality_gate_timeout_s: int = 900
 
 
 class PluginConfig(BaseModel):

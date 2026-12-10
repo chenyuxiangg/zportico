@@ -139,7 +139,11 @@
 - [x] M5-a 技能运行时（`feat/ade-skills`，2026-12-10）：新增 `skills.ade` 插件——SKILL.md 解析（YAML frontmatter、kebab-case 名必须与目录一致、description ≤1024 字）、发现优先级 `<worktree>/.ade/skills` → `~/.ade/skills` → `agent.skills_dirs` → `bundled/skills`（单层不递归、同名先到先得）、目录注入（启用项、≤4096 字截断）、`skill` 工具按需加载正文（≤32 KiB 首尾截断）、启停覆盖存插件 SQLite；`on_llm_pre` 钩子注入 `skills` 系统块；api.v1 新增 `GET /skills` 与 `PUT /skills/{name}`（本机同源校验）
 - [x] M5-b 内置技能（`feat/ade-skills`）：7 个 bundled 技能——`ade-ui`（v2 token + 规则，references 收录 ibelick/ui-skills 与 jakubkrehel/skills 的 MIT 正文并附 ATTRIBUTION）、`ade-worktree`、`ade-test`、`office` / `office-docx` / `office-pptx` / `office-xlsx`
 - [x] M5-c 技能设置页（`feat/ade-skills`）：设置页「技能」区展示名称/描述/来源/许可/路径，一键启停（保存到插件库）并即时刷新
-- [ ] M6 自闭环
+- [x] M6-a 质量门（`feat/ade-self-loop`，2026-12-10）：`WorktreeService.run_quality_gate` 在 worktree 里按 `agent.quality_gate_commands` 顺序执行并按项记录 exit code / 耗时 / 输出尾部 / 超时；结果按 HEAD sha 缓存到 api.v1 的 `quality_gates` 表；新增 `POST /sessions/{id}/quality-gate`；合并前自动跑门禁，未通过返回 409 + `details.gate`，主分支不动
+- [x] M6-b 合并与热重载（`feat/ade-self-loop`）：`POST /sessions/{id}/merge` 在质量门通过后 `merge --no-ff`，按变更文件识别受影响的已启用插件并逐个 `reload_plugin`，返回重载结果与「内核改动需重启 / 前端改动需构建」提示；右栏新增质量门按钮、逐项结果（可展开输出）与合并报告
+- [x] M6-c 验收（`feat/ade-self-loop`）：新增 `docs/ade-acceptance.md`（§8 九条逐项状态、自闭环 10 步演示脚本、证据命令、已知限制）；补「模型经 skill 工具加载正文」端到端契约。实测 561 项通过、10 个插件全绿
+
+**M6 结论**：自闭环机制（质量门 → 合并 → 热重载）已可用；真实「用 ADE 开发 ADE」一整轮需要模型密钥后按验收文档 §2 手测。
 
 ## 7. UI 验收截图（2026-12-10，隔离网关 + Chrome 无头）
 

@@ -32,6 +32,7 @@ from starlette.exceptions import HTTPException
 from portico import __version__
 from portico.kernel.errors import Conflict, GatewayError, InvalidRequest, NotFound, PermissionDenied
 from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS, is_sensitive_path
+from portico.kernel.plugins import affected_plugin_ids
 from portico.kernel.prompt import build_system_blocks
 from portico.kernel.settings import SettingsError
 from portico.kernel.storage import migrate
@@ -560,11 +561,38 @@ class WorktreeStatusOut(BaseModel):
     files: list[WorktreeFileOut] = Field(default_factory=list)
 
 
+class GateCheckOut(BaseModel):
+    name: str
+    command: str = ""
+    passed: bool = False
+    exit_code: int | None = None
+    timed_out: bool = False
+    duration_ms: int = 0
+    output: str = ""
+
+
+class QualityGateOut(BaseModel):
+    session_id: str
+    head_sha: str
+    passed: bool = False
+    cached: bool = False
+    checks: list[GateCheckOut] = Field(default_factory=list)
+
+
+class ReloadItemOut(BaseModel):
+    id: str
+    ok: bool = False
+    error: str | None = None
+
+
 class MergeOut(BaseModel):
     session_id: str
     target: str
     branch: str
     summary: str = ""
+    gate: QualityGateOut | None = None
+    reloaded: list[ReloadItemOut] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class FileEntryOut(BaseModel):
@@ -819,6 +847,47 @@ class Plugin(PluginBase):
                 f"会话 {session_id} 没有活跃的 worktree（状态：{session.get('worktree_status')}）"
             )
         return session
+
+    async def _run_gate(self, session: dict[str, Any], worktree: Path) -> dict[str, Any]:
+        """跑质量门并缓存结果（按 HEAD sha）。命令为空时直接通过。"""
+        agent = self._ctx.runtime.config.agent
+        commands = list(getattr(agent, "quality_gate_commands", []) or [])
+        result = await asyncio.to_thread(
+            self.worktrees.run_quality_gate,
+            worktree=worktree,
+            commands=commands,
+            default_timeout_s=float(getattr(agent, "quality_gate_timeout_s", 900)),
+        )
+        head_sha = await asyncio.to_thread(self.worktrees.head_sha, worktree)
+        self.store.save_gate(
+            session["id"], head_sha, passed=bool(result.get("passed")), result=result
+        )
+        return result
+
+    def _gate_out(
+        self, session_id: str, head_sha: str, result: dict[str, Any], *, cached: bool
+    ) -> QualityGateOut:
+        raw_checks = result.get("results") or []
+        checks: list[GateCheckOut] = []
+        for item in raw_checks:
+            checks.append(
+                GateCheckOut(
+                    name=str(item.get("name") or ""),
+                    command=str(item.get("command") or ""),
+                    passed=bool(item.get("passed")),
+                    exit_code=item.get("exit_code"),
+                    timed_out=bool(item.get("timed_out")),
+                    duration_ms=int(item.get("duration_ms") or 0),
+                    output=str(item.get("output") or ""),
+                )
+            )
+        return QualityGateOut(
+            session_id=session_id,
+            head_sha=head_sha,
+            passed=bool(result.get("passed")),
+            cached=cached,
+            checks=checks,
+        )
 
     async def _setup_worktree(
         self, session_id: str, *, repo: Path, base_ref: str | None
@@ -1208,22 +1277,84 @@ class Plugin(PluginBase):
             )
 
         @router.post(
+            "/sessions/{session_id}/quality-gate",
+            response_model=QualityGateOut,
+            summary="在 worktree 里跑质量门（结果按 HEAD 缓存）",
+            responses=ERROR_RESPONSES,
+        )
+        async def run_quality_gate(request: Request, session_id: str) -> QualityGateOut:
+            session = self._require_worktree_session(session_id)
+            worktree = Path(session["workspace"])
+            head_sha = await asyncio.to_thread(self.worktrees.head_sha, worktree)
+            cached = self.store.get_gate(session_id, head_sha)
+            if cached is not None:
+                return self._gate_out(session_id, head_sha, cached["result"], cached=True)
+            result = await self._run_gate(session, worktree)
+            return self._gate_out(session_id, head_sha, result, cached=False)
+
+        @router.post(
             "/sessions/{session_id}/merge",
             response_model=MergeOut,
-            summary="把会话分支 --no-ff 合并回主仓库（需用户确认，质量门在 M6 接入）",
+            summary="质量门通过后把会话分支 --no-ff 合并回主仓库",
             responses=ERROR_RESPONSES,
         )
         async def merge_session(request: Request, session_id: str) -> MergeOut:
             session = self._require_worktree_session(session_id)
-            result = await asyncio.to_thread(
-                self.worktrees.merge, repo=Path(session["repo"]), branch=session["branch"]
+            worktree = Path(session["workspace"])
+            repo = Path(session["repo"])
+            head_sha = await asyncio.to_thread(self.worktrees.head_sha, worktree)
+            cached = self.store.get_gate(session_id, head_sha)
+            if cached is not None:
+                gate_result = cached["result"]
+                gate_cached = True
+            else:
+                gate_result = await self._run_gate(session, worktree)
+                gate_cached = False
+            if not gate_result.get("passed", True):
+                raise Conflict(
+                    "质量门未通过，已拒绝合并；修好测试/检查后再试。",
+                    details={
+                        "gate": self._gate_out(
+                            session_id, head_sha, gate_result, cached=gate_cached
+                        ).model_dump()
+                    },
+                )
+
+            status = await asyncio.to_thread(
+                self.worktrees.status,
+                repo=repo,
+                session_id=session_id,
+                branch=session["branch"],
+                base_ref=session.get("base_ref") or "HEAD",
             )
+            changed = [item["path"] for item in status.files]
+            result = await asyncio.to_thread(self.worktrees.merge, repo=repo, branch=session["branch"])
             self.store.set_worktree(session_id, worktree_status="merged")
+
+            # 合并后热重载改动过的插件；内核与前端改动只能给出重启/构建提示
+            reloaded: list[ReloadItemOut] = []
+            warnings: list[str] = []
+            plugin_ids = affected_plugin_ids(changed, runtime.plugin_infos(), repo)
+            for plugin_id in plugin_ids:
+                try:
+                    await runtime.reload_plugin(plugin_id)
+                    reloaded.append(ReloadItemOut(id=plugin_id, ok=True))
+                except Exception as exc:  # noqa: BLE001 - 重载失败不改写合并结果
+                    reloaded.append(ReloadItemOut(id=plugin_id, ok=False, error=str(exc)))
+                    warnings.append(f"插件 {plugin_id} 重载失败：{exc}")
+            if any(path.startswith("src/portico/kernel/") for path in changed):
+                warnings.append("改动包含内核代码：需要重启网关进程才会生效。")
+            if any(path.startswith("web/") for path in changed):
+                warnings.append("改动包含前端源码：需要 npm run build 重新生成产物。")
+
             return MergeOut(
                 session_id=session_id,
                 target=result["target"],
                 branch=result["branch"],
                 summary=result["summary"],
+                gate=self._gate_out(session_id, head_sha, gate_result, cached=gate_cached),
+                reloaded=reloaded,
+                warnings=warnings,
             )
 
         @router.patch(
