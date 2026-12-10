@@ -291,11 +291,13 @@ async def test_agent_settings_are_readable_and_read_only(client):
     harness.kernel.config.agent.allowed_roots = ["/tmp/code"]
     harness.kernel.config.agent.default_workspace = "/tmp/code"
     harness.kernel.config.agent.allow_bash_sandbox = False
+    harness.kernel.config.agent.bash_sandbox = "bwrap"
     harness.kernel.config.agent.worktrees_root = ".worktrees"
     data = (await http.get("/api/v1/settings/agent")).json()
     assert data["allowed_roots"] == ["/tmp/code"]
     assert data["default_workspace"] == "/tmp/code"
     assert data["allow_bash_sandbox"] is False
+    assert data["bash_sandbox"] == "bwrap"
     assert data["worktrees_root"] == ".worktrees"
     assert data["max_rounds"] == 12
 
@@ -309,6 +311,7 @@ async def test_put_agent_writes_and_applies(client, tmp_path: Path):
         "worktrees_root": ".ade/worktrees",
         "max_rounds": 8,
         "allow_bash_sandbox": False,
+        "bash_sandbox": "none",
         "quality_gate_commands": [{"name": "pytest", "command": "pytest -q"}],
         "quality_gate_timeout_s": 300,
     }
@@ -322,6 +325,7 @@ async def test_put_agent_writes_and_applies(client, tmp_path: Path):
     assert data["allowed_roots"] == [str(tmp_path)]
     assert data["max_rounds"] == 8
     assert data["allow_bash_sandbox"] is False
+    assert data["bash_sandbox"] == "none"
     assert data["quality_gate_commands"] == [{"name": "pytest", "command": "pytest -q"}]
 
     text = config_path.read_text(encoding="utf-8")

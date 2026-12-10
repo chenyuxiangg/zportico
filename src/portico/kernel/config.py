@@ -83,6 +83,9 @@ class AgentConfig(BaseModel):
     zgraph_tool_bin: str = ""
     #: False 时不注册 bash（Linux / 沙箱不可用时的兜底）。
     allow_bash_sandbox: bool = True
+    #: Linux bash 沙箱：auto（Linux 自动用 bubblewrap）/ bwrap（强制）/ none（不套沙箱）。
+    #: macOS 走 zgraph-tool-exec 的 Seatbelt，与此无关。
+    bash_sandbox: Literal["auto", "bwrap", "none"] = "auto"
     skills_dirs: list[str] = Field(default_factory=list)
     self_dev: bool = False
     #: 合并前的质量门（在 worktree 里按顺序跑；任一失败则拒绝合并）。

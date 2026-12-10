@@ -12,6 +12,12 @@
 - zgraph（graph_framework）复用评估：[`docs/zgraph-assessment.md`](docs/zgraph-assessment.md)
 - zgraph 直接集成方案：[`docs/zgraph-integration.md`](docs/zgraph-integration.md)
 
+## 部署（Docker / Linux）
+
+- Docker：`mkdir -p config data workspaces && docker compose up -d --build`，见 [docs/docker.md](docs/docker.md)
+- Linux bash 沙箱：bubblewrap（`apt install bubblewrap`），找不到时 fail-closed（不注册 bash）
+- macOS 仍用随包 `zgraph-tool-exec`（Seatbelt）
+
 ## 快速开始
 
 ```bash

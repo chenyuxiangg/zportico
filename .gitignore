@@ -31,3 +31,8 @@ secrets.yaml
 
 # 本地链接的 zgraph 源码（只提交编译产物，不提交源码）
 .zgraph
+
+# docker compose 运行时目录
+config/
+data/
+workspaces/
