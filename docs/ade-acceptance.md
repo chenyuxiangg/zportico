@@ -38,6 +38,7 @@
 - 轨迹：`docs/assets/ade-ui-trajectory.png`；用量：`docs/assets/ade-ui-usage-turns.png`
 - 文件树 / Worktree / 设置（含技能）：`docs/assets/ade-ui-files.png`、`ade-ui-worktree.png`、`ade-ui-settings-skills.png`
 - 设置页重构（左导航 + 单行列表 + 展开编辑）：`docs/assets/ade-ui-settings-models.png`、`ade-ui-settings-vendor-edit.png`、`ade-ui-settings-sandbox.png`
+- ZPortico 品牌与无发送按钮的输入条：`docs/assets/ade-ui-chat-brand.png`、`ade-ui-settings-brand.png`
 - 聊天页/模型菜单/设置（精简版）：`docs/assets/ade-ui-chat-clean.png`、`ade-ui-model-menu-clean.png`、`ade-ui-settings-clean.png`
 - 聊天页与模型选择（对齐 DSH）：`docs/assets/ade-ui-chat-dsh.png`、`ade-ui-model-menu.png`、`ade-ui-chat-mobile.png`、`ade-ui-model-menu-mobile.png`
 - 设置页 v3（对齐 DSH：服务商行 → 单卡编辑器，API Key 主字段 / 模型列表 / 自定义设置折叠）：`docs/assets/ade-ui-settings-providers.png`、`ade-ui-settings-provider-editor.png`、`ade-ui-settings-provider-advanced.png`、`ade-ui-settings-routing.png`、`ade-ui-settings-provider-added.png`

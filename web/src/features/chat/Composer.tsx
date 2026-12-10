@@ -26,7 +26,7 @@ interface ComposerProps {
 
 /**
  * 底部输入框（v2）：输入区 + 工具条。
- * 工具条放模型、工具开关、请求覆盖；主操作只有一个黑色发送按钮。
+ * 工具条放模型、工具开关、请求覆盖；Enter 发送，不设发送按钮。
  */
 export function Composer({
   value,
@@ -126,16 +126,7 @@ export function Composer({
                 <StopIcon className="h-3.5 w-3.5" />
                 <span className="hidden md:inline">停止</span>
               </button>
-            ) : (
-              <button
-                type="button"
-                onClick={onSend}
-                disabled={disabled || !value.trim()}
-                className="flex h-11 shrink-0 items-center justify-center rounded-[var(--radius-control)] bg-[#16181d] px-3.5 text-13 font-medium text-white transition-colors duration-150 hover:bg-[#26292e] disabled:cursor-not-allowed disabled:bg-[color-mix(in_srgb,var(--ade-ink)_12%,transparent)] disabled:text-ink-3 md:h-8"
-              >
-                发送
-              </button>
-            )}
+            ) : null}
           </div>
         </div>
       </div>

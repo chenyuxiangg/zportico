@@ -1,6 +1,8 @@
 import { useMemo, useState } from 'react'
 
 import type { Session } from '../../api/types'
+import { Settings } from 'lucide-react'
+
 import { PlusIcon, TrashIcon } from '../../components/icons'
 import { formatTime } from '../../lib/format'
 
@@ -43,12 +45,12 @@ export function SessionSidebar({
     <aside className="flex h-full w-[236px] shrink-0 flex-col border-r border-line bg-surface-2">
       <div className="flex items-center gap-2.5 px-3.5 pb-2.5 pt-3.5">
         <span
-          className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-accent font-brand text-[11px] font-semibold text-white"
+          className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-accent font-brand text-[12px] font-semibold text-white"
           aria-hidden="true"
         >
-          A
+          Z
         </span>
-        <span className="font-brand text-15 font-semibold tracking-wide text-ink">ADE</span>
+        <span className="font-brand text-15 font-semibold tracking-tight text-ink">ZPortico</span>
         <span className="ml-auto text-[10.5px] text-ink-3">v0.1.0</span>
       </div>
 
@@ -137,10 +139,11 @@ export function SessionSidebar({
         <button
           type="button"
           onClick={onOpenSettings}
-          className="flex items-center gap-1.5 rounded px-1 py-1 text-13 text-ink-2 hover:bg-surface hover:text-ink"
+          aria-label="设置"
+          title="设置"
+          className="flex h-9 w-9 items-center justify-center rounded-[8px] text-ink-2 hover:bg-surface hover:text-ink"
         >
-          <span aria-hidden="true">⚙</span>
-          设置
+          <Settings className="h-[20px] w-[20px]" strokeWidth={1.6} aria-hidden="true" />
         </button>
         <span className="ml-auto max-w-[110px] truncate text-[11px] text-ink-3" title={workspaceLabel ?? ''}>
           {workspaceLabel ?? '未选择工作区'}

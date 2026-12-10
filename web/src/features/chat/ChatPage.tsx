@@ -389,7 +389,7 @@ export function ChatPage() {
     return path.split('/').filter(Boolean).pop() ?? path
   }, [activeSession?.workspace])
 
-  const title = activeSession?.title || 'ADE'
+  const title = activeSession?.title || 'ZPortico'
   const healthHint = healthQuery.isError
     ? '网关未就绪'
     : healthQuery.data?.status === 'ok'
