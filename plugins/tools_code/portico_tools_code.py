@@ -1,0 +1,583 @@
+"""tools.code：代码 agent 的六个工具（read / glob / grep / write / edit / bash）。
+
+ADE 的工具面，见 docs/design/ade-design-v1.html §3.3 与 docs/mvp-scope.md §3.3：
+
+- 路径安全由内核 `WorkspaceFS` 负责（zgraph jail 语义），工具按会话工作区解析，
+  不信任模型传入的绝对路径；
+- 上限沿用 zgraph `constants.rs` 的成熟值：read 1 MiB / 10k 行、write 1 MiB、
+  结果 32 KiB、grep 100 条、glob 1000/5000、bash 命令 8 KiB / 最大 600s、
+  stdout/stderr 各 16 KiB head+tail；
+- `write` / `edit` / `bash` 需要人工审批（审批门归 tool.runtime）；
+- `bash` 在 Python 执行器里只有「审批 + cwd 围栏 + env 收敛 + 超时杀进程组」，
+  没有 OS 沙箱；M1-d 接入 zgraph-tool-exec 后默认走 Seatbelt，本执行器作为
+  沙箱不可用（Linux / 二进制缺失）时的回退。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import difflib
+import fnmatch
+import logging
+import os
+import re
+import shutil
+import signal
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from portico.kernel.errors import GatewayError
+from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS
+from portico.kernel.tooling import TOOL_PROVIDER_CAPABILITY, ToolResult, ToolSpec
+from portico.sdk import PluginBase
+
+LOGGER = logging.getLogger("portico.plugin.tools.code")
+
+PLUGIN_ID = "tools.code"
+
+# ---------- 上限常量（沿用 zgraph constants.rs） ----------
+
+READ_MAX_BYTES = 1_048_576  # 1 MiB
+READ_MAX_LINES = 10_000
+RESULT_MAX_CHARS = 32_768  # 32 KiB
+WRITE_MAX_BYTES = 1_048_576  # 1 MiB
+GREP_MAX_MATCHES = 100
+GREP_MAX_FILE_BYTES = 2_097_152  # 2 MiB
+GLOB_MAX_MATCHES = 1_000
+GLOB_MAX_SCAN = 5_000
+BASH_MAX_COMMAND_CHARS = 8_192
+BASH_DEFAULT_TIMEOUT_S = 120.0
+BASH_MAX_TIMEOUT_S = 600.0
+BASH_KILL_GRACE_S = 2.0
+OUTPUT_HEAD_CHARS = 16_384  # 16 KiB
+OUTPUT_TAIL_CHARS = 16_384  # 16 KiB
+DIFF_MAX_CHARS = 20_000
+#: 搜索与枚举时永远跳过的目录（敏感 + 常见噪声）。
+PRUNE_DIRS = SENSITIVE_DIR_NAMES | {
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+}
+
+
+class ToolError(ValueError):
+    """带稳定错误码的工具失败；消息回灌给模型，让它能自己修正。
+
+    继承 `ValueError`：即使调用方只兜底 `ValueError`（runtime 的通用异常处理），
+    消息也不会丢。
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+        self.message = message
+
+
+def _ctx_workspace(context: dict[str, Any] | None) -> str:
+    workspace = (context or {}).get("workspace")
+    if not workspace:
+        raise ToolError("no_workspace", "会话未绑定工作区，无法执行代码工具。")
+    return str(workspace)
+
+
+def _rel(root: Path, target: Path) -> str:
+    try:
+        return str(target.relative_to(root))
+    except ValueError:
+        return str(target)
+
+
+def _meta_diff(old: str, new: str, rel: str) -> dict[str, Any]:
+    """统一 diff 与增删行数；diff 超长只保留开头（模型侧看行数，界面看 diff）。"""
+    diff = list(
+        difflib.unified_diff(
+            old.splitlines(),
+            new.splitlines(),
+            fromfile=f"a/{rel}",
+            tofile=f"b/{rel}",
+            lineterm="",
+        )
+    )
+    added = sum(1 for line in diff if line.startswith("+") and not line.startswith("+++"))
+    removed = sum(1 for line in diff if line.startswith("-") and not line.startswith("---"))
+    text = "\n".join(diff)
+    if len(text) > DIFF_MAX_CHARS:
+        text = text[:DIFF_MAX_CHARS] + "\n…[diff 已截断]"
+    return {"added": added, "removed": removed, "diff": text}
+
+
+def _walk_files(base: Path) -> Iterator[Path]:
+    """遍历 base 下的普通文件，跳过隐藏与噪声目录，产出路径。"""
+    for current, dirs, files in os.walk(base):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in PRUNE_DIRS]
+        for name in sorted(files):
+            yield Path(current) / name
+
+
+# ---------- 只读工具 ----------
+
+
+def _read(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
+    root = fs.root
+    target = fs.resolve(str(arguments.get("path") or ""))
+    rel = _rel(root, target)
+    if not target.is_file():
+        raise ToolError("not_a_file", f"目标不是文件：{rel}")
+    data = target.read_bytes()
+    if b"\0" in data[:8192]:
+        raise ToolError("binary_file", f"疑似二进制文件，read 只支持文本：{rel}")
+    if len(data) > READ_MAX_BYTES:
+        raise ToolError(
+            "file_too_large",
+            f"文件超过 {READ_MAX_BYTES // 1024} KiB 上限（{len(data)} 字节），请用 bash 分段查看。",
+        )
+    text = data.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    total = len(lines)
+    offset = max(0, int(arguments.get("offset") or 0))
+    limit = max(1, min(int(arguments.get("limit") or READ_MAX_LINES), READ_MAX_LINES))
+    window = lines[offset : offset + limit]
+    numbered = "\n".join(f"{n + 1}\t{line}" for n, line in enumerate(window, start=offset))
+    truncated = False
+    if len(numbered) > RESULT_MAX_CHARS:
+        numbered = numbered[:RESULT_MAX_CHARS] + "\n…[输出已截断]"
+        truncated = True
+    return ToolResult(
+        value=numbered or "（空文件）",
+        meta={
+            "path": rel,
+            "lines": total,
+            "offset": offset,
+            "truncated": truncated or offset + limit < total,
+        },
+    )
+
+
+def _glob(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
+    root = fs.root
+    pattern = str(arguments.get("pattern") or "").strip()
+    if not pattern:
+        raise ToolError("invalid_args", "pattern 不能为空")
+    base = fs.resolve(str(arguments.get("path") or "."))
+    if not base.is_dir():
+        raise ToolError("not_a_dir", f"目标不是目录：{_rel(root, base)}")
+    matches: list[str] = []
+    scanned = 0
+    truncated = False
+    for path in _walk_files(base):
+        scanned += 1
+        if scanned > GLOB_MAX_SCAN:
+            truncated = True
+            break
+        rel = _rel(root, path)
+        if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(path.name, pattern):
+            matches.append(rel)
+            if len(matches) >= GLOB_MAX_MATCHES:
+                truncated = True
+                break
+    matches.sort()
+    return ToolResult(
+        value="\n".join(matches) if matches else "（没有匹配的文件）",
+        meta={"count": len(matches), "scanned": scanned, "truncated": truncated},
+    )
+
+
+def _grep(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
+    root = fs.root
+    pattern = str(arguments.get("pattern") or "")
+    if not pattern.strip():
+        raise ToolError("invalid_args", "pattern 不能为空")
+    try:
+        regex = re.compile(pattern)
+    except re.error as exc:
+        raise ToolError("invalid_args", f"pattern 不是合法正则：{exc}") from exc
+    include = str(arguments.get("include") or "").strip()
+    base = fs.resolve(str(arguments.get("path") or "."))
+    if not base.is_dir():
+        raise ToolError("not_a_dir", f"目标不是目录：{_rel(root, base)}")
+
+    out: list[str] = []
+    match_paths: set[str] = set()
+    for path in _walk_files(base):
+        if len(out) >= GREP_MAX_MATCHES:
+            break
+        if include and not fnmatch.fnmatch(path.name, include):
+            continue
+        try:
+            if path.stat().st_size > GREP_MAX_FILE_BYTES:
+                continue
+            with path.open("rb") as fh:
+                if b"\0" in fh.read(1024):
+                    continue  # 二进制跳过
+            rel = _rel(root, path)
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for lineno, line in enumerate(fh, start=1):
+                    if regex.search(line):
+                        out.append(f"{rel}:{lineno}: {line.rstrip()}")
+                        match_paths.add(rel)
+                        if len(out) >= GREP_MAX_MATCHES:
+                            break
+        except OSError:
+            continue
+    text = "\n".join(out) if out else "（没有匹配）"
+    if len(text) > RESULT_MAX_CHARS:
+        text = text[:RESULT_MAX_CHARS] + "\n…[输出已截断]"
+    return ToolResult(
+        value=text,
+        meta={
+            "matches": len(out),
+            "files": len(match_paths),
+            "truncated": len(out) >= GREP_MAX_MATCHES,
+        },
+    )
+
+
+# ---------- 写入工具（需审批） ----------
+
+
+def _write(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
+    root = fs.root
+    rel_path = str(arguments.get("path") or "")
+    content = str(arguments.get("content") or "")
+    if len(content.encode("utf-8")) > WRITE_MAX_BYTES:
+        raise ToolError(
+            "content_too_large",
+            f"内容超过 {WRITE_MAX_BYTES // 1024} KiB 上限，请拆分或用 bash 追加。",
+        )
+    target = fs.resolve(rel_path, write=True)
+    rel = _rel(root, target)
+    existed = target.is_file()
+    old = target.read_text(encoding="utf-8", errors="replace") if existed else ""
+    fs.write_text(rel_path, content)
+    meta = _meta_diff(old, content, rel)
+    meta["path"] = rel
+    verb = "更新" if existed else "新建"
+    summary = (
+        f"{verb} {rel}：{len(content.encode('utf-8'))} 字节（+{meta['added']} −{meta['removed']}）"
+    )
+    return ToolResult(value=summary, meta=meta)
+
+
+def _edit(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
+    rel_path = str(arguments.get("path") or "")
+    old_string = str(arguments.get("old_string") or "")
+    new_string = str(arguments.get("new_string") or "")
+    replace_all = bool(arguments.get("replace_all") or False)
+    if not old_string:
+        raise ToolError("invalid_args", "old_string 不能为空")
+    text = fs.read_text(rel_path)
+    count = text.count(old_string)
+    if count == 0:
+        raise ToolError(
+            "no_match",
+            f"old_string 在 {rel_path} 里没有匹配（0 处）。请先 read 确认内容，再逐字复制。",
+        )
+    if count > 1 and not replace_all:
+        raise ToolError(
+            "ambiguous_match",
+            f"old_string 在 {rel_path} 里匹配 {count} 处。请扩大上下文让它唯一，或传 replace_all=true。",
+        )
+    new_text = (
+        text.replace(old_string, new_string)
+        if replace_all
+        else text.replace(old_string, new_string, 1)
+    )
+    if len(new_text.encode("utf-8")) > WRITE_MAX_BYTES:
+        raise ToolError(
+            "content_too_large", f"编辑后的文件超过 {WRITE_MAX_BYTES // 1024} KiB 上限。"
+        )
+    fs.write_text(rel_path, new_text)
+    meta = _meta_diff(text, new_text, rel_path)
+    meta["path"] = rel_path
+    meta["replacements"] = count if replace_all else 1
+    summary = (
+        f"编辑 {rel_path}：替换 {meta['replacements']} 处（+{meta['added']} −{meta['removed']}）"
+    )
+    return ToolResult(value=summary, meta=meta)
+
+
+# ---------- bash（需审批） ----------
+
+
+def _head_tail(data: bytes, head: int = OUTPUT_HEAD_CHARS, tail: int = OUTPUT_TAIL_CHARS) -> bytes:
+    if len(data) <= head + tail:
+        return data
+    marker = "\n…[输出已截断]…\n".encode()
+    return data[:head] + marker + data[-tail:]
+
+
+def _build_env(workspace: Path) -> dict[str, str]:
+    """环境变量收敛：只留 PATH/HOME/LANG/LC_*/TERM，HOME 与 TMPDIR 固定到工作区。"""
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(workspace)}
+    for key, value in os.environ.items():
+        if key.startswith("LC_") or key in ("LANG", "TERM"):
+            env[key] = value
+    tmp = workspace / ".tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    env["TMPDIR"] = str(tmp)
+    return env
+
+
+async def _bash(arguments: dict[str, Any], fs: WorkspaceFS, cfg: Config) -> ToolResult:
+    root = fs.root
+    command = str(arguments.get("command") or "")
+    if not command.strip():
+        raise ToolError("invalid_args", "command 不能为空")
+    if len(command.encode("utf-8")) > cfg.bash_max_command_chars:
+        raise ToolError("command_too_long", f"命令超过 {cfg.bash_max_command_chars} 字符上限。")
+    timeout = min(
+        max(1.0, float(arguments.get("timeout_s") or cfg.bash_default_timeout_s)),
+        cfg.bash_max_timeout_s,
+    )
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    started = time.monotonic()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            bash_bin,
+            "--noprofile",
+            "--norc",
+            "-c",
+            command,
+            cwd=str(root),
+            env=_build_env(root),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise ToolError("spawn_failed", f"无法启动 bash：{exc}") from exc
+
+    timed_out = False
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        timed_out = True
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=BASH_KILL_GRACE_S)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            stdout, stderr = await proc.communicate()
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    sections = []
+    if stdout:
+        sections.append("[stdout]\n" + _head_tail(stdout).decode("utf-8", errors="replace"))
+    if stderr:
+        sections.append("[stderr]\n" + _head_tail(stderr).decode("utf-8", errors="replace"))
+    if timed_out:
+        sections.append(f"[超时] 命令超过 {timeout:g} 秒，进程组已被终止。")
+    exit_code: int | None = proc.returncode
+    meta: dict[str, Any] = {
+        "command": command,
+        "cwd": str(root),
+        "exit_code": exit_code,
+        "duration_ms": duration_ms,
+        "timed_out": timed_out,
+    }
+    summary = "\n".join(sections) if sections else "（无输出）"
+    summary += f"\n[exit code: {exit_code if exit_code is not None else 'killed'}]"
+    return ToolResult(value=summary, meta=meta)
+
+
+# ---------- 规格 ----------
+
+
+def _specs(cfg: Config, *, allow_bash: bool) -> list[ToolSpec]:
+    defs: dict[str, dict[str, Any]] = {
+        "read": {
+            "description": "读取工作区里的一个文本文件，返回带行号的内容。文件 ≤1 MiB / 10k 行，结果 ≤32 KiB。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对工作区的路径"},
+                    "offset": {"type": "integer", "minimum": 0, "description": "起始行（0 起）"},
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": READ_MAX_LINES,
+                        "description": "最多读多少行",
+                    },
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+            "requires_approval": False,
+            "timeout_s": 30.0,
+        },
+        "glob": {
+            "description": "按 glob 模式列工作区里的文件（跳过 .git、node_modules 等），最多 1000 条。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "相对路径的 glob，如 src/**/*.py"},
+                    "path": {"type": "string", "description": "起始目录（相对工作区，缺省为根）"},
+                },
+                "required": ["pattern"],
+                "additionalProperties": False,
+            },
+            "requires_approval": False,
+            "timeout_s": 30.0,
+        },
+        "grep": {
+            "description": "按正则搜工作区里的文本文件，返回 path:line: text，最多 100 条。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Python 正则"},
+                    "path": {"type": "string", "description": "起始目录（相对工作区，缺省为根）"},
+                    "include": {"type": "string", "description": "按文件名过滤的 glob，如 *.py"},
+                },
+                "required": ["pattern"],
+                "additionalProperties": False,
+            },
+            "requires_approval": False,
+            "timeout_s": 30.0,
+        },
+        "write": {
+            "description": "新建或覆盖工作区里的一个文本文件（≤1 MiB）。需要人工确认。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对工作区的路径"},
+                    "content": {"type": "string", "description": "完整文件内容"},
+                },
+                "required": ["path", "content"],
+                "additionalProperties": False,
+            },
+            "requires_approval": True,
+            "timeout_s": 30.0,
+        },
+        "edit": {
+            "description": "对工作区里的文件做精确字符串替换；old_string 必须唯一（或传 replace_all）。需要人工确认。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对工作区的路径"},
+                    "old_string": {"type": "string", "description": "要替换的原文（逐字匹配）"},
+                    "new_string": {"type": "string", "description": "替换后的新文"},
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "替换全部匹配（缺省只允许唯一匹配）",
+                    },
+                },
+                "required": ["path", "old_string", "new_string"],
+                "additionalProperties": False,
+            },
+            "requires_approval": True,
+            "timeout_s": 30.0,
+        },
+        "bash": {
+            "description": "在工作区根目录执行一条 bash 命令（≤8 KiB，≤600s），stdout/stderr 各保留 16 KiB head+tail。需要人工确认。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "要执行的命令",
+                        "maxLength": BASH_MAX_COMMAND_CHARS,
+                    },
+                    "timeout_s": {
+                        "type": "number",
+                        "minimum": 1,
+                        "description": "超时秒数（缺省 120，上限 600）",
+                    },
+                },
+                "required": ["command"],
+                "additionalProperties": False,
+            },
+            "requires_approval": True,
+            "timeout_s": BASH_MAX_TIMEOUT_S + 15.0,
+        },
+    }
+    names = [name for name in cfg.enabled_tools if name in defs and (allow_bash or name != "bash")]
+    return [ToolSpec(name=name, provider=PLUGIN_ID, **defs[name]) for name in names]
+
+
+# ---------- 提供者与插件 ----------
+
+
+class Config(BaseModel):
+    """插件配置（`plugins.tools.code.config`）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled_tools: list[str] = Field(
+        default_factory=lambda: ["read", "glob", "grep", "write", "edit", "bash"]
+    )
+    #: 与内核 agent.allow_bash_sandbox 取与：任一层关掉都不注册 bash（fail-closed）。
+    allow_bash: bool = True
+    bash_max_command_chars: int = BASH_MAX_COMMAND_CHARS
+    bash_default_timeout_s: float = BASH_DEFAULT_TIMEOUT_S
+    bash_max_timeout_s: float = BASH_MAX_TIMEOUT_S
+
+
+class CodeTools:
+    """`tool_provider` 能力的实现：六个代码工具。"""
+
+    plugin_id = PLUGIN_ID
+
+    def __init__(self, cfg: Config, *, allow_bash: bool, logger: logging.Logger) -> None:
+        self._cfg = cfg
+        self._logger = logger
+        self._specs = _specs(cfg, allow_bash=allow_bash)
+
+    def tools(self) -> list[ToolSpec]:
+        return list(self._specs)
+
+    async def execute(self, name: str, arguments: dict[str, Any], *, context: Any = None) -> Any:
+        ctx = context if isinstance(context, dict) else {}
+        fs = WorkspaceFS(_ctx_workspace(ctx))
+        try:
+            if name == "read":
+                return _read(arguments, fs)
+            if name == "glob":
+                return _glob(arguments, fs)
+            if name == "grep":
+                return _grep(arguments, fs)
+            if name == "write":
+                return _write(arguments, fs)
+            if name == "edit":
+                return _edit(arguments, fs)
+            if name == "bash":
+                return await _bash(arguments, fs, self._cfg)
+        except ToolError as exc:
+            raise ValueError(f"[{exc.code}] {exc.message}") from exc
+        except GatewayError as exc:
+            # WorkspaceFS 的围栏拒绝（path_escape / sensitive / not_regular_file）
+            raise ValueError(f"[{exc.code}] {exc.message}") from exc
+        raise KeyError(f"未知的代码工具：{name}")
+
+
+class Plugin(PluginBase):
+    """tools.code 插件：把六个代码工具交给 tool.runtime 的注册表。"""
+
+    config_model = Config
+
+    def __init__(self) -> None:
+        self._provider: CodeTools | None = None
+
+    async def setup(self, ctx: Any) -> None:
+        agent = getattr(ctx.runtime.config, "agent", None)
+        allow_bash = bool(ctx.config.allow_bash and getattr(agent, "allow_bash_sandbox", True))
+        self._provider = CodeTools(ctx.config, allow_bash=allow_bash, logger=ctx.logger)
+        ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, self._provider, priority=20)
+
+    async def teardown(self) -> None:
+        self._provider = None
+
+
+__all__ = ["CodeTools", "Config", "Plugin"]

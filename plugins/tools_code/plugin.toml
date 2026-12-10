@@ -1,0 +1,12 @@
+[plugin]
+id = "tools.code"
+name = "Code Tools"
+version = "0.1.0"
+api = "1"
+entry = "portico_tools_code:Plugin"
+provides = ["tool_provider"]
+requires = []
+depends = ["tool.runtime"]
+optional = []
+isolation = "inproc"
+permissions = ["process:spawn"]
