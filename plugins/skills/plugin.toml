@@ -1,0 +1,15 @@
+[plugin]
+id = "skills.ade"
+name = "Skills"
+version = "0.1.0"
+api = "1"
+entry = "portico_skills:Plugin"
+provides = ["skills", "tool_provider"]
+requires = []
+depends = []
+optional = []
+isolation = "inproc"
+permissions = ["storage:sqlite"]
+
+[hooks]
+on_llm_pre = { priority = 40 }

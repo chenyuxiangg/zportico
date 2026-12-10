@@ -36,6 +36,7 @@ from portico.kernel.prompt import build_system_blocks
 from portico.kernel.settings import SettingsError
 from portico.kernel.storage import migrate
 from portico.kernel.tooling import (
+    SKILLS_CAPABILITY,
     TOOL_RUNTIME_CAPABILITY,
     ApprovalDecision,
     ToolApproval,
@@ -449,6 +450,32 @@ class SettingsRawOut(BaseModel):
     exists: bool = True
     text: str = ""
     redacted: int = 0
+
+
+class SkillOut(BaseModel):
+    name: str
+    description: str = ""
+    source: str = ""
+    path: str = ""
+    enabled: bool = True
+    license: str = ""
+
+
+class SkillListOut(BaseModel):
+    items: list[SkillOut] = Field(default_factory=list)
+    #: 没装 skills 插件时为 false，界面据此给出提示。
+    available: bool = True
+
+
+class SkillUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+
+
+class SkillUpdateOut(BaseModel):
+    name: str
+    enabled: bool
 
 
 class AgentSettingsOut(BaseModel):
@@ -966,6 +993,47 @@ class Plugin(PluginBase):
             return WorkspacesOut(
                 items=items, default=default_workspace(agent.allowed_roots, agent.default_workspace)
             )
+
+        @router.get(
+            "/skills",
+            response_model=SkillListOut,
+            summary="技能目录（工作区覆盖用户覆盖自带）",
+        )
+        async def list_skills(
+            request: Request,
+            session_id: str | None = Query(default=None, description="按会话工作区发现技能"),
+        ) -> SkillListOut:
+            service = runtime.capabilities.get(SKILLS_CAPABILITY)
+            if service is None:
+                return SkillListOut(items=[], available=False)
+            workspace = None
+            if session_id:
+                session = self.store.get_session(session_id)
+                if session is None:
+                    raise NotFound(f"未知会话：{session_id}")
+                workspace = session.get("workspace")
+            return SkillListOut(items=[SkillOut(**item) for item in service.list(workspace)])
+
+        @router.put(
+            "/skills/{name}",
+            response_model=SkillUpdateOut,
+            summary="启用 / 停用技能",
+            responses=ERROR_RESPONSES,
+        )
+        async def set_skill_enabled(
+            request: Request,
+            name: str,
+            body: SkillUpdateIn,
+        ) -> SkillUpdateOut:
+            _require_local_origin(request)
+            service = runtime.capabilities.get(SKILLS_CAPABILITY)
+            if service is None:
+                raise InvalidRequest("skills 插件未启用。")
+            try:
+                result = service.set_enabled(name, body.enabled)
+            except ValueError as exc:
+                raise InvalidRequest(str(exc)) from exc
+            return SkillUpdateOut(**result)
 
         @router.get("/sessions", response_model=SessionListOut, summary="会话列表")
         async def list_sessions(
@@ -1810,7 +1878,11 @@ class Plugin(PluginBase):
             # 轨迹事件：轮末统一落库；缺 turn.end 时按看到的终止状态补一条
             trajectory = list(self._pending.get(request_id, {}).get("turn_events") or [])
             if not any(item["type"] == "turn.end" for item in trajectory):
-                status = "failed" if saw_error else ("cancelled" if last_finish == "cancelled" else "completed")
+                status = (
+                    "failed"
+                    if saw_error
+                    else ("cancelled" if last_finish == "cancelled" else "completed")
+                )
                 trajectory.append(
                     {
                         "type": "turn.end",
