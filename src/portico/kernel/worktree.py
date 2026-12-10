@@ -1,0 +1,221 @@
+"""每会话一个 git worktree（ADE M2，见 docs/design/ade-design-v1.html §3.1）。
+
+流程：会话绑定仓库时 `git worktree add <repo>/.ade/worktrees/<session> -b ade/<session>
+[base_ref]`，工具与沙箱的 workspace 一律指向 worktree 路径；创建失败则降级为
+目录工作区（`worktree_status='degraded'`，界面提示）。删除会话时 `worktree remove`
+（未合并的提交先要求用户确认）。合并走主仓库的 `merge --no-ff`，合并前由界面展示
+diff 统计并经用户确认。
+
+实现是同步的（git 子进程），调用点用 `asyncio.to_thread` 包一层；
+不碰任何会话存储——状态落库归 api.v1。
+"""
+
+from __future__ import annotations
+
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .errors import Conflict, GatewayError, InvalidRequest, NotFound
+
+#: 本地忽略（.git/info/exclude）：worktree 目录与 ADE 数据不进用户仓库的状态。
+LOCAL_EXCLUDES = (".ade/",)
+
+GIT_TIMEOUT_S = 60.0
+
+
+class WorktreeError(GatewayError):
+    code = "worktree_error"
+    status = 400
+
+
+class WorktreeConflict(Conflict):
+    """仓库状态不允许该操作（未合并提交 / 脏工作区），需要用户确认。"""
+
+
+@dataclass
+class WorktreeInfo:
+    repo: str
+    worktree: str
+    branch: str
+    base_ref: str
+    session_id: str
+
+
+@dataclass
+class WorktreeStatus:
+    branch: str
+    base_ref: str
+    worktree: str
+    status: str
+    dirty: bool
+    commits_ahead: int
+    files: list[dict[str, Any]]  # {"path", "added", "removed"} from --numstat
+
+
+class WorktreeService:
+    """git worktree 的创建 / 状态 / 合并 / 删除。"""
+
+    def __init__(self, *, worktrees_root: str = ".ade/worktrees", git_bin: str = "git") -> None:
+        self._worktrees_root = worktrees_root
+        self._git = git_bin
+
+    # ---------- 底层 ----------
+
+    def _run(self, *args: str, cwd: Path | str | None = None, check: bool = True) -> str:
+        proc = subprocess.run(
+            [self._git, *args],
+            cwd=str(cwd) if cwd else None,
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_S,
+        )
+        if check and proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:2000]
+            raise WorktreeError(f"git {' '.join(args[:2])} 失败：{detail}")
+        return proc.stdout
+
+    @staticmethod
+    def is_git_repo(path: Path) -> bool:
+        marker = path / ".git"
+        return path.is_dir() and marker.exists()
+
+    def _validate_repo(self, repo: Path) -> None:
+        if not self.is_git_repo(repo):
+            raise InvalidRequest(f"绑定的目录不是 git 仓库：{repo}")
+        out = self._run("rev-parse", "--is-inside-work-tree", cwd=repo, check=False).strip()
+        if out != "true":
+            raise InvalidRequest(f"目录不是可用的 git 工作树：{repo}")
+
+    # ---------- 创建 / 删除 ----------
+
+    def create(self, *, repo: Path, session_id: str, base_ref: str | None = None) -> WorktreeInfo:
+        """建 worktree 与分支 `ade/<session_id>`。失败抛 WorktreeError，调用方降级。"""
+        self._validate_repo(repo)
+        branch = f"ade/{session_id}"
+        if base_ref:
+            self._run("rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}", cwd=repo)
+        path = repo / self._worktrees_root / session_id
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise WorktreeError(f"worktree 目录创建失败（{path.parent}）：{exc}") from exc
+        # .ade/ 进本地忽略（.git/info/exclude 只影响本机，不改用户文件）
+        exclude = repo / ".git" / "info" / "exclude"
+        try:
+            if exclude.exists():
+                text = exclude.read_text(encoding="utf-8", errors="replace")
+                if ".ade/" not in text:
+                    with exclude.open("a", encoding="utf-8") as fh:
+                        fh.write("\n# ADE worktrees（本地忽略）\n.ade/\n")
+            else:
+                exclude.parent.mkdir(parents=True, exist_ok=True)
+                exclude.write_text("# ADE worktrees（本地忽略）\n.ade/\n", encoding="utf-8")
+        except OSError:
+            pass  # 忽略失败不影响 worktree 创建
+        args = ["worktree", "add", "--no-track", "-b", branch, str(path)]
+        if base_ref:
+            args.append(base_ref)
+        self._run(*args, cwd=repo)
+        resolved_base = base_ref or self._run("rev-parse", "HEAD", cwd=repo).strip()
+        return WorktreeInfo(
+            repo=str(repo),
+            worktree=str(path),
+            branch=branch,
+            base_ref=resolved_base,
+            session_id=session_id,
+        )
+
+    def remove(self, *, repo: Path, session_id: str, force: bool = False) -> bool:
+        """删除 worktree。分支保留（历史在分支上），除非 force 且分支已合并。"""
+        self._validate_repo(repo)
+        path = repo / self._worktrees_root / session_id
+        if not path.exists():
+            return False
+        args = ["worktree", "remove"]
+        if force:
+            args.append("--force")
+        args.append(str(path))
+        self._run(*args, cwd=repo)
+        return True
+
+    def branch_is_merged(self, *, repo: Path, branch: str, base_ref: str) -> bool:
+        """分支上没有 base_ref 之外的提交时视为已合并。"""
+        out = self._run(
+            "rev-list", "--count", f"{base_ref}..{branch}", cwd=repo, check=False
+        ).strip()
+        return out == "0"
+
+    # ---------- 状态 ----------
+
+    def status(self, *, repo: Path, session_id: str, branch: str, base_ref: str) -> WorktreeStatus:
+        worktree = repo / self._worktrees_root / session_id
+        if not worktree.exists():
+            raise NotFound(f"会话 {session_id} 的 worktree 不存在")
+        dirty = bool(self._run("status", "--porcelain", cwd=worktree, check=False).strip())
+        ahead_out = self._run(
+            "rev-list", "--count", f"{base_ref}..{branch}", cwd=worktree, check=False
+        ).strip()
+        files: list[dict[str, Any]] = []
+        numstat = self._run(
+            "diff",
+            "--numstat",
+            self._merge_base(repo, base_ref, branch),
+            "HEAD",
+            cwd=worktree,
+            check=False,
+        )
+        for line in numstat.strip().splitlines():
+            parts = line.split("\t")
+            if len(parts) == 3:
+                added, removed, file_path = parts
+                files.append(
+                    {
+                        "path": file_path,
+                        "added": int(added) if added.isdigit() else 0,
+                        "removed": int(removed) if removed.isdigit() else 0,
+                    }
+                )
+        return WorktreeStatus(
+            branch=branch,
+            base_ref=base_ref,
+            worktree=str(worktree),
+            status="active",
+            dirty=dirty,
+            commits_ahead=int(ahead_out) if ahead_out.isdigit() else 0,
+            files=files,
+        )
+
+    def _merge_base(self, repo: Path, base_ref: str, branch: str) -> str:
+        out = self._run("merge-base", base_ref, branch, cwd=repo, check=False).strip()
+        return out or base_ref
+
+    # ---------- 合并 ----------
+
+    def current_branch(self, repo: Path) -> str:
+        return self._run("rev-parse", "--abbrev-ref", "HEAD", cwd=repo).strip()
+
+    def repo_is_clean(self, repo: Path) -> bool:
+        return not self._run("status", "--porcelain", cwd=repo, check=False).strip()
+
+    def merge(self, *, repo: Path, branch: str) -> dict[str, Any]:
+        """把 `ade/<session>` 合进主仓库当前分支（--no-ff）。
+
+        护栏（设计 §3.7）：主仓库必须干净；不自动 push；合并信息固定为
+        「Merge <branch>」以便追溯。
+        """
+        self._validate_repo(repo)
+        target = self.current_branch(repo)
+        if not self.repo_is_clean(repo):
+            raise WorktreeConflict(f"主仓库有未提交的改动（{target}），先提交或暂存再合并。")
+        self._run(
+            "merge",
+            "--no-ff",
+            branch,
+            "-m",
+            f"Merge {branch} into {target}",
+            cwd=repo,
+        )
+        summary = self._run("show", "--stat", "--oneline", "HEAD", cwd=repo, check=False)
+        return {"target": target, "branch": branch, "summary": summary.strip()[:2000]}

@@ -218,6 +218,40 @@ class SessionStore:
                 self._conn.execute(f"UPDATE sessions SET {', '.join(fields)} WHERE id = ?", params)
         return self.get_session(session_id)
 
+    def set_worktree(
+        self,
+        session_id: str,
+        *,
+        workspace: str | None = None,
+        branch: str | None = None,
+        base_ref: str | None = None,
+        worktree_status: str | None = None,
+    ) -> dict[str, Any] | None:
+        """记录 worktree 装配结果（active / degraded / merged）。"""
+        if self.get_session(session_id) is None:
+            return None
+        fields: list[str] = []
+        params: list[Any] = []
+        if workspace is not None:
+            fields.append("workspace = ?")
+            params.append(workspace)
+        if branch is not None:
+            fields.append("branch = ?")
+            params.append(branch)
+        if base_ref is not None:
+            fields.append("base_ref = ?")
+            params.append(base_ref)
+        if worktree_status is not None:
+            fields.append("worktree_status = ?")
+            params.append(worktree_status)
+        if fields:
+            fields.append("updated_at = ?")
+            params.append(utcnow_iso())
+            params.append(session_id)
+            with self._conn:
+                self._conn.execute(f"UPDATE sessions SET {', '.join(fields)} WHERE id = ?", params)
+        return self.get_session(session_id)
+
     def delete_session(self, session_id: str) -> bool:
         with self._conn:
             cursor = self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
