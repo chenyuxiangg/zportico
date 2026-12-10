@@ -27,6 +27,8 @@ export interface ToolCallState {
   reason?: string
   output?: unknown
   status?: string
+  /** 展示元数据（path / diff / exit_code / duration_ms），工具卡按它渲染。 */
+  meta?: Record<string, unknown>
 }
 
 /** 流式状态。 */
@@ -243,6 +245,7 @@ export function applyEvent(state: StreamState, event: StreamEvent): StreamState 
           awaitingApproval: false,
           output: event.data.output,
           status: event.data.status,
+          meta: event.data.meta,
         }),
       }
 

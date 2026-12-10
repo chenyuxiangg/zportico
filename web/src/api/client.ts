@@ -6,6 +6,7 @@
  */
 
 import type {
+  AgentSettingsResponse,
   ApiErrorBody,
   ApprovalDecision,
   CatalogResponse,
@@ -17,6 +18,10 @@ import type {
   Page,
   PluginInfo,
   Session,
+  WorktreeStatusResponse,
+  MergeResponse,
+  FileListResponse,
+  FileContentResponse,
   SettingsRaw,
   SettingsSnapshot,
   SettingsWriteResponse,
@@ -116,8 +121,31 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  deleteSession: (id: string) =>
-    request<void>(`/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  deleteSession: (id: string, opts: { confirm?: boolean } = {}) =>
+    request<void>(
+      `/sessions/${encodeURIComponent(id)}${opts.confirm ? '?confirm=true' : ''}`,
+      { method: 'DELETE' },
+    ),
+
+  /** 会话的 worktree 状态：分支、脏标记、领先提交与变更文件。 */
+  getWorktree: (id: string) =>
+    request<WorktreeStatusResponse>(`/sessions/${encodeURIComponent(id)}/worktree`),
+
+  /** 把会话分支合并回主仓库（--no-ff）；主仓库脏时网关返回 409。 */
+  mergeWorktree: (id: string) =>
+    request<MergeResponse>(`/sessions/${encodeURIComponent(id)}/merge`, { method: 'POST' }),
+
+  /** 工作区目录列表（跳过敏感与噪声目录）。 */
+  listFiles: (id: string, path = '.') =>
+    request<FileListResponse>(
+      `/sessions/${encodeURIComponent(id)}/files?path=${encodeURIComponent(path)}`,
+    ),
+
+  /** 读工作区里的文本文件（≤1 MiB，二进制拒绝）。 */
+  readFile: (id: string, path: string) =>
+    request<FileContentResponse>(
+      `/sessions/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}`,
+    ),
 
   listMessages: (id: string, opts: { cursor?: string; limit?: number } = {}) =>
     request<Page<Message>>(
@@ -169,6 +197,9 @@ export const api = {
 
   /** 当前配置（脱敏：密钥只给名字与是否已配置）。 */
   settings: () => request<SettingsSnapshot>('/settings'),
+
+  /** agent 段（沙箱与 worktree 边界），只读。 */
+  agentSettings: () => request<AgentSettingsResponse>('/settings/agent'),
 
   /** 配置文件原文（已脱敏）；file 只能是 config 或 models，密钥文件不预览。 */
   settingsRaw: (file: 'config' | 'models') =>

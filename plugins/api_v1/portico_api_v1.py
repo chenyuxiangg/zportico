@@ -31,7 +31,7 @@ from starlette.exceptions import HTTPException
 
 from portico import __version__
 from portico.kernel.errors import Conflict, GatewayError, InvalidRequest, NotFound, PermissionDenied
-from portico.kernel.fs import is_sensitive_path
+from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS, is_sensitive_path
 from portico.kernel.prompt import build_system_blocks
 from portico.kernel.settings import SettingsError
 from portico.kernel.storage import migrate
@@ -440,6 +440,20 @@ class SettingsRawOut(BaseModel):
     redacted: int = 0
 
 
+class AgentSettingsOut(BaseModel):
+    """agent 段（沙箱与 worktree 边界）的只读视图。"""
+
+    allowed_roots: list[str] = Field(default_factory=list)
+    default_workspace: str = ""
+    worktrees_root: str = ".ade/worktrees"
+    max_rounds: int = 12
+    command_timeout_s: int = 120
+    allow_bash_sandbox: bool = True
+    zgraph_tool_bin: str = ""
+    skills_dirs: list[str] = Field(default_factory=list)
+    self_dev: bool = False
+
+
 class PluginCounts(BaseModel):
     active: int = 0
     failed: int = 0
@@ -513,6 +527,25 @@ class MergeOut(BaseModel):
     target: str
     branch: str
     summary: str = ""
+
+
+class FileEntryOut(BaseModel):
+    name: str
+    path: str
+    type: str  # dir / file
+    size: int | None = None
+
+
+class FileListOut(BaseModel):
+    path: str
+    entries: list[FileEntryOut] = Field(default_factory=list)
+
+
+class FileContentOut(BaseModel):
+    path: str
+    content: str
+    size: int
+    truncated: bool = False
 
 
 class SessionListOut(BaseModel):
@@ -961,6 +994,89 @@ class Plugin(PluginBase):
             return SessionOut(**session)
 
         @router.get(
+            "/sessions/{session_id}/files",
+            response_model=FileListOut,
+            summary="工作区目录列表（跳过敏感与噪声目录）",
+            responses=ERROR_RESPONSES,
+        )
+        async def list_files(
+            request: Request,
+            session_id: str,
+            path: str = Query(default=".", description="相对工作区的目录"),
+        ) -> FileListOut:
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise NotFound(f"未知会话：{session_id}")
+            workspace = session.get("workspace")
+            if not workspace:
+                raise InvalidRequest("会话未绑定工作区，没有文件可看。")
+            fs = WorkspaceFS(workspace)
+            try:
+                target = fs.resolve(path)
+                entries = fs.list_dir(path)
+            except GatewayError:
+                raise
+            entries_out: list[FileEntryOut] = []
+            for entry in entries:
+                if entry.name in SENSITIVE_DIR_NAMES or entry.name.startswith(".git"):
+                    continue
+                if is_sensitive_path(entry.name):
+                    continue
+                kind = "dir" if entry.is_dir() else "file"
+                size = None
+                if kind == "file":
+                    with contextlib.suppress(OSError):
+                        size = entry.stat().st_size
+                entries_out.append(
+                    FileEntryOut(
+                        name=entry.name,
+                        path=str(entry.relative_to(fs.root)),
+                        type=kind,
+                        size=size,
+                    )
+                )
+            entries_out.sort(key=lambda item: (item.type != "dir", item.name.lower()))
+            return FileListOut(path=str(target.relative_to(fs.root)), entries=entries_out)
+
+        @router.get(
+            "/sessions/{session_id}/file",
+            response_model=FileContentOut,
+            summary="读工作区里的文本文件（≤1 MiB，二进制拒绝）",
+            responses=ERROR_RESPONSES,
+        )
+        async def read_file(
+            request: Request,
+            session_id: str,
+            path: str = Query(..., description="相对工作区的文件路径"),
+        ) -> FileContentOut:
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise NotFound(f"未知会话：{session_id}")
+            workspace = session.get("workspace")
+            if not workspace:
+                raise InvalidRequest("会话未绑定工作区，没有文件可读。")
+            fs = WorkspaceFS(workspace)
+            target = fs.resolve(path)
+            if not target.is_file():
+                raise InvalidRequest(f"目标不是文件：{path}")
+            data = target.read_bytes()
+            if len(data) > 1_048_576:
+                raise InvalidRequest("文件超过 1 MiB 上限，请用工具分段查看。")
+            if b"\0" in data[:8192]:
+                raise InvalidRequest("疑似二进制文件，网页不预览。")
+            content = data.decode("utf-8", errors="replace")
+            truncated = False
+            if len(content) > 200_000:
+                content = content[:200_000] + "\n…[内容已截断]"
+                truncated = True
+            return FileContentOut(
+                path=str(target.relative_to(fs.root)),
+                content=content,
+                size=len(data),
+                truncated=truncated,
+            )
+
+        @router.get(
             "/sessions/{session_id}/worktree",
             response_model=WorktreeStatusOut,
             summary="会话的 worktree 状态（分支 / 脏标记 / diff 统计）",
@@ -1205,6 +1321,25 @@ class Plugin(PluginBase):
                 return runtime.settings().snapshot()
             except SettingsError as exc:
                 raise InvalidRequest(str(exc)) from exc
+
+        @router.get(
+            "/settings/agent",
+            response_model=AgentSettingsOut,
+            summary="agent 段（沙箱与 worktree 边界，只读）",
+        )
+        async def get_agent_settings(request: Request) -> AgentSettingsOut:
+            agent = runtime.config.agent
+            return AgentSettingsOut(
+                allowed_roots=list(agent.allowed_roots),
+                default_workspace=agent.default_workspace,
+                worktrees_root=agent.worktrees_root,
+                max_rounds=agent.max_rounds,
+                command_timeout_s=agent.command_timeout_s,
+                allow_bash_sandbox=agent.allow_bash_sandbox,
+                zgraph_tool_bin=agent.zgraph_tool_bin,
+                skills_dirs=list(agent.skills_dirs),
+                self_dev=agent.self_dev,
+            )
 
         @router.get(
             "/settings/raw",

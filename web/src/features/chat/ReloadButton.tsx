@@ -67,11 +67,11 @@ export function ReloadButton() {
         {status.kind === 'busy' ? '重载中' : '重载'}
       </Button>
       {status.kind === 'ok' ? (
-        <span className="text-xs text-emerald-600">{status.text}</span>
+        <span className="text-13 text-ok">{status.text}</span>
       ) : null}
       {status.kind === 'error' ? (
         <span
-          className="max-w-[22rem] truncate text-xs text-red-600"
+          className="max-w-[22rem] truncate text-13 text-bad"
           title={status.text}
           role="alert"
         >

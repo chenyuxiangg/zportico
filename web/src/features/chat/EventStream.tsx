@@ -51,11 +51,11 @@ function summarize(event: SessionEvent): string {
 }
 
 function eventTone(type: string): string {
-  if (type === 'error') return 'text-red-600'
-  if (type === 'reasoning.delta') return 'text-amber-600'
-  if (type === 'usage') return 'text-slate-500'
-  if (type === 'turn.context') return 'text-portico-600'
-  return 'text-slate-700'
+  if (type === 'error') return 'text-bad'
+  if (type === 'reasoning.delta') return 'text-warn'
+  if (type === 'usage') return 'text-ink-2'
+  if (type === 'turn.context') return 'text-accent'
+  return 'text-ink'
 }
 
 /** 压缩留痕：模型这一轮没看到的内容。 */
@@ -72,11 +72,11 @@ function CompactionTrace({ payload }: { payload: Record<string, unknown> }) {
   const window = Number(trace.context_window ?? 0)
   const trigger = trace.trigger === 'context-overflow' ? '溢出后重压' : '上下文压力'
   return (
-    <div className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-800">
+    <div className="mt-2 rounded-lg bg-surface-2 px-3 py-2 text-13 text-warn">
       <div className="mb-1 font-medium">
         这一轮裁掉了 {dropped.length} 条旧消息
         {truncated ? `（其中 ${truncated} 条正文被截断）` : ''}
-        <span className="ml-1 font-normal text-amber-700">（{trigger}）</span>
+        <span className="ml-1 font-normal text-warn">（{trigger}）</span>
       </div>
       <div>
         估算 {before.toLocaleString()} → {after.toLocaleString()} token
@@ -90,7 +90,7 @@ function CompactionTrace({ payload }: { payload: Record<string, unknown> }) {
 function RequestSummary({ payload }: { payload: Record<string, unknown> }) {
   const request = (payload.request ?? null) as Record<string, unknown> | null
   if (!request) {
-    return <p className="text-xs text-slate-400">这一轮没有记录到请求摘要。</p>
+    return <p className="text-13 text-ink-3">这一轮没有记录到请求摘要。</p>
   }
   const blocks = (request.system_blocks ?? []) as Record<string, unknown>[]
   const tools = (request.tools ?? []) as Record<string, unknown>[]
@@ -102,20 +102,20 @@ function RequestSummary({ payload }: { payload: Record<string, unknown> }) {
   }
 
   return (
-    <div className="mt-2 rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-600">
-      <div className="mb-1 font-medium text-slate-700">模型这一轮收到什么</div>
+    <div className="mt-2 rounded-lg bg-surface-2 px-3 py-2 text-13 text-ink-2">
+      <div className="mb-1 font-medium text-ink">模型这一轮收到什么</div>
       <dl className="grid grid-cols-[5rem_1fr] gap-x-2 gap-y-0.5">
-        <dt className="text-slate-400">路由</dt>
+        <dt className="text-ink-3">路由</dt>
         <dd>
           {deployment
             ? `${deployment.provider ?? ''} / ${deployment.model ?? ''}`
             : '未记录'}
         </dd>
-        <dt className="text-slate-400">系统块</dt>
+        <dt className="text-ink-3">系统块</dt>
         <dd>{blocks.length ? blocks.map((b) => b.name).join('、') : '无'}</dd>
-        <dt className="text-slate-400">工具</dt>
+        <dt className="text-ink-3">工具</dt>
         <dd>{tools.length ? tools.map((t) => t.name).join('、') : '无'}</dd>
-        <dt className="text-slate-400">消息</dt>
+        <dt className="text-ink-3">消息</dt>
         <dd>
           {items.length
             ? items.map((i) => `${i.role ?? i.type}（${partCount(i)} 段）`).join('、')
@@ -163,8 +163,8 @@ export function EventStream({ sessionId }: EventStreamProps) {
 
   if (!sessionId) {
     return (
-      <div className="mx-auto mt-16 max-w-md text-center text-sm text-slate-400">
-        <p className="mb-1 text-base font-medium text-slate-600">先选一个会话</p>
+      <div className="mx-auto mt-16 max-w-md text-center text-sm text-ink-3">
+        <p className="mb-1 text-base font-medium text-ink-2">先选一个会话</p>
         <p>事件流记录每一轮模型看到了什么、产生了什么。</p>
       </div>
     )
@@ -173,15 +173,15 @@ export function EventStream({ sessionId }: EventStreamProps) {
   return (
     <div className="mx-auto w-full max-w-3xl flex-1 overflow-y-auto px-5 py-6">
       {eventsQuery.isLoading ? (
-        <p className="text-sm text-slate-400">正在读取事件流…</p>
+        <p className="text-sm text-ink-3">正在读取事件流…</p>
       ) : null}
 
       {eventsQuery.isError ? (
-        <p className="text-sm text-red-600">读取事件流失败：{eventsQuery.error.message}</p>
+        <p className="text-sm text-bad">读取事件流失败：{eventsQuery.error.message}</p>
       ) : null}
 
       {!eventsQuery.isLoading && !eventsQuery.isError && turns.length === 0 ? (
-        <p className="text-sm text-slate-400">这个会话还没有事件流。</p>
+        <p className="text-sm text-ink-3">这个会话还没有事件流。</p>
       ) : null}
 
       <div className="flex flex-col gap-4">
@@ -189,35 +189,35 @@ export function EventStream({ sessionId }: EventStreamProps) {
           const open = expanded === turn.turnId
           const events = open && fullEvents ? fullEvents : turn.events
           return (
-            <section key={turn.turnId} className="rounded-xl border border-slate-200 bg-white">
+            <section key={turn.turnId} className="rounded-xl border border-line bg-surface">
               <button
                 type="button"
                 className="flex w-full items-center gap-2 px-4 py-2.5 text-left"
                 aria-expanded={open}
                 onClick={() => setExpanded(open ? null : turn.turnId)}
               >
-                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-500">
+                <span className="rounded bg-surface-2 px-1.5 py-0.5 text-13 text-ink-2">
                   第 {turns.length - index} 轮
                 </span>
-                <span className="flex-1 truncate text-sm text-slate-600">
+                <span className="flex-1 truncate text-sm text-ink-2">
                   {summarize(turn.events[0]) || turn.turnId}
                 </span>
-                <span className="text-xs text-slate-400">{turn.events.length} 条</span>
-                <span className="text-xs text-slate-400">{open ? '收起' : '展开'}</span>
+                <span className="text-13 text-ink-3">{turn.events.length} 条</span>
+                <span className="text-13 text-ink-3">{open ? '收起' : '展开'}</span>
               </button>
 
               {open ? (
                 <>
-                  <ul className="border-t border-slate-100 px-4 py-2">
+                  <ul className="border-t border-line px-4 py-2">
                     {events.map((event) => (
-                      <li key={event.id} className="flex items-baseline gap-2 py-1 text-xs">
-                        <span className="w-8 shrink-0 text-right text-slate-300">
+                      <li key={event.id} className="flex items-baseline gap-2 py-1 text-13">
+                        <span className="w-8 shrink-0 text-right text-ink-3">
                           {event.seq}
                         </span>
                         <span className={`w-28 shrink-0 ${eventTone(event.type)}`}>
                           {EVENT_LABELS[event.type] ?? event.type}
                         </span>
-                        <span className="min-w-0 flex-1 break-words text-slate-600">
+                        <span className="min-w-0 flex-1 break-words text-ink-2">
                           {summarize(event)}
                         </span>
                       </li>
