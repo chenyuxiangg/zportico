@@ -72,7 +72,7 @@ export function SessionSidebar({
           onChange={(event) => setQuery(event.target.value)}
           placeholder="搜索会话…"
           aria-label="搜索会话"
-          className="h-7 w-full rounded-[7px] border border-line-strong bg-surface px-2.5 text-13 text-ink placeholder:text-ink-3 focus:border-accent focus:outline-none"
+          className="h-7 w-full rounded-[7px] border border-line-strong bg-surface px-2.5 text-13 text-ink placeholder:text-ink-3 focus:outline-none"
         />
       </div>
 

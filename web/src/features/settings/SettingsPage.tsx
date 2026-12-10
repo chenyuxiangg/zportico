@@ -33,7 +33,7 @@ const TABS: { key: Tab; label: string }[] = [
 ]
 
 const INPUT =
-  'w-full rounded-md border border-line-strong bg-surface px-2 py-1 text-13 text-ink placeholder:text-ink-3 focus:border-accent focus:outline-none'
+  'w-full rounded-md border border-line-strong bg-surface px-2 py-1 text-13 text-ink placeholder:text-ink-3 focus:outline-none'
 const MONO_INPUT = `${INPUT} font-mono`
 
 interface FieldProps {
@@ -716,7 +716,7 @@ export function SettingsPage({
                           onChange={(event) =>
                             setAgentDraft({ ...agentDraft, rootsText: event.target.value })
                           }
-                          className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:border-accent focus:outline-none"
+                          className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:outline-none"
                         />
                       </label>
                       <div className="flex flex-col gap-2">
@@ -759,7 +759,7 @@ export function SettingsPage({
                         value={agentDraft.gateText}
                         placeholder="pytest: PYTHONPATH=src .venv/bin/python -m pytest tests -q"
                         onChange={(event) => setAgentDraft({ ...agentDraft, gateText: event.target.value })}
-                        className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:border-accent focus:outline-none"
+                        className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:outline-none"
                       />
                     </label>
                     <label className="flex flex-col gap-1 text-[11px] text-ink-3">
@@ -768,7 +768,7 @@ export function SettingsPage({
                         rows={2}
                         value={agentDraft.skillsText}
                         onChange={(event) => setAgentDraft({ ...agentDraft, skillsText: event.target.value })}
-                        className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:border-accent focus:outline-none"
+                        className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:outline-none"
                       />
                     </label>
                   </div>

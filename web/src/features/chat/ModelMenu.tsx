@@ -243,7 +243,7 @@ export function ModelMenu({ catalog, value, onChange }: ModelMenuProps) {
                 onChange={(event) => setQuery(event.target.value)}
                 placeholder="搜索模型…"
                 aria-label="搜索模型"
-                className="h-7 w-full rounded-[6px] border border-line-strong bg-surface-2 px-2 text-13 text-ink placeholder:text-ink-3 focus:border-accent focus:outline-none"
+                className="h-7 w-full rounded-[6px] border border-line-strong bg-surface-2 px-2 text-13 text-ink placeholder:text-ink-3 focus:outline-none"
               />
             </div>
           ) : null}
