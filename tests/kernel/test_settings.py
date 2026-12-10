@@ -363,3 +363,72 @@ def test_raw_reports_missing_file(writer: SettingsWriter) -> None:
     raw = writer.raw("models")
     assert raw["exists"] is False
     assert raw["text"] == ""
+
+
+# ---------- agent 段 ----------
+
+
+def _agent_payload(tmp_path: Path) -> dict:
+    return {
+        "allowed_roots": [str(tmp_path)],
+        "default_workspace": str(tmp_path),
+        "worktrees_root": ".ade/worktrees",
+        "max_rounds": 12,
+        "allow_bash_sandbox": True,
+        "quality_gate_commands": [{"name": "pytest", "command": "pytest -q"}],
+        "quality_gate_timeout_s": 600,
+    }
+
+
+def test_write_agent_round_trips_and_keeps_vendors(writer: SettingsWriter, tmp_path: Path) -> None:
+    writer.write_agent(_agent_payload(tmp_path))
+    config = writer._load_config()
+    assert config.agent.allowed_roots == [str(tmp_path)]
+    assert config.agent.quality_gate_commands == [{"name": "pytest", "command": "pytest -q"}]
+    # 其它段不动
+    assert config.vendors, "厂商表应保留"
+    raw = writer._read_yaml(writer._config_path)
+    assert "agent" in raw and "vendors" in raw
+
+
+def test_write_agent_backs_up(writer: SettingsWriter, tmp_path: Path) -> None:
+    before = writer._config_path.read_text(encoding="utf-8")
+    writer.write_agent(_agent_payload(tmp_path))
+    assert writer._config_path.with_name("portico.yaml.bak").read_text(encoding="utf-8") == before
+
+
+def test_write_agent_rejects_missing_allowed_root(writer: SettingsWriter, tmp_path: Path) -> None:
+    payload = _agent_payload(tmp_path)
+    payload["allowed_roots"] = [str(tmp_path / "nope")]
+    with pytest.raises(SettingsError, match="不存在"):
+        writer.write_agent(payload)
+
+
+def test_write_agent_rejects_default_outside_roots(writer: SettingsWriter, tmp_path: Path) -> None:
+    payload = _agent_payload(tmp_path)
+    payload["default_workspace"] = "/etc"
+    with pytest.raises(SettingsError, match="allowed_roots"):
+        writer.write_agent(payload)
+
+
+def test_write_agent_rejects_bad_worktrees_root(writer: SettingsWriter, tmp_path: Path) -> None:
+    payload = _agent_payload(tmp_path)
+    payload["worktrees_root"] = "../escape"
+    with pytest.raises(SettingsError, match="worktrees_root"):
+        writer.write_agent(payload)
+
+
+def test_write_agent_rejects_empty_gate_command(writer: SettingsWriter, tmp_path: Path) -> None:
+    payload = _agent_payload(tmp_path)
+    payload["quality_gate_commands"] = [{"name": "pytest", "command": " "}]
+    with pytest.raises(SettingsError, match="name/command"):
+        writer.write_agent(payload)
+
+
+def test_write_agent_invalid_does_not_touch_file(writer: SettingsWriter, tmp_path: Path) -> None:
+    before = writer._config_path.read_bytes()
+    payload = _agent_payload(tmp_path)
+    payload["max_rounds"] = 0
+    with pytest.raises(SettingsError):
+        writer.write_agent(payload)
+    assert writer._config_path.read_bytes() == before

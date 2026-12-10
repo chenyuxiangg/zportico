@@ -224,8 +224,15 @@ export const api = {
   /** 当前配置（脱敏：密钥只给名字与是否已配置）。 */
   settings: () => request<SettingsSnapshot>('/settings'),
 
-  /** agent 段（沙箱与 worktree 边界），只读。 */
+  /** agent 段（沙箱与 worktree 边界）。 */
   agentSettings: () => request<AgentSettingsResponse>('/settings/agent'),
+
+  /** 写入 agent 段（唯一写入器：校验 → .bak → 原子替换 → 相关插件重载）。 */
+  putAgent: (agent: Record<string, unknown>) =>
+    request<SettingsWriteResponse>('/settings/agent', {
+      method: 'PUT',
+      body: JSON.stringify({ agent }),
+    }),
 
   /** 配置文件原文（已脱敏）；file 只能是 config 或 models，密钥文件不预览。 */
   settingsRaw: (file: 'config' | 'models') =>

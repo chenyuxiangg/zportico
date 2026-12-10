@@ -95,6 +95,15 @@ export function SettingsPage({
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [rawOpen, setRawOpen] = useState<'config' | 'models' | null>(null)
+  const [agentDraft, setAgentDraft] = useState<null | {
+    rootsText: string
+    defaultWorkspace: string
+    worktreesRoot: string
+    maxRounds: string
+    allowBash: boolean
+    skillsText: string
+    gateText: string
+  }>(null)
   const [raw, setRaw] = useState<SettingsRaw | null>(null)
   const [rawError, setRawError] = useState<string | null>(null)
 
@@ -121,6 +130,21 @@ export function SettingsPage({
       setRawError(err instanceof Error ? err.message : '读取原文失败')
     }
   }
+
+  // agent 段第一次到达时填草稿；之后以用户编辑为准
+  useEffect(() => {
+    if (!agentQuery.data || agentDraft !== null) return
+    const agent = agentQuery.data
+    setAgentDraft({
+      rootsText: agent.allowed_roots.join('\n'),
+      defaultWorkspace: agent.default_workspace,
+      worktreesRoot: agent.worktrees_root,
+      maxRounds: String(agent.max_rounds),
+      allowBash: agent.allow_bash_sandbox,
+      skillsText: agent.skills_dirs.join('\n'),
+      gateText: agent.quality_gate_commands.map((item) => `${item.name}: ${item.command}`).join('\n'),
+    })
+  }, [agentQuery.data, agentDraft])
 
   // 快照第一次到达时把草稿填上；之后以用户编辑为准，不被轮询覆盖
   useEffect(() => {
@@ -633,48 +657,153 @@ export function SettingsPage({
 
           {/* ---------- 沙箱与 agent ---------- */}
           <section className="flex flex-col gap-3">
-            <h2 className="text-sm font-semibold text-ink">沙箱与 agent</h2>
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold text-ink">沙箱与 agent</h2>
+              <span className="text-13 text-ink-3">
+                写入 portico.yaml（.bak 保留）；保存后相关插件自动重读
+              </span>
+            </div>
             {agentQuery.isError ? (
-              <p className="text-13 text-bad">
-                读取 agent 配置失败：{agentQuery.error.message}
-              </p>
-            ) : agentQuery.data ? (
-              <div className="rounded-lg border border-line bg-surface p-3 text-13 text-ink-2">
-                <dl className="grid grid-cols-1 gap-x-6 gap-y-1.5 sm:grid-cols-2">
-                  <div>
-                    <dt className="text-ink-3">允许的目录</dt>
-                    <dd className="break-all font-mono text-[11.5px]">
-                      {agentQuery.data.allowed_roots.join('、') || '—'}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-ink-3">默认工作区</dt>
-                    <dd className="break-all font-mono text-[11.5px]">
-                      {agentQuery.data.default_workspace || '—'}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-ink-3">worktree 根</dt>
-                    <dd className="font-mono text-[11.5px]">{agentQuery.data.worktrees_root}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-ink-3">工具循环上限</dt>
-                    <dd className="tnum">{agentQuery.data.max_rounds} 轮</dd>
-                  </div>
-                  <div>
-                    <dt className="text-ink-3">bash 沙箱</dt>
-                    <dd>{agentQuery.data.allow_bash_sandbox ? '启用（需逐个审批）' : '关闭（不注册 bash）'}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-ink-3">zgraph helper</dt>
-                    <dd className="break-all font-mono text-[11.5px]">
-                      {agentQuery.data.zgraph_tool_bin || '未配置（Python 执行器）'}
-                    </dd>
-                  </div>
-                </dl>
-                <p className="mt-2 text-[11px] text-ink-3">
-                  这一节只读；修改走配置文件（写入器会在后续里程碑覆盖 agent 段）。
-                </p>
+              <p className="text-13 text-bad">读取 agent 配置失败：{agentQuery.error.message}</p>
+            ) : agentDraft && agentQuery.data ? (
+              <div className="flex flex-col gap-3 rounded-lg border border-line bg-surface p-3">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-13 text-ink-2">允许的目录（每行一个，必须存在）</span>
+                    <textarea
+                      rows={3}
+                      value={agentDraft.rootsText}
+                      onChange={(event) =>
+                        setAgentDraft({ ...agentDraft, rootsText: event.target.value })
+                      }
+                      className="w-full rounded-md border border-line-strong px-2 py-1 font-mono text-13 text-ink focus:border-accent focus:outline-none"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-13 text-ink-2">默认工作区（须在允许目录内）</span>
+                    <input
+                      value={agentDraft.defaultWorkspace}
+                      onChange={(event) =>
+                        setAgentDraft({ ...agentDraft, defaultWorkspace: event.target.value })
+                      }
+                      className="rounded-md border border-line-strong px-2 py-1 font-mono text-13 text-ink focus:border-accent focus:outline-none"
+                    />
+                    <span className="text-13 text-ink-3">worktree 根（仓库内相对路径）</span>
+                    <input
+                      value={agentDraft.worktreesRoot}
+                      onChange={(event) =>
+                        setAgentDraft({ ...agentDraft, worktreesRoot: event.target.value })
+                      }
+                      className="rounded-md border border-line-strong px-2 py-1 font-mono text-13 text-ink focus:border-accent focus:outline-none"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-13 text-ink-2">工具循环上限（1–100 轮）</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={agentDraft.maxRounds}
+                      onChange={(event) =>
+                        setAgentDraft({ ...agentDraft, maxRounds: event.target.value })
+                      }
+                      className="w-24 rounded-md border border-line-strong px-2 py-1 text-13 text-ink focus:border-accent focus:outline-none"
+                    />
+                  </label>
+                  <label className="flex items-center gap-2 text-13 text-ink-2">
+                    <input
+                      type="checkbox"
+                      checked={agentDraft.allowBash}
+                      onChange={(event) =>
+                        setAgentDraft({ ...agentDraft, allowBash: event.target.checked })
+                      }
+                    />
+                    bash 沙箱（关闭后不注册 bash；每次执行仍需审批）
+                  </label>
+                </div>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-13 text-ink-2">质量门命令（每行 name: command，顺序执行）</span>
+                  <textarea
+                    rows={3}
+                    value={agentDraft.gateText}
+                    placeholder={'pytest: PYTHONPATH=src .venv/bin/python -m pytest tests -q'}
+                    onChange={(event) =>
+                      setAgentDraft({ ...agentDraft, gateText: event.target.value })
+                    }
+                    className="w-full rounded-md border border-line-strong px-2 py-1 font-mono text-13 text-ink focus:border-accent focus:outline-none"
+                  />
+                  <span className="text-13 text-ink-3">
+                    在会话 worktree 里执行；任一失败会拒绝合并。
+                  </span>
+                </label>
+
+                <label className="flex flex-col gap-1">
+                  <span className="text-13 text-ink-2">额外技能目录（每行一个，可选）</span>
+                  <textarea
+                    rows={2}
+                    value={agentDraft.skillsText}
+                    onChange={(event) =>
+                      setAgentDraft({ ...agentDraft, skillsText: event.target.value })
+                    }
+                    className="w-full rounded-md border border-line-strong px-2 py-1 font-mono text-13 text-ink focus:border-accent focus:outline-none"
+                  />
+                </label>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="primary"
+                    disabled={busy}
+                    onClick={() => {
+                      const lines = (text: string) =>
+                        text
+                          .split('\n')
+                          .map((line) => line.trim())
+                          .filter(Boolean)
+                      const gate: { name: string; command: string }[] = []
+                      for (const line of lines(agentDraft.gateText)) {
+                        const index = line.indexOf(':')
+                        if (index <= 0 || !line.slice(index + 1).trim()) {
+                          setError(`质量门命令格式应为 name: command：${line}`)
+                          return
+                        }
+                        gate.push({
+                          name: line.slice(0, index).trim(),
+                          command: line.slice(index + 1).trim(),
+                        })
+                      }
+                      const rounds = Number(agentDraft.maxRounds)
+                      if (!Number.isInteger(rounds) || rounds < 1 || rounds > 100) {
+                        setError('工具循环上限必须是 1–100 的整数')
+                        return
+                      }
+                      const base = agentQuery.data
+                      if (!base) return
+                      void run(async () => {
+                        const result = await api.putAgent({
+                          ...base,
+                          allowed_roots: lines(agentDraft.rootsText),
+                          default_workspace: agentDraft.defaultWorkspace.trim(),
+                          worktrees_root: agentDraft.worktreesRoot.trim(),
+                          max_rounds: rounds,
+                          allow_bash_sandbox: agentDraft.allowBash,
+                          skills_dirs: lines(agentDraft.skillsText),
+                          quality_gate_commands: gate,
+                        })
+                        await agentQuery.refetch()
+                        return describe(result)
+                      })
+                    }}
+                  >
+                    保存 agent 配置
+                  </Button>
+                  <span className="text-13 text-ink-3">
+                    helper：{agentQuery.data.zgraph_tool_bin || '随包 zgraph-tool-exec'} · 内核改动仍需重启
+                  </span>
+                </div>
               </div>
             ) : (
               <p className="text-13 text-ink-3">读取中…</p>

@@ -231,9 +231,12 @@ export interface AgentSettingsResponse {
   worktrees_root: string
   max_rounds: number
   command_timeout_s: number
+  max_output_chars: number
   allow_bash_sandbox: boolean
   zgraph_tool_bin: string
   skills_dirs: string[]
+  quality_gate_commands: { name: string; command: string }[]
+  quality_gate_timeout_s: number
   self_dev: boolean
 }
 
