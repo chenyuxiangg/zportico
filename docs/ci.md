@@ -73,3 +73,28 @@ docker login crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com
 docker tag zportico:local crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico:manual
 docker push crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico:manual
 ```
+
+## 常见失败
+
+### `Log in to Aliyun ACR` 报 `unauthorized: authentication required`
+
+说明 ACR 拒绝了 Secrets 里的用户名/密码，构建与推送还没开始。按顺序检查：
+
+1. **Secret 类型**：必须放在 **Settings → Secrets and variables → Actions → Repository secrets**；
+   放在 Environment secrets / Dependabot secrets 里，工作流默认读不到（账号为空同样会 401）。
+2. **Secret 名称**：精确为 `ALIYUN_ACR_USERNAME`、`ALIYUN_ACR_PASSWORD`，不要有前后空格。
+3. **用户名**：阿里云「容器镜像服务 → 个人实例 → 访问凭证」里显示的用户名（通常是阿里云账号或 RAM 用户），
+   **不是**命名空间 `zyzs`，也不是 AccessKey ID。
+4. **密码**：同一页面设置的 **Registry 登录密码**，不是阿里云登录密码，也不是 AccessKey Secret。
+5. **权限**：RAM 用户需要该实例/命名空间的推送权限（如 `AliyunContainerRegistryFullAccess`）。
+6. **网络**：使用公网地址；如果 ACR 开了 VPC/私有端点或 IP 白名单，GitHub 托管 runner 连不上。
+
+本地先验证同一组凭证：
+
+```bash
+echo "$ACR_PASSWORD" | docker login crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com \
+  -u "$ACR_USERNAME" --password-stdin
+```
+
+成功后再更新 GitHub Secrets，然后到 Actions 打开失败的 run → **Re-run all jobs**；
+或者重新打一个 tag（例如 `v0.1.1`）触发。登录失败不会产生任何镜像，也不会占用 `latest`。
