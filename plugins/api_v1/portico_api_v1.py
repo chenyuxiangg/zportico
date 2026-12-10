@@ -31,6 +31,7 @@ from starlette.exceptions import HTTPException
 from portico import __version__
 from portico.kernel.errors import GatewayError, InvalidRequest, NotFound, PermissionDenied
 from portico.kernel.fs import is_sensitive_path
+from portico.kernel.prompt import build_system_blocks
 from portico.kernel.settings import SettingsError
 from portico.kernel.storage import migrate
 from portico.kernel.tooling import (
@@ -40,6 +41,7 @@ from portico.kernel.tooling import (
     ToolSpec,
     close_dangling_calls,
 )
+from portico.kernel.types import SystemBlock
 from portico.sdk import (
     CanonicalRequest,
     ContentPart,
@@ -1328,6 +1330,17 @@ class Plugin(PluginBase):
         metadata.pop("workspace", None)
         if session.get("workspace"):
             metadata["workspace"] = session["workspace"]
+
+        # 代码 agent 的缺省系统提示词：会话绑定了工作区且客户端没自带系统块时注入。
+        default_blocks: list[SystemBlock] = []
+        if session.get("workspace") and not metadata.get("skip_default_prompt"):
+            tool_names: list[str] = []
+            with contextlib.suppress(Exception):
+                tool_names = [spec.name for spec in self._tool_runtime().list_tools()]
+            default_blocks = build_system_blocks(
+                workspace=str(session["workspace"]),
+                tools=tool_names or None,
+            )
         trace_id = new_trace_id()
         req = CanonicalRequest(
             id=request_id,
@@ -1340,6 +1353,7 @@ class Plugin(PluginBase):
             stream=True,
             required_caps=set(body.required_caps),
             metadata=metadata,
+            system_blocks=default_blocks,
             deployment_override=resolved.deployment,
             credentials=resolved.credentials,
             timeout_s=resolved.timeout_s,
