@@ -24,6 +24,7 @@ import type {
   FileListResponse,
   FileContentResponse,
   UsageTurnsResponse,
+  QualityGateResponse,
   SettingsRaw,
   SettingsSnapshot,
   SettingsWriteResponse,
@@ -133,7 +134,13 @@ export const api = {
   getWorktree: (id: string) =>
     request<WorktreeStatusResponse>(`/sessions/${encodeURIComponent(id)}/worktree`),
 
-  /** 把会话分支合并回主仓库（--no-ff）；主仓库脏时网关返回 409。 */
+  /** 在 worktree 里跑质量门（结果按 HEAD 缓存）。 */
+  runQualityGate: (id: string) =>
+    request<QualityGateResponse>(`/sessions/${encodeURIComponent(id)}/quality-gate`, {
+      method: 'POST',
+    }),
+
+  /** 把会话分支合并回主仓库（--no-ff）；质量门不过或主仓库脏时返回 409。 */
   mergeWorktree: (id: string) =>
     request<MergeResponse>(`/sessions/${encodeURIComponent(id)}/merge`, { method: 'POST' }),
 

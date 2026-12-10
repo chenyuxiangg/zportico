@@ -79,11 +79,39 @@ export interface WorktreeStatusResponse {
   files: WorktreeFile[]
 }
 
+/** 质量门里的一项检查。 */
+export interface GateCheck {
+  name: string
+  command: string
+  passed: boolean
+  exit_code: number | null
+  timed_out: boolean
+  duration_ms: number
+  output: string
+}
+
+export interface QualityGateResponse {
+  session_id: string
+  head_sha: string
+  passed: boolean
+  cached: boolean
+  checks: GateCheck[]
+}
+
+export interface ReloadItem {
+  id: string
+  ok: boolean
+  error?: string | null
+}
+
 export interface MergeResponse {
   session_id: string
   target: string
   branch: string
   summary: string
+  gate?: QualityGateResponse | null
+  reloaded: ReloadItem[]
+  warnings: string[]
 }
 
 /** 工作区目录里的一个条目。 */

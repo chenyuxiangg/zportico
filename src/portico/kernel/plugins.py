@@ -106,6 +106,31 @@ class PluginRecord:
     setup_done: bool = False
 
 
+def affected_plugin_ids(
+    changed_paths: list[str], infos: list[dict[str, Any]], repo: Path
+) -> list[str]:
+    """合并后要重载哪些插件：改动文件落在某个已启用插件目录下。
+
+    `changed_paths` 相对仓库根；插件 `source` 是绝对目录，先换算成相对路径
+    再比前缀，避免同名前缀误判。
+    """
+    out: list[str] = []
+    for info in infos:
+        if info.get("state") != "active":
+            continue
+        source = info.get("source")
+        if not source:
+            continue
+        try:
+            relative = Path(str(source)).resolve().relative_to(repo.resolve())
+        except ValueError:
+            continue
+        prefix = relative.as_posix().rstrip("/") + "/"
+        if any(str(path).startswith(prefix) for path in changed_paths):
+            out.append(str(info.get("id")))
+    return out
+
+
 class PluginManager:
     def __init__(
         self,

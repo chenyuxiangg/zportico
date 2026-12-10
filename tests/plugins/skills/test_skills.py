@@ -206,18 +206,25 @@ async def test_skill_tool_unknown(service: SkillService):
 
 
 class RecordingLLM(FakeLLMProvider):
+    """按轮脚本：默认一轮文本；工具调用测试给多轮脚本。"""
+
     def __init__(self) -> None:
         super().__init__()
-        self.script = [
-            StreamEvent(type="start", model="fake-model", provider="fake"),
-            StreamEvent(type="text.delta", index=0, text="好"),
-            StreamEvent(type="usage", usage=Usage(input_tokens=3, output_tokens=1)),
-            StreamEvent(type="end", finish_reason="stop"),
+        self.scripts: list[list[StreamEvent]] = [
+            [
+                StreamEvent(type="start", model="fake-model", provider="fake"),
+                StreamEvent(type="text.delta", index=0, text="好"),
+                StreamEvent(type="usage", usage=Usage(input_tokens=3, output_tokens=1)),
+                StreamEvent(type="end", finish_reason="stop"),
+            ]
         ]
+        self.rounds = 0
 
     async def stream(self, req):  # type: ignore[override]
         self.requests.append(req)
-        for ev in self.script:
+        script = self.scripts[min(self.rounds, len(self.scripts) - 1)]
+        self.rounds += 1
+        for ev in script:
             yield ev.model_copy(deep=True)
 
 
@@ -236,6 +243,7 @@ async def client(make_harness, tmp_path: Path):
     async with app.router.lifespan_context(app):
         await harness.load(SSE_DIR)
         await harness.load(PLUGIN_DIR)
+        await harness.load(Path(REPO_ROOT / "plugins" / "tool_runtime"))
         await harness.load(SKILLS_DIR, config={"user_dir": str(tmp_path / "user"), "bundled_dir": str(bundled)})
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8787") as http:
@@ -312,3 +320,46 @@ async def test_set_skill_unknown_returns_400(client):
     http, _, _ = client
     resp = await http.put("/api/v1/skills/nope", json={"enabled": True})
     assert resp.status_code == 400
+
+
+async def test_model_loads_skill_body_via_tool(client):
+    """验收链路：目录注入 → 模型决定调用 skill → 工具返回正文 → 模型继续。"""
+    http, harness, _ = client
+    harness.fake_llm.scripts = [  # type: ignore[attr-defined]
+        [
+            StreamEvent(type="start", model="fake-model", provider="fake"),
+            StreamEvent(
+                type="tool_call.done",
+                call_id="call_skill",
+                name="skill",
+                arguments={"name": "fake-bundled"},
+            ),
+            StreamEvent(type="usage", usage=Usage(input_tokens=5, output_tokens=1)),
+            StreamEvent(type="end", finish_reason="tool_calls"),
+        ],
+        [
+            StreamEvent(type="start", model="fake-model", provider="fake"),
+            StreamEvent(type="text.delta", index=0, text="按技能说明完成"),
+            StreamEvent(type="usage", usage=Usage(input_tokens=9, output_tokens=3)),
+            StreamEvent(type="end", finish_reason="stop"),
+        ],
+    ]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    resp = await http.post(
+        "/api/v1/chat/stream",
+        json={
+            "session_id": session["id"],
+            "items": [{"type": "message", "role": "user", "content": [{"type": "text", "text": "用技能"}]}],
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    raw = resp.content.decode("utf-8")
+    assert "技能 fake-bundled" in raw
+    assert "自带技能" in raw or "正文" in raw
+    # 第二轮的请求里带上了工具结果（模型确实看到了技能正文）
+    second_request = harness.fake_llm.requests[1]  # type: ignore[attr-defined]
+    assert any(item.type == "function_call_output" for item in second_request.items)
+    # 轨迹里能看到这次工具调用
+    events = (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()["items"]
+    types = [event["type"] for event in events]
+    assert "tool.call" in types and "tool.result" in types

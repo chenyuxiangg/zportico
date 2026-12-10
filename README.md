@@ -4,6 +4,8 @@
 
 - 设计文档：[`docs/design/portico-design-v2.0.html`](docs/design/portico-design-v2.0.html)
 - ADE 最小可用方案（含 UI 效果图）：[`docs/design/ade-design-v1.html`](docs/design/ade-design-v1.html)
+- ADE 开发计划：[`docs/ade-development-plan.md`](docs/ade-development-plan.md)
+- ADE 验收清单与演示脚本：[`docs/ade-acceptance.md`](docs/ade-acceptance.md)
 - 开发计划：[`docs/development-plan.md`](docs/development-plan.md)
 - 对标 DSH 的差距（v2，含 UI 完全一致路线）：[`docs/gap-analysis-deepseek-harness-v2.md`](docs/gap-analysis-deepseek-harness-v2.md)
 - 自研 MVP 范围：[`docs/mvp-scope.md`](docs/mvp-scope.md)

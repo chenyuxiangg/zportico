@@ -13,6 +13,7 @@ diff 统计并经用户确认。
 from __future__ import annotations
 
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -187,6 +188,73 @@ class WorktreeService:
             files=files,
         )
 
+    def head_sha(self, worktree: Path) -> str:
+        return self._run("rev-parse", "HEAD", cwd=worktree).strip()
+
+    def run_quality_gate(
+        self,
+        *,
+        worktree: Path,
+        commands: list[dict[str, Any]],
+        default_timeout_s: float = 900.0,
+    ) -> dict[str, Any]:
+        """在 worktree 里顺序跑质量门命令；返回逐项结果与总是否通过。
+
+        `commands` 留空表示不设门禁（直接通过）。命令在 worktree 根执行，
+        超时按项中止并记为失败；输出只保留尾部，避免撑爆接口与事件流。
+        """
+        results: list[dict[str, Any]] = []
+        if not commands:
+            return {"passed": True, "results": []}
+        if not worktree.is_dir():
+            raise NotFound(f"worktree 不存在：{worktree}")
+        for index, item in enumerate(commands):
+            name = str(item.get("name") or f"check-{index + 1}")
+            command = str(item.get("command") or "").strip()
+            if not command:
+                results.append(
+                    {"name": name, "command": "", "passed": False, "exit_code": None, "timed_out": False, "duration_ms": 0, "output": "命令为空"}
+                )
+                continue
+            timeout = float(item.get("timeout_s") or default_timeout_s)
+            started = time.monotonic()
+            timed_out = False
+            try:
+                proc = subprocess.run(
+                    command,
+                    shell=True,
+                    cwd=str(worktree),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+                exit_code: int | None = proc.returncode
+                output = (proc.stdout or "") + (proc.stderr or "")
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                exit_code = None
+                stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+                output = stdout + stderr + f"\n[超时] 命令超过 {timeout:g} 秒已中止。"
+            except OSError as exc:
+                timed_out = False
+                exit_code = None
+                output = f"无法执行：{exc}"
+            duration_ms = int((time.monotonic() - started) * 1000)
+            passed = (exit_code == 0) and not timed_out
+            results.append(
+                {
+                    "name": name,
+                    "command": command,
+                    "passed": passed,
+                    "exit_code": exit_code,
+                    "timed_out": timed_out,
+                    "duration_ms": duration_ms,
+                    "output": _tail(output, 4000),
+                }
+            )
+        return {"passed": all(item["passed"] for item in results), "results": results}
+
     def _merge_base(self, repo: Path, base_ref: str, branch: str) -> str:
         out = self._run("merge-base", base_ref, branch, cwd=repo, check=False).strip()
         return out or base_ref
@@ -219,3 +287,11 @@ class WorktreeService:
         )
         summary = self._run("show", "--stat", "--oneline", "HEAD", cwd=repo, check=False)
         return {"target": target, "branch": branch, "summary": summary.strip()[:2000]}
+
+
+def _tail(text: str, limit: int) -> str:
+    """质量门输出只留尾部：失败信息通常在最后几行。"""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    return "…[输出已截断]…\n" + text[-limit:]
