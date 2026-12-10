@@ -2,6 +2,7 @@
 
 on_request → on_llm_pre → on_route → 适配器调用 → on_stream_event → on_llm_post
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -56,7 +57,9 @@ def summarize_item(item: Item) -> dict[str, Any]:
     }
 
 
-def summarize_request(req: CanonicalRequest, *, requested_model: str | None = None) -> dict[str, Any]:
+def summarize_request(
+    req: CanonicalRequest, *, requested_model: str | None = None
+) -> dict[str, Any]:
     """请求摘要：模型这一轮实际收到的东西。
 
     记的是「模型看到了什么」：系统块、工具定义、路由结果、以及每条消息的内容。
@@ -132,7 +135,9 @@ class _RunState:
             self.reasonings.setdefault(ev.index, []).append(ev.text or "")
         elif ev.type in ("tool_call.delta", "tool_call.done"):
             key = ev.call_id or ev.name or str(len(self.tool_calls))
-            call = self.tool_calls.setdefault(key, {"name": ev.name, "arguments": None, "buffer": []})
+            call = self.tool_calls.setdefault(
+                key, {"name": ev.name, "arguments": None, "buffer": []}
+            )
             if ev.name:
                 call["name"] = ev.name
             if ev.type == "tool_call.delta" and ev.text:
@@ -153,7 +158,13 @@ class _RunState:
         for index in sorted(self.texts):
             text = "".join(self.texts[index])
             if text:
-                items.append(Item(type="message", role="assistant", content=[ContentPart(type="text", text=text)]))
+                items.append(
+                    Item(
+                        type="message",
+                        role="assistant",
+                        content=[ContentPart(type="text", text=text)],
+                    )
+                )
         for call_id, call in self.tool_calls.items():
             args = call.get("arguments")
             if args is None and call.get("buffer"):
@@ -162,7 +173,14 @@ class _RunState:
                     args = json.loads(raw)
                 except json.JSONDecodeError:
                     args = {"_raw": raw}
-            items.append(Item(type="function_call", call_id=call_id, name=call.get("name"), arguments=args or {}))
+            items.append(
+                Item(
+                    type="function_call",
+                    call_id=call_id,
+                    name=call.get("name"),
+                    arguments=args or {},
+                )
+            )
         return items
 
     def reset(self) -> None:
@@ -257,7 +275,9 @@ class ChatPipeline:
             candidates = [override]
         else:
             candidates = [
-                d for d in self._k.registry.resolve(req.model) if self._caps_ok(d, req.required_caps)
+                d
+                for d in self._k.registry.resolve(req.model)
+                if self._caps_ok(d, req.required_caps)
             ]
         if not candidates:
             raise NoCandidate(
@@ -392,7 +412,9 @@ class ChatPipeline:
                 await aclose()
 
     @staticmethod
-    def _error_events(err: GatewayError, seq: itertools.count, request_id: str) -> list[StreamEvent]:
+    def _error_events(
+        err: GatewayError, seq: itertools.count, request_id: str
+    ) -> list[StreamEvent]:
         return [
             StreamEvent(
                 type="error",
@@ -405,7 +427,9 @@ class ChatPipeline:
             StreamEvent(type="end", seq=next(seq), request_id=request_id, finish_reason="error"),
         ]
 
-    async def _finalize(self, req: CanonicalRequest, resp: CanonicalResponse, rc: RequestContext) -> None:
+    async def _finalize(
+        self, req: CanonicalRequest, resp: CanonicalResponse, rc: RequestContext
+    ) -> None:
         kernel = self._k
         try:
             await kernel.hooks.serial("on_llm_post", req=req, resp=resp)
@@ -450,6 +474,10 @@ class ChatPipeline:
         if not calls:
             return
         session_id = req.conversation_id or ""
+        # 会话工作区：api.v1 把会话记录里的 workspace 放进请求元数据，
+        # 这里只做透传——工具按它解析路径，模型与前端都不能另行指定。
+        workspace = str(req.metadata.get("workspace") or "")
+        context = {"session_id": session_id, "workspace": workspace or None}
         requested = {tool.name: tool.requires_approval for tool in bound.tools}
         decisions = []
         for call in calls:
@@ -482,7 +510,9 @@ class ChatPipeline:
                         "name": call.name,
                         "arguments": call.arguments,
                         "reason": decision.reason,
-                        "approval": decision.approval.model_dump(mode="json") if decision.approval else None,
+                        "approval": decision.approval.model_dump(mode="json")
+                        if decision.approval
+                        else None,
                     },
                 )
                 yield StreamEvent(
@@ -501,7 +531,9 @@ class ChatPipeline:
         for call, decision in decisions:
             if decision.action == "passthrough":
                 continue  # 上面已经整批返回了，这里只是防御
-            outcome = await runtime.execute(call, session_id=session_id, request_id=req.id)
+            outcome = await runtime.execute(
+                call, session_id=session_id, request_id=req.id, context=context
+            )
             item = tool_result_item(outcome)
             phase.outputs.append(item)
             await self._k.events.publish(
@@ -515,6 +547,7 @@ class ChatPipeline:
                     "status": outcome.status,
                     "duration_ms": outcome.duration_ms,
                     "truncated": outcome.truncated,
+                    "meta": outcome.meta,
                 },
             )
             yield StreamEvent(
@@ -525,6 +558,7 @@ class ChatPipeline:
                 name=outcome.name,
                 output=outcome.output,
                 status=outcome.status,
+                meta=outcome.meta or None,
             )
 
     async def _run_rounds(
@@ -561,7 +595,9 @@ class ChatPipeline:
                 bound = _append_items(bound, phase.outputs)
                 turn.bound = bound
 
-        max_rounds = max(1, int(getattr(runtime, "max_rounds", 1) or 1)) if runtime is not None else 1
+        max_rounds = (
+            max(1, int(getattr(runtime, "max_rounds", 1) or 1)) if runtime is not None else 1
+        )
         while True:
             # 每一轮都重新压一次：工具结果会把上下文顶上去，上一轮的预算早就不作数了。
             compaction = await self._compact(bound, deployment, trigger="pressure")
@@ -745,7 +781,6 @@ class ChatPipeline:
                 # 取消或失败时用后台任务收尾，保证"已产生的 token 照常记账"
                 kernel.track(asyncio.create_task(self._finalize(final_bound, resp, rc)))
 
-
     # ---------- 非流式 ----------
 
     async def complete(self, req: CanonicalRequest, rc: RequestContext) -> CanonicalResponse:
@@ -755,7 +790,12 @@ class ChatPipeline:
         resp: CanonicalResponse | None = None
         await kernel.events.publish(
             "request.started",
-            {"request_id": req.id, "trace_id": req.trace_id, "client": rc.client, "endpoint": rc.endpoint},
+            {
+                "request_id": req.id,
+                "trace_id": req.trace_id,
+                "client": rc.client,
+                "endpoint": rc.endpoint,
+            },
         )
         try:
             async with kernel.gate.slot(req.conversation_id):
@@ -816,7 +856,9 @@ class ChatPipeline:
         return resp
 
     @staticmethod
-    def _failed_response(req: CanonicalRequest, err: GatewayError, started: float) -> CanonicalResponse:
+    def _failed_response(
+        req: CanonicalRequest, err: GatewayError, started: float
+    ) -> CanonicalResponse:
         return CanonicalResponse(
             request_id=req.id,
             trace_id=req.trace_id,

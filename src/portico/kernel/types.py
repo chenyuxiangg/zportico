@@ -3,6 +3,7 @@
 这是客户端与网关之间的线上协议，也是插件之间传递的统一表示；
 厂商私有字段一律放在 `vendor` 里按命名空间透传。
 """
+
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -167,7 +168,9 @@ class CanonicalRequest(BaseModel):
         clone = self.model_copy(deep=True)
         blocks = [b for b in clone.system_blocks if b.name != name]
         blocks.append(
-            SystemBlock(name=name, text=text, order=order, source=source, budget_tokens=budget_tokens)
+            SystemBlock(
+                name=name, text=text, order=order, source=source, budget_tokens=budget_tokens
+            )
         )
         clone.system_blocks = sorted(blocks, key=lambda b: (b.order, b.name))
         return clone
@@ -213,6 +216,8 @@ class StreamEvent(BaseModel):
     arguments: dict[str, Any] | None = None
     output: Any | None = None
     status: str | None = None
+    #: 工具结果的展示元数据（path / diff / exit_code …），只给界面，不回灌模型。
+    meta: dict[str, Any] | None = None
     finish_reason: str | None = None
     code: str | None = None
     message: str | None = None

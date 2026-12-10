@@ -13,6 +13,7 @@
   这样网关重启、浏览器断线都不会丢状态，审批记录在库里。
 - 不做进程沙箱、不做长时运行工具（归 H-5 / M4）。
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -36,6 +37,7 @@ from portico.kernel.tooling import (
     ToolCall,
     ToolDecision,
     ToolOutcome,
+    ToolResult,
     ToolSpec,
     render_output,
     validate_arguments,
@@ -122,7 +124,8 @@ class BuiltinTools:
 
     def tools(self) -> list[ToolSpec]:
         return [
-            ToolSpec(name=name, provider=self.plugin_id, **_BUILTIN_SPECS[name]) for name in self._names
+            ToolSpec(name=name, provider=self.plugin_id, **_BUILTIN_SPECS[name])
+            for name in self._names
         ]
 
     async def execute(self, name: str, arguments: dict[str, Any], *, context: Any = None) -> Any:
@@ -179,7 +182,13 @@ class ApprovalStore:
         return self._row(row) if row is not None else None
 
     def create(
-        self, *, call_id: str, session_id: str, request_id: str, name: str, arguments: dict[str, Any]
+        self,
+        *,
+        call_id: str,
+        session_id: str,
+        request_id: str,
+        name: str,
+        arguments: dict[str, Any],
     ) -> ToolApproval:
         now = utcnow_iso()
         with self._conn:
@@ -187,7 +196,14 @@ class ApprovalStore:
                 "INSERT OR IGNORE INTO tool_approvals"
                 " (call_id, session_id, request_id, name, arguments_json, status, created_at)"
                 " VALUES (?, ?, ?, ?, ?, 'pending', ?)",
-                (call_id, session_id, request_id, name, json.dumps(arguments, ensure_ascii=False), now),
+                (
+                    call_id,
+                    session_id,
+                    request_id,
+                    name,
+                    json.dumps(arguments, ensure_ascii=False),
+                    now,
+                ),
             )
         return self.get(call_id)  # type: ignore[return-value]
 
@@ -199,7 +215,9 @@ class ApprovalStore:
             )
         return self.get(call_id)
 
-    def list(self, *, session_id: str, status: str | None = None, limit: int = 100) -> list[ToolApproval]:
+    def list(
+        self, *, session_id: str, status: str | None = None, limit: int = 100
+    ) -> list[ToolApproval]:
         sql = "SELECT * FROM tool_approvals WHERE session_id = ?"
         params: list[Any] = [session_id]
         if status:
@@ -254,7 +272,9 @@ class ToolRuntime:
             try:
                 specs = provider.tools()
             except Exception as exc:  # noqa: BLE001 - 一个提供者坏了不该拖垮全部
-                LOGGER.warning("工具提供者 %s 列举工具失败：%s", getattr(provider, "plugin_id", "?"), exc)
+                LOGGER.warning(
+                    "工具提供者 %s 列举工具失败：%s", getattr(provider, "plugin_id", "?"), exc
+                )
                 continue
             for spec in specs:
                 if isinstance(spec, ToolSpec) and spec.name not in out:
@@ -314,12 +334,25 @@ class ToolRuntime:
             return ToolDecision(action="suspend", reason="等待人工确认", approval=approval)
         # approved / denied / expired 都走 execute：由 execute 决定执行还是回填拒绝，
         # 这样模型一定能拿到一条配对的结果，历史不会留下悬空的 tool_calls。
-        return ToolDecision(action="execute", reason=f"审批已处理：{approval.status}", approval=approval)
+        return ToolDecision(
+            action="execute", reason=f"审批已处理：{approval.status}", approval=approval
+        )
 
     # ----- 执行 -----
 
-    async def execute(self, call: ToolCall, *, session_id: str, request_id: str = "") -> ToolOutcome:
-        """校验参数并执行；任何失败都变成一条能回灌给模型的结果，不抛异常。"""
+    async def execute(
+        self,
+        call: ToolCall,
+        *,
+        session_id: str,
+        request_id: str = "",
+        context: dict[str, Any] | None = None,
+    ) -> ToolOutcome:
+        """校验参数并执行；任何失败都变成一条能回灌给模型的结果，不抛异常。
+
+        `context` 是这次执行的会话上下文（session_id / workspace …），由管线从
+        请求元数据组装——工具按会话的工作区解析路径，不信任调用方另行传参。
+        """
         del request_id
         spec = self.resolve(call.name)
         if spec is None:
@@ -365,9 +398,10 @@ class ToolRuntime:
 
         started = time.monotonic()
         timeout = spec.timeout_s if spec.timeout_s > 0 else self._cfg.default_timeout_s
+        call_context = dict(context) if context else {"session_id": session_id}
         try:
             raw = await asyncio.wait_for(
-                provider.execute(call.name, call.arguments, context={"session_id": session_id}),
+                provider.execute(call.name, call.arguments, context=call_context),
                 timeout=timeout,
             )
         except TimeoutError:
@@ -390,7 +424,15 @@ class ToolRuntime:
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
 
-        text, truncated = render_output(raw, max_chars=spec.max_output_chars or self._cfg.max_output_chars)
+        # 提供者可以返回包装过的 ToolResult（value 回灌模型、meta 只给界面），
+        # 也可以直接返回裸值。
+        meta: dict[str, Any] = {}
+        if isinstance(raw, ToolResult):
+            meta = dict(raw.meta)
+            raw = raw.value
+        text, truncated = render_output(
+            raw, max_chars=spec.max_output_chars or self._cfg.max_output_chars
+        )
         return ToolOutcome(
             call_id=call.call_id,
             name=call.name,
@@ -398,6 +440,7 @@ class ToolRuntime:
             output=text,
             duration_ms=int((time.monotonic() - started) * 1000),
             truncated=truncated,
+            meta=meta,
         )
 
     # ----- 审批面（给 api.v1 用） -----

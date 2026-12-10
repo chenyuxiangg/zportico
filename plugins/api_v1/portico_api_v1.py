@@ -1323,6 +1323,11 @@ class Plugin(PluginBase):
         metadata = dict(body.metadata)
         if resuming:
             metadata["tool_resume"] = True
+        # 工具执行的会话上下文：workspace 只认会话记录里的这份，客户端传的不算数
+        # （防止模型或前端把路径指到工作区外）。
+        metadata.pop("workspace", None)
+        if session.get("workspace"):
+            metadata["workspace"] = session["workspace"]
         trace_id = new_trace_id()
         req = CanonicalRequest(
             id=request_id,

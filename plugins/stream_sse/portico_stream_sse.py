@@ -3,6 +3,7 @@
 帧格式：`id` / `event` / `data` 三行加空行；空闲时发 `: ping` 注释行心跳；
 每个生成保留最近 N 条事件的环形缓冲，供断线后按 Last-Event-ID 回放。
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -89,6 +90,7 @@ def client_frame(ev: StreamEvent, context: dict[str, Any]) -> tuple[str, dict[st
             "name": ev.name,
             "output": ev.output,
             "status": ev.status or "ok",
+            "meta": ev.meta or {},
         }
     if ev.type == "usage" and ev.usage is not None:
         usage = ev.usage
@@ -115,7 +117,10 @@ def client_frame(ev: StreamEvent, context: dict[str, Any]) -> tuple[str, dict[st
             "finish_reason": ev.finish_reason or "stop",
             "message_id": context.get("message_id"),
         }
-    return ev.type, {**base, **ev.model_dump(exclude_none=True, exclude={"raw", "seq", "request_id", "type"})}
+    return ev.type, {
+        **base,
+        **ev.model_dump(exclude_none=True, exclude={"raw", "seq", "request_id", "type"}),
+    }
 
 
 class SSEEncoder:
@@ -161,7 +166,9 @@ class SSEEncoder:
         try:
             while True:
                 try:
-                    kind, payload = await asyncio.wait_for(queue.get(), timeout=self._cfg.heartbeat_s)
+                    kind, payload = await asyncio.wait_for(
+                        queue.get(), timeout=self._cfg.heartbeat_s
+                    )
                 except TimeoutError:
                     yield HEARTBEAT
                     continue
@@ -207,7 +214,9 @@ class SSEEncoder:
         expired = [
             gid
             for gid, gen in self._generations.items()
-            if gen.finished and gen.finished_at is not None and now - gen.finished_at > self._cfg.replay_ttl_s
+            if gen.finished
+            and gen.finished_at is not None
+            and now - gen.finished_at > self._cfg.replay_ttl_s
         ]
         for gid in expired:
             del self._generations[gid]
