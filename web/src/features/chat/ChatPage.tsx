@@ -13,12 +13,10 @@ import { messageText } from './MessageBubble'
 import { RightPanel } from './RightPanel'
 import { SessionOverridePanel } from './SessionOverridePanel'
 import {
-  describeOverrides,
   draftFromOverrides,
   emptyDraft,
   loadOverride,
   migratePending,
-  overrideButtonLabel,
   overridesFromDraft,
   saveOverride,
   validateDraft,
@@ -478,7 +476,6 @@ export function ChatPage() {
                 error={overrideError}
                 catalog={catalogQuery.data}
                 secretNames={secretNames}
-                active={activeOverride !== null}
               />
             ) : null}
 
@@ -516,7 +513,6 @@ export function ChatPage() {
               toolsCount={tools.length}
               toolsOn={toolsOn}
               onToggleTools={() => setToolsOn((on) => !on)}
-              overrideLabel={describeOverrides(activeOverride) || overrideButtonLabel(activeOverride)}
               overrideActive={activeOverride !== null || overrideOpen}
                 onToggleOverride={() => setOverrideOpen((open) => !open)}
               />

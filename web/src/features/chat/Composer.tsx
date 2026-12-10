@@ -1,5 +1,7 @@
 import type { KeyboardEvent } from 'react'
 
+import { SlidersHorizontal } from 'lucide-react'
+
 import { StopIcon } from '../../components/icons'
 import { isSendKey } from './composerKeys'
 
@@ -19,7 +21,6 @@ interface ComposerProps {
   /** 上下文占用（0–1），有窗口信息时显示 DSH 式环。 */
   contextRatio?: number | null
   /** 请求级覆盖入口。 */
-  overrideLabel?: string
   overrideActive?: boolean
   onToggleOverride?: () => void
 }
@@ -40,7 +41,6 @@ export function Composer({
   toolsOn,
   onToggleTools,
   contextRatio,
-  overrideLabel,
   overrideActive,
   onToggleOverride,
 }: ComposerProps) {
@@ -88,12 +88,16 @@ export function Composer({
                 type="button"
                 onClick={onToggleOverride}
                 aria-pressed={overrideActive}
-                className={`hidden h-9 shrink-0 whitespace-nowrap rounded-[var(--radius-control)] px-2 text-[11.5px] md:inline-flex md:h-8 ${
-                  overrideActive ? 'bg-accent-soft text-accent' : 'text-ink-3 hover:bg-surface-2'
+                aria-label="请求覆盖"
+                title={overrideActive ? '请求覆盖（已启用）' : '请求覆盖'}
+                className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-control)] hover:bg-surface-2 md:h-8 md:w-8 ${
+                  overrideActive ? 'text-accent' : 'text-ink-3'
                 }`}
-                title="请求级覆盖（provider / 模型 / 凭证 / 超时）"
               >
-                覆盖{overrideLabel ? ` · ${overrideLabel}` : ''}
+                <SlidersHorizontal className="h-[17px] w-[17px]" strokeWidth={1.6} aria-hidden="true" />
+                {overrideActive ? (
+                  <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-accent" />
+                ) : null}
               </button>
             ) : null}
             {contextRatio !== null && contextRatio !== undefined ? (
