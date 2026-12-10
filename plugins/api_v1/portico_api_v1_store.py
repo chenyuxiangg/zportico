@@ -3,6 +3,7 @@
 M0 只做线性追加：每条消息的 `parent_id` 指向该会话上一条消息；
 消息树（重新生成 / 分支）在 M1 落地。
 """
+
 from __future__ import annotations
 
 import base64
@@ -42,6 +43,7 @@ def decode_cursor(cursor: str) -> tuple[str, str]:
 
 
 def _session_dict(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "title": row["title"] or "",
@@ -49,6 +51,12 @@ def _session_dict(row: sqlite3.Row) -> dict[str, Any]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "message_count": int(row["message_count"]),
+        # ADE：工作区与 worktree 字段（迁移 003 之后才有，旧库列缺省）
+        "workspace": row["workspace"] if "workspace" in keys else None,
+        "repo": row["repo"] if "repo" in keys else None,
+        "branch": row["branch"] if "branch" in keys else None,
+        "base_ref": row["base_ref"] if "base_ref" in keys else None,
+        "worktree_status": row["worktree_status"] if "worktree_status" in keys else "none",
     }
 
 
@@ -120,23 +128,43 @@ class SessionStore:
     # ---------- 会话 ----------
 
     def create_session(
-        self, *, title: str | None = None, model: str | None = None
+        self,
+        *,
+        title: str | None = None,
+        model: str | None = None,
+        workspace: str | None = None,
+        repo: str | None = None,
+        branch: str | None = None,
+        base_ref: str | None = None,
+        worktree_status: str = "none",
     ) -> dict[str, Any]:
         session_id = new_id("sess")
         now = utcnow_iso()
         with self._conn:
             self._conn.execute(
-                "INSERT INTO sessions (id, title, model, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (session_id, title or "", model, now, now),
+                "INSERT INTO sessions"
+                " (id, title, model, created_at, updated_at,"
+                "  workspace, repo, branch, base_ref, worktree_status)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    title or "",
+                    model,
+                    now,
+                    now,
+                    workspace,
+                    repo,
+                    branch,
+                    base_ref,
+                    worktree_status,
+                ),
             )
         return self.get_session(session_id)  # type: ignore[return-value]
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         row = self._conn.execute(
-            "SELECT s.id, s.title, s.model, s.created_at, s.updated_at,"
-            " (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count"
-            " FROM sessions s WHERE s.id = ?",
+            "SELECT s.*, (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)"
+            " AS message_count FROM sessions s WHERE s.id = ?",
             (session_id,),
         ).fetchone()
         return _session_dict(row) if row is not None else None
@@ -146,9 +174,8 @@ class SessionStore:
     ) -> tuple[list[dict[str, Any]], str | None]:
         """按创建时间倒序返回会话（最新在前），游标分页。"""
         sql = (
-            "SELECT s.id, s.title, s.model, s.created_at, s.updated_at,"
-            " (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS message_count"
-            " FROM sessions s"
+            "SELECT s.*, (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)"
+            " AS message_count FROM sessions s"
         )
         params: list[Any] = []
         if cursor:
@@ -188,9 +215,7 @@ class SessionStore:
             params.append(utcnow_iso())
             params.append(session_id)
             with self._conn:
-                self._conn.execute(
-                    f"UPDATE sessions SET {', '.join(fields)} WHERE id = ?", params
-                )
+                self._conn.execute(f"UPDATE sessions SET {', '.join(fields)} WHERE id = ?", params)
         return self.get_session(session_id)
 
     def delete_session(self, session_id: str) -> bool:
@@ -395,8 +420,7 @@ class SessionStore:
     def turn_events(self, *, session_id: str, turn_id: str) -> list[dict[str, Any]]:
         """一轮生成的全部事件，按 seq 升序；用于回放。"""
         rows = self._conn.execute(
-            "SELECT * FROM session_events WHERE session_id = ? AND turn_id = ?"
-            " ORDER BY seq ASC",
+            "SELECT * FROM session_events WHERE session_id = ? AND turn_id = ? ORDER BY seq ASC",
             (session_id, turn_id),
         ).fetchall()
         return [_event_dict(row) for row in rows]
