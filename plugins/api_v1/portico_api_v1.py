@@ -19,7 +19,7 @@ import re
 import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -495,6 +495,7 @@ class AgentSettingsOut(BaseModel):
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     allow_bash_sandbox: bool = True
+    bash_sandbox: Literal["auto", "bwrap", "none"] = "auto"
     zgraph_tool_bin: str = ""
     skills_dirs: list[str] = Field(default_factory=list)
     quality_gate_commands: list[dict[str, Any]] = Field(default_factory=list)
@@ -1603,6 +1604,7 @@ class Plugin(PluginBase):
                 command_timeout_s=agent.command_timeout_s,
                 max_output_chars=agent.max_output_chars,
                 allow_bash_sandbox=agent.allow_bash_sandbox,
+                bash_sandbox=agent.bash_sandbox,
                 zgraph_tool_bin=agent.zgraph_tool_bin,
                 skills_dirs=list(agent.skills_dirs),
                 quality_gate_commands=[dict(item) for item in agent.quality_gate_commands],

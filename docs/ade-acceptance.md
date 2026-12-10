@@ -64,3 +64,48 @@ cd web && npx tsc --noEmit && npx vitest run && npm run build
 - 移动端审批仍是卡片内嵌，不是设计稿的底部抽屉；真机 Safari 未手测。
 - 请求级覆盖面板保存在浏览器 localStorage，不跨设备同步。
 - agent 段的 `command_timeout_s` / `max_output_chars` 目前不在设置页编辑；修改仍需 YAML 或重启。
+
+## 11. Linux 沙箱与 Docker（2026-12-10）
+
+设置页「沙箱与 agent」新增 Linux 沙箱模式（自动 / 强制 bwrap / 不套沙箱）：`docs/assets/ade-ui-settings-sandbox-linux.png`。
+
+在 `ali_hy`（Ubuntu 22.04，Docker 29.9.3，bubblewrap 0.6.1）验证：
+
+```bash
+# 宿主机 bwrap 语义
+bwrap --die-with-parent --unshare-all --ro-bind / / --tmpfs /tmp \
+  --bind /tmp/ade-ws /tmp/ade-ws --proc /proc --dev /dev --chdir /tmp/ade-ws -- \
+  bash --noprofile --norc -c 'touch ok.txt && echo RW_OK; touch /etc/nope || echo RO_OK; curl -m 3 https://example.com || echo NO_NET'
+# → RW_OK / RO_OK / NO_NET
+
+# 镜像构建与启动
+docker compose up -d --build
+curl -fsS http://127.0.0.1:8787/api/v1/health
+
+# 容器内工具提供者真实走 bwrap
+docker compose exec -T zportico python - <<'PY'
+import asyncio
+from plugins.tools_code.portico_tools_code import CodeTools, Config
+
+async def main():
+    tools = CodeTools(Config(bash_sandbox="bwrap"), allow_bash=True)
+    result = await tools.execute(
+        "bash",
+        {"command": "touch ok && (touch /etc/x || echo RO_OK) && (curl -m 2 -sS https://example.com || echo NO_NET)"},
+        context={"workspace": "/workspaces"},
+    )
+    print(result.value)
+
+asyncio.run(main())
+PY
+```
+
+实测（2026-12-10，同上环境）：
+
+- 健康检查 200，`/api/v1/health` 返回 10 个插件 active、0 failed；
+- 工具提供者输出 `RW_OK / RO_OK / NO_NET`，`meta.sandbox == "bwrap"`，
+  `/workspaces/tool-ok.txt` 在宿主卷落盘；
+- `bwrap --version` → 0.8.0（镜像内）；
+- 隐藏 `/usr/bin/bwrap` 后重启：启动日志出现「本次不提供 bash 工具」，
+  直接调用报 `sandbox_unavailable`，恢复镜像后正常；
+- `PUT /settings/agent` 200，写入 `/app/config/portico.yaml` 且生成 `.bak`。

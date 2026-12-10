@@ -1,0 +1,56 @@
+# syntax=docker/dockerfile:1.7
+# ZPortico：多阶段构建（Web 静态产物 + Python 运行时）。
+
+FROM node:22-bookworm-slim AS web
+ARG NPM_REGISTRY=""
+WORKDIR /build/web
+COPY web/package.json web/package-lock.json ./
+RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi \
+    && npm ci --no-audit --no-fund
+COPY web/ ./
+RUN npm run build
+
+FROM python:3.13-slim-bookworm AS runtime
+
+# 可选构建参数：国内服务器可用镜像源显著提速；默认保持官方源。
+ARG APT_MIRROR=""
+ARG PIP_INDEX_URL=""
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# bubblewrap 是 Linux bash 沙箱的执行器；git 供 worktree 使用。
+RUN if [ -n "$APT_MIRROR" ]; then \
+      sed -i "s|deb.debian.org|$APT_MIRROR|g" /etc/apt/sources.list.d/debian.sources; \
+    fi \
+    && apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 update \
+    && apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
+       bubblewrap git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY pyproject.toml README.md ./
+COPY src ./src
+COPY plugins ./plugins
+COPY deploy ./deploy
+COPY --from=web /build/web/dist ./web/dist
+
+RUN if [ -n "$PIP_INDEX_URL" ]; then \
+      pip config set global.index-url "$PIP_INDEX_URL"; \
+    fi \
+    && pip install --upgrade pip && pip install .
+
+RUN mkdir -p /app/config /data /workspaces \
+    && chmod 755 /app/deploy/docker-entrypoint.sh
+
+EXPOSE 8787
+VOLUME ["/data"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+  CMD python -c "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8787/api/v1/health', timeout=3).status == 200 else 1)"
+
+ENTRYPOINT ["/app/deploy/docker-entrypoint.sh"]
+CMD ["portico", "-c", "/app/config/portico.yaml", "serve"]

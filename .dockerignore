@@ -1,0 +1,17 @@
+.git
+.gitignore
+.venv
+.zgraph
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+data
+docs
+tests
+web/node_modules
+web/dist
+plugins/tools_code/bin
+*.db
+*.db-*

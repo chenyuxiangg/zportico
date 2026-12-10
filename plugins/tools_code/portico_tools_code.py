@@ -8,9 +8,9 @@ ADE 的工具面，见 docs/design/ade-design-v1.html §3.3 与 docs/mvp-scope.m
   结果 32 KiB、grep 100 条、glob 1000/5000、bash 命令 8 KiB / 最大 600s、
   stdout/stderr 各 16 KiB head+tail；
 - `write` / `edit` / `bash` 需要人工审批（审批门归 tool.runtime）；
-- `bash` 在 Python 执行器里只有「审批 + cwd 围栏 + env 收敛 + 超时杀进程组」，
-  没有 OS 沙箱；`use_zgraph=true` 时走 zgraph-tool-exec（tools_code_zgraph），
-  WorkspaceJail + Seatbelt 是真正的 OS 防线，Python 执行器是它缺失时的回退。
+- `bash` 在 macOS 走 zgraph-tool-exec（WorkspaceJail + Seatbelt）；在 Linux
+  由 Python 执行器套 bubblewrap（只读根 + 工作区可写 + 无网络），找不到 bwrap
+  时 fail-closed（不注册 bash）；`bash_sandbox=none` 才退化为「审批 + cwd + env」。
 """
 
 from __future__ import annotations
@@ -24,10 +24,11 @@ import os
 import re
 import shutil
 import signal
+import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -38,9 +39,11 @@ from portico.sdk import PluginBase
 
 try:  # 包路径导入（测试 / 未来包化）
     from .tools_code_errors import ToolError
+    from .tools_code_linux import LINUX_SANDBOX_MODES, build_bwrap_argv, find_bwrap, in_container
     from .tools_code_zgraph import ZgraphBackend, resolve_helper_bin
 except ImportError:  # 内核的扁平模块导入（plugin 目录在 sys.path）
     from tools_code_errors import ToolError
+    from tools_code_linux import LINUX_SANDBOX_MODES, build_bwrap_argv, find_bwrap
     from tools_code_zgraph import ZgraphBackend, resolve_helper_bin
 
 LOGGER = logging.getLogger("portico.plugin.tools.code")
@@ -334,16 +337,38 @@ async def _bash(arguments: dict[str, Any], fs: WorkspaceFS, cfg: Config) -> Tool
         cfg.bash_max_timeout_s,
     )
     bash_bin = shutil.which("bash") or "/bin/bash"
+    env = _build_env(root)
+    mode = cfg.bash_sandbox
+    sandbox = "none"
+    argv: list[str] = []
+    if mode != "none":
+        enabled = mode == "bwrap" or (mode == "auto" and sys.platform.startswith("linux"))
+        if enabled:
+            bwrap = find_bwrap(cfg.bwrap_bin)
+            if bwrap is None:
+                raise ToolError(
+                    "sandbox_unavailable",
+                    "bash 需要 bubblewrap（bwrap）才能在 Linux 上启用沙箱；"
+                    "安装 bwrap 或把 agent.bash_sandbox 设为 none（不建议）。",
+                )
+            argv = build_bwrap_argv(
+                bwrap=bwrap,
+                workspace=root,
+                command=command,
+                env=env,
+                bash=bash_bin,
+                # Docker 的嵌套 user namespace 里挂不了新 /proc；其余隔离不受影响
+                mount_proc=not in_container(),
+            )
+            sandbox = "bwrap"
+    if not argv:
+        argv = [bash_bin, "--noprofile", "--norc", "-c", command]
     started = time.monotonic()
     try:
         proc = await asyncio.create_subprocess_exec(
-            bash_bin,
-            "--noprofile",
-            "--norc",
-            "-c",
-            command,
+            *argv,
             cwd=str(root),
-            env=_build_env(root),
+            env=env,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -381,6 +406,7 @@ async def _bash(arguments: dict[str, Any], fs: WorkspaceFS, cfg: Config) -> Tool
         "exit_code": exit_code,
         "duration_ms": duration_ms,
         "timed_out": timed_out,
+        "sandbox": sandbox,
     }
     summary = "\n".join(sections) if sections else "（无输出）"
     summary += f"\n[exit code: {exit_code if exit_code is not None else 'killed'}]"
@@ -524,6 +550,11 @@ class Config(BaseModel):
     zgraph_tool_bin: str = ""
     #: 期望的 helper 版本；非空时启动校验，不一致拒绝使用（协议漂移防护）。
     zgraph_version: str = ""
+    #: Linux bash 沙箱：auto（Linux 自动用 bwrap）/ bwrap（强制，缺失即失败）/ none（不套沙箱）。
+    #: 插件 setup 会用内核 agent.bash_sandbox 覆盖；直接构造 CodeTools 时默认 none（测试/嵌入）。
+    bash_sandbox: Literal["auto", "bwrap", "none"] = "none"
+    #: bwrap 路径；留空走 PATH（测试或非标准安装用）。
+    bwrap_bin: str = ""
 
 
 class CodeTools:
@@ -620,6 +651,20 @@ class Plugin(PluginBase):
     async def setup(self, ctx: Any) -> None:
         agent = getattr(ctx.runtime.config, "agent", None)
         allow_bash = bool(ctx.config.allow_bash and getattr(agent, "allow_bash_sandbox", True))
+        mode = getattr(agent, "bash_sandbox", "auto") or "auto"
+        if mode not in LINUX_SANDBOX_MODES:
+            mode = "auto"
+        if (
+            allow_bash
+            and mode != "none"
+            and sys.platform.startswith("linux")
+            and find_bwrap(ctx.config.bwrap_bin) is None
+        ):
+            ctx.logger.warning(
+                "Linux bash 沙箱需要 bubblewrap（bwrap），未找到：本次不提供 bash 工具。"
+            )
+            allow_bash = False
+        effective_cfg = ctx.config.model_copy(update={"bash_sandbox": mode})
         backend: ZgraphBackend | None = None
         if ctx.config.use_zgraph:
             bin_path = resolve_helper_bin(
@@ -653,7 +698,7 @@ class Plugin(PluginBase):
                 except ToolError as exc:
                     ctx.logger.warning("zgraph-tool-exec 探测失败（%s），回退 Python 执行器。", exc)
         self._provider = CodeTools(
-            ctx.config, allow_bash=allow_bash, logger=ctx.logger, backend=backend
+            effective_cfg, allow_bash=allow_bash, logger=ctx.logger, backend=backend
         )
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, self._provider, priority=20)
 

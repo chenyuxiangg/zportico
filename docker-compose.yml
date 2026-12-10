@@ -1,0 +1,41 @@
+# ZPortico 单机部署：docker compose up -d --build
+services:
+  zportico:
+    build:
+      context: .
+      # 构建阶段走宿主网络：部分服务器的容器网络访问 Debian/PyPI 很慢
+      network: host
+      args:
+        # 国内服务器默认镜像加速；海外部署可删掉这三行
+        APT_MIRROR: mirrors.tuna.tsinghua.edu.cn
+        PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
+        NPM_REGISTRY: https://registry.npmmirror.com
+    image: zportico:local
+    container_name: zportico
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    volumes:
+      - ./config:/app/config
+      - ./data:/data
+      - ./workspaces:/workspaces
+    environment:
+      TZ: Asia/Shanghai
+    # bubblewrap 需要在容器内创建 user namespace。若宿主机/内核不允许，
+    # 可把 agent.bash_sandbox 设为 none（不建议），或改用宿主机原生部署。
+    security_opt:
+      - seccomp=unconfined
+      # Docker 默认 AppArmor 会拦 bwrap 的 mount 传播
+      - apparmor=unconfined
+    cap_add:
+      - SYS_ADMIN
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8787/api/v1/health', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 25s

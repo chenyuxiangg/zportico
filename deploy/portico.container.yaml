@@ -1,0 +1,22 @@
+# ZPortico 容器默认配置：root 固定 /app；数据与工作区走挂载卷。
+root: /app
+data_dir: /data
+
+server:
+  host: 0.0.0.0
+  port: 8787
+
+web:
+  dist: /app/web/dist
+
+storage:
+  # 直接落在数据卷根（默认是 data_dir/data 子目录）
+  dir: .
+
+agent:
+  allowed_roots:
+    - /workspaces
+  default_workspace: /workspaces
+  allow_bash_sandbox: true
+  # auto：Linux 上自动使用 bubblewrap；镜像已装 bwrap。
+  bash_sandbox: auto

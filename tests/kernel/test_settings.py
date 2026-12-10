@@ -432,3 +432,16 @@ def test_write_agent_invalid_does_not_touch_file(writer: SettingsWriter, tmp_pat
     with pytest.raises(SettingsError):
         writer.write_agent(payload)
     assert writer._config_path.read_bytes() == before
+
+
+def test_write_agent_bash_sandbox_round_trip(writer: SettingsWriter, tmp_path: Path) -> None:
+    payload = _agent_payload(tmp_path) | {"bash_sandbox": "bwrap"}
+    writer.write_agent(payload)
+    assert writer._load_config().agent.bash_sandbox == "bwrap"
+
+
+def test_write_agent_rejects_unknown_bash_sandbox(writer: SettingsWriter, tmp_path: Path) -> None:
+    from portico.kernel.settings import SettingsError
+
+    with pytest.raises(SettingsError):
+        writer.write_agent(_agent_payload(tmp_path) | {"bash_sandbox": "nsjail"})

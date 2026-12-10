@@ -161,3 +161,17 @@
 | Worktree（分支/变更/合并） | ![Worktree](assets/ade-ui-worktree.png) |
 | 用量 | ![用量](assets/ade-ui-usage.png) |
 | 设置（外观 + 沙箱与 agent） | ![设置](assets/ade-ui-settings.png) |
+
+## M7 Linux 沙箱与 Docker 部署（2026-12-10）
+
+- **Linux bash 沙箱**：`plugins/tools_code/tools_code_linux.py` 用 bubblewrap 组装
+  「只读根 + 工作区可写 + tmpfs /tmp + 独立 PID/IPC/UTS/Cgroup + 不共享网络 + 清空环境」；
+  Python 执行器在 Linux 上默认套 bwrap，找不到时 **fail-closed**（不注册 bash），
+  `agent.bash_sandbox=none` 才显式退化为「审批 + cwd + env」。
+- **配置与 UI**：`AgentConfig.bash_sandbox`（auto / bwrap / none）贯通设置页 GET/PUT；
+  设置页「沙箱与 agent」提供「启用 bash + Linux 沙箱模式」。
+- **Docker**：多阶段 `Dockerfile`（node 构建 web → python:3.13-slim 运行，安装 bubblewrap/git）、
+  `docker-compose.yml`（config/data/workspaces 挂载、healthcheck、容器内 bwrap 所需 seccomp/SYS_ADMIN）、
+  `deploy/docker-entrypoint.sh` 首次种配置、`deploy/portico.container.yaml` 容器默认配置。
+- **文档**：`docs/docker.md`（部署、目录、远程访问回环限制、沙箱验证、特权取舍、原生 Linux）。
+- **验证**：在 Ubuntu 22.04 / Docker 29.9 的 `ali_hy` 上跑真机用例（见 acceptance §11）。

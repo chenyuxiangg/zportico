@@ -197,6 +197,7 @@ export function SettingsPage({
     worktreesRoot: string
     maxRounds: string
     allowBash: boolean
+    bashSandbox: 'auto' | 'bwrap' | 'none'
     skillsText: string
     gateText: string
   }>(null)
@@ -218,6 +219,7 @@ export function SettingsPage({
       worktreesRoot: agent.worktrees_root,
       maxRounds: String(agent.max_rounds),
       allowBash: agent.allow_bash_sandbox,
+      bashSandbox: agent.bash_sandbox ?? 'auto',
       skillsText: agent.skills_dirs.join('\n'),
       gateText: agent.quality_gate_commands.map((item) => `${item.name}: ${item.command}`).join('\n'),
     })
@@ -692,6 +694,7 @@ export function SettingsPage({
                           worktrees_root: agentDraft.worktreesRoot.trim(),
                           max_rounds: rounds,
                           allow_bash_sandbox: agentDraft.allowBash,
+                          bash_sandbox: agentDraft.bashSandbox,
                           skills_dirs: lines(agentDraft.skillsText),
                           quality_gate_commands: gate,
                         })
@@ -732,7 +735,7 @@ export function SettingsPage({
                         />
                       </div>
                     </div>
-                    <div className="grid grid-cols-1 items-center gap-3 sm:grid-cols-2">
+                    <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-3">
                       <Field
                         label="工具循环上限"
                         type="number"
@@ -741,7 +744,7 @@ export function SettingsPage({
                         value={agentDraft.maxRounds}
                         onChange={(value) => setAgentDraft({ ...agentDraft, maxRounds: value })}
                       />
-                      <label className="flex items-center gap-2 pt-4 text-13 text-ink-2">
+                      <label className="flex h-8 items-center gap-2 text-13 text-ink-2">
                         <input
                           type="checkbox"
                           checked={agentDraft.allowBash}
@@ -749,7 +752,24 @@ export function SettingsPage({
                             setAgentDraft({ ...agentDraft, allowBash: event.target.checked })
                           }
                         />
-                        bash 沙箱（关闭后不注册 bash；每次执行仍需审批）
+                        启用 bash
+                      </label>
+                      <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                        Linux 沙箱
+                        <select
+                          value={agentDraft.bashSandbox}
+                          onChange={(event) =>
+                            setAgentDraft({
+                              ...agentDraft,
+                              bashSandbox: event.target.value as 'auto' | 'bwrap' | 'none',
+                            })
+                          }
+                          className="h-8 rounded-md border border-line-strong bg-surface px-2 text-13 text-ink focus:outline-none"
+                        >
+                          <option value="auto">自动（bwrap）</option>
+                          <option value="bwrap">强制 bwrap</option>
+                          <option value="none">不套沙箱</option>
+                        </select>
                       </label>
                     </div>
                     <label className="flex flex-col gap-1 text-[11px] text-ink-3">

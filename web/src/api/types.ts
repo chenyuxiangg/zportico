@@ -233,6 +233,7 @@ export interface AgentSettingsResponse {
   command_timeout_s: number
   max_output_chars: number
   allow_bash_sandbox: boolean
+  bash_sandbox: 'auto' | 'bwrap' | 'none'
   zgraph_tool_bin: string
   skills_dirs: string[]
   quality_gate_commands: { name: string; command: string }[]
