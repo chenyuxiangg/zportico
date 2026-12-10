@@ -135,3 +135,14 @@
 - [ ] M4 轨迹/用量/移动端
 - [ ] M5 技能
 - [ ] M6 自闭环
+
+## 7. UI 验收截图（2026-12-10，隔离网关 + Chrome 无头）
+
+| 界面 | 截图 |
+|---|---|
+| 三栏壳（浅色） | ![三栏壳](assets/ade-ui-shell-light.png) |
+| 对话 + 工具卡 + 审批 | ![对话](assets/ade-ui-chat-tools.png) |
+| 文件树 | ![文件树](assets/ade-ui-files.png) |
+| Worktree（分支/变更/合并） | ![Worktree](assets/ade-ui-worktree.png) |
+| 用量 | ![用量](assets/ade-ui-usage.png) |
+| 设置（外观 + 沙箱与 agent） | ![设置](assets/ade-ui-settings.png) |
