@@ -3,6 +3,7 @@
 插件各自的配置由插件自己的 Pydantic 模型校验；这里只负责内核级配置、
 环境变量插值与路径解析。
 """
+
 from __future__ import annotations
 
 import os
@@ -61,6 +62,31 @@ class WebConfig(BaseModel):
     dist: str = "web/dist"
 
 
+class AgentConfig(BaseModel):
+    """代码 agent 的运行边界（ADE，见 docs/design/ade-design-v1.html §5）。
+
+    `allowed_roots` 是用户允许 agent 碰的顶层目录；会话工作区（以及后续的
+    worktree）必须落在其中之一，服务端校验后落库，模型与前端都不能指定别的路径。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    allowed_roots: list[str] = Field(default_factory=lambda: ["~/code"])
+    #: 不选工作区时新建会话的缺省目录（必须是 allowed_roots 之一）。
+    default_workspace: str = "~/code"
+    #: 每会话一个 worktree 的存放位置（相对各仓库根）。
+    worktrees_root: str = ".ade/worktrees"
+    max_rounds: int = 12
+    command_timeout_s: int = 120
+    max_output_chars: int = 20000
+    #: zgraph-tool-exec 辅助二进制路径；留空走 PATH，找不到则 fail-closed。
+    zgraph_tool_bin: str = ""
+    #: False 时不注册 bash（Linux / 沙箱不可用时的兜底）。
+    allow_bash_sandbox: bool = True
+    skills_dirs: list[str] = Field(default_factory=list)
+    self_dev: bool = False
+
+
 class PluginConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -96,6 +122,7 @@ class KernelConfig(BaseModel):
     root: Path = Field(default_factory=repo_root)
     data_dir: Path = Path("~/.portico")
     server: ServerConfig = Field(default_factory=ServerConfig)
+    agent: AgentConfig = Field(default_factory=AgentConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     web: WebConfig = Field(default_factory=WebConfig)
     models_file: Path | None = None
@@ -142,6 +169,7 @@ class KernelConfig(BaseModel):
 
 def _interpolate_env(value: Any) -> Any:
     if isinstance(value, str):
+
         def repl(match: re.Match[str]) -> str:
             name = match.group(1)
             if name not in os.environ:

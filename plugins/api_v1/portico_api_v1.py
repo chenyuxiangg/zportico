@@ -7,6 +7,7 @@
 
 会话与消息落在插件自己的 SQLite 文件里（M0 只做线性追加，消息树在 M1）。
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -29,6 +30,7 @@ from starlette.exceptions import HTTPException
 
 from portico import __version__
 from portico.kernel.errors import GatewayError, InvalidRequest, NotFound, PermissionDenied
+from portico.kernel.fs import is_sensitive_path
 from portico.kernel.settings import SettingsError
 from portico.kernel.storage import migrate
 from portico.kernel.tooling import (
@@ -163,6 +165,53 @@ async def _write_settings(runtime: Any, action: Any) -> SettingsWriteOut:
     return SettingsWriteOut(write=result.to_dict(), applied=applied)
 
 
+# ---------- 工作区校验（ADE M1-a） ----------
+
+
+def resolve_allowed_roots(allowed_roots: list[str]) -> list[Path]:
+    """把内核 `agent.allowed_roots` 展开成已解析的绝对路径列表。"""
+    return [Path(r).expanduser().resolve() for r in allowed_roots if str(r).strip()]
+
+
+def resolve_workspace(path: str, allowed_roots: list[str]) -> Path:
+    """校验会话工作区：必须存在、是目录，且落在某个 allowed root 之内。
+
+    工具与文件接口只认会话记录里这份规范化路径；模型与前端传来的路径
+    到不了工具层（防止越权指定工作区外目录）。
+    """
+    if not path or not path.strip():
+        raise InvalidRequest("工作区路径为空")
+    target = Path(path).expanduser()
+    resolved = target.resolve()
+    for root in resolve_allowed_roots(allowed_roots):
+        if resolved == root or root in resolved.parents:
+            break
+    else:
+        raise InvalidRequest(
+            f"工作区不在允许的目录范围内：{path}（allowed_roots：{allowed_roots or '未配置'}）"
+        )
+    if not resolved.is_dir():
+        raise InvalidRequest(f"工作区不存在或不是目录：{path}")
+    return resolved
+
+
+def is_git_repo(path: Path) -> bool:
+    """目录是 git 仓库（含 worktree：.git 可以是目录或文件）。"""
+    marker = path / ".git"
+    return marker.exists() if path.is_dir() else False
+
+
+def default_workspace(allowed_roots: list[str], default: str) -> str | None:
+    """新建会话未指定工作区时的缺省值：必须在 allowed_roots 内且存在。"""
+    candidate = default or (allowed_roots[0] if allowed_roots else "")
+    if not candidate:
+        return None
+    try:
+        return str(resolve_workspace(candidate, allowed_roots))
+    except InvalidRequest:
+        return None
+
+
 def _aggregate_rows(rows: list[Any], group_by: str) -> dict[str, Any]:
     """把计量明细按 group_by 聚合成 {items, totals}。"""
     fields = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens")
@@ -258,6 +307,12 @@ def _tool_out(spec: ToolSpec) -> ToolOut:
 class SessionCreate(BaseModel):
     title: str | None = None
     model: str | None = None
+    #: 会话工作区：必须是内核 `agent.allowed_roots` 之一的子目录，服务端校验后落库。
+    workspace: str | None = None
+    #: 绑定的仓库目录（ADE：每会话一个 worktree，M2 落地创建逻辑）。
+    repo: str | None = None
+    #: worktree 的基线引用（分支/标签/commit），缺省取仓库当前 HEAD。
+    base_ref: str | None = None
 
 
 class SessionPatch(BaseModel):
@@ -405,6 +460,31 @@ class SessionOut(BaseModel):
     created_at: str
     updated_at: str
     message_count: int = 0
+    workspace: str | None = None
+    repo: str | None = None
+    branch: str | None = None
+    base_ref: str | None = None
+    worktree_status: str = "none"
+
+
+class WorkspaceChild(BaseModel):
+    """allowed root 下的一级子目录，供新建会话时挑选。"""
+
+    name: str
+    path: str
+    is_repo: bool = False
+
+
+class WorkspaceRootOut(BaseModel):
+    path: str
+    name: str
+    exists: bool = True
+    children: list[WorkspaceChild] = Field(default_factory=list)
+
+
+class WorkspacesOut(BaseModel):
+    items: list[WorkspaceRootOut] = Field(default_factory=list)
+    default: str | None = None
 
 
 class SessionListOut(BaseModel):
@@ -701,6 +781,42 @@ class Plugin(PluginBase):
                 default=routing.get("default"),
             )
 
+        @router.get(
+            "/workspaces",
+            response_model=WorkspacesOut,
+            summary="允许的工作区（allowed roots 及一级子目录）",
+        )
+        async def list_workspaces(request: Request) -> WorkspacesOut:
+            agent = runtime.config.agent
+            roots = resolve_allowed_roots(agent.allowed_roots)
+            items: list[WorkspaceRootOut] = []
+            for root in roots:
+                children: list[WorkspaceChild] = []
+                if root.is_dir():
+                    for entry in sorted(root.iterdir()):
+                        if not entry.is_dir() or entry.name.startswith("."):
+                            continue
+                        if is_sensitive_path(entry):
+                            continue
+                        children.append(
+                            WorkspaceChild(
+                                name=entry.name,
+                                path=str(entry),
+                                is_repo=is_git_repo(entry),
+                            )
+                        )
+                items.append(
+                    WorkspaceRootOut(
+                        path=str(root),
+                        name=root.name or str(root),
+                        exists=root.is_dir(),
+                        children=children,
+                    )
+                )
+            return WorkspacesOut(
+                items=items, default=default_workspace(agent.allowed_roots, agent.default_workspace)
+            )
+
         @router.get("/sessions", response_model=SessionListOut, summary="会话列表")
         async def list_sessions(
             request: Request,
@@ -723,7 +839,29 @@ class Plugin(PluginBase):
             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         ) -> SessionOut:
             del idempotency_key  # M0 忽略幂等键
-            session = self.store.create_session(title=body.title, model=body.model)
+            agent = runtime.config.agent
+            workspace = None
+            repo = None
+            if body.workspace:
+                workspace = str(resolve_workspace(body.workspace, agent.allowed_roots))
+            else:
+                # 没指定就取默认工作区（同样必须落在 allowed_roots 内）。
+                workspace = default_workspace(agent.allowed_roots, agent.default_workspace)
+            if body.repo:
+                repo_path = resolve_workspace(body.repo, agent.allowed_roots)
+                if not is_git_repo(repo_path):
+                    raise InvalidRequest(f"绑定的目录不是 git 仓库：{body.repo}")
+                repo = str(repo_path)
+            elif workspace and is_git_repo(Path(workspace)):
+                # 选了仓库目录当工作区：ADE 的 worktree 在 M2 落地，先记录绑定关系。
+                repo = workspace
+            session = self.store.create_session(
+                title=body.title,
+                model=body.model,
+                workspace=workspace,
+                repo=repo,
+                base_ref=body.base_ref,
+            )
             return SessionOut(**session)
 
         @router.get(
@@ -850,9 +988,7 @@ class Plugin(PluginBase):
         )
         async def chat_stop(request: Request, body: StopRequest) -> Response:
             del body
-            raise GatewayError(
-                "停止生成将在 M1 实现", code="not_implemented", status=501
-            )
+            raise GatewayError("停止生成将在 M1 实现", code="not_implemented", status=501)
 
         @router.get("/plugins", response_model=PluginListOut, summary="插件列表")
         async def list_plugins(request: Request) -> PluginListOut:
@@ -961,9 +1097,7 @@ class Plugin(PluginBase):
             summary="写入一个密钥（值不回显）",
             responses=ERROR_RESPONSES,
         )
-        async def put_secret(
-            request: Request, name: str, body: SecretUpdate
-        ) -> SettingsWriteOut:
+        async def put_secret(request: Request, name: str, body: SecretUpdate) -> SettingsWriteOut:
             _require_local_origin(request)
             return await _write_settings(runtime, lambda w: w.write_secret(name, body.value))
 
@@ -1031,8 +1165,9 @@ class Plugin(PluginBase):
                 runtime.decide_approval(call_id, session_id=session_id, decision=body.decision)
             )
 
-        @router.get("/usage", response_model=UsageOut, summary="用量汇总", responses=ERROR_RESPONSES)
-
+        @router.get(
+            "/usage", response_model=UsageOut, summary="用量汇总", responses=ERROR_RESPONSES
+        )
         async def usage(
             request: Request,
             since: str | None = Query(default=None, description="起始时间（ISO8601）"),
@@ -1040,9 +1175,7 @@ class Plugin(PluginBase):
             group_by: str = Query(default="model", description="分组维度"),
         ) -> UsageOut:
             summary = await self._usage_summary(since=since, until=until, group_by=group_by)
-            return UsageOut(
-                items=summary.get("items") or [], totals=summary.get("totals") or {}
-            )
+            return UsageOut(items=summary.get("items") or [], totals=summary.get("totals") or {})
 
         return router
 
@@ -1157,7 +1290,9 @@ class Plugin(PluginBase):
             tool_runtime = self._tool_runtime()
             for call_id, decision in body.tool_decisions.items():
                 tool_runtime.decide_approval(
-                    call_id, session_id=session_id, decision=decision  # type: ignore[arg-type]
+                    call_id,
+                    session_id=session_id,
+                    decision=decision,  # type: ignore[arg-type]
                 )
 
         # 历史条目（本次请求之前落库的部分）+ 本次条目
@@ -1336,7 +1471,6 @@ class Plugin(PluginBase):
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("写入请求留痕失败：%s", exc)
 
-
     def _on_context_compacted(self, name: str, payload: dict[str, Any]) -> None:
         """收下压缩留痕：被裁掉的内容模型这一轮没看到，但用户要能查到。"""
         request_id = payload.get("request_id")
@@ -1433,9 +1567,7 @@ class Plugin(PluginBase):
             return _normalize_summary(raw, group_by)
         query = getattr(meter, "query", None)
         if query is None:
-            raise GatewayError(
-                "计量能力未实现 summary 接口", code="not_implemented", status=501
-            )
+            raise GatewayError("计量能力未实现 summary 接口", code="not_implemented", status=501)
         try:
             rows = query(since=since, until=until, group_by=group_by)
         except TypeError:

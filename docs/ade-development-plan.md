@@ -118,7 +118,7 @@
 
 ## 6. 进度
 
-- [ ] M1-a 会话工作区（`feat/ade-workspace`）——**进行中**
+- [x] M1-a 会话工作区（`feat/ade-workspace`，2026-12-10）：迁移 003（`sessions` + `workspace/repo/branch/base_ref/worktree_status`）；`kernel/fs.py` 新增 `WorkspaceFS`（zgraph jail 语义：词法拒 `..` → realpath → 组件级前缀 → 敏感文件默认拒绝 → 写入限普通文件、原子写）；内核配置新增 `agent` 段；`GET /workspaces`；`POST /sessions` 校验 workspace/repo 落在 `allowed_roots` 内并支持默认工作区。实测 `pytest` 439 项通过（新增 40）、`ruff` 无告警、`portico plugin check` 全部通过
 - [ ] M1-b 工具执行上下文
 - [ ] M1-c tools.code 插件
 - [ ] M1-d zgraph 辅助二进制
