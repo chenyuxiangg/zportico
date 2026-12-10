@@ -15,16 +15,14 @@ const INPUT =
 
 interface FieldProps {
   label: string
-  hint?: string
   children: React.ReactNode
 }
 
-function Field({ label, hint, children }: FieldProps) {
+function Field({ label, children }: FieldProps) {
   return (
     <label className="flex flex-col gap-1 text-13 text-ink-2">
       {label}
       {children}
-      {hint ? <span className="text-[11px] text-ink-3">{hint}</span> : null}
     </label>
   )
 }
@@ -38,7 +36,6 @@ interface Props {
   error: string | null
   catalog: CatalogResponse | undefined
   secretNames: string[]
-  active: boolean
 }
 
 export function SessionOverridePanel({
@@ -50,7 +47,6 @@ export function SessionOverridePanel({
   error,
   catalog,
   secretNames,
-  active,
 }: Props) {
   const vendors = useMemo(() => (catalog?.vendors ?? []).filter((v) => v.available), [catalog])
   const models = useMemo(() => {
@@ -66,19 +62,11 @@ export function SessionOverridePanel({
       className="flex flex-col gap-3 border-b border-line bg-surface-2 px-4 py-3"
     >
       <div className="flex items-center gap-2">
-        <h2 className="text-sm font-semibold text-ink">本会话的请求覆盖</h2>
-        <span className="text-13 text-ink-3">
-          {active ? '已生效：每一轮都带上' : '未生效：保存后才对本会话生效'}
-        </span>
+        <h2 className="text-sm font-semibold text-ink">请求覆盖</h2>
         <Button variant="ghost" className="ml-auto" onClick={onClose}>
           收起
         </Button>
       </div>
-
-      <p className="text-13 text-ink-2">
-        覆盖只在这个会话里生效，不改网关配置。凭证只写 <code>{'${secret:NAME}'}</code> 引用，
-        明文会被网关拒绝；带覆盖的请求只接受本机界面发起。
-      </p>
 
       {error ? (
         <div role="alert" className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm text-bad">
@@ -87,7 +75,7 @@ export function SessionOverridePanel({
       ) : null}
 
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-        <Field label="厂商（provider）" hint="留空则用网关配置的别名">
+        <Field label="厂商（provider）">
           <input
             className={INPUT}
             list="override-vendors"
@@ -96,7 +84,7 @@ export function SessionOverridePanel({
             onChange={(event) => patch({ provider: event.target.value })}
           />
         </Field>
-        <Field label="型号（model）" hint="与厂商成对出现">
+        <Field label="型号（model）">
           <input
             className={INPUT}
             list="override-models"
@@ -105,7 +93,7 @@ export function SessionOverridePanel({
             onChange={(event) => patch({ model: event.target.value })}
           />
         </Field>
-        <Field label="base_url（可空）" hint="留空用网关厂商表的端点">
+        <Field label="base_url（可空）">
           <input
             className={INPUT}
             value={draft.base_url}
@@ -113,7 +101,7 @@ export function SessionOverridePanel({
             onChange={(event) => patch({ base_url: event.target.value })}
           />
         </Field>
-        <Field label="凭证（可空）" hint="留空用网关厂商表的密钥">
+        <Field label="凭证（可空）">
           <input
             className={INPUT}
             list="override-secrets"
@@ -122,7 +110,7 @@ export function SessionOverridePanel({
             onChange={(event) => patch({ credential: event.target.value })}
           />
         </Field>
-        <Field label="超时（秒，可空）" hint={`0–${MAX_TIMEOUT_S}，留空用适配器默认值`}>
+        <Field label="超时（秒，可空）">
           <input
             className={INPUT}
             type="number"
@@ -133,7 +121,7 @@ export function SessionOverridePanel({
           />
         </Field>
         <div className="sm:col-span-2 lg:col-span-3">
-          <Field label="透传字段（JSON，可空）" hint='例如 {"enable_thinking": true}'>
+          <Field label="透传字段（JSON，可空）">
             <input
               className={INPUT}
               value={draft.vendor}
