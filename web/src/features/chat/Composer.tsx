@@ -53,7 +53,7 @@ export function Composer({
   return (
     <div className="shrink-0 bg-surface px-4 pb-3 pt-2">
       <div className="mx-auto w-full max-w-3xl">
-        <div className="rounded-[var(--radius-card)] border border-line-strong bg-surface shadow-card focus-within:border-accent">
+        <div className="rounded-[var(--radius-card)] border border-line-strong bg-surface shadow-card">
           <label className="sr-only" htmlFor="composer">
             消息内容
           </label>

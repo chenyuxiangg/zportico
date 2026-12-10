@@ -11,7 +11,7 @@ import { Button } from '../../components/Button'
 import { MAX_TIMEOUT_S, type OverrideDraft, emptyDraft } from './sessionOverrides'
 
 const INPUT =
-  'w-full rounded-md border border-line-strong px-2 py-1 text-sm text-ink focus:border-portico-500 focus:outline-none'
+  'w-full rounded-md border border-line-strong px-2 py-1 text-sm text-ink focus:outline-none'
 
 interface FieldProps {
   label: string

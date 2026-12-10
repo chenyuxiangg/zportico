@@ -38,6 +38,7 @@
 - 轨迹：`docs/assets/ade-ui-trajectory.png`；用量：`docs/assets/ade-ui-usage-turns.png`
 - 文件树 / Worktree / 设置（含技能）：`docs/assets/ade-ui-files.png`、`ade-ui-worktree.png`、`ade-ui-settings-skills.png`
 - 设置页重构（左导航 + 单行列表 + 展开编辑）：`docs/assets/ade-ui-settings-models.png`、`ade-ui-settings-vendor-edit.png`、`ade-ui-settings-sandbox.png`
+- 输入框聚焦（无边框高亮）：`docs/assets/ade-ui-composer-focus.png`
 - 请求覆盖入口（图标化）：`docs/assets/ade-ui-override-icon.png`
 - ZPortico 品牌与无发送按钮的输入条：`docs/assets/ade-ui-chat-brand.png`、`ade-ui-settings-brand.png`
 - 聊天页/模型菜单/设置（精简版）：`docs/assets/ade-ui-chat-clean.png`、`ade-ui-model-menu-clean.png`、`ade-ui-settings-clean.png`
