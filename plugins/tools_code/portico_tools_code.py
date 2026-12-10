@@ -9,8 +9,8 @@ ADE 的工具面，见 docs/design/ade-design-v1.html §3.3 与 docs/mvp-scope.m
   stdout/stderr 各 16 KiB head+tail；
 - `write` / `edit` / `bash` 需要人工审批（审批门归 tool.runtime）；
 - `bash` 在 Python 执行器里只有「审批 + cwd 围栏 + env 收敛 + 超时杀进程组」，
-  没有 OS 沙箱；M1-d 接入 zgraph-tool-exec 后默认走 Seatbelt，本执行器作为
-  沙箱不可用（Linux / 二进制缺失）时的回退。
+  没有 OS 沙箱；`use_zgraph=true` 时走 zgraph-tool-exec（tools_code_zgraph），
+  WorkspaceJail + Seatbelt 是真正的 OS 防线，Python 执行器是它缺失时的回退。
 """
 
 from __future__ import annotations
@@ -35,6 +35,13 @@ from portico.kernel.errors import GatewayError
 from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS
 from portico.kernel.tooling import TOOL_PROVIDER_CAPABILITY, ToolResult, ToolSpec
 from portico.sdk import PluginBase
+
+try:  # 包路径导入（测试 / 未来包化）
+    from .tools_code_errors import ToolError
+    from .tools_code_zgraph import ZgraphBackend, resolve_helper_bin
+except ImportError:  # 内核的扁平模块导入（plugin 目录在 sys.path）
+    from tools_code_errors import ToolError
+    from tools_code_zgraph import ZgraphBackend, resolve_helper_bin
 
 LOGGER = logging.getLogger("portico.plugin.tools.code")
 
@@ -68,19 +75,6 @@ PRUNE_DIRS = SENSITIVE_DIR_NAMES | {
     ".pytest_cache",
     ".ruff_cache",
 }
-
-
-class ToolError(ValueError):
-    """带稳定错误码的工具失败；消息回灌给模型，让它能自己修正。
-
-    继承 `ValueError`：即使调用方只兜底 `ValueError`（runtime 的通用异常处理），
-    消息也不会丢。
-    """
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(f"[{code}] {message}")
-        self.code = code
-        self.message = message
 
 
 def _ctx_workspace(context: dict[str, Any] | None) -> str:
@@ -523,24 +517,53 @@ class Config(BaseModel):
     bash_max_command_chars: int = BASH_MAX_COMMAND_CHARS
     bash_default_timeout_s: float = BASH_DEFAULT_TIMEOUT_S
     bash_max_timeout_s: float = BASH_MAX_TIMEOUT_S
+    #: 走 zgraph-tool-exec 沙箱执行器（L1）；False 或探测失败时回退 Python 执行器。
+    use_zgraph: bool = False
+    #: helper 路径；留空则先取内核 agent.zgraph_tool_bin，再走 PATH。
+    zgraph_tool_bin: str = ""
+    #: 期望的 helper 版本；非空时启动校验，不一致拒绝使用（协议漂移防护）。
+    zgraph_version: str = ""
 
 
 class CodeTools:
-    """`tool_provider` 能力的实现：六个代码工具。"""
+    """`tool_provider` 能力的实现：六个代码工具。
+
+    `backend` 非空时工具调用走 zgraph-tool-exec（WorkspaceJail + Seatbelt）；
+    Python 执行器始终保留，作为 helper 缺失 / 沙箱不可用时的回退。
+    """
 
     plugin_id = PLUGIN_ID
 
-    def __init__(self, cfg: Config, *, allow_bash: bool, logger: logging.Logger) -> None:
+    def __init__(
+        self,
+        cfg: Config,
+        *,
+        allow_bash: bool,
+        logger: logging.Logger | None = None,
+        backend: ZgraphBackend | None = None,
+    ) -> None:
         self._cfg = cfg
         self._logger = logger
+        self._backend = backend
         self._specs = _specs(cfg, allow_bash=allow_bash)
+        self._timeouts = {spec.name: spec.timeout_s for spec in self._specs}
 
     def tools(self) -> list[ToolSpec]:
         return list(self._specs)
 
+    @property
+    def backend(self) -> ZgraphBackend | None:
+        return self._backend
+
     async def execute(self, name: str, arguments: dict[str, Any], *, context: Any = None) -> Any:
         ctx = context if isinstance(context, dict) else {}
-        fs = WorkspaceFS(_ctx_workspace(ctx))
+        workspace = _ctx_workspace(ctx)
+        if self._backend is not None:
+            try:
+                return await self._execute_via_backend(name, arguments, workspace)
+            except ToolError as exc:
+                raise ValueError(f"[{exc.code}] {exc.message}") from exc
+        fs = WorkspaceFS(workspace)
         try:
             if name == "read":
                 return _read(arguments, fs)
@@ -561,6 +584,29 @@ class CodeTools:
             raise ValueError(f"[{exc.code}] {exc.message}") from exc
         raise KeyError(f"未知的代码工具：{name}")
 
+    async def _execute_via_backend(
+        self, name: str, arguments: dict[str, Any], workspace: str
+    ) -> ToolResult:
+        timeout = self._timeouts.get(name, 30.0)
+        # write/edit 的 diff 由 Portico 侧计算（helper 不算 diff）：执行前后各读一次。
+        old_text: str | None = None
+        rel = str(arguments.get("path") or "")
+        fs = WorkspaceFS(workspace)
+        if name in ("write", "edit"):
+            target = fs.resolve(rel)
+            if target.is_file():
+                with contextlib.suppress(Exception):
+                    old_text = target.read_text(encoding="utf-8", errors="replace")
+        result = await self._backend.execute(
+            name, arguments, workspace=workspace, timeout_s=timeout
+        )
+        if name in ("write", "edit"):
+            with contextlib.suppress(Exception):
+                new_text = fs.resolve(rel).read_text(encoding="utf-8", errors="replace")
+                result.meta.update(_meta_diff(old_text or "", new_text, rel))
+                result.meta.setdefault("path", rel)
+        return result
+
 
 class Plugin(PluginBase):
     """tools.code 插件：把六个代码工具交给 tool.runtime 的注册表。"""
@@ -573,11 +619,39 @@ class Plugin(PluginBase):
     async def setup(self, ctx: Any) -> None:
         agent = getattr(ctx.runtime.config, "agent", None)
         allow_bash = bool(ctx.config.allow_bash and getattr(agent, "allow_bash_sandbox", True))
-        self._provider = CodeTools(ctx.config, allow_bash=allow_bash, logger=ctx.logger)
+        backend: ZgraphBackend | None = None
+        if ctx.config.use_zgraph:
+            bin_path = resolve_helper_bin(
+                ctx.config.zgraph_tool_bin or None,
+                getattr(agent, "zgraph_tool_bin", "") or None,
+                logger=ctx.logger,
+            )
+            if bin_path is None:
+                ctx.logger.warning(
+                    "use_zgraph=true 但找不到 zgraph-tool-exec，回退 Python 执行器。"
+                    "构建：cargo build -p zgraph-tool-exec --release"
+                )
+            else:
+                candidate = ZgraphBackend(
+                    bin_path,
+                    logger=ctx.logger,
+                    expected_version=ctx.config.zgraph_version or None,
+                    allow_bash=allow_bash,
+                )
+                try:
+                    await candidate.version()
+                    await candidate.list_tools()
+                    backend = candidate
+                    ctx.logger.info("tools.code 使用 zgraph-tool-exec 后端：%s", bin_path)
+                except ToolError as exc:
+                    ctx.logger.warning("zgraph-tool-exec 探测失败（%s），回退 Python 执行器。", exc)
+        self._provider = CodeTools(
+            ctx.config, allow_bash=allow_bash, logger=ctx.logger, backend=backend
+        )
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, self._provider, priority=20)
 
     async def teardown(self) -> None:
         self._provider = None
 
 
-__all__ = ["CodeTools", "Config", "Plugin"]
+__all__ = ["CodeTools", "Config", "Plugin", "ZgraphBackend"]

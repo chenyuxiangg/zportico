@@ -119,9 +119,9 @@
 ## 6. 进度
 
 - [x] M1-a 会话工作区（`feat/ade-workspace`，2026-12-10）：迁移 003（`sessions` + `workspace/repo/branch/base_ref/worktree_status`）；`kernel/fs.py` 新增 `WorkspaceFS`（zgraph jail 语义：词法拒 `..` → realpath → 组件级前缀 → 敏感文件默认拒绝 → 写入限普通文件、原子写）；内核配置新增 `agent` 段；`GET /workspaces`；`POST /sessions` 校验 workspace/repo 落在 `allowed_roots` 内并支持默认工作区。实测 `pytest` 439 项通过（新增 40）、`ruff` 无告警、`portico plugin check` 全部通过
-- [ ] M1-b 工具执行上下文
-- [ ] M1-c tools.code 插件
-- [ ] M1-d zgraph 辅助二进制
+- [x] M1-b 工具执行上下文（`feat/ade-tool-context`，2026-12-10）：`ToolResult`/`ToolOutcome.meta` 契约；运行时把管线组装的会话上下文（session_id + workspace）透传给提供者；api.v1 服务端注入会话工作区并剔除客户端伪造值；`tool.completed` 事件与 SSE `tool_result` 帧携带 meta；meta 落进 `messages.meta_json`。实测 443 项通过
+- [x] M1-c tools.code 插件（`feat/ade-tools-code`，2026-12-10）：六工具（read/glob/grep/write/edit/bash）Python 执行器——zgraph 上限常量、统一 diff 进 meta、唯一匹配、env 收敛、进程组 SIGTERM→SIGKILL、敏感文件默认拒绝；write/edit/bash 走 tool.runtime 审批门；`process:spawn` 权限入内核正则。实测 470 项通过、plugin check 9 个插件全绿
+- [x] M1-d zgraph 辅助二进制——Portico 侧（`feat/ade-tools-code-zgraph`，2026-12-10）：`tools_code_zgraph` 后端按 L1 协议（JSON stdin/stdout、`--list`、`--version`）调用 zgraph-tool-exec，版本校验防协议漂移；`write/edit` 的 diff 仍由 Portico 侧计算；helper 缺失或探测失败时回退 Python 执行器（fail-open 到回退，不阻塞启动）。用假 helper 完成 16 项契约测试。**zgraph 仓内的 Rust crate（`crates/zgraph-tool-exec`）待在 zgraph 仓库落地**（本地 `~/lczyzs/code/zgraph`，Portico 仓外）
 - [ ] M1-e 系统提示词
 - [ ] M2 worktree
 - [ ] M3 UI v2
