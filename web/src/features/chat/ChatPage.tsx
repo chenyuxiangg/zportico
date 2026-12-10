@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
-import { api, defaultAlias, modelAliases } from '../../api/client'
+import { api } from '../../api/client'
 import type { ApprovalDecision, RequestOverrides } from '../../api/types'
 import { draftKey, useUiStore } from '../../lib/uiStore'
 import { useMediaQuery, MOBILE_QUERY } from '../../lib/useMediaQuery'
@@ -140,12 +140,25 @@ export function ChatPage() {
     [approvalsQuery.data],
   )
 
-  // 没有选中模型时，用网关的默认别名兜底
+  // 模型选择只认 provider/model：旧的别名（含持久化的）自动解析成首个部署
   useEffect(() => {
-    if (selectedModel || !modelsQuery.data) return
-    const fallback = defaultAlias(modelsQuery.data) ?? modelAliases(modelsQuery.data)[0] ?? null
-    if (fallback) setSelectedModel(fallback)
-  }, [modelsQuery.data, selectedModel, setSelectedModel])
+    const data = modelsQuery.data
+    if (!data) return
+    if (selectedModel && data.aliases?.[selectedModel]?.length) {
+      const deployment = data.aliases[selectedModel][0]
+      setSelectedModel(`${deployment.provider}/${deployment.model}`)
+      return
+    }
+    if (selectedModel) return
+    const fallbackAlias = data.default ?? Object.keys(data.aliases ?? {})[0]
+    const deployment = fallbackAlias ? data.aliases[fallbackAlias]?.[0] : null
+    if (deployment) {
+      setSelectedModel(`${deployment.provider}/${deployment.model}`)
+      return
+    }
+    const vendor = catalogQuery.data?.vendors.find((item) => item.models.length)
+    if (vendor) setSelectedModel(`${vendor.provider}/${vendor.models[0].id}`)
+  }, [modelsQuery.data, catalogQuery.data, selectedModel, setSelectedModel])
 
   // 深链：?session=<id> 直接选中该会话（分享/验收用）
   useEffect(() => {
@@ -494,7 +507,6 @@ export function ChatPage() {
               streaming={isStreaming}
               modelControl={
                 <ModelMenu
-                  models={modelsQuery.data}
                   catalog={catalogQuery.data}
                   value={selectedModel}
                   onChange={setSelectedModel}

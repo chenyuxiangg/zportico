@@ -1,6 +1,7 @@
 import type { KeyboardEvent } from 'react'
 
-import { SendIcon, StopIcon } from '../../components/icons'
+import { StopIcon } from '../../components/icons'
+import { isSendKey } from './composerKeys'
 
 interface ComposerProps {
   value: string
@@ -44,9 +45,7 @@ export function Composer({
   onToggleOverride,
 }: ComposerProps) {
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key !== 'Enter') return
-    if (event.shiftKey) return
-    if (event.nativeEvent.isComposing) return // 输入法组字中
+    if (!isSendKey(event.nativeEvent)) return
     event.preventDefault()
     onSend()
   }
@@ -63,7 +62,7 @@ export function Composer({
             rows={2}
             value={value}
             disabled={disabled}
-            placeholder="输入需求，Enter 发送 · Shift+Enter 换行"
+            placeholder="输入需求…"
             onChange={(event) => onChange(event.target.value)}
             onKeyDown={handleKeyDown}
             className="max-h-48 w-full resize-none border-0 bg-transparent px-3 pt-2.5 text-[16px] leading-relaxed text-ink placeholder:text-ink-3 focus:outline-none disabled:text-ink-3 md:text-14"
@@ -132,10 +131,9 @@ export function Composer({
                 type="button"
                 onClick={onSend}
                 disabled={disabled || !value.trim()}
-                className="flex h-11 w-11 shrink-0 items-center justify-center gap-1.5 rounded-[var(--radius-control)] bg-[#16181d] text-13 font-medium text-white transition-colors duration-150 hover:bg-[#26292e] disabled:cursor-not-allowed disabled:bg-[color-mix(in_srgb,var(--ade-ink)_12%,transparent)] disabled:text-ink-3 md:h-8 md:w-auto md:px-3.5"
+                className="flex h-11 shrink-0 items-center justify-center rounded-[var(--radius-control)] bg-[#16181d] px-3.5 text-13 font-medium text-white transition-colors duration-150 hover:bg-[#26292e] disabled:cursor-not-allowed disabled:bg-[color-mix(in_srgb,var(--ade-ink)_12%,transparent)] disabled:text-ink-3 md:h-8"
               >
-                <SendIcon className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">发送 ⏎</span>
+                发送
               </button>
             )}
           </div>

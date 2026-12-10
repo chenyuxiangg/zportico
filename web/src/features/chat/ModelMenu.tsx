@@ -2,11 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check } from 'lucide-react'
 
-import type { CatalogModel, CatalogResponse, ModelsResponse } from '../../api/types'
+import type { CatalogModel, CatalogResponse } from '../../api/types'
 import { ChevronIcon } from '../../components/icons'
 
 interface ModelMenuProps {
-  models: ModelsResponse | undefined
   catalog: CatalogResponse | undefined
   /** 当前值：别名或 provider/model。 */
   value: string | null
@@ -38,44 +37,9 @@ function modelHint(model: CatalogModel): string {
   return window ? `上下文 ${window}` : ''
 }
 
-/** 把「默认别名 / 其他别名 / 厂商目录」折成菜单分组（DSH 的 provider 分组）。 */
-function buildGroups(models: ModelsResponse | undefined, catalog: CatalogResponse | undefined): Group[] {
+/** 只按厂商列模型（不再有别名层）。 */
+function buildGroups(catalog: CatalogResponse | undefined): Group[] {
   const groups: Group[] = []
-  const defaultAlias = models?.default ?? null
-  const aliases = Object.entries(models?.aliases ?? {})
-  const otherAliases = aliases.filter(([alias]) => alias !== defaultAlias)
-
-  if (defaultAlias) {
-    const deployments = models?.aliases[defaultAlias] ?? []
-    groups.push({
-      key: '__default__',
-      title: '默认',
-      rows: [
-        {
-          value: defaultAlias,
-          label: defaultAlias,
-          hint: deployments
-            .slice(0, 1)
-            .map((item) => `${item.provider}/${item.model}`)
-            .join(''),
-        },
-      ],
-    })
-  }
-  if (otherAliases.length) {
-    groups.push({
-      key: '__aliases__',
-      title: '别名',
-      rows: otherAliases.map(([alias, deployments]) => ({
-        value: alias,
-        label: alias,
-        hint: deployments
-          .slice(0, 1)
-          .map((item) => `${item.provider}/${item.model}`)
-          .join(''),
-      })),
-    })
-  }
   for (const vendor of catalog?.vendors ?? []) {
     if (!vendor.models.length) continue
     groups.push({
@@ -92,25 +56,11 @@ function buildGroups(models: ModelsResponse | undefined, catalog: CatalogRespons
   return groups
 }
 
-function displayLabel(
-  value: string | null,
-  groups: Group[],
-  aliases: ModelsResponse['aliases'] | undefined,
-): string {
-  if (value) {
-    // 别名：显示它第一个部署的模型名（DSH 的触发器只显示模型名）
-    const deployments = aliases?.[value]
-    if (deployments?.length) {
-      const first = deployments[0]
-      return first.model || `${first.provider}/${first.model}`
-    }
-    for (const group of groups) {
-      const row = group.rows.find((item) => item.value === value)
-      if (row) return row.label
-    }
-    return value
-  }
-  return '选择模型'
+function displayLabel(value: string | null): string {
+  if (!value) return '选择模型'
+  // provider/model → 只显示模型名
+  const parts = value.split('/')
+  return parts.length > 1 ? parts[parts.length - 1] : value
 }
 
 /**
@@ -119,7 +69,7 @@ function displayLabel(
  * - 按厂商分组，行只显示模型名；选中行打勾；
  * - 选项多于 6 个时出现搜索；↑/↓ 选择、Enter 确认、Esc 关闭。
  */
-export function ModelMenu({ models, catalog, value, onChange }: ModelMenuProps) {
+export function ModelMenu({ catalog, value, onChange }: ModelMenuProps) {
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [highlight, setHighlight] = useState(0)
@@ -129,10 +79,10 @@ export function ModelMenu({ models, catalog, value, onChange }: ModelMenuProps) 
   const searchRef = useRef<HTMLInputElement | null>(null)
   const [placement, setPlacement] = useState<{ left: number; bottom?: number; top?: number; maxHeight: number } | null>(null)
 
-  const groups = useMemo(() => buildGroups(models, catalog), [models, catalog])
+  const groups = useMemo(() => buildGroups(catalog), [catalog])
   const totalRows = useMemo(() => groups.reduce((sum, group) => sum + group.rows.length, 0), [groups])
   const showSearch = totalRows > 6
-  const label = displayLabel(value, groups, models?.aliases)
+  const label = displayLabel(value)
 
   const filtered = useMemo(() => {
     const keyword = query.trim().toLowerCase()

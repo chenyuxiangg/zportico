@@ -53,9 +53,7 @@ export function RightPanel({ session }: RightPanelProps) {
       ) : active ? (
         <WorktreeTab session={session} />
       ) : (
-        <p className="px-4 py-4 text-13 text-ink-3">
-          这个会话没有 worktree。在 git 仓库里新建会话会自动开一个分支。
-        </p>
+        <p className="px-4 py-4 text-13 text-ink-3">没有 worktree</p>
       )}
     </aside>
   )
@@ -197,7 +195,6 @@ function WorktreeTab({ session }: { session: Session }) {
     [files],
   )
   const done = merged || session.worktree_status === 'merged'
-  const gatePassed = gate?.passed === true
 
   const runGate = async () => {
     setGateRunning(true)
@@ -342,13 +339,7 @@ function WorktreeTab({ session }: { session: Session }) {
         >
           {done ? '已合并' : merging ? '合并中…' : '合并到 main'}
         </button>
-        <span className="min-w-0 flex-1 text-[11px] leading-snug text-ink-3">
-          {done
-            ? '主分支已包含这些提交'
-            : gatePassed
-              ? '质量门已通过，可以合并'
-              : '合并前会先跑质量门，未通过不会改动主分支'}
-        </span>
+
       </div>
     </div>
   )
