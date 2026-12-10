@@ -517,8 +517,9 @@ class Config(BaseModel):
     bash_max_command_chars: int = BASH_MAX_COMMAND_CHARS
     bash_default_timeout_s: float = BASH_DEFAULT_TIMEOUT_S
     bash_max_timeout_s: float = BASH_MAX_TIMEOUT_S
-    #: 走 zgraph-tool-exec 沙箱执行器（L1）；False 或探测失败时回退 Python 执行器。
-    use_zgraph: bool = False
+    #: 走 zgraph-tool-exec 沙箱执行器（L1，默认开启：随包带 macOS arm64 二进制）；
+    #: 探测失败（缺二进制 / 版本不符）时回退 Python 执行器。
+    use_zgraph: bool = True
     #: helper 路径；留空则先取内核 agent.zgraph_tool_bin，再走 PATH。
     zgraph_tool_bin: str = ""
     #: 期望的 helper 版本；非空时启动校验，不一致拒绝使用（协议漂移防护）。
@@ -640,8 +641,14 @@ class Plugin(PluginBase):
                 )
                 try:
                     await candidate.version()
-                    await candidate.list_tools()
+                    listed = await candidate.list_tools()
                     backend = candidate
+                    # 嵌套沙箱里 helper 不注册 bash：插件也不要把 bash 挂出来（避免必失败的调用）
+                    if allow_bash and not any(item.get("name") == "builtin__bash" for item in listed):
+                        ctx.logger.warning(
+                            "zgraph-tool-exec 未注册 bash（嵌套沙箱或 allow_bash=false），本次不提供 bash 工具。"
+                        )
+                        allow_bash = False
                     ctx.logger.info("tools.code 使用 zgraph-tool-exec 后端：%s", bin_path)
                 except ToolError as exc:
                     ctx.logger.warning("zgraph-tool-exec 探测失败（%s），回退 Python 执行器。", exc)

@@ -28,3 +28,6 @@ secrets.yaml
 .DS_Store
 .idea/
 .vscode/
+
+# 本地链接的 zgraph 源码（只提交编译产物，不提交源码）
+.zgraph

@@ -142,14 +142,26 @@ class ZgraphBackend:
             await self.list_tools()
         helper_name = name if name.startswith("builtin__") else f"builtin__{name}"
         if self._tool_names and helper_name not in self._tool_names:
+            if helper_name == "builtin__bash":
+                raise ToolError(
+                    "sandbox_unavailable",
+                    "helper 没有注册 bash：当前 ADE 可能运行在沙箱里（嵌套 Seatbelt），"
+                    "或 allow_bash=false；用非沙箱宿主启动网关后 bash 可用。",
+                )
             raise ToolError("unknown_tool", f"zgraph-tool-exec 不提供工具：{helper_name}")
+        tool_args = dict(arguments)
+        if helper_name == "builtin__write":
+            # zgraph 的 write 默认拒绝覆盖（CAS）；Portico 的 write 语义是新建或覆盖，
+            # 且调用前已过人工审批，所以这里显式允许覆盖。
+            tool_args["overwrite"] = True
         payload: dict[str, Any] = {
             "workspace": workspace,
             "allow_paths": [],
             "allow_write_paths": [],
-            "allow_bash": self._allow_bash,
+            # 只有 bash 需要 Seatbelt；文件工具走 jail，开启它反而在嵌套沙箱里连读都失败
+            "allow_bash": bool(self._allow_bash and helper_name == "builtin__bash"),
             "tool": helper_name,
-            "args": arguments,
+            "args": tool_args,
             "bash_timeout_ms": int(timeout_s * 1000),
         }
         started = time.monotonic()
@@ -157,18 +169,88 @@ class ZgraphBackend:
         if not data.get("ok"):
             error = data.get("error") or {}
             code = str(error.get("code") or "helper_error")
-            raise ToolError(code, str(error.get("message") or "zgraph-tool-exec 返回失败"))
+            message = str(error.get("message") or "zgraph-tool-exec 返回失败")
+            if code == "sandbox_init_failed" and "nesting" in message:
+                raise ToolError(
+                    "sandbox_unavailable",
+                    "bash 需要 macOS Seatbelt，但当前 ADE 自己运行在沙箱里（嵌套）；"
+                    "用非沙箱宿主启动网关后可用。文件工具不受影响。",
+                )
+            raise ToolError(code, message)
         content = data.get("content")
         meta: dict[str, Any] = {"backend": "zgraph", "helper": self._bin}
+        value: Any = content
+        short = helper_name.split("__", 1)[-1]
         if isinstance(content, dict):
-            for key in ("path", "exit_code", "sha256", "truncated", "cwd", "duration_ms"):
+            for key in (
+                "path",
+                "exit_code",
+                "sha256",
+                "sha256_after",
+                "replacements",
+                "bytes_written",
+                "truncated",
+                "cwd",
+                "duration_ms",
+            ):
                 if key in content:
                     meta[key] = content[key]
-            value: Any = content.get("output") if "output" in content else content
-        else:
-            value = content
+            # 把界面要的展示元数据补齐（不同工具的结构字段名不一样）
+            if short == "read":
+                meta.setdefault("path", arguments.get("path"))
+                meta["lines"] = content.get("total_lines", content.get("lines"))
+            elif short == "glob":
+                meta["count"] = content.get("total", len(content.get("paths") or []))
+            elif short == "grep":
+                meta["matches"] = content.get("total", len(content.get("matches") or []))
+            elif short in ("write", "edit"):
+                meta.setdefault("path", content.get("path") or arguments.get("path"))
+            value = _render_content(helper_name, content)
         meta["duration_ms"] = int((time.monotonic() - started) * 1000)
         return ToolResult(value=value, meta=meta)
+
+
+def _render_content(tool: str, content: dict[str, Any]) -> str:
+    """把 zgraph 的结构化 content 变成回灌给模型的文本；未知形状原样序列化。"""
+    # 兼容「直接给了一段 output」的实现（假 helper / 未来 helper 的简化形状）
+    if isinstance(content.get("output"), str):
+        return content["output"]
+    short = tool.split("__", 1)[-1]
+    if short == "read" and isinstance(content.get("content"), str):
+        text = content["content"]
+        numbered = "\n".join(f"{index + 1}\t{line}" for index, line in enumerate(text.splitlines()))
+        if content.get("truncated"):
+            numbered += "\n…[内容已截断]"
+        return numbered or "（空文件）"
+    if short == "glob" and isinstance(content.get("paths"), list):
+        paths = [str(path) for path in content["paths"]]
+        return "\n".join(paths) if paths else "（没有匹配的文件）"
+    if short == "grep" and isinstance(content.get("matches"), list):
+        lines = [
+            f"{match.get('path')}:{match.get('line')}: {match.get('text', '')}"
+            for match in content["matches"]
+            if isinstance(match, dict)
+        ]
+        return "\n".join(lines) if lines else "（没有匹配）"
+    if short == "write":
+        return f"写入 {content.get('bytes_written', 0)} 字节到 {content.get('path', '')}"
+    if short == "edit":
+        return f"编辑 {content.get('path', '')}：替换 {content.get('replacements', 0)} 处"
+    if short == "bash":
+        sections: list[str] = []
+        if content.get("stdout"):
+            sections.append("[stdout]\n" + str(content["stdout"]))
+        if content.get("stderr"):
+            sections.append("[stderr]\n" + str(content["stderr"]))
+        summary = "\n".join(sections) if sections else "（无输出）"
+        exit_code = content.get("exit_code")
+        summary += f"\n[exit code: {exit_code if exit_code is not None else 'killed'}]"
+        return summary
+    return json.dumps(content, ensure_ascii=False)
+
+
+#: 随插件分发的 macOS arm64 二进制（设计 §1：只带一个预编译二进制）。
+BUNDLED_BIN = Path(__file__).parent / "bin" / "zgraph-tool-exec"
 
 
 def resolve_helper_bin(
@@ -177,8 +259,9 @@ def resolve_helper_bin(
     *,
     logger: logging.Logger | None = None,
 ) -> str | None:
-    """解析 helper 路径：显式配置 > 内核 agent 段 > PATH。找不到返回 None。"""
-    for candidate in (explicit, agent_bin):
+    """解析 helper 路径：显式配置 > 内核 agent 段 > 随包二进制 > PATH。"""
+    fallbacks = [str(BUNDLED_BIN)] if BUNDLED_BIN.is_file() else []
+    for candidate in (explicit, agent_bin, *fallbacks):
         if candidate and Path(candidate).expanduser().is_file():
             return str(Path(candidate).expanduser())
     found = shutil.which("zgraph-tool-exec")

@@ -1,0 +1,14 @@
+zgraph-tool-exec
+================
+
+本二进制由 zgraph（graph_framework）v0.5.0 的 zgraph-harness 构建：
+
+  upstream: https://github.com/chenyuxiangg/graph_framework
+  commit:   78b2fdb（v0.5.0）
+  license:  Apache-2.0（见 zgraph 仓 Cargo.toml 的 workspace.package.license）
+
+注意：截至构建时，zgraph 仓根目录没有 LICENSE 文件，只有 Cargo.toml 的
+Apache-2.0 声明。分发本二进制时保留此声明；若上游补上 LICENSE，以它为准。
+
+本仓只包含编译产物，不包含 zgraph 源码（源码通过本地 .zgraph 符号链接访问，
+已在 .gitignore 中排除）。构建方式见同目录 BUILD.md。
