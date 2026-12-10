@@ -1,0 +1,130 @@
+# ADE 开发计划
+
+> 依据：《ADE 最小可用方案设计 v1》（2026-12-10），`docs/design/ade-design-v1.html`
+> 基线：`main` @ `1f7ad15`——M0 全部 + 机制层 H-1～H-4 已完成，8 个插件、399 项 pytest、ruff/plugin check 全绿。
+> 计划版本：v1.0（2026-12-10）
+> 关联：MVP 范围 `docs/mvp-scope.md`、zgraph 集成 `docs/zgraph-integration.md`、zgraph 评估 `docs/zgraph-assessment.md`
+
+## 1. 起点盘点
+
+设计文档要求的「最小可用八件事」对照现状：
+
+| 能力 | 现状 | 差距 |
+|---|---|---|
+| ① macOS 沙箱 | 无。`ScopedFS` 只有简单 containment；bash 工具不存在 | 新增 zgraph-tool-exec（L1）+ `tools.code` 插件 |
+| ② Web 版 | 有（api.v1 + stream.sse + web 前端） | 增量改造 |
+| ③ 美化 UI | 有基础三视图，非 ADE v2 设计语言 | 按 §4 重做皮肤与信息架构 |
+| ④ 轨迹 | H-1 已有 `session_events` + turn 回放接口 | 补 turn/step/tool 事件类型与轨迹页 |
+| ⑤ token 统计 | meter.sqlite 已有用量落库 | 补每 turn 用量行与上下文环 |
+| ⑥ 每会话 worktree | 无。会话没有 workspace 概念 | 新增迁移 + worktree 管理 + 合并流 |
+| ⑦ 设置页 | H-4 已有厂商/别名/密钥 + 写入器 | 增 `agent` 段与设置页扩展 |
+| ⑧ 手机端 | 无适配 | <768px 单列 + 底部抽屉 + safe-area |
+
+工具侧还缺 MVP 梳理过的六工具集（read/glob/grep/write/edit/bash）、工具执行上下文
+（`ToolRuntime.execute(context=...)`）、系统提示词（`kernel/prompt.py`）。
+
+## 2. 复用边界（沿用设计文档 §1）
+
+- **Portico 出**会话/管线/Web/审批/计量/设置写入器——只做增量；
+- **zgraph 出**沙箱与工具——L1：`zgraph-tool-exec` 辅助二进制（本地 `~/lczyzs/code/zgraph`，cargo 1.100 可构建），Python 侧保留可回退执行器；
+- **DSH 出**设计 token / 轨迹交互 / 技能格式——只抄语义与样式，不引 Node 运行时。
+
+三个「不引」：不引 DSH 客户端包；不引 zgraph 图内核/DSL/trace；不引第二套会话模型。
+
+## 3. 里程碑与分支
+
+设计文档 §6 的 W1–W6 排期映射为以下里程碑。每个里程碑一组合规分支
+（`feat/<slug>`、`fix/<slug>`），合并前过 §6 质量门。
+
+### M1 沙箱与工具就位（对应设计 W1 + MVP A1–A6，约 10 人日）
+
+| 工作包 | 分支 | 交付 | 验收 |
+|---|---|---|---|
+| M1-a 会话工作区 | `feat/ade-workspace` | 迁移 003（`sessions` + `workspace/repo/branch/base_ref/worktree_status`）；`kernel/fs.py` 增 `WorkspaceFS`（zgraph jail 语义：拒 `..` → realpath → 前缀 → 敏感文件拒绝）；`agent` 配置段；`GET /workspaces`；`POST /sessions` 校验 workspace | 路径逃逸/symlink/敏感文件测试全绿；越权创建会话 400 |
+| M1-b 工具执行上下文 | `feat/ade-tool-context` | `ToolRuntime.execute(context=...)`；管线把会话 workspace 透传给工具；`ToolOutcome.meta` 扩展并落库 | 假工具验证上下文传递；刷新后 meta 还在 |
+| M1-c `tools.code` 插件 | `feat/ade-tools-code` | 六工具（read/glob/grep/write/edit/bash）Python 执行器：zgraph 上限常量、diff、唯一匹配、进程组 kill、输出截断、敏感文件默认跳过；审批沿用 tool_runtime | 路径逃逸拒绝；超时 kill；未批准不执行 |
+| M1-d zgraph 辅助二进制 | `feat/ade-zgraph-exec`（zgraph 仓） + `feat/ade-tools-code-zgraph`（本仓） | `zgraph-tool-exec` crate（JSON stdin/stdout、`--list`、`--version`）；`tools.code` 增 zgraph 后端（`agent.zgraph_tool_bin`，版本校验，失败回退 Python 执行器） | 真实命令在 Seatbelt 下执行；helper 缺失时 `plugin check` 给出构建提示 |
+| M1-e 系统提示词 | `feat/ade-prompt` | `kernel/prompt.py`：角色/工作区/工具规则/`AGENTS.md` 注入 | 注入顺序稳定；无指令文件时不注入 |
+
+**M1 验收**：真实仓库上 `grep → read → edit（审批）→ bash pytest（审批）` 全链路；
+工作区外读写、未批准命令一律拒绝。
+
+### M2 每会话一个 worktree（对应设计 W2 + MVP A1 的 repo 部分，约 6 人日）
+
+| 工作包 | 分支 | 交付 | 验收 |
+|---|---|---|---|
+| M2-a worktree 管理 | `feat/ade-worktree` | `WorktreeService`：创建（`git worktree add .ade/worktrees/<session> -b ade/<session>`）、列表、删除、失败降级目录工作区；会话创建接 `repo/base_ref` | 开会话出分支；worktree 外不可写 |
+| M2-b 合并流 | `feat/ade-merge` | `GET /sessions/{id}/worktree`（状态/diff 统计/质量门）、`POST /sessions/{id}/merge`（`--no-ff`，合并前用户确认）、删除未合并先提示 | 合并后主分支可见；主分支始终可运行 |
+
+### M3 UI 美化 v2（对应设计 W3 + MVP B1–B5，约 12 人日）
+
+| 工作包 | 分支 | 交付 |
+|---|---|---|
+| M3-a 设计 token | `feat/ade-ui-tokens` | §4.3 v2 规范落地：单一 accent `#4176e6`、4 档字号、4/8/16/24 间距、light/dark 双语义 token |
+| M3-b 三栏壳与对话 | `feat/ade-ui-shell` | AppShell（会话列表/主视图/右栏）、主视图 tab（对话/轨迹/用量）、顶栏瘦身（标题+分支+模型）、单行工具卡（diff/输出/退出码）、审批条、turn 分组 |
+| M3-c 文件面板 | `feat/ade-ui-files` | 右栏「文件/Worktree」tab：文件树、预览、变更标记 |
+| M3-d 设置页 | `feat/ade-ui-settings` | 厂商/别名/密钥卡片沿用 H-4；新增 `agent` 段（allowed_roots、worktrees_root、max_rounds、沙箱开关）；外观（light/dark/system） |
+
+**M3 验收**：与设计文档 §4.6 效果图一致；新增厂商保存即生效；刷新恢复；审批挂起恢复。
+
+### M4 轨迹 + 用量 + 移动端（对应设计 W4，约 9 人日）
+
+| 工作包 | 分支 | 交付 |
+|---|---|---|
+| M4-a turn/step 事件 | `feat/ade-turn-events` | `turn.start/step.start/step.end/turn.end/tool.call/tool.result`；`messages.turn_id` 迁移 004 |
+| M4-b 轨迹页 | `feat/ade-ui-trajectory` | turn/step 账本 + 计时总览（LLM/工具/TTFT）+ 记录检查器 |
+| M4-c 用量页 | `feat/ade-ui-usage` | 每 turn 用量行（meter 扩展）、上下文环、会话总计与费用 |
+| M4-d 移动端 | `feat/ade-ui-mobile` | <768px 单列、会话抽屉、底部审批抽屉、safe-area、16px 输入、≥44px 触控；Playwright iPhone 15 视口 |
+
+**M4 验收**：一次真实任务完整可回放；token/费用可核对；iPhone 15 视口五界面无横溢、无输入缩放。
+
+### M5 技能系统（对应设计 W5，约 4 人日）
+
+| 工作包 | 分支 | 交付 |
+|---|---|---|
+| M5-a 技能运行时 | `feat/ade-skills` | SKILL.md 发现（worktree/.ade/skills → ~/.ade/skills → bundled）、目录注入 ≤4096 字、`skill` 工具 ≤32 KiB |
+| M5-b 内置技能 | `feat/ade-bundled-skills` | office 系列（DSH MIT 抄录，留版权声明）、`ade-ui`（§4.1 全部技能正文 + §4.3 token）、`ade-worktree`、`ade-test` |
+| M5-c 技能设置页 | `feat/ade-ui-skills` | 技能列表、启停、来源展示 |
+
+**M5 验收**：「按 ade-ui 规范改组件」任务命中技能并产出合规 UI。
+
+### M6 自闭环（对应设计 W6–W7，约 5 人日）
+
+| 工作包 | 分支 | 交付 |
+|---|---|---|
+| M6-a 质量门 | `feat/ade-quality-gate` | edit 后 `pytest/ruff/tsc` 门禁；失败 agent 继续修（上限 N 轮）；全绿才允许合并 |
+| M6-b 热重载闭环 | `feat/ade-reload` | 合并后触发插件/前端热重载；护栏：不自动 push、不改运行中服务配置、合并前 diff 确认 |
+| M6-c 验收 | `test/ade-acceptance` | 设计文档 §8 清单 9 条全过；演示脚本与文档 |
+
+## 4. 质量门（沿用 development-plan §6，全里程碑适用）
+
+1. `uv run pytest` 全绿；新增/变更插件带契约测试；
+2. `ruff` 无告警；前端 `tsc --noEmit` 干净；
+3. `portico plugin check` 通过；
+4. 涉及接口改动：Pydantic 模型 → 前端类型同步；
+5. 沙箱/工具边界必须专项测试：路径逃逸、symlink、二进制、超时、进程组 kill、未批准不执行、敏感文件默认拒绝；
+6. 真实模型手工验证一次并记录进度。
+
+## 5. 风险与对策（摘自设计 §7 + 集成评估）
+
+| 风险 | 对策 |
+|---|---|
+| 每工具一进程延迟 | 先测；>100ms 再做常驻模式 |
+| hardlink 出 jail 的残余风险 | 沿 zgraph 口径文档化 |
+| Linux 无 Seatbelt | fail-closed：bash 不注册；文件工具仍可 jail |
+| worktree 并发/脏目录 | 创建失败降级目录工作区；合并前质量门 |
+| 自闭环改坏运行中服务 | 只改 worktree；合并前 diff 确认；不自动 push |
+| 密钥文件后端 | 沿用 0600 临时方案，M5 平台化时换钥匙串 |
+
+## 6. 进度
+
+- [ ] M1-a 会话工作区（`feat/ade-workspace`）——**进行中**
+- [ ] M1-b 工具执行上下文
+- [ ] M1-c tools.code 插件
+- [ ] M1-d zgraph 辅助二进制
+- [ ] M1-e 系统提示词
+- [ ] M2 worktree
+- [ ] M3 UI v2
+- [ ] M4 轨迹/用量/移动端
+- [ ] M5 技能
+- [ ] M6 自闭环

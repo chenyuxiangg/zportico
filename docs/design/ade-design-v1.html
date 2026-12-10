@@ -1,0 +1,1022 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ADE 最小可用方案设计 v1 — 基于 Portico</title>
+<style>
+/* ============ 文档样式 ============ */
+:root{
+  --ink:#1a1b1e; --ink2:#4b5058; --ink3:#8b919a;
+  --line:#e7e9ec; --line2:#dfe2e6;
+  --bg:#ffffff; --bg2:#f6f7f8; --bg3:#f0f2f5;
+  --accent:#4176e6; --accent-soft:#eaf1fd;
+  --green:#1a7f4b; --green-bg:#e6f6ec;
+  --amber:#a05c00; --amber-bg:#fdf3dd;
+  --red:#c03434; --red-bg:#fdeaea;
+  --code:#16181d; --code-text:#e6e8ec;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",Helvetica,Arial,sans-serif;
+  color:var(--ink); background:var(--bg); line-height:1.75; font-size:15px;
+  -webkit-font-smoothing:antialiased;
+}
+.wrap{max-width:1120px;margin:0 auto;padding:0 36px 120px}
+header.doc{
+  border-bottom:1px solid var(--line); background:linear-gradient(180deg,#fbfcfe,#ffffff);
+  padding:56px 0 40px; margin-bottom:48px;
+}
+header.doc .inner{max-width:1120px;margin:0 auto;padding:0 36px}
+.brand{display:flex;align-items:center;gap:14px;margin-bottom:18px}
+.brand .logo{
+  width:44px;height:44px;border-radius:12px;
+  background:linear-gradient(135deg,#4176e6,#2c5fd0);
+  color:#fff;display:flex;align-items:center;justify-content:center;
+  font-family:Montserrat,-apple-system,sans-serif;font-weight:600;font-size:18px;
+  box-shadow:0 4px 12px rgba(65,118,230,.25);
+}
+.brand .t{font-family:Montserrat,-apple-system,sans-serif;font-size:21px;font-weight:600;letter-spacing:.2px}
+.brand .sub{font-size:13px;color:var(--ink3)}
+h1{font-size:30px;font-weight:700;margin:0 0 10px;letter-spacing:-.2px}
+.lede{font-size:16px;color:var(--ink2);max-width:860px;margin:0}
+.meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}
+.meta span{font-size:12px;color:var(--ink3);border:1px solid var(--line);border-radius:999px;padding:3px 12px;background:#fff}
+h2{font-size:22px;margin:64px 0 18px;padding-top:8px;display:flex;align-items:center;gap:12px;letter-spacing:-.1px}
+h2 .n{
+  font-family:Montserrat,sans-serif;font-size:13px;font-weight:700;color:var(--accent);
+  background:var(--accent-soft);border:1px solid #d7e4fa;border-radius:8px;padding:2px 10px;white-space:nowrap;
+}
+h3{font-size:17px;margin:36px 0 12px}
+h4{font-size:15px;margin:24px 0 8px}
+p{margin:10px 0}
+ul,ol{margin:10px 0;padding-left:24px}
+li{margin:5px 0}
+strong{font-weight:600}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+code{
+  font-family:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+  font-size:.88em;background:var(--bg3);border-radius:5px;padding:1px 6px;color:#24292f;
+}
+pre{
+  background:var(--code);color:var(--code-text);border-radius:12px;padding:18px 20px;
+  overflow:auto;font-size:13px;line-height:1.65;margin:14px 0;
+}
+pre code{background:transparent;color:inherit;padding:0}
+.tbl{width:100%;border-collapse:collapse;font-size:13.5px;margin:14px 0;background:#fff}
+.tbl th{
+  text-align:left;font-weight:600;color:var(--ink2);background:var(--bg2);
+  border-top:1px solid var(--line);border-bottom:1px solid var(--line);padding:9px 12px;white-space:nowrap;
+}
+.tbl td{border-bottom:1px solid var(--line);padding:9px 12px;vertical-align:top}
+.tbl tr:hover td{background:#fafbfd}
+.pill{display:inline-block;font-size:12px;border-radius:999px;padding:2px 10px;border:1px solid var(--line2);color:var(--ink2);white-space:nowrap}
+.pill.ok{color:var(--green);border-color:#cde8d6;background:var(--green-bg)}
+.pill.warn{color:var(--amber);border-color:#f0dfb8;background:var(--amber-bg)}
+.pill.bad{color:var(--red);border-color:#f2d2d2;background:var(--red-bg)}
+.pill.acc{color:var(--accent);border-color:#d7e4fa;background:var(--accent-soft)}
+.note{
+  border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:8px;
+  background:#fafbfd;padding:12px 16px;margin:16px 0;font-size:14px;color:var(--ink2);
+}
+.note.warn{border-left-color:#e5a63b;background:var(--amber-bg)}
+.note.bad{border-left-color:#d96363;background:var(--red-bg)}
+.cols{display:grid;gap:20px}
+.cols.c2{grid-template-columns:1fr 1fr}
+.cols.c3{grid-template-columns:1fr 1fr 1fr}
+.card{
+  border:1px solid var(--line);border-radius:12px;padding:18px 20px;background:#fff;
+}
+.card h4{margin:0 0 8px}
+.card p{font-size:13.5px;color:var(--ink2);margin:6px 0}
+.toc{
+  border:1px solid var(--line);border-radius:12px;background:var(--bg2);
+  padding:18px 22px;font-size:13.5px;columns:2;column-gap:36px;
+}
+.toc a{display:block;color:var(--ink2);padding:2px 0}
+.toc a:hover{color:var(--accent)}
+
+/* ============ 架构图 ============ */
+.arch{font-size:12.5px;margin:18px 0}
+.arch .row{display:flex;gap:12px;align-items:stretch;margin-bottom:12px}
+.arch .box{
+  flex:1;border:1px solid var(--line2);border-radius:10px;padding:12px 14px;background:#fff;
+}
+.arch .box h5{margin:0 0 4px;font-size:12.5px}
+.arch .box p{margin:0;color:var(--ink3);font-size:11.5px;line-height:1.6}
+.arch .box.own{background:var(--accent-soft);border-color:#c9dcf8}
+.arch .box.zg{background:#f4f9f2;border-color:#d5e8d3}
+.arch .box.ds{background:#f7f3fc;border-color:#e4d8f5}
+.arch .arrow{text-align:center;color:var(--ink3);font-size:11px;margin:2px 0}
+.arch .legend{display:flex;gap:16px;margin-top:8px;font-size:12px;color:var(--ink2)}
+.arch .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+.arch .legend .own{background:#c9dcf8}
+.arch .legend .zg{background:#d5e8d3}
+.arch .legend .ds{background:#e4d8f5}
+
+/* ============ Mockup 基座 ============ */
+.mock{font-size:13px}
+.win{
+  border:1px solid #d8dbdf;border-radius:14px;overflow:hidden;margin:18px 0;
+  box-shadow:0 1px 2px rgba(16,24,40,.05),0 12px 32px rgba(16,24,40,.08);
+  background:#fff;
+}
+.winbar{
+  display:flex;align-items:center;gap:10px;height:40px;padding:0 14px;
+  background:#f2f3f5;border-bottom:1px solid #e3e5e8;
+}
+.winbar .dots{display:flex;gap:6px}
+.winbar .dot{width:11px;height:11px;border-radius:50%}
+.winbar .dot.r{background:#ff5f57}.winbar .dot.y{background:#febc2e}.winbar .dot.g{background:#28c840}
+.winbar .addr{
+  flex:1;background:#fff;border:1px solid #e3e5e8;border-radius:7px;height:26px;
+  display:flex;align-items:center;padding:0 10px;color:#7a8089;font-size:12px;
+}
+.winbar .addr b{color:#3c414a;font-weight:500;margin-right:6px}
+.win .cap{margin:12px 0 -8px;font-size:13px;color:var(--ink2)}
+.win .cap b{color:var(--ink)}
+.app{display:grid;grid-template-columns:236px 1fr 300px;height:520px;background:#fff;color:#1a1b1e}
+.app .side{
+  background:#f5f6f7;border-right:1px solid #eceef0;display:flex;flex-direction:column;
+}
+.app .main{display:flex;flex-direction:column;min-width:0}
+.app .right{background:#fafbfc;border-left:1px solid #eceef0;display:flex;flex-direction:column;min-width:0}
+.side-brand{
+  display:flex;align-items:center;gap:9px;padding:13px 14px 11px;font-weight:600;font-size:14px;
+}
+.side-brand .logo{
+  width:26px;height:26px;border-radius:7px;background:#4176e6;
+  color:#fff;display:flex;align-items:center;justify-content:center;font-family:Montserrat,sans-serif;font-size:11px;
+}
+.side-brand .ver{font-size:10.5px;color:#9aa0a8;font-weight:400;margin-left:auto}
+.btn-new{
+  margin:0 12px 10px;height:30px;border-radius:8px;border:1px solid #d9dde2;background:#fff;
+  color:#26292e;font-size:12.5px;display:flex;align-items:center;justify-content:center;gap:6px;font-weight:500;
+}
+.btn-black{
+  background:#16181d;color:#fff;border:none;border-radius:8px;font-size:12.5px;font-weight:500;
+  padding:0 14px;height:30px;cursor:default;
+}
+.btn-outline{
+  background:#fff;color:#26292e;border:1px solid #d9dde2;border-radius:8px;font-size:12.5px;
+  padding:0 14px;height:30px;cursor:default;display:inline-flex;align-items:center;gap:6px;
+}
+.btn-danger{
+  background:#fff;color:#c03434;border:1px solid #e9caca;border-radius:8px;font-size:12.5px;
+  padding:0 14px;height:30px;cursor:default;
+}
+.side-search{margin:0 12px 8px}
+.side-search .in{
+  height:28px;border-radius:7px;border:1px solid #dfe2e6;background:#fff;display:flex;align-items:center;
+  padding:0 9px;color:#9aa0a8;font-size:12px;
+}
+.sess{flex:1;overflow:hidden;padding:2px 10px 10px}
+.sess .group{font-size:11px;color:#9aa0a8;padding:8px 6px 4px;font-weight:500}
+.sess-row{
+  display:flex;flex-direction:column;gap:3px;padding:7px 9px;border-radius:8px;margin-bottom:2px;
+}
+.sess-row.active{background:#e7eefa}
+.sess-row.active .st{color:#274b8f}
+.sess-row .st{font-size:12.5px;color:#3c414a;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sess-row .sub{font-size:10.5px;color:#9aa0a8;display:flex;align-items:center;gap:6px}
+.sess-row .sub .chip{
+  font-family:ui-monospace,Menlo,monospace;font-size:10px;color:#4176e6;background:#eef4ff;
+  border-radius:4px;padding:0 5px;
+}
+.side-foot{border-top:1px solid #e6e8ea;padding:9px 12px;display:flex;align-items:center;gap:8px;font-size:12px;color:#5b6168}
+.side-foot .gear{margin-left:auto;color:#9aa0a8}
+.topbar{
+  height:46px;border-bottom:1px solid #eceef0;display:flex;align-items:center;gap:10px;padding:0 14px;background:#fff;
+}
+.topbar .ttl{font-size:13.5px;font-weight:600}
+.topbar .chip{
+  font-family:ui-monospace,Menlo,monospace;font-size:11px;color:#4176e6;background:#eef4ff;
+  border:1px solid #dbe7fb;border-radius:6px;padding:2px 7px;
+}
+.topbar .dim{font-size:11.5px;color:#9aa0a8}
+.topbar .right{margin-left:auto;display:flex;gap:8px;align-items:center}
+.tabbar{display:flex;gap:4px;align-items:center}
+.tab{
+  font-size:12px;color:#5b6168;padding:4px 10px;border-radius:7px;
+}
+.tab.on{background:#eceff3;color:#1a1b1e;font-weight:500}
+.scroll{flex:1;overflow-y:auto;padding:18px 22px 26px;display:flex;flex-direction:column;gap:16px}
+.turnlabel{display:flex;align-items:center;gap:10px;font-size:11.5px;color:#9aa0a8;margin:4px 0}
+.turnlabel:before,.turnlabel:after{content:"";flex:1;height:1px;background:#eceef0}
+.turnlabel .chip2{background:#f0f2f5;border-radius:6px;padding:2px 8px;color:#5b6168}
+.umsg{
+  align-self:flex-end;max-width:78%;background:#4176e6;color:#fff;border-radius:14px 14px 3px 14px;
+  padding:9px 13px;font-size:13px;line-height:1.6;
+}
+.atext{font-size:13.5px;line-height:1.75;color:#26292e;max-width:100%}
+.atext .hl{background:#f0f4ff;border-radius:4px;padding:0 3px}
+.tool{
+  border:1px solid #e8eaed;border-radius:12px;background:#fff;overflow:hidden;font-size:12px;
+  box-shadow:0 1px 2px rgba(16,24,40,.04),0 2px 8px rgba(16,24,40,.03);
+}
+.tool .th{display:flex;align-items:center;gap:8px;padding:7px 11px;border-bottom:1px solid #eef0f2;background:#fbfcfd}
+.tool .ic{width:18px;height:18px;border-radius:5px;display:flex;align-items:center;justify-content:center;font-size:10px;flex:none}
+.tool .ic.read{background:#eef4ff;color:#4176e6}
+.tool .ic.edit{background:#e6f6ec;color:#1a7f4b}
+.tool .ic.bash{background:#f6f0fb;color:#7b4fd0}
+.tool .nm{font-weight:600;color:#26292e}
+.tool .st{color:#9aa0a8;font-size:11px}
+.tool .st.ok{color:#1a7f4b}.tool .st.pending{color:#a05c00}
+.tool .bd{padding:8px 11px;font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:#4b5058;line-height:1.7;white-space:pre-wrap;background:#fff}
+.tool .bd .add{color:#1a7f4b;background:#e9f7ee;display:block}
+.tool .bd .del{color:#c03434;background:#fdeeee;display:block}
+.approval{
+  border:1px solid #f0d9a8;border-radius:10px;background:#fdf6e7;padding:11px 13px;font-size:12.5px;
+}
+.approval .tt{display:flex;align-items:center;gap:8px;font-weight:600;color:#7a5300}
+.approval .tt .warn-ic{color:#c78a00}
+.approval .cmd{
+  font-family:ui-monospace,Menlo,monospace;font-size:11.5px;background:#fff;border:1px solid #f0dfb8;
+  border-radius:7px;padding:7px 10px;margin:8px 0;color:#3c414a;white-space:pre-wrap;
+}
+.approval .btns{display:flex;gap:8px;margin-top:9px}
+.composer{
+  border-top:1px solid #eceef0;background:#fff;padding:12px 16px 14px;
+}
+.composer .box{
+  border:1px solid #d9dde2;border-radius:12px;padding:10px 12px;font-size:13px;color:#5b6168;min-height:46px;
+  box-shadow:0 1px 2px rgba(16,24,40,.04);
+}
+.composer .bar{display:flex;align-items:center;gap:10px;margin-top:9px}
+.composer .bar .left{display:flex;gap:4px}
+.composer .bar .send{margin-left:auto}
+.ctx-ring{
+  display:flex;align-items:center;gap:7px;font-size:11.5px;color:#5b6168;border:1px solid #e0e3e7;
+  border-radius:999px;padding:3px 10px;background:#fff;
+}
+.ctx-ring .ring{
+  width:16px;height:16px;border-radius:50%;background:conic-gradient(#4176e6 62%,#e6e9ee 0);position:relative;
+}
+.ctx-ring .ring:after{content:"";position:absolute;inset:3px;border-radius:50%;background:#fff}
+.right-tabs{display:flex;gap:2px;padding:10px 12px 0;border-bottom:1px solid #eceef0}
+.right-tabs .tab{flex:1;text-align:center}
+.filetree{flex:1;overflow:hidden;padding:8px 10px;font-family:ui-monospace,Menlo,monospace;font-size:11.5px;color:#4b5058}
+.filetree .row{display:flex;align-items:center;gap:6px;padding:3px 6px;border-radius:5px}
+.filetree .row.on{background:#e9eef8}
+.filetree .row .ic2{color:#9aa0a8}
+.filetree .row .dim{color:#9aa0a8;margin-left:auto;font-size:10px}
+.filetree .indent{padding-left:18px}
+.stat-panel{padding:14px 16px;display:flex;flex-direction:column;gap:12px}
+.stat-panel .k{font-size:11px;color:#9aa0a8}
+.stat-panel .v{font-size:15px;font-weight:600}
+.stat-panel .mini{display:flex;gap:8px;flex-wrap:wrap}
+.stat-panel .mini .cell{flex:1;min-width:70px;border:1px solid #eceef0;border-radius:8px;padding:8px 10px;background:#fff}
+.bar{height:6px;border-radius:3px;background:#eef0f3;overflow:hidden;margin-top:6px}
+.bar i{display:block;height:100%;background:linear-gradient(90deg,#4176e6,#6f9bf0)}
+.bar i.g{background:linear-gradient(90deg,#1a7f4b,#3ba36d)}
+.bar i.a{background:linear-gradient(90deg,#c78a00,#e5a63b)}
+.hint{color:var(--ink3);font-size:12.5px;margin-top:-4px}
+.tnum{font-variant-numeric:tabular-nums}
+/* ============ 手机（iPhone 15）Mockup ============ */
+.ph-row{display:flex;gap:22px;flex-wrap:wrap;justify-content:center;margin:22px 0 8px}
+.phone{
+  width:318px;border:9px solid #17181a;border-radius:48px;background:#000;position:relative;
+  box-shadow:0 24px 48px rgba(16,24,40,.18);
+}
+.phone:before{
+  content:"";position:absolute;top:9px;left:50%;transform:translateX(-50%);
+  width:90px;height:25px;background:#000;border-radius:14px;z-index:6;
+}
+.ph-scr{
+  width:300px;height:648px;background:#fff;border-radius:38px;overflow:hidden;
+  display:flex;flex-direction:column;font-size:12.5px;color:#1a1b1e;position:relative;
+}
+.ph-status{
+  display:flex;justify-content:space-between;align-items:center;
+  padding:13px 22px 2px;font-size:11.5px;font-weight:600;flex:none;
+}
+.ph-status .r{display:flex;gap:5px;align-items:center;color:#17181a;font-size:10.5px}
+.ph-nav{
+  display:flex;align-items:center;gap:8px;padding:8px 14px;border-bottom:1px solid #eceef0;flex:none;
+}
+.ph-back{color:#4176e6;font-size:13px;flex:none}
+.ph-ttl{font-weight:600;font-size:13px;flex:1;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ph-body{flex:1;overflow:hidden;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+.ph-body .umsg{font-size:12.5px;max-width:85%}
+.ph-body .atext{font-size:12.5px}
+.ph-body .tool{font-size:11.5px}
+.ph-body .tool .bd{font-size:10.5px}
+.ph-comp{margin-top:auto;border-top:1px solid #eceef0;padding:8px 12px 10px;background:#fff;flex:none}
+.ph-in{
+  border:1px solid #d9dde2;border-radius:18px;min-height:38px;display:flex;align-items:center;
+  padding:0 12px;color:#9aa0a8;font-size:12.5px;
+}
+.ph-tools{display:flex;align-items:center;gap:8px;margin-top:8px}
+.ph-send{margin-left:auto}
+.ph-home{height:4px;width:112px;background:#17181a;border-radius:2px;margin:7px auto 0}
+.ph-tabs{display:flex;gap:2px;border-bottom:1px solid #eceef0;padding:0 12px 8px}
+.ph-tabs .tab{font-size:11.5px}
+.ph-caption{text-align:center;font-size:12.5px;color:var(--ink2);margin-top:10px}
+.ph-caption b{color:var(--ink)}
+.v2row{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid #f0f1f3;font-size:13px;color:#26292e}
+.v2row:last-child{border-bottom:none}
+.v2row .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.v2row .dim{color:#71767f;font-size:12px;flex:none}
+.v2row .acc{color:#4176e6}
+.v2row .sw{color:#1a7f4b;font-size:12px;flex:none}
+.v2row .sw.off{color:#71767f}
+.v2head{padding:12px 14px 6px;font-size:12px;color:#71767f;font-weight:500}
+.listcard{border:1px solid #e8eaed;border-radius:12px;overflow:hidden;box-shadow:0 1px 2px rgba(16,24,40,.04)}
+@media(max-width:900px){
+  .cols.c2,.cols.c3{grid-template-columns:1fr}
+  .toc{columns:1}
+}
+</style>
+</head>
+<body>
+
+<header class="doc">
+  <div class="inner">
+    <div class="brand">
+      <div class="logo">A</div>
+      <div>
+        <div class="t">ADE · Agent Development Environment</div>
+        <div class="sub">基于 Portico 的最小可用代码 Agent 环境 — 方案设计 v1</div>
+      </div>
+    </div>
+    <h1>ADE 最小可用方案设计</h1>
+    <p class="lede">
+      目标：做一个能<b>开发它自己</b>的最小可用 ADE——支持 macOS 沙箱、Web 界面、美化 UI、轨迹（Trajectory）、
+      token 统计、每会话一个 git worktree、手机端适配（iPhone 15）。代码主体复用 <b>Portico</b>，沙箱与工具复用 <b>graph_framework</b>，
+      UI 设计语言、轨迹与技能体系复用 <b>deepseek-harness</b>。
+    </p>
+    <div class="meta">
+      <span>版本 v1</span><span>2026-12-10</span><span>代码仓：基于 Portico（zportico）</span>
+      <span>复用：zgraph v0.5.0 · DSH 0.2.2-rc.5（MIT 部分）</span>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+
+<div class="toc">
+  <a href="#s0">0 · 摘要与最小闭环定义</a>
+  <a href="#s1">1 · 复用盘点（谁提供什么）</a>
+  <a href="#s2">2 · 总体架构</a>
+  <a href="#s3">3 · 机制设计</a>
+  <a href="#s4">4 · Web UI 设计与界面效果图</a>
+  <a href="#s5">5 · 数据模型与 API 变更</a>
+  <a href="#s6">6 · 里程碑与工作量</a>
+  <a href="#s7">7 · 风险与许可</a>
+  <a href="#s8">8 · 验收清单（自闭环）</a>
+</div>
+
+<!-- ================= 0 ================= -->
+<h2 id="s0"><span class="n">0</span>摘要与最小闭环定义</h2>
+
+<div class="cols c3">
+  <div class="card">
+    <h4>产品</h4>
+    <p>ADE：一个网页版代码 Agent 环境。选一个仓库 → 每会话开一个 worktree → 模型在 macOS 沙箱里读、搜、改、跑 → 审批危险操作 → 轨迹可查、token 可算 → 最终用它开发它自己。</p>
+  </div>
+  <div class="card">
+    <h4>最小可用 = 八件事</h4>
+    <p>① macOS 沙箱；② Web 版；③ 美化 UI（复用 DSH 设计语言 + 开源组件）；④ 轨迹 Trajectory；⑤ token 统计；⑥ 每会话一个 worktree；⑦ 设置页可配置 provider 与模型（厂商/密钥/别名/默认模型，保存即生效）；⑧ 手机端适配（iPhone 15 Safari 可用）。</p>
+  </div>
+  <div class="card">
+    <h4>自闭环</h4>
+    <p>在 ADE 自己的仓库上开 worktree → 提出需求 → agent 改代码 → 跑 pytest / ruff / tsc → 构建 → 合并 → 热重载 → 用户在 ADE 里看到新功能。这就是验收标准。</p>
+  </div>
+</div>
+
+<div class="note">
+  <b>一句话：</b>Portico 出会话/管线/Web，zgraph 出沙箱与工具，DSH 出设计语言/轨迹/技能。代码仓仍以 Portico 为基座，
+  其余两个作为「二进制助手 + 设计参考」接入，不引入 Node 运行时、不引入图引擎。
+</div>
+
+<h3>0.1 最小闭环验收剧本（做完才算 Done）</h3>
+<ol>
+  <li>在 ADE 里选择 <code>zportico</code> 仓库，新建会话（自动 <code>git worktree add</code> 出 <code>ade/feat-demo</code> 分支）；</li>
+  <li>在设置页添加一个新厂商（provider + base_url + 密钥）并选一个模型作默认，保存后无需重启即可对话；</li>
+  <li>在 iPhone 15 的 Safari 上完成一次“提问 → 审批 → 看 diff → 查轨迹/用量”，界面不横向溢出、输入不触发缩放、审批为底部抽屉；</li>
+  <li>要求：“给设置页加一个深色模式开关，并补一个测试”；</li>
+  <li>Agent 在 worktree 内 <code>grep → read → edit</code>，写操作与命令先弹审批，diff 可见；</li>
+  <li>Agent 跑 <code>pytest</code>、<code>ruff</code>、<code>tsc</code>，输出与退出码在工具卡里可见；</li>
+  <li>轨迹页能看到 turn/step、每个工具的耗时与 token；用量页能看到本轮/本会话 token 与费用；</li>
+  <li>全绿后点“合并”，worktree 合入主分支；服务热重载，新开关出现在 UI 里；</li>
+  <li>整个过程在 macOS 沙箱内完成：工作区外读写、未批准命令、网络访问默认拒绝。</li>
+</ol>
+
+<!-- ================= 1 ================= -->
+<h2 id="s1"><span class="n">1</span>复用盘点：谁提供什么</h2>
+
+<table class="tbl">
+  <tr><th style="width:150px">来源</th><th style="width:210px">直接拿来用</th><th>拿来做什么</th><th style="width:200px">许可与注意</th></tr>
+  <tr>
+    <td><b>Portico</b>（本体）</td>
+    <td>内核、插件总线、管线、会话/事件、压缩、审批、计量、设置写入器、SSE、api.v1、Web 骨架</td>
+    <td>ADE 的全部骨架。仅做增量：worktree、turn/step 事件、工具元数据、UI 重做</td>
+    <td>自有代码</td>
+  </tr>
+  <tr>
+    <td><b>zgraph</b>（graph_framework）</td>
+    <td><code>BuiltinToolSet</code>：WorkspaceJail + macOS Seatbelt + 8 个内置工具；工具上限常量；边界测试</td>
+    <td>新增 <code>zgraph-tool-exec</code> 辅助二进制（L1 集成），Portico 每个工具调用走它，拿到沙箱与成熟工具语义</td>
+    <td>Apache-2.0（Cargo 声明；仓库根无 LICENSE，复用前补 NOTICE）。只带一个预编译二进制</td>
+  </tr>
+  <tr>
+    <td><b>deepseek-harness</b>（DSH）</td>
+    <td>设计 token（82 static + 135 alias + 22 specific）、圆角/阴影/滚动条规则、Trajectory 交互、token-meter 概念、SKILL.md 技能格式与 office/doc 技能、worktree 工具语义、Models 设置页（provider 卡片 / 密钥只写 / 模型列表）</td>
+    <td>UI 皮肤与交互规范；轨迹页设计；token 统计口径；技能系统与首批开源技能；设置页的厂商/模型卡片布局</td>
+    <td>MIT（品牌资产除外：鲸鱼图、名称不用）。只抄设计与语义，不引它的客户端包（与 Cordis 耦合）</td>
+  </tr>
+</table>
+
+<div class="note warn">
+  <b>三个“不引”：</b>不引 DSH 的 Node 运行时与 70 个客户端包；不引 zgraph 的图内核/DSL/trace SQLite；不引任何需要第二套会话模型的组件。
+  复用边界 = <b>zgraph 只做“工具+沙箱”</b>，DSH 只做“长什么样、怎么交互”，Portico 拥有全部运行时状态。
+</div>
+
+<!-- ================= 2 ================= -->
+<h2 id="s2"><span class="n">2</span>总体架构</h2>
+
+<div class="arch">
+  <div class="row">
+    <div class="box own"><h5>Web UI（美化）</h5><p>会话 / 对话 / 文件 / 轨迹 / 用量 / 设置 · React 19 + Tailwind 4 + lucide + rehype-highlight · DSH 设计 token</p></div>
+    <div class="box own"><h5>api.v1（Portico）</h5><p>REST + SSE · 会话/消息/事件/审批/技能/轨迹/用量/合并</p></div>
+  </div>
+  <div class="arrow">▲ HTTP / SSE ▲</div>
+  <div class="row">
+    <div class="box own"><h5>Portico 内核</h5><p>插件总线 · 能力注册 · 管线（turn/step、工具循环、压缩、溢出恢复）· 事件流 · 计量 · 设置写入器</p></div>
+    <div class="box own"><h5>会话 + Worktree</h5><p>每会话一个 git worktree · 分支 ade/&lt;id&gt; · 合并流 · 工作区目录</p></div>
+  </div>
+  <div class="arrow">▼ 工具调用（子进程 JSON）▼</div>
+  <div class="row">
+    <div class="box zg"><h5>zgraph-tool-exec（Rust 二进制，新增）</h5><p>read / write / edit / apply_patch / diff / grep / glob / bash · WorkspaceJail · macOS Seatbelt · 32KiB/16KiB 截断 · sha256</p></div>
+    <div class="box own"><h5>skills（Portico 插件）</h5><p>SKILL.md 发现 · 目录注入 · skill 工具 · 内置 office / doc / ade-ui / ade-worktree</p></div>
+  </div>
+  <div class="arrow">▲ git ▲</div>
+  <div class="row">
+    <div class="box ds"><h5>Git worktrees</h5><p>.ade/worktrees/&lt;session&gt; · 每会话一分支 · merge --no-ff · 自闭环主战场</p></div>
+    <div class="box own"><h5>LLM（LiteLLM）</h5><p>多厂商流式 · 路由 · 计量</p></div>
+  </div>
+  <div class="legend">
+    <span><i class="own"></i>Portico 本体</span>
+    <span><i class="zg"></i>zgraph 提供（沙箱/工具）</span>
+    <span><i class="ds"></i>DSH 提供（设计/语义）</span>
+  </div>
+</div>
+
+<!-- ================= 3 ================= -->
+<h2 id="s3"><span class="n">3</span>机制设计</h2>
+
+<h3>3.1 每会话一个 worktree</h3>
+<ul>
+  <li>会话创建时指定仓库（本地路径或已配置的仓库目录）；无仓库的会话退化为普通目录工作区（保持 MVP 能力）。</li>
+  <li>创建流程：<code>git -C &lt;repo&gt; worktree add &lt;root&gt;/.ade/worktrees/&lt;session-id&gt; -b ade/&lt;session-id&gt; [base-ref]</code>；失败则降级为目录工作区并在 UI 提示。</li>
+  <li>工具与沙箱的 <code>workspace</code> 一律指向 worktree 路径；会话删除/归档时 <code>git worktree remove</code>（未合并先提示）。</li>
+  <li>分支名规则：<code>ade/&lt;slug&gt;</code>；分支可重命名（对应 worktree 的 <code>git branch -m</code>）。</li>
+  <li>合并：<code>git merge --no-ff ade/&lt;id&gt;</code> 在主仓库执行；UI 提供 diff 统计与合并按钮；语义参照 DSH <code>create_worktree</code> 工具（只建分支与 checkout，改会话目录，不自动合并）。</li>
+</ul>
+
+<h3>3.2 沙箱（macOS）</h3>
+<ul>
+  <li>集成 <b>zgraph-tool-exec</b>（L1 方案）：一次调用一进程，JSON stdin/stdout；Portico 审批通过后才调用。</li>
+  <li>三层防线：<b>WorkspaceJail</b>（词法拒绝 <code>..</code> → canonicalize → 组件级前缀 → 只读/可写白名单 → 特殊文件拒绝）→ <b>Seatbelt</b>（79 行 SBPL：workspace 读写、系统只读、exec 目录收窄、网络 deny）→ <b>进程监督</b>（新进程组、SIGTERM 2s→SIGKILL、输出 16KiB head+tail）。</li>
+  <li>Linux/沙箱不可用时 <b>fail-closed</b>：bash 不注册；文件工具仍可 jail。</li>
+  <li>审批语义不变：<code>write/edit/bash</code> 需人工批准；<code>read/grep/glob</code> 免审批；支持“本会话始终允许”。</li>
+  <li>敏感文件默认跳过（<code>.env*</code>、<code>*.pem</code>、<code>id_rsa*</code>、<code>.git/</code>、<code>node_modules/</code>），可显式放开。</li>
+</ul>
+
+<h3>3.3 工具集</h3>
+<table class="tbl">
+  <tr><th>工具</th><th>来源</th><th>审批</th><th>上限（沿用 zgraph 常量）</th></tr>
+  <tr><td><code>read</code></td><td>zgraph</td><td>否</td><td>文件 ≤1 MiB / 10k 行；结果 ≤32 KiB；二进制探测</td></tr>
+  <tr><td><code>grep</code> / <code>glob</code></td><td>zgraph</td><td>否</td><td>grep 100 条；glob 1000/5000；尊重 .gitignore；≤32 KiB</td></tr>
+  <tr><td><code>write</code> / <code>edit</code></td><td>zgraph</td><td><b>是</b></td><td>输入 ≤1 MiB；唯一匹配；CAS 校验；原子写；diff 由 Portico 计算进 meta</td></tr>
+  <tr><td><code>apply_patch</code> / <code>diff</code></td><td>zgraph</td><td>apply_patch 是</td><td>统一 diff；多文件原子应用</td></tr>
+  <tr><td><code>bash</code></td><td>zgraph</td><td><b>是</b></td><td>命令 ≤8 KiB；≤600s；stdout/stderr 16 KiB head+tail；cwd=worktree</td></tr>
+  <tr><td><code>skill</code></td><td>DSH 语义</td><td>否</td><td>正文 ≤32 KiB；目录注入 ≤4096 字符</td></tr>
+</table>
+<div class="note">工具执行上下文：管线把会话 worktree 传入 <code>ToolRuntime.execute(context=...)</code>，Portico 先过 <code>WorkspaceFS</code> 校验，再交给 zgraph helper；模型与前端都不能直接指定工作区外路径。</div>
+
+<h3>3.4 技能系统（复用开源 skills）</h3>
+<ul>
+  <li>格式照抄 DSH/zgraph 的 <b>SKILL.md</b>：YAML frontmatter（<code>name</code> kebab-case、<code>description</code> ≤1024 字、可选 <code>license</code>），正文为不可信指令；资源文件只列名不执行。</li>
+  <li>发现优先级（照 DSH）：<code>&lt;worktree&gt;/.ade/skills</code> → <code>~/.ade/skills</code> → <code>ade/bundled/skills</code>；单层 <code>&lt;name&gt;/SKILL.md</code>，不递归。</li>
+  <li>注入：system 只注入目录（name: description，≤4096 字）；正文按需经 <code>skill</code> 工具加载（≤32 KiB 首尾截断）。</li>
+  <li>首批内置（开源自带 + 自研）：
+    <span class="pill acc">office / office-docx / office-pptx / office-xlsx</span>（抄 DSH，MIT）、
+    <span class="pill acc">dsh-doc</span>（DSH 文档技能）、
+    <span class="pill">ade-ui</span>（设计 token + 组件规范，agent 改 UI 必读——自闭环的 UI 一致性保障）、
+    <span class="pill">ade-worktree</span>（worktree 分支/合并 SOP）、
+    <span class="pill">ade-test</span>（pytest/ruff/tsc 质量门）。
+  </li>
+  <li>UI 的“美化”靠开源技能与开源组件一起保证：<code>ade-ui</code> 技能把 §4.1 的 token 写进 SKILL.md，任何“改界面”的任务都会先被要求读它。</li>
+</ul>
+
+<h3>3.5 轨迹 Trajectory</h3>
+<ul>
+  <li>数据：沿用 <code>session_events</code> 只追加日志，补齐 turn/step 事件：<code>turn.start</code>、<code>step.start</code>、<code>step.end</code>、<code>turn.end</code>、<code>tool.call</code>、<code>tool.result</code>（带 meta：path / diff / exit_code / sha256 / duration_ms）。</li>
+  <li>消息表加 <code>turn_id</code>，UI 按 turn 分组；事件流与消息表同源（先双写，P2 再降级消息为物化视图）。</li>
+  <li>轨迹页照 DSH <code>ui-trajectory</code> 的交互：turn/step 账本 + 计时总览（LLM 时间、工具时间、TTFT）+ 记录检查器（tokens、args/result 截断、图片附件位）。虚拟化列表 + 搜索字段。</li>
+</ul>
+
+<h3>3.6 Token 统计</h3>
+<ul>
+  <li>沿用 <code>meter.sqlite</code>（usage_events + usage_daily）并补两个口径：<b>每 turn 用量行</b>（input/output/reasoning/cache read/write、cost）与 <b>上下文压力</b>（DSH token-meter 思路：按事件日志重放估算，不改动会话）。</li>
+  <li>UI 三处：对话页底部统计胶囊（速度/缓存命中/token）；右栏“用量”页（会话总计 + 每 turn 表 + 每日汇总）；输入框旁上下文环（系统/消息/工具占比）。</li>
+  <li>估算口径沿用 Portico 已标定的 0.60 token/字（压缩侧）；计量侧保留保守口径，两边不混用。</li>
+</ul>
+
+<h3>3.7 自闭环开发流（ADE 开发 ADE）</h3>
+<div class="cols c3">
+  <div class="card"><h4>1 · 隔离</h4><p>每次任务 = 一个会话 = 一个 worktree。运行中的服务不受编辑影响；主分支永远是“已验收”。</p></div>
+  <div class="card"><h4>2 · 质量门</h4><p>edit 后必须 <code>pytest / ruff / tsc</code> 全绿才允许合并；门禁失败时 agent 继续修，最多 N 轮。</p></div>
+  <div class="card"><h4>3 · 生效</h4><p>合并后触发插件/前端热重载或重启；用户立即在 UI 里看到新功能，闭环完成。</p></div>
+</div>
+<pre><code>用户需求 ─► 会话(worktree: ade/feat-x)
+   ─► plan ─► grep/read ─► edit/write(审批) ─► bash(pytest|ruff|tsc)
+   ─► 全绿 ─► merge --no-ff ─► reload ─► UI 可见 ✔</code></pre>
+<div class="note warn">
+  <b>护栏：</b>自闭环模式下不自动 <code>git push</code>；不允许修改运行中服务的配置文件与进程；单会话写操作仍逐次审批；
+  合并前必须展示 diff 统计并由用户确认。这保证“自己开发自己”不会把正在跑的 ADE 改坏。
+</div>
+
+<h3>3.8 设置页：配置 provider 与模型（沿用 Portico H-4 + DSH Models 页语义）</h3>
+<ul>
+  <li><b>单一写入路径</b>：沿用 H-4 的 <code>SettingsWriter</code>——厂商（<code>vendors</code>）、模型别名（<code>models.yaml</code>）、密钥（<code>secrets.yaml</code>）只通过网关写；先写 <code>.staged</code> 用真实读取路径复核，通过才备份 <code>.bak</code> 再原子替换；密钥 0600、不做备份、永不回显。</li>
+  <li><b>设置页三块</b>：<b>厂商卡片</b>（provider 名、base_url、models_url、密钥引用 <code>${secret:NAME}</code>、extra_models，保存后自动探测模型目录）；<b>模型别名</b>（alias → 部署列表 + priority，设置默认别名）；<b>密钥</b>（名称 + 值，只写不回显）。参考 DSH <code>ui-settings-models</code> 的卡片式布局。</li>
+  <li><b>保存即生效</b>：写入成功后重载注册表 / 目录 / 相关插件，UI 显示写入路径、备份位置与重载结果；新增 provider 无需重启进程。</li>
+  <li><b>会话内切换</b>：顶栏模型选择器沿用现有“别名 + 按厂商分组”，配合已有的请求级覆盖面板（provider/model/base_url/凭证/超时）。</li>
+  <li><b>安全</b>：写端点回环 + 同源校验；密钥与疑似明文一律脱敏；事件流只记 <code>credential_providers</code> 厂商名，明文不进日志。</li>
+</ul>
+
+<!-- ================= 4 ================= -->
+<h2 id="s4"><span class="n">4</span>Web UI 设计与界面效果图</h2>
+
+<h3>4.1 前端设计技能（来自 ui-skills.com，随 <code>ade-ui</code> 技能内置）</h3>
+<table class="tbl">
+  <tr><th style="width:190px">技能</th><th>来源</th><th>在本项目承担的角色</th><th style="width:130px">许可</th></tr>
+  <tr><td><b>baseline-ui</b></td><td><a href="https://github.com/ibelick/ui-skills">ibelick/ui-skills</a></td><td>反“AI 界面 slop”基线：组件原语（Radix）、只用默认阴影阶梯、一个视图一个强调色、无渐变/无 glow、动画 ≤200ms 只动 transform/opacity、标题 text-balance、数据 tabular-nums、h-dvh 与 safe-area</td><td>MIT</td></tr>
+  <tr><td><b>improve-ui</b></td><td>ibelick/ui-skills</td><td>对现有界面做证据化审计并产出整改计划——v1 的问题清单（§4.2）就是按它跑的</td><td>MIT</td></tr>
+  <tr><td><b>better-ui</b></td><td><a href="https://github.com/jakubkrehel/skills">jakubkrehel/skills</a></td><td>表面打磨的精确值：外圆角 = 内圆角 + 内边距；阴影表层次、边框管结构；hover 只在可 hover 设备；图标 1.5–2px 描边随字号；overscroll-behavior: contain</td><td>MIT</td></tr>
+  <tr><td><b>better-layout</b></td><td>jakubkrehel/skills</td><td>用留白分组（组间 ≥2× 组内）；对齐共享边缘；每视图一个主操作；文本子项 min-width:0；内容出血、控件浮动（safe-area）</td><td>MIT</td></tr>
+  <tr><td><b>better-typography</b></td><td>jakubkrehel/skills</td><td>语义化字号阶梯（≤4 档）；正文 14px/1.6、标题 1.25；长文 60–75 字符；tabular-nums 用在 token/费用；截断必须有还原路径</td><td>MIT</td></tr>
+  <tr><td><b>better-colors</b></td><td>jakubkrehel/skills</td><td>一条中性 ramp + 一条强调 ramp + 只用真的会用到的状态色；原语按色相命名、语义按角色命名；每视图只填色一个主操作；对比度实测后引用</td><td>MIT</td></tr>
+  <tr><td><b>better-interface</b></td><td>jakubkrehel/skills</td><td>跨域复审（无障碍→布局→文案→排版→颜色→打磨→动效），触发级问题（320px 裁切、无焦点环等）一律 HIGH</td><td>MIT</td></tr>
+  <tr><td><b>frontend-design</b></td><td><a href="https://github.com/anthropics/skills">anthropics/skills</a>（选装）</td><td>产出的界面避免“通用 AI 审美”（克制、有明确风格来源）</td><td>核实后使用</td></tr>
+</table>
+<div class="note">用法：以上技能的规则正文全部并入 <code>ade-ui</code> 技能（SKILL.md + references/），agent 开发 ADE 自己的 UI 时必须先读它；平时用 <code>improve-ui</code>/<code>better-interface</code> 做改动后复审。</div>
+
+<h3>4.2 v1 的问题清单（improve-ui 审计 → v2 整改）</h3>
+<table class="tbl">
+  <tr><th>#</th><th>v1 问题</th><th>违规的技能规则</th><th>v2 整改</th></tr>
+  <tr><td>1</td><td>每个元素都带边框/底纹，卡片套卡片</td><td>better-layout：用留白分组；better-ui：阴影表层次、边框管结构</td><td>内容区去掉盒式卡片，只用留白 + 一条分隔线；工具卡降为单行 + 展开</td></tr>
+  <tr><td>2</td><td>一屏 4–5 种强调色（蓝/绿/橙/紫/红同时出现）</td><td>better-colors：每视图一个强调色；baseline-ui：一个视图一个 accent</td><td>强调色只剩 #4176e6（链接/选中/分支）；状态色只出现在“状态文字”上</td></tr>
+  <tr><td>3</td><td>会话行两行信息 + 徽章 + 删除按钮常驻</td><td>better-layout：一主操作/去噪；better-typography：截断给还原路径</td><td>单行标题 + 右侧相对时间；hover 才出操作；分支徽章只给当前会话</td></tr>
+  <tr><td>4</td><td>顶栏塞满 chips（分支/路径/工具/覆盖/视图/健康）</td><td>better-layout：按重要性排序、次要收进菜单</td><td>顶栏只剩：标题 + 分支 + 模型 + 三个视图 tab + 设置</td></tr>
+  <tr><td>5</td><td>审批条与工具卡视觉同级别，黄色块过重</td><td>better-layout：主操作与内容区分</td><td>审批 = 卡片内嵌标题行 + 命令预览 + 2 个按钮（主黑/次灰），去掉大面积黄色</td></tr>
+  <tr><td>6</td><td>字号 10.5–15px 混用七八档，行高不齐</td><td>better-typography：语义化阶梯 ≤4 档</td><td>4 档：13 辅助 / 14 正文 / 15 小标题 / 17 标题；行高 1.5–1.6</td></tr>
+  <tr><td>7</td><td>右栏四个 tab 与主视图 tab 重复（轨迹/用量出现两次）</td><td>better-layout：一个视图一个主操作、少路径</td><td>主视图 tab = 对话/轨迹/用量；右栏 tab = 文件/Worktree</td></tr>
+  <tr><td>8</td><td>token/费用数字未用等宽数字，跳动</td><td>better-typography：tabular-nums</td><td>所有数值 <code>tabular-nums</code></td></tr>
+</table>
+
+<h3>4.3 设计语言 v2（DSH token + 技能约束的合体）</h3>
+<table class="tbl">
+  <tr><th style="width:140px">维度</th><th>规范（v2）</th></tr>
+  <tr><td>主操作</td><td>每视图一个填色主按钮：黑底白字 <code>#16181d</code>；其余用灰描边/文字按钮</td></tr>
+  <tr><td>强调色</td><td>只一个 accent <code>#4176e6</code>：链接、选中态、分支徽章；dark 下 <code>#7aaaFF</code></td></tr>
+  <tr><td>中性色</td><td>一条中性 ramp：文字 主 <code>#1a1b1e</code> / 次 <code>#5b6168</code> / 弱 <code>#71767f</code>；面 <code>#fff</code> / <code>#f5f6f7</code> / <code>#fafbfc</code>；分隔 rgba(0,0,0,.07)</td></tr>
+  <tr><td>状态色</td><td>只给状态文字：成功 <code>#1a7f4b</code> · 警告 <code>#a05c00</code> · 失败 <code>#c03434</code>；不用彩色底块</td></tr>
+  <tr><td>圆角</td><td>卡片 12；气泡 14 右下 4；按钮/输入 8；胶囊 999。嵌套表面：外圆角 = 内圆角 + 内边距</td></tr>
+  <tr><td>阴影/边框</td><td>阴影管层次（0 1px 2px .04 + 0 2px 8px .03）；边框只管结构与表单；hover 只在 hover-capable 设备</td></tr>
+  <tr><td>字号/行高</td><td>4 档：13/14/15/17；正文 14/1.6、标题 1.25；长文 ≤70ch；数值 tabular-nums；不再手改 letter-spacing</td></tr>
+  <tr><td>间距</td><td>4 / 8 / 16 / 24 阶梯；组内 8、组间 ≥16；对齐共享边缘；内容出血、控件浮动（safe-area）</td></tr>
+  <tr><td>动效</td><td>只动 transform/opacity，≤200ms，ease-out；entrance 用 tw-animate-css；reduced-motion 全支持；无渐变/无 glow</td></tr>
+  <tr><td>图标</td><td>lucide，currentColor，描边 1.5px（14px 字号）；一个表面一个图标库</td></tr>
+  <tr><td>深色</td><td>light / dark / system；语义 token 双份（组件只引语义层）</td></tr>
+</table>
+
+<h3>4.4 开源组件与字体（全部可商用）</h3>
+<table class="tbl">
+  <tr><th>用途</th><th>选择</th><th>许可</th></tr>
+  <tr><td>图标</td><td>lucide-react（currentColor，1.5px 描边）</td><td>ISC</td></tr>
+  <tr><td>交互原语</td><td>Base UI 或 Radix（Dialog/Tooltip/Menu/Tabs/Switch/AlertDialog）——只用一套</td><td>MIT</td></tr>
+  <tr><td>Markdown</td><td>react-markdown + remark-gfm + rehype-highlight</td><td>MIT</td></tr>
+  <tr><td>公式</td><td>KaTeX（轨迹/回复内公式）</td><td>MIT</td></tr>
+  <tr><td>品牌字体</td><td>Montserrat（品牌字，随包 woff2）</td><td>OFL</td></tr>
+  <tr><td>动效</td><td>motion/react（需要 JS 动效时）+ tw-animate-css（入场/微动效）</td><td>MIT</td></tr>
+  <tr><td>UI 规范落地</td><td><code>ade-ui</code> 技能：内置 §4.1 全部技能正文与 §4.3 的 token 表</td><td>自研 + MIT</td></tr>
+</table>
+
+<h3>4.5 信息架构（5 个界面）</h3>
+<div class="cols c3">
+  <div class="card"><h4>① 对话（默认）</h4><p>左：会话列表（单行 + 时间）；中：按 turn 分组对话 + 单行工具卡 + 审批行 + 输入框；右：文件 / Worktree。</p></div>
+  <div class="card"><h4>② 轨迹</h4><p>主视图 tab：turn/step 账本 + 计时 + 记录检查器</p></div>
+  <div class="card"><h4>③ 用量</h4><p>主视图 tab：3 个数值块 + 上下文环 + 每 turn 表格</p></div>
+</div>
+<div class="cols c2">
+  <div class="card"><h4>④ Worktree</h4><p>右栏 tab：分支、变更文件、质量门、一个合并主按钮</p></div>
+  <div class="card"><h4>⑤ 设置</h4><p>模型与密钥 / 沙箱 / 技能 / 外观</p></div>
+</div>
+<div class="note"><b>移动端（&lt;768px）：</b>五个界面退化为单列——会话列表变抽屉，轨迹/用量变全屏页；审批与 ask_user 变底部抽屉。详见 §4.7 与图 7。</div>
+
+<h3>4.6 界面效果图（v2）</h3>
+
+<div class="win">
+  <div class="winbar"><span class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></span><span class="addr"><b>localhost:8787</b>zportico · ade/feat-ui</span></div>
+  <div class="cap"><b>图 1 · 主界面（v2）</b>——留白分组、单行工具卡、一个主操作</div>
+  <div class="app" style="grid-template-columns:232px 1fr 296px">
+    <div class="side">
+      <div class="side-brand"><span class="logo">A</span>ADE<span class="ver">v0.1.0</span></div>
+      <div class="btn-new" style="border:none;background:#16181d;color:#fff">＋ 新建会话</div>
+      <div class="side-search"><div class="in">搜索会话…</div></div>
+      <div class="sess">
+        <div class="group">今天</div>
+        <div class="sess-row active"><span class="st">给设置页加深色模式开关</span><span class="sub"><span class="dim" style="color:#9aa0a8">12:03</span></span></div>
+        <div class="sess-row"><span class="st">重构 pipeline 的 turn 事件</span><span class="sub"><span class="dim" style="color:#9aa0a8">10:41</span></span></div>
+        <div class="sess-row"><span class="st">周报生成脚本</span><span class="sub"><span class="dim" style="color:#9aa0a8">昨天</span></span></div>
+        <div class="sess-row"><span class="st">修复 pytest flake</span><span class="sub"><span class="dim" style="color:#9aa0a8">昨天</span></span></div>
+      </div>
+      <div class="side-foot"><span>⚙ 设置</span><span class="dim" style="color:#9aa0a8;font-size:11px">工作区 zportico</span></div>
+    </div>
+    <div class="main">
+      <div class="topbar">
+        <span class="ttl">给设置页加深色模式开关</span>
+        <span class="chip">ade/feat-ui</span>
+        <span class="right">
+          <span class="btn-outline" style="height:26px">glm-4.7 ▾</span>
+          <span class="tabbar"><span class="tab on">对话</span><span class="tab">轨迹</span><span class="tab">用量</span></span>
+          <span class="tab" style="color:#5b6168">⚙</span>
+        </span>
+      </div>
+      <div class="scroll">
+        <div class="turnlabel"><span class="chip2">第 1 轮 · 12:03</span></div>
+        <div class="umsg">给设置页加一个深色模式开关，UI 规范参考 ade-ui 技能，并补一个前端测试</div>
+        <div class="atext">先看现有设置页与设计 token 的用法，再动手改：</div>
+        <div class="tool"><div class="th"><span class="ic read">▤</span><span class="nm">read</span><span style="color:#71767f">SettingsPage.tsx</span><span class="st ok">544 行</span></div></div>
+        <div class="tool"><div class="th"><span class="ic edit">✎</span><span class="nm">edit</span><span style="color:#71767f">1 处替换</span><span class="st ok">+12 −3</span></div>
+          <div class="bd"><span class="add">+ &lt;Switch checked={theme==='dark'} … /&gt;</span><span class="del">- color-scheme: light</span></div>
+        </div>
+        <div class="tool"><div class="th"><span class="ic bash">&gt;_</span><span class="nm">bash</span><span style="color:#71767f">pytest -q</span><span class="st ok">exit 0 · 12.4s</span></div>
+          <div class="bd">399 passed in 17.1s</div>
+        </div>
+        <div class="approval" style="background:#fafbfc;border-color:#e8eaed">
+          <div class="tt" style="color:#26292e"><span class="warn-ic" style="color:#a05c00">ⓘ</span>待确认 · bash</div>
+          <div class="cmd" style="border-color:#e8eaed">cd .ade/worktrees/8f2k &amp;&amp; npm run build</div>
+          <div class="btns"><span class="btn-black">允许一次</span><span class="btn-outline">本会话始终允许</span><span style="color:#c03434;font-size:12.5px;align-self:center">拒绝</span></div>
+        </div>
+        <div class="atext">测试与构建都通过。合并后设置页会出现“深色模式”开关。</div>
+      </div>
+      <div class="composer">
+        <div class="box">输入需求，Enter 发送 · @ 引用文件 · / 技能…</div>
+        <div class="bar">
+          <span class="left"><span class="btn-outline" style="height:26px">glm-4.7</span></span>
+          <span class="ctx-ring"><span class="ring"></span>62%</span>
+          <span class="send"><span class="btn-black">发送 ⏎</span></span>
+        </div>
+      </div>
+    </div>
+    <div class="right">
+      <div class="right-tabs"><span class="tab on">文件</span><span class="tab">Worktree</span></div>
+      <div class="filetree">
+        <div class="row"><span class="ic2">▾</span>src<span class="dim">—</span></div>
+        <div class="row indent"><span class="ic2">▾</span>features/settings</div>
+        <div class="row on" style="padding-left:36px"><span class="ic2">▤</span>SettingsPage.tsx<span class="dim">+12 −3</span></div>
+        <div class="row" style="padding-left:36px"><span class="ic2">▤</span>themeStore.ts<span class="dim">+38</span></div>
+        <div class="row"><span class="ic2">▾</span>web<span class="dim">—</span></div>
+        <div class="row indent"><span class="ic2">▤</span>styles/index.css<span class="dim">+8 −1</span></div>
+        <div class="row"><span class="ic2">▤</span>pyproject.toml</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="win">
+  <div class="winbar"><span class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></span><span class="addr"><b>localhost:8787</b>轨迹 · 第 1 轮</span></div>
+  <div class="cap"><b>图 2 · 轨迹（v2）</b>——单行账本 + 记录检查器</div>
+  <div class="app" style="grid-template-columns:232px 1fr 300px">
+    <div class="side">
+      <div class="side-brand"><span class="logo">A</span>ADE<span class="ver">v0.1.0</span></div>
+      <div class="sess">
+        <div class="group">今天</div>
+        <div class="sess-row active"><span class="st">给设置页加深色模式开关</span><span class="sub"><span class="dim" style="color:#9aa0a8">12:03</span></span></div>
+        <div class="sess-row"><span class="st">重构 pipeline 的 turn 事件</span><span class="sub"><span class="dim" style="color:#9aa0a8">10:41</span></span></div>
+      </div>
+    </div>
+    <div class="main">
+      <div class="topbar">
+        <span class="ttl">轨迹</span><span class="chip">ade/feat-ui</span>
+        <span class="right"><span class="tabbar"><span class="tab">对话</span><span class="tab on">轨迹</span><span class="tab">用量</span></span></span>
+      </div>
+      <div class="scroll" style="gap:0">
+        <div class="v2head">Turn 1 · 38.2s · 完成</div>
+        <div class="listcard" style="box-shadow:none">
+          <div class="v2row"><span class="dim tnum">12:03:11</span><span class="grow">step 1 · LLM 请求</span><span class="dim tnum">8.9s · 4.4k→210</span></div>
+          <div class="v2row"><span class="dim tnum">12:03:20</span><span class="grow">tool grep · 18 条匹配</span><span class="dim tnum">0.4s</span></div>
+          <div class="v2row"><span class="dim tnum">12:03:21</span><span class="grow">step 2 · LLM 请求</span><span class="dim tnum">6.1s · 6.6k→512</span></div>
+          <div class="v2row"><span class="dim tnum">12:03:28</span><span class="grow">tool read · SettingsPage.tsx</span><span class="dim tnum">0.2s · 18.2 KB</span></div>
+          <div class="v2row"><span class="dim tnum">12:03:29</span><span class="grow">tool edit · 1 处替换</span><span class="dim tnum">0.3s · +12 −3</span></div>
+          <div class="v2row"><span class="dim tnum">12:03:30</span><span class="grow">step 3 · LLM 请求</span><span class="dim tnum">11.9s · 9.8k→380</span></div>
+          <div class="v2row"><span class="dim tnum">12:03:42</span><span class="grow">tool bash · pytest -q</span><span class="dim tnum">12.4s · exit 0</span></div>
+          <div class="v2row"><span class="dim tnum">12:03:55</span><span class="grow">step 4 · LLM 请求</span><span class="dim tnum">9.0s · 12.5k→96</span></div>
+        </div>
+        <div class="v2head">Turn end · completed</div>
+      </div>
+    </div>
+    <div class="right">
+      <div class="right-tabs"><span class="tab on">检查器</span><span class="tab">计时</span></div>
+      <div class="stat-panel">
+        <div class="listcard">
+          <div class="v2head">tool bash · pytest -q</div>
+          <div class="v2row"><span class="grow dim">exit code</span><span class="tnum">0</span></div>
+          <div class="v2row"><span class="grow dim">duration</span><span class="tnum">12.4s</span></div>
+          <div class="v2row"><span class="grow dim">stdout</span><span class="tnum">399 passed</span></div>
+          <div class="v2row"><span class="grow dim">sha256</span><span class="tnum">9f41…d2 · 未截断</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="win">
+  <div class="winbar"><span class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></span><span class="addr"><b>localhost:8787</b>用量 · 本会话</span></div>
+  <div class="cap"><b>图 3 · 用量（v2）</b>——3 个数值块 + 上下文环 + 每 turn 表</div>
+  <div class="app" style="grid-template-columns:232px 1fr 300px">
+    <div class="side">
+      <div class="side-brand"><span class="logo">A</span>ADE<span class="ver">v0.1.0</span></div>
+      <div class="sess">
+        <div class="group">今天</div>
+        <div class="sess-row active"><span class="st">给设置页加深色模式开关</span><span class="sub"><span class="dim" style="color:#9aa0a8">12:03</span></span></div>
+      </div>
+    </div>
+    <div class="main">
+      <div class="topbar"><span class="ttl">用量</span><span class="chip">ade/feat-ui</span>
+        <span class="right"><span class="tabbar"><span class="tab">对话</span><span class="tab">轨迹</span><span class="tab on">用量</span></span></span>
+      </div>
+      <div class="scroll">
+        <div style="display:flex;gap:12px;align-items:center">
+          <div class="stat-panel" style="flex-direction:row;padding:0;gap:12px">
+            <div class="cell"><div class="k">输入</div><div class="v tnum">32.5k</div></div>
+            <div class="cell"><div class="k">输出</div><div class="v tnum">1.2k</div></div>
+            <div class="cell"><div class="k">缓存读</div><div class="v tnum">18.9k</div></div>
+            <div class="cell"><div class="k">费用</div><div class="v tnum">$0.054</div></div>
+          </div>
+          <div class="ctx-ring" style="gap:10px;margin-left:auto"><span class="ring" style="width:44px;height:44px"></span><span style="font-size:12px;color:#5b6168">窗口 62%<br><span style="font-size:10px;color:#9aa0a8">系统 3.1k · 消息 21k · 工具 8.4k</span></span></div>
+        </div>
+        <div class="v2head">每 turn</div>
+        <div class="listcard" style="box-shadow:none">
+          <div class="v2row"><span class="grow">Turn 1</span><span class="dim tnum">4 step · 32.5k in · 1.2k out</span><span class="dim tnum">$0.043</span></div>
+          <div class="v2row"><span class="grow">Turn 2</span><span class="dim tnum">2 step · 8.9k in · 640 out</span><span class="dim tnum">$0.011</span></div>
+        </div>
+        <div class="turnlabel"><span class="chip2">会话总计 · $0.054 · 3 次工具调用</span></div>
+      </div>
+    </div>
+    <div class="right">
+      <div class="right-tabs"><span class="tab on">近 7 天</span></div>
+      <div class="stat-panel">
+        <div class="listcard">
+          <div class="v2row"><span class="grow">glm-4.7</span><span class="dim tnum">92% · $1.24</span></div>
+          <div class="v2row"><span class="grow">deepseek-flash</span><span class="dim tnum">8% · $0.11</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="win">
+  <div class="winbar"><span class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></span><span class="addr"><b>localhost:8787</b>Worktree · zportico</span></div>
+  <div class="cap"><b>图 4 · Worktree（v2）</b>——每会话一分支，质量门通过后才可合并</div>
+  <div class="app" style="grid-template-columns:232px 1fr 300px">
+    <div class="side">
+      <div class="side-brand"><span class="logo">A</span>ADE<span class="ver">v0.1.0</span></div>
+      <div class="sess">
+        <div class="group">今天</div>
+        <div class="sess-row active"><span class="st">给设置页加深色模式开关</span><span class="sub"><span class="dim" style="color:#9aa0a8">12:03</span></span></div>
+      </div>
+    </div>
+    <div class="main">
+      <div class="topbar"><span class="ttl">给设置页加深色模式开关</span><span class="chip">ade/feat-ui</span>
+        <span class="right"><span class="tabbar"><span class="tab">对话</span><span class="tab">轨迹</span><span class="tab">用量</span></span></span>
+      </div>
+      <div class="scroll">
+        <div class="turnlabel"><span class="chip2">第 1 轮 · 12:03</span></div>
+        <div class="umsg">给设置页加一个深色模式开关</div>
+        <div class="atext">测试与构建都通过，等你确认合并。</div>
+      </div>
+    </div>
+    <div class="right">
+      <div class="right-tabs"><span class="tab">文件</span><span class="tab on">Worktree</span></div>
+      <div class="stat-panel" style="padding:12px 14px">
+        <div class="v2head" style="padding:2px 0 6px">ade/feat-ui · 基于 main · 3 个提交</div>
+        <div class="listcard">
+          <div class="v2row"><span class="grow">SettingsPage.tsx</span><span class="dim tnum">+12 −3</span></div>
+          <div class="v2row"><span class="grow">themeStore.ts</span><span class="dim tnum">+38</span></div>
+          <div class="v2row"><span class="grow">styles/index.css</span><span class="dim tnum">+8 −1</span></div>
+        </div>
+        <div class="note" style="margin:10px 0;font-size:12px">质量门：pytest 399 ✓ · ruff ✓ · tsc ✓ · vitest 75 ✓</div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <span class="btn-black">合并到 main</span>
+          <span style="color:#71767f;font-size:12.5px">删除 worktree…</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="win">
+  <div class="winbar"><span class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></span><span class="addr"><b>localhost:8787</b>设置 · 模型与密钥</span></div>
+  <div class="cap"><b>图 5 · 设置 · 模型与密钥（v2）</b>——单行厂商/别名/密钥，保存即生效</div>
+  <div class="app" style="grid-template-columns:220px 1fr">
+    <div class="side">
+      <div class="side-brand"><span class="logo">A</span>ADE<span class="ver">v0.1.0</span></div>
+      <div class="sess">
+        <div class="group">设置</div>
+        <div class="sess-row active"><span class="st">模型与密钥</span></div>
+        <div class="sess-row"><span class="st">沙箱</span></div>
+        <div class="sess-row"><span class="st">技能 Skills</span></div>
+        <div class="sess-row"><span class="st">外观</span></div>
+      </div>
+    </div>
+    <div class="main">
+      <div class="topbar"><span class="ttl">设置 · 模型与密钥</span>
+        <span class="right"><span class="st ok" style="font-size:11.5px">✓ 已保存 · 已重载</span><span class="btn-black">保存</span></span>
+      </div>
+      <div class="scroll" style="gap:14px">
+        <div class="v2head" style="padding:0">厂商 Providers</div>
+        <div class="listcard">
+          <div class="v2row"><span class="acc">●</span><span class="grow">deepseek</span><span class="dim">api.deepseek.com · key ● · 24 模型</span><span class="acc">默认</span></div>
+          <div class="v2row"><span class="dim">○</span><span class="grow">zhipu</span><span class="dim">open.bigmodel.cn/api/paas/v4 · key ● · 31 模型</span></div>
+          <div class="v2row"><span class="dim">○</span><span class="grow">minimax</span><span class="dim">api.minimax.io/v1 · key ● · 8 模型</span></div>
+          <div class="v2row"><span class="dim">○</span><span class="grow dim">openai-compatible · 未配置</span><span class="dim">base_url 待填</span></div>
+        </div>
+        <div class="v2head" style="padding:0">模型别名</div>
+        <div class="listcard">
+          <div class="v2row"><span class="grow">pro</span><span class="dim">zhipu/glm-4.7 · priority 100</span><span class="acc">默认</span></div>
+          <div class="v2row"><span class="grow">cheap</span><span class="dim">minimax/minimax-m4 · priority 90</span></div>
+        </div>
+        <div class="v2head" style="padding:0">密钥 Secrets · 0600 · 只写不回显</div>
+        <div class="listcard">
+          <div class="v2row"><span class="grow">deepseek</span><span class="dim">••••••••</span><span class="dim">删除</span></div>
+          <div class="v2row"><span class="grow">zhipu</span><span class="dim">••••••••</span><span class="dim">删除</span></div>
+          <div class="v2row"><span class="grow acc">＋ 添加密钥</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="win">
+  <div class="winbar"><span class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></span><span class="addr"><b>localhost:8787</b>设置 · 技能</span></div>
+  <div class="cap"><b>图 6 · 设置 · 技能（v2）</b>——单行技能 + 启停 + 来源</div>
+  <div class="app" style="grid-template-columns:220px 1fr">
+    <div class="side">
+      <div class="side-brand"><span class="logo">A</span>ADE<span class="ver">v0.1.0</span></div>
+      <div class="sess">
+        <div class="group">设置</div>
+        <div class="sess-row"><span class="st">模型与密钥</span></div>
+        <div class="sess-row"><span class="st">沙箱</span></div>
+        <div class="sess-row active"><span class="st">技能 Skills</span></div>
+        <div class="sess-row"><span class="st">外观</span></div>
+      </div>
+    </div>
+    <div class="main">
+      <div class="topbar"><span class="ttl">设置 · 技能</span>
+        <span class="right"><span class="btn-outline">从开源仓库导入…</span></span>
+      </div>
+      <div class="scroll" style="gap:14px">
+        <div class="listcard">
+          <div class="v2row"><span class="grow">office · 文档处理</span><span class="dim">bundled · MIT</span><span class="sw">已启用</span></div>
+          <div class="v2row"><span class="grow">ade-ui · ADE 界面规范</span><span class="dim">bundled · 改 UI 必读</span><span class="sw">已启用</span></div>
+          <div class="v2row"><span class="grow">ade-worktree · 分支与合并 SOP</span><span class="dim">bundled</span><span class="sw">已启用</span></div>
+          <div class="v2row"><span class="grow">ade-test · 质量门</span><span class="dim">bundled</span><span class="sw">已启用</span></div>
+          <div class="v2row"><span class="grow">better-ui · 表面打磨</span><span class="dim">jakubkrehel/skills</span><span class="sw off">已停用</span></div>
+        </div>
+        <div class="note">技能目录：<code>&lt;worktree&gt;/.ade/skills</code> → <code>~/.ade/skills</code> → bundled。SKILL.md 格式兼容 DSH 与 ui-skills 生态。</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="ph-row">
+  <div>
+    <div class="phone"><div class="ph-scr">
+      <div class="ph-status"><span>9:41</span><span class="r">▮▮▮ 5G ▮▮▯ 90%</span></div>
+      <div class="ph-nav"><span class="ph-ttl">ADE</span><span class="btn-black" style="height:26px;font-size:11px;padding:0 10px">＋ 新建</span></div>
+      <div class="ph-body">
+        <div class="ph-in">搜索会话…</div>
+        <div class="sess-row active"><span class="st">给设置页加深色模式开关</span><span class="sub"><span class="dim" style="color:#9aa0a8">12:03</span></span></div>
+        <div class="sess-row"><span class="st">重构 pipeline 的 turn 事件</span><span class="sub"><span class="dim" style="color:#9aa0a8">10:41</span></span></div>
+        <div class="sess-row"><span class="st">周报生成脚本</span><span class="sub"><span class="dim" style="color:#9aa0a8">昨天</span></span></div>
+        <div class="sess-row"><span class="st">修复 pytest flake</span><span class="sub"><span class="dim" style="color:#9aa0a8">昨天</span></span></div>
+      </div>
+      <div class="ph-comp"><div class="ph-home"></div></div>
+    </div></div>
+    <div class="ph-caption"><b>手机 ① 会话抽屉</b> · 侧滑返回</div>
+  </div>
+  <div>
+    <div class="phone"><div class="ph-scr">
+      <div class="ph-status"><span>9:41</span><span class="r">▮▮▮ 5G ▮▮▯ 90%</span></div>
+      <div class="ph-nav"><span class="ph-back">‹</span><span class="ph-ttl">给设置页加深色模式开关</span><span class="chip" style="font-size:9.5px">ade/feat-ui</span></div>
+      <div class="ph-body">
+        <div class="umsg">给设置页加一个深色模式开关</div>
+        <div class="atext">按 ade-ui 规范修改：</div>
+        <div class="tool" style="box-shadow:none"><div class="th"><span class="ic edit">✎</span><span class="nm">edit</span><span class="st ok">+12 −3</span></div></div>
+        <div class="tool" style="box-shadow:none"><div class="th"><span class="ic bash">&gt;_</span><span class="nm">bash</span><span class="st ok">exit 0 · 12.4s</span></div></div>
+        <div class="approval" style="background:#fafbfc;border-color:#e8eaed;margin-top:auto;font-size:11.5px">
+          <div class="tt" style="color:#26292e"><span class="warn-ic" style="color:#a05c00">ⓘ</span>待确认 · bash</div>
+          <div class="cmd" style="font-size:10.5px;border-color:#e8eaed">cd .ade/worktrees/8f2k &amp;&amp; npm run build</div>
+          <div class="btns"><span class="btn-black" style="height:26px;font-size:11px;padding:0 10px">允许一次</span><span class="btn-outline" style="height:26px;font-size:11px">始终允许</span></div>
+        </div>
+      </div>
+      <div class="ph-comp">
+        <div class="ph-in">输入需求…</div>
+        <div class="ph-tools"><span class="btn-outline" style="height:26px;font-size:11px">glm-4.7</span><span class="ctx-ring" style="font-size:10.5px"><span class="ring"></span>62%</span><span class="ph-send"><span class="btn-black" style="height:26px;font-size:11px">发送 ⏎</span></span></div>
+        <div class="ph-home"></div>
+      </div>
+    </div></div>
+    <div class="ph-caption"><b>手机 ② 对话 + 审批行</b></div>
+  </div>
+  <div>
+    <div class="phone"><div class="ph-scr">
+      <div class="ph-status"><span>9:41</span><span class="r">▮▮▮ 5G ▮▮▯ 90%</span></div>
+      <div class="ph-nav"><span class="ph-back">‹</span><span class="ph-ttl">轨迹</span></div>
+      <div class="ph-tabs"><span class="tab">对话</span><span class="tab on">轨迹</span><span class="tab">用量</span></div>
+      <div class="ph-body" style="gap:0;padding:8px 12px">
+        <div class="v2head">Turn 1 · 38.2s</div>
+        <div class="v2row" style="padding:7px 8px"><span class="grow">step 1 · LLM</span><span class="dim tnum">8.9s · 4.4k</span></div>
+        <div class="v2row" style="padding:7px 8px"><span class="grow">tool grep · 18 条</span><span class="dim tnum">0.4s</span></div>
+        <div class="v2row" style="padding:7px 8px"><span class="grow">tool edit · +12 −3</span><span class="dim tnum">0.3s</span></div>
+        <div class="v2row" style="padding:7px 8px"><span class="grow">tool bash · pytest</span><span class="dim tnum">12.4s · exit 0</span></div>
+        <div class="v2row" style="padding:7px 8px"><span class="grow">step 4 · LLM</span><span class="dim tnum">9.0s</span></div>
+      </div>
+      <div class="ph-comp"><div class="ph-home"></div></div>
+    </div></div>
+    <div class="ph-caption"><b>手机 ③ 轨迹全屏</b></div>
+  </div>
+</div>
+
+<h3>4.7 手机端适配（iPhone 15）</h3>
+<table class="tbl">
+  <tr><th style="width:170px">规则</th><th>规范（v2，遵循 better-layout / better-accessibility）</th></tr>
+  <tr><td>断点</td><td>≥768px 桌面三栏；&lt;768px 单列：会话列表变抽屉（侧滑返回），轨迹/用量变全屏页，设置整页</td></tr>
+  <tr><td>安全区</td><td><code>viewport-fit=cover</code> + <code>env(safe-area-inset-top/bottom)</code>；灵动岛下净空 ≥44px；home indicator 上净空 ≥12px</td></tr>
+  <tr><td>输入</td><td>输入框/搜索/表单字号 ≥16px（防 iOS 聚焦缩放）；IME 组字不触发发送；键盘弹出时输入条吸底（h-dvh）</td></tr>
+  <tr><td>触控</td><td>目标 ≥44×44px；无 hover 依赖（hover 只挂在 <code>@media (hover:hover)</code>）；滚动用原生回弹 + <code>overscroll-behavior:contain</code></td></tr>
+  <tr><td>审批/交互</td><td>审批与 ask_user 为底部抽屉（允许一次 / 始终允许 / 拒绝）；工具卡默认单行、点开全屏详情</td></tr>
+  <tr><td>复用</td><td>流式/断线恢复/待审批轮询与桌面同一套 SSE 与 API，前端只换布局层</td></tr>
+  <tr><td>可选 PWA</td><td>manifest + 图标，加到主屏后全屏运行</td></tr>
+  <tr><td>测试</td><td>Playwright iPhone 15 视口（393×852 @3x，Safari UA）+ 真机 Safari 手测；320px 与 200% 缩放下不裁切（better-interface 触发项）</td></tr>
+</table>
+
+<!-- ================= 5 ================= -->
+<h2 id="s5"><span class="n">5</span>数据模型与 API 变更（相对 Portico 现状）</h2>
+
+<table class="tbl">
+  <tr><th>层</th><th>变更</th><th>说明</th></tr>
+  <tr><td>表 <code>sessions</code></td><td>+ <code>workspace</code>（worktree 路径）、<code>repo</code>、<code>branch</code>、<code>base_ref</code>、<code>worktree_status</code></td><td>迁移 003</td></tr>
+  <tr><td>表 <code>messages</code></td><td>+ <code>turn_id</code>、工具条目 meta 扩展（diff / sha256 / exit_code / duration_ms）</td><td>迁移 004</td></tr>
+  <tr><td>表 <code>session_events</code></td><td>+ turn/step 事件类型：<code>turn.start</code> / <code>step.start</code> / <code>step.end</code> / <code>turn.end</code> / <code>tool.call</code> / <code>tool.result</code></td><td>只追加，seq 与 SSE id 对齐</td></tr>
+  <tr><td>新表</td><td><code>skills</code> 缓存表（name/description/source/enabled）——或纯内存目录</td><td>MVP 用内存目录 + 文件监听即可</td></tr>
+  <tr><td>API 新增</td><td><code>POST /sessions</code>（repo/base_ref）；<code>GET /sessions/{id}/worktree</code>；<code>POST /sessions/{id}/merge</code>；<code>GET /sessions/{id}/files|file</code>；<code>GET /sessions/{id}/trajectory</code>；<code>GET /skills</code>；<code>GET /usage/turns</code>；设置复用 H-4 <code>/settings/*</code>（厂商/别名/密钥/apply）+ 目录重载</td><td>全部只回环；写入走唯一写入器</td></tr>
+  <tr><td>工具协议</td><td><code>tools.code</code> → zgraph-tool-exec（JSON stdin/stdout）；<code>ToolOutcome.meta</code> 扩展</td><td>审批先行</td></tr>
+  <tr><td>配置</td><td><code>agent</code> 段：<code>zgraph_tool_bin</code>、<code>allow_bash_sandbox</code>、<code>worktrees_root</code>、<code>skills_dirs</code>、<code>self_dev</code></td><td>写入器与设置页同步扩展</td></tr>
+</table>
+
+<!-- ================= 6 ================= -->
+<h2 id="s6"><span class="n">6</span>里程碑与工作量</h2>
+
+<table class="tbl">
+  <tr><th>周</th><th>里程碑</th><th>内容</th><th>验收</th></tr>
+  <tr><td>W1</td><td>M1 沙箱就位</td><td>zgraph-tool-exec 二进制（bash + 文件工具）；Portico <code>tools_code</code> 插件、错误映射、审批接线</td><td>真实命令在 Seatbelt 下执行；超时 kill；路径逃逸拒绝</td></tr>
+  <tr><td>W2</td><td>M2 worktree</td><td>每会话 worktree 创建/列表/合并/删除；会话创建接仓库</td><td>开会话出分支；合并后主分支可见；worktree 外不可写</td></tr>
+  <tr><td>W3</td><td>M3 UI 美化</td><td>DSH token 落地、三栏壳、turn 分组、工具卡（diff/输出）、审批条、文件树、设置页（provider/模型别名/密钥/沙箱/技能/外观）</td><td>与效果图一致；新增厂商保存即生效；刷新恢复；审批挂起恢复</td></tr>
+  <tr><td>W4</td><td>M4 轨迹 + 用量 + 移动端</td><td>turn/step 事件、轨迹账本与计时总览、每 turn 用量与上下文环；&lt;768px 单列布局、底部抽屉、safe-area、44px 触控、16px 输入</td><td>一次真实任务完整可回放；token/费用可核对；iPhone 15 视口下五界面可用、无横溢、无输入缩放</td></tr>
+  <tr><td>W5</td><td>M5 技能</td><td>SKILL.md 发现、目录注入、skill 工具、bundled 技能（office/doc/ade-ui/ade-worktree/ade-test）</td><td>“按 ade-ui 规范改组件”任务命中技能并产出合规 UI</td></tr>
+  <tr><td>W6–7</td><td>M6 自闭环</td><td>质量门（pytest/ruff/tsc）→ 合并 → 热重载；自闭环演示与文档；iPhone 15 真机 Safari 手测</td><td>§8 验收清单全过</td></tr>
+</table>
+<p class="hint">总计约 <b>7 周 / 35 人日</b>（单人 + AI 辅助；zgraph helper 3–4 天、Portico 侧其余）。若砍掉 apply_patch/KaTeX 可压到 6 周。</p>
+
+<!-- ================= 7 ================= -->
+<h2 id="s7"><span class="n">7</span>风险与许可</h2>
+<div class="cols c2">
+  <div class="card"><h4>技术风险</h4><p>· Seatbelt 仅 macOS，Linux fail-closed（bash 不可用）<br>· hardlink 出 jail 的残余风险（沿 zgraph 口径，文档化）<br>· 每工具一进程的延迟（先测，&gt;100ms 再做常驻）<br>· worktree 并发/脏目录处理<br>· 自闭环改坏运行中服务（护栏：只改 worktree、合并前质量门）</p></div>
+  <div class="card"><h4>许可</h4><p>· zgraph Apache-2.0：补 LICENSE/NOTICE<br>· DSH MIT：只抄 token/语义/技能格式，不用鲸鱼图与品牌名<br>· lucide ISC · Radix/shadcn/rehype-highlight/KaTeX MIT · Montserrat OFL<br>· office/doc 技能来自 DSH（MIT），保留版权声明</p></div>
+</div>
+
+<!-- ================= 8 ================= -->
+<h2 id="s8"><span class="n">8</span>验收清单（自闭环）</h2>
+<ol>
+  <li><span class="pill ok">沙箱</span> 工作区外读写拒绝；未批准命令不执行；bash 在 Seatbelt 内、超时可杀；</li>
+  <li><span class="pill ok">Web</span> 浏览器完成全部操作，无需命令行；</li>
+  <li><span class="pill ok">UI</span> 与效果图一致；light/dark 可切；深色模式开关本身由 ADE 自己实现；</li>
+  <li><span class="pill ok">轨迹</span> 任意一次任务可按 turn/step 回放，工具耗时与 token 可查；</li>
+  <li><span class="pill ok">token</span> 每 turn 与会话总量可核对，与厂商账单同口径；</li>
+  <li><span class="pill ok">设置</span> 设置页可增删厂商（provider/base_url/密钥）、改模型别名与默认模型，保存即生效、无需重启；密钥不回显；</li>
+  <li><span class="pill ok">worktree</span> 每会话一分支；合并/删除可用；主分支始终可运行；</li>
+  <li><span class="pill ok">手机</span> iPhone 15 Safari 完成“提问→审批→看 diff→查轨迹/用量”闭环；不横溢、不触发输入缩放、审批为底部抽屉、触控目标 ≥44px；</li>
+  <li><span class="pill ok">自闭环</span> 用 ADE 在 zportico 仓库里新增一个小功能（改代码→测试→构建→合并→热重载），全程只在 ADE 里完成。</li>
+</ol>
+
+
+</div>
+</body>
+</html>

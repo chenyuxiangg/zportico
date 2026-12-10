@@ -3,7 +3,12 @@
 只给自己用的大模型网关：微内核 + 插件总线，覆盖模型切换、Token 统计、流式响应、知识管理、记忆管理、任务编排。唯一客户端是自研浏览器端。
 
 - 设计文档：[`docs/design/portico-design-v2.0.html`](docs/design/portico-design-v2.0.html)
+- ADE 最小可用方案（含 UI 效果图）：[`docs/design/ade-design-v1.html`](docs/design/ade-design-v1.html)
 - 开发计划：[`docs/development-plan.md`](docs/development-plan.md)
+- 对标 DSH 的差距（v2，含 UI 完全一致路线）：[`docs/gap-analysis-deepseek-harness-v2.md`](docs/gap-analysis-deepseek-harness-v2.md)
+- 自研 MVP 范围：[`docs/mvp-scope.md`](docs/mvp-scope.md)
+- zgraph（graph_framework）复用评估：[`docs/zgraph-assessment.md`](docs/zgraph-assessment.md)
+- zgraph 直接集成方案：[`docs/zgraph-integration.md`](docs/zgraph-integration.md)
 
 ## 快速开始
 
