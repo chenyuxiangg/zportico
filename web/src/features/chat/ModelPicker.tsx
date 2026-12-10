@@ -23,11 +23,11 @@ export function ModelPicker({ models, catalog, value, onChange }: ModelPickerPro
   const fallback = defaultAlias(models)
 
   return (
-    <label className="flex items-center gap-2 text-sm text-slate-600">
+    <label className="flex items-center gap-2 text-13 text-ink-2">
       <span className="sr-only">选择模型</span>
       <select
         aria-label="选择模型"
-        className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-800 shadow-sm hover:border-slate-400"
+        className="h-7 rounded-[7px] border border-line-strong bg-surface px-2 text-13 text-ink hover:border-ink-3"
         value={value ?? ''}
         onChange={(event) => onChange(event.target.value)}
       >

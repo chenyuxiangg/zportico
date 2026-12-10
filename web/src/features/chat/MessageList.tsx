@@ -41,8 +41,8 @@ export function MessageList({
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-5 overflow-y-auto px-5 py-6">
       {empty ? (
-        <div className="mx-auto mt-16 max-w-md text-center text-sm text-slate-400">
-          <p className="mb-1 text-base font-medium text-slate-600">开始一段对话</p>
+        <div className="mx-auto mt-16 max-w-md text-center text-13 text-ink-3">
+          <p className="mb-1 text-15 font-medium text-ink">开始一段对话</p>
           <p>左侧选择或新建会话，顶栏挑一个模型，然后在下面提问。</p>
         </div>
       ) : null}
@@ -63,7 +63,7 @@ export function MessageList({
 
       {pendingUser ? (
         <div className="flex justify-end">
-          <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-portico-600 px-4 py-2.5 text-sm leading-relaxed text-white">
+          <div className="max-w-[85%] whitespace-pre-wrap rounded-[14px] rounded-br-[4px] bg-accent px-3.5 py-2 text-14 leading-relaxed text-white">
             {pendingUser}
           </div>
         </div>
@@ -83,11 +83,11 @@ export function MessageList({
           ))}
 
           {stream.text ? (
-            <div className="max-w-[85%] text-sm leading-relaxed text-slate-800">
+            <div className="max-w-[85%] text-14 leading-relaxed text-ink">
               <Markdown>{stream.text}</Markdown>
             </div>
           ) : stream.status === 'streaming' ? (
-            <p className="text-sm text-slate-400">正在思考…</p>
+            <p className="text-13 text-ink-3">正在思考…</p>
           ) : null}
 
           {stream.citations.length > 0 ? (
@@ -95,7 +95,7 @@ export function MessageList({
               {stream.citations.map((citation, index) => (
                 <li
                   key={`${citation.doc_id}-${index}`}
-                  className="rounded-md bg-slate-100 px-2 py-1 text-xs text-slate-600"
+                  className="rounded-[7px] bg-surface-2 px-2 py-1 text-[11px] text-ink-2"
                 >
                   {citation.heading ? `${citation.title} · ${citation.heading}` : citation.title}
                 </li>
@@ -112,7 +112,7 @@ export function MessageList({
             />
           ) : null}
 
-          {stream.stopped ? <p className="text-xs text-slate-400">已停止</p> : null}
+          {stream.stopped ? <p className="text-13 text-ink-3">已停止</p> : null}
 
           <UsageBadge usage={stream.usage} />
         </div>

@@ -48,6 +48,60 @@ export interface Session {
   created_at: string
   updated_at: string
   message_count: number
+  /** 会话工作区（worktree 路径或普通目录）。 */
+  workspace?: string | null
+  /** 绑定的仓库。 */
+  repo?: string | null
+  /** worktree 分支 ade/<session>。 */
+  branch?: string | null
+  base_ref?: string | null
+  /** none / active / merged / degraded。 */
+  worktree_status?: string
+}
+
+/** worktree 里变更的一个文件（GET /sessions/{id}/worktree）。 */
+export interface WorktreeFile {
+  path: string
+  added: number
+  removed: number
+}
+
+export interface WorktreeStatusResponse {
+  session_id: string
+  branch: string
+  base_ref: string
+  worktree: string
+  status: string
+  dirty: boolean
+  commits_ahead: number
+  files: WorktreeFile[]
+}
+
+export interface MergeResponse {
+  session_id: string
+  target: string
+  branch: string
+  summary: string
+}
+
+/** 工作区目录里的一个条目。 */
+export interface FileEntry {
+  name: string
+  path: string
+  type: 'dir' | 'file'
+  size: number | null
+}
+
+export interface FileListResponse {
+  path: string
+  entries: FileEntry[]
+}
+
+export interface FileContentResponse {
+  path: string
+  content: string
+  size: number
+  truncated: boolean
 }
 
 /** 游标分页的一页。 */
@@ -99,6 +153,19 @@ export interface SettingsSnapshot {
   models: Record<string, DeploymentSetting[]>
   routing: { default?: string | null; [key: string]: unknown }
   secrets: { name: string; configured: boolean }[]
+}
+
+/** GET /api/v1/settings/agent 的响应：agent 段只读视图。 */
+export interface AgentSettingsResponse {
+  allowed_roots: string[]
+  default_workspace: string
+  worktrees_root: string
+  max_rounds: number
+  command_timeout_s: number
+  allow_bash_sandbox: boolean
+  zgraph_tool_bin: string
+  skills_dirs: string[]
+  self_dev: boolean
 }
 
 /** GET /api/v1/settings/raw 的响应：配置文件原文（已脱敏）。 */
@@ -331,6 +398,8 @@ export interface ToolResultEvent {
   name?: string
   output: unknown
   status: string
+  /** 展示元数据（path / diff / exit_code / duration_ms），只给界面。 */
+  meta?: Record<string, unknown>
 }
 
 /** 工具调用在等人工确认。 */

@@ -12,10 +12,10 @@ export function ErrorBar({ code, message, retryable, onRetry }: ErrorBarProps) {
   return (
     <div
       role="alert"
-      className="mt-2 flex flex-wrap items-center gap-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
+      className="mt-2 flex flex-wrap items-center gap-3 rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm text-bad"
     >
       <span className="font-medium">出错了</span>
-      <span className="text-red-600">{message || code}</span>
+      <span className="text-bad">{message || code}</span>
       {retryable && onRetry ? (
         <Button variant="danger" className="ml-auto" onClick={onRetry}>
           重试

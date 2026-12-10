@@ -283,3 +283,18 @@ async def test_raw_endpoint_needs_loopback(client):
         "/api/v1/settings/raw", params={"file": "config"}, headers={"host": "192.168.1.20:8787"}
     )
     assert response.status_code == 403
+
+
+async def test_agent_settings_are_readable_and_read_only(client):
+    """GET /settings/agent 给出 agent 段的只读视图，与内核默认值一致。"""
+    http, harness, _ = client
+    harness.kernel.config.agent.allowed_roots = ["/tmp/code"]
+    harness.kernel.config.agent.default_workspace = "/tmp/code"
+    harness.kernel.config.agent.allow_bash_sandbox = False
+    harness.kernel.config.agent.worktrees_root = ".worktrees"
+    data = (await http.get("/api/v1/settings/agent")).json()
+    assert data["allowed_roots"] == ["/tmp/code"]
+    assert data["default_workspace"] == "/tmp/code"
+    assert data["allow_bash_sandbox"] is False
+    assert data["worktrees_root"] == ".worktrees"
+    assert data["max_rounds"] == 12

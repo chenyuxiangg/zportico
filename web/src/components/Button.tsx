@@ -5,7 +5,7 @@ type Size = 'sm' | 'md'
 
 /** ADE v2：每视图只有一个填色主操作（黑底），其余描边或文字按钮。 */
 const VARIANTS: Record<Variant, string> = {
-  primary: 'bg-[#16181d] text-white hover:bg-[#26292e] disabled:bg-[#c5c9cf]',
+  primary: 'bg-[#16181d] text-white hover:bg-[#26292e] disabled:bg-[color-mix(in_srgb,var(--ade-ink)_12%,transparent)] disabled:text-ink-3',
   secondary:
     'bg-surface text-ink border border-line-strong hover:bg-surface-2 disabled:text-ink-3 disabled:bg-surface-2',
   ghost: 'text-ink-2 hover:bg-surface-2 disabled:text-ink-3',

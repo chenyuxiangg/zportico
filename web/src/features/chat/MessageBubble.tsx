@@ -42,7 +42,7 @@ export function MessageBubble({
   if (message.role === 'user') {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-portico-600 px-4 py-2.5 text-sm leading-relaxed text-white">
+        <div className="max-w-[85%] whitespace-pre-wrap rounded-[14px] rounded-br-[4px] bg-accent px-3.5 py-2 text-14 leading-relaxed text-white">
           {messageText(message)}
         </div>
       </div>
@@ -57,6 +57,7 @@ export function MessageBubble({
     const result = message.item_type === 'function_call_output' ? message : outputItem
     const resultMeta = result?.meta ?? {}
     const vendor = resultMeta.vendor as Record<string, unknown> | undefined
+    const vendorMeta = (vendor?.meta ?? {}) as Record<string, unknown>
     // 已经有结果就不再给按钮：审批记录是按 5 秒轮询的，可能慢一拍才更新
     const awaiting = !result && Boolean(pendingCallIds?.has(callId))
     return (
@@ -71,6 +72,7 @@ export function MessageBubble({
             reason: '这个工具需要你确认后才会执行。',
             output: result ? messageText(result) : undefined,
             status: result ? String(vendor?.status ?? 'ok') : awaiting ? '待确认' : undefined,
+            meta: vendorMeta,
           }}
           onDecide={onDecideTool}
           deciding={decidingTool}
@@ -105,7 +107,7 @@ export function MessageBubble({
         ))}
 
       {message.content.some((part) => part.type === 'text') ? (
-        <div className="max-w-[85%] text-sm leading-relaxed text-slate-800">
+        <div className="max-w-[85%] text-14 leading-relaxed text-ink">
           <Markdown>{messageText(message)}</Markdown>
         </div>
       ) : null}

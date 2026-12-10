@@ -3,16 +3,12 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api, defaultAlias, modelAliases } from '../../api/client'
 import type { ApprovalDecision, RequestOverrides } from '../../api/types'
-import { Button } from '../../components/Button'
-import { MenuIcon } from '../../components/icons'
 import { draftKey, useUiStore } from '../../lib/uiStore'
 import { Composer } from './Composer'
 import { EventStream } from './EventStream'
 import { MessageList } from './MessageList'
 import { messageText } from './MessageBubble'
-import { ModelPicker } from './ModelPicker'
-import { ReloadButton } from './ReloadButton'
-import { SessionSidebar } from './SessionSidebar'
+import { RightPanel } from './RightPanel'
 import { SessionOverridePanel } from './SessionOverridePanel'
 import {
   describeOverrides,
@@ -26,10 +22,16 @@ import {
   validateDraft,
   type OverrideDraft,
 } from './sessionOverrides'
+import { SessionSidebar } from './SessionSidebar'
+import { TopBar, type MainView } from './TopBar'
+import { UsageView } from './UsageView'
 import { useChatStream } from './useChatStream'
 import { SettingsPage } from '../settings/SettingsPage'
 
-/** 对话页：左侧会话列表，中间消息流，底部输入框，顶栏模型选择器。 */
+/**
+ * ADE 主界面（v2）：左会话 / 中对话·轨迹·用量 / 右文件·Worktree。
+ * 设置是独立整页（顶栏齿轮或侧栏页脚进入）。
+ */
 export function ChatPage() {
   const queryClient = useQueryClient()
 
@@ -44,7 +46,17 @@ export function ChatPage() {
 
   const [restError, setRestError] = useState<string | null>(null)
   const [pendingUser, setPendingUser] = useState<string | null>(null)
-  const [view, setView] = useState<'chat' | 'events' | 'settings'>('chat')
+  const [view, setView] = useState<MainView>(() => {
+    // ?view=events|usage 深链（验收/分享用）
+    const requested = typeof window === 'undefined'
+      ? null
+      : new URLSearchParams(window.location.search).get('view')
+    return requested === 'events' || requested === 'usage' ? requested : 'chat'
+  })
+  const [settingsOpen, setSettingsOpen] = useState(() =>
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('settings') === '1',
+  )
   const [toolsOn, setToolsOn] = useState(true)
   const [decidingTool, setDecidingTool] = useState(false)
   const [overrideOpen, setOverrideOpen] = useState(false)
@@ -101,6 +113,7 @@ export function ChatPage() {
       void queryClient.invalidateQueries({ queryKey: ['messages'] })
       void queryClient.invalidateQueries({ queryKey: ['sessions'] })
       void queryClient.invalidateQueries({ queryKey: ['tool-approvals'] })
+      void queryClient.invalidateQueries({ queryKey: ['worktree'] })
     },
   })
 
@@ -108,6 +121,10 @@ export function ChatPage() {
   const messages = messagesQuery.data?.items ?? []
   const tools = toolsQuery.data?.items ?? []
   const activeTools = toolsOn ? tools : []
+  const activeSession = useMemo(
+    () => sessions.find((session) => session.id === activeSessionId),
+    [sessions, activeSessionId],
+  )
   const pendingCallIds = useMemo(
     () => new Set((approvalsQuery.data?.items ?? []).map((item) => item.call_id)),
     [approvalsQuery.data],
@@ -119,6 +136,14 @@ export function ChatPage() {
     const fallback = defaultAlias(modelsQuery.data) ?? modelAliases(modelsQuery.data)[0] ?? null
     if (fallback) setSelectedModel(fallback)
   }, [modelsQuery.data, selectedModel, setSelectedModel])
+
+  // 深链：?session=<id> 直接选中该会话（分享/验收用）
+  useEffect(() => {
+    const requested = new URLSearchParams(window.location.search).get('session')
+    if (requested) setActiveSessionId(requested)
+    // 只在挂载时读一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // 服务端建了新会话就切过去
   useEffect(() => {
@@ -173,6 +198,7 @@ export function ChatPage() {
       setActiveSessionId(id)
       setPendingUser(null)
       setRestError(null)
+      setSettingsOpen(false)
       reset()
     },
     [setActiveSessionId, reset],
@@ -180,10 +206,9 @@ export function ChatPage() {
 
   const handleCreate = useCallback(async () => {
     setRestError(null)
+    setSettingsOpen(false)
     try {
-      const session = await api.createSession(
-        selectedModel ? { model: selectedModel } : {},
-      )
+      const session = await api.createSession(selectedModel ? { model: selectedModel } : {})
       setActiveSessionId(session.id)
       setPendingUser(null)
       reset()
@@ -196,7 +221,15 @@ export function ChatPage() {
     async (id: string) => {
       setRestError(null)
       try {
-        await api.deleteSession(id)
+        try {
+          await api.deleteSession(id)
+        } catch (err) {
+          // 有未合并提交时网关返回 409：确认后才带 confirm 再删一次
+          const message = err instanceof Error ? err.message : ''
+          if (!message.includes('未合并')) throw err
+          if (!window.confirm(`${message}\n\n仍然删除这个会话？`)) return
+          await api.deleteSession(id, { confirm: true })
+        }
         if (id === activeSessionId) {
           setActiveSessionId(null)
           setPendingUser(null)
@@ -297,14 +330,21 @@ export function ChatPage() {
     saveOverride(storage, activeSessionId, null)
   }, [activeSessionId, storage])
 
-  const healthText = healthQuery.isError
+  const workspaceLabel = useMemo(() => {
+    const path = activeSession?.workspace ?? null
+    if (!path) return null
+    return path.split('/').filter(Boolean).pop() ?? path
+  }, [activeSession?.workspace])
+
+  const title = activeSession?.title || 'ADE'
+  const healthHint = healthQuery.isError
     ? '网关未就绪'
     : healthQuery.data?.status === 'ok'
-      ? '网关正常'
+      ? ''
       : '网关状态未知'
 
   return (
-    <div className="flex h-full">
+    <div className="flex h-dvh w-full overflow-hidden bg-bg text-ink">
       {sidebarOpen ? (
         <SessionSidebar
           sessions={sessions}
@@ -313,119 +353,89 @@ export function ChatPage() {
           onSelect={handleSelect}
           onCreate={handleCreate}
           onDelete={handleDelete}
+          onOpenSettings={() => setSettingsOpen(true)}
+          workspaceLabel={workspaceLabel}
         />
       ) : null}
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex items-center gap-3 whitespace-nowrap border-b border-slate-200 bg-white px-4 py-2.5">
-          <Button
-            variant="ghost"
-            onClick={toggleSidebar}
-            aria-label={sidebarOpen ? '收起会话列表' : '展开会话列表'}
-            aria-expanded={sidebarOpen}
-          >
-            <MenuIcon />
-          </Button>
-          <ModelPicker
-            models={modelsQuery.data}
-            catalog={catalogQuery.data}
-            value={selectedModel}
-            onChange={setSelectedModel}
-          />
-          <ReloadButton />
-          <div className="ml-auto flex items-center gap-2">
-            {tools.length > 0 ? (
-              <Button
-                variant={toolsOn ? 'secondary' : 'ghost'}
-                onClick={() => setToolsOn((on) => !on)}
-                aria-pressed={toolsOn}
-                title={tools.map((tool) => tool.name).join('、')}
-              >
-                工具（{tools.length}）
-              </Button>
-            ) : null}
-            <Button
-              variant={overrideOpen || activeOverride ? 'secondary' : 'ghost'}
-              onClick={() => setOverrideOpen((open) => !open)}
-              aria-pressed={overrideOpen}
-              title={`覆盖：${describeOverrides(activeOverride)}`}
-            >
-              覆盖（{overrideButtonLabel(activeOverride)}）
-            </Button>
-            <Button
-              variant={view === 'chat' ? 'secondary' : 'ghost'}
-              onClick={() => setView('chat')}
-              aria-pressed={view === 'chat'}
-            >
-              对话
-            </Button>
-            <Button
-              variant={view === 'events' ? 'secondary' : 'ghost'}
-              onClick={() => setView('events')}
-              aria-pressed={view === 'events'}
-            >
-              事件流
-            </Button>
-            <Button
-              variant={view === 'settings' ? 'secondary' : 'ghost'}
-              onClick={() => setView('settings')}
-              aria-pressed={view === 'settings'}
-            >
-              设置
-            </Button>
-            <span className="text-xs text-slate-400">{healthText}</span>
-          </div>
-        </header>
-
-        {restError ? (
-          <div
-            role="alert"
-            className="border-b border-red-200 bg-red-50 px-4 py-2 text-sm text-red-700"
-          >
-            {restError}
-          </div>
-        ) : null}
-
-        {overrideOpen && view !== 'settings' ? (
-          <SessionOverridePanel
-            draft={overrideDraft}
-            onChange={setOverrideDraft}
-            onApply={handleApplyOverride}
-            onClear={handleClearOverride}
-            onClose={() => setOverrideOpen(false)}
-            error={overrideError}
-            catalog={catalogQuery.data}
-            secretNames={secretNames}
-            active={activeOverride !== null}
-          />
-        ) : null}
-
-        {view === 'chat' ? (
-          <MessageList
-            messages={messages}
-            pendingUser={pendingUser}
-            stream={state}
-            onRetry={handleRetry}
-            onDecideTool={handleDecideTool}
-            decidingTool={decidingTool}
-            pendingCallIds={pendingCallIds}
-          />
-        ) : view === 'events' ? (
-          <EventStream sessionId={activeSessionId} />
+        {settingsOpen ? (
+          <SettingsPage onClose={() => setSettingsOpen(false)} />
         ) : (
-          <SettingsPage onClose={() => setView('chat')} />
-        )}
+          <>
+            <TopBar
+              title={title}
+              branch={activeSession?.branch}
+              worktreeStatus={activeSession?.worktree_status}
+              models={modelsQuery.data}
+              catalog={catalogQuery.data}
+              model={selectedModel}
+              onModelChange={setSelectedModel}
+              view={view}
+              onViewChange={setView}
+              sidebarOpen={sidebarOpen}
+              onToggleSidebar={toggleSidebar}
+              onOpenSettings={() => setSettingsOpen(true)}
+            />
 
-        {view === 'settings' ? null : (
-          <Composer
-            value={draft}
-            onChange={(value) => setDraft(activeSessionId, value)}
-            onSend={handleSend}
-            onStop={stop}
-            streaming={isStreaming}
-          />
+            {restError ? (
+              <div role="alert" className="border-b border-line bg-surface-2 px-4 py-1.5 text-13 text-bad">
+                {restError}
+              </div>
+            ) : null}
+            {healthHint ? (
+              <p className="border-b border-line bg-surface px-4 py-1 text-[11px] text-warn">{healthHint}</p>
+            ) : null}
+
+            {overrideOpen ? (
+              <SessionOverridePanel
+                draft={overrideDraft}
+                onChange={setOverrideDraft}
+                onApply={handleApplyOverride}
+                onClear={handleClearOverride}
+                onClose={() => setOverrideOpen(false)}
+                error={overrideError}
+                catalog={catalogQuery.data}
+                secretNames={secretNames}
+                active={activeOverride !== null}
+              />
+            ) : null}
+
+            {view === 'chat' ? (
+              <MessageList
+                messages={messages}
+                pendingUser={pendingUser}
+                stream={state}
+                onRetry={handleRetry}
+                onDecideTool={handleDecideTool}
+                decidingTool={decidingTool}
+                pendingCallIds={pendingCallIds}
+              />
+            ) : view === 'events' ? (
+              <EventStream sessionId={activeSessionId} />
+            ) : (
+              <UsageView messages={messages} />
+            )}
+
+            <Composer
+              value={draft}
+              onChange={(value) => setDraft(activeSessionId, value)}
+              onSend={handleSend}
+              onStop={stop}
+              streaming={isStreaming}
+              modelLabel={selectedModel ?? undefined}
+              toolsCount={tools.length}
+              toolsOn={toolsOn}
+              onToggleTools={() => setToolsOn((on) => !on)}
+              overrideLabel={describeOverrides(activeOverride) || overrideButtonLabel(activeOverride)}
+              overrideActive={activeOverride !== null || overrideOpen}
+              onToggleOverride={() => setOverrideOpen((open) => !open)}
+            />
+          </>
         )}
       </div>
+
+      {!settingsOpen ? <RightPanel session={activeSession} /> : null}
     </div>
   )
 }

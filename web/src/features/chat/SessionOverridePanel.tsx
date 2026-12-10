@@ -11,7 +11,7 @@ import { Button } from '../../components/Button'
 import { MAX_TIMEOUT_S, type OverrideDraft, emptyDraft } from './sessionOverrides'
 
 const INPUT =
-  'w-full rounded-md border border-slate-300 px-2 py-1 text-sm text-slate-800 focus:border-portico-500 focus:outline-none'
+  'w-full rounded-md border border-line-strong px-2 py-1 text-sm text-ink focus:border-portico-500 focus:outline-none'
 
 interface FieldProps {
   label: string
@@ -21,10 +21,10 @@ interface FieldProps {
 
 function Field({ label, hint, children }: FieldProps) {
   return (
-    <label className="flex flex-col gap-1 text-xs text-slate-500">
+    <label className="flex flex-col gap-1 text-13 text-ink-2">
       {label}
       {children}
-      {hint ? <span className="text-[11px] text-slate-400">{hint}</span> : null}
+      {hint ? <span className="text-[11px] text-ink-3">{hint}</span> : null}
     </label>
   )
 }
@@ -63,11 +63,11 @@ export function SessionOverridePanel({
   return (
     <section
       aria-label="本会话的请求覆盖"
-      className="flex flex-col gap-3 border-b border-slate-200 bg-slate-50 px-4 py-3"
+      className="flex flex-col gap-3 border-b border-line bg-surface-2 px-4 py-3"
     >
       <div className="flex items-center gap-2">
-        <h2 className="text-sm font-semibold text-slate-700">本会话的请求覆盖</h2>
-        <span className="text-xs text-slate-400">
+        <h2 className="text-sm font-semibold text-ink">本会话的请求覆盖</h2>
+        <span className="text-13 text-ink-3">
           {active ? '已生效：每一轮都带上' : '未生效：保存后才对本会话生效'}
         </span>
         <Button variant="ghost" className="ml-auto" onClick={onClose}>
@@ -75,13 +75,13 @@ export function SessionOverridePanel({
         </Button>
       </div>
 
-      <p className="text-xs text-slate-500">
+      <p className="text-13 text-ink-2">
         覆盖只在这个会话里生效，不改网关配置。凭证只写 <code>{'${secret:NAME}'}</code> 引用，
         明文会被网关拒绝；带覆盖的请求只接受本机界面发起。
       </p>
 
       {error ? (
-        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+        <div role="alert" className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm text-bad">
           {error}
         </div>
       ) : null}

@@ -73,8 +73,18 @@ export const useThemeStore = create<ThemeState>((set, get) => ({
   },
 }))
 
-/** 应用启动时调用：应用初值并监听系统主题变化。返回取消监听的函数。 */
+/** 应用启动时调用：应用初值并监听系统主题变化。返回取消监听的函数。
+ *
+ * `?theme=light|dark|system` 是调试/验收用的逃生口（截图、真机对比），
+ * 不进 localStorage，刷新页面即失效。
+ */
 export function initTheme(): () => void {
+  if (typeof window !== 'undefined') {
+    const requested = new URLSearchParams(window.location.search).get('theme')
+    if (requested === 'light' || requested === 'dark' || requested === 'system') {
+      useThemeStore.setState({ mode: requested })
+    }
+  }
   const resolved = resolveTheme(useThemeStore.getState().mode, systemPrefersDark())
   applyTheme(resolved)
   useThemeStore.setState({ resolved })

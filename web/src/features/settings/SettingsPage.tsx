@@ -10,6 +10,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
 import type { DeploymentSetting, SettingsRaw, SettingsWriteResponse } from '../../api/types'
+import { useThemeStore } from '../../lib/theme'
 import { Button } from '../../components/Button'
 import {
   PRIORITY_MAX,
@@ -24,7 +25,7 @@ import {
 } from './settingsDraft'
 
 const INPUT =
-  'w-full rounded-md border border-slate-300 px-2 py-1 text-sm text-slate-800 focus:border-portico-500 focus:outline-none'
+  'w-full rounded-md border border-line-strong px-2 py-1 text-sm text-ink focus:border-portico-500 focus:outline-none'
 
 interface FieldProps {
   label: string
@@ -41,7 +42,7 @@ interface FieldProps {
 /** 带标签的输入框。 */
 function Field({ label, value, onChange, placeholder, type = 'text', list, min, max }: FieldProps) {
   return (
-    <label className="flex flex-col gap-1 text-xs text-slate-500">
+    <label className="flex flex-col gap-1 text-13 text-ink-2">
       {label}
       <input
         className={INPUT}
@@ -68,7 +69,10 @@ function describe(result: SettingsWriteResponse): string {
 export function SettingsPage({ onClose }: { onClose: () => void }) {
   const queryClient = useQueryClient()
   const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.settings })
+  const agentQuery = useQuery({ queryKey: ['settings-agent'], queryFn: api.agentSettings, retry: false })
   const catalogQuery = useQuery({ queryKey: ['catalog'], queryFn: api.catalog, staleTime: 60_000 })
+  const themeMode = useThemeStore((state) => state.mode)
+  const setThemeMode = useThemeStore((state) => state.setMode)
 
   const [vendors, setVendors] = useState<VendorDraft[] | null>(null)
   const [models, setModels] = useState<Record<string, DeploymentSetting[]> | null>(null)
@@ -144,20 +148,20 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
   return (
     <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col gap-6 overflow-y-auto px-5 py-6">
       <div className="flex items-center gap-3">
-        <h1 className="text-lg font-semibold text-slate-800">设置</h1>
+        <h1 className="text-lg font-semibold text-ink">设置</h1>
         <Button variant="ghost" onClick={onClose}>
           返回对话
         </Button>
       </div>
 
-      <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+      <p className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-13 text-warn">
         保存会直接改写配置文件：手写注释会被冲掉，原文件留在同目录的 <code>.bak</code> 里。
         密钥写进 <code>secrets.yaml</code>（0600），提交后不再回显。
       </p>
 
       <div className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs text-slate-500">改之前先看原文：</span>
+          <span className="text-13 text-ink-2">改之前先看原文：</span>
           <Button onClick={() => void toggleRaw('config')}>
             {rawOpen === 'config' ? '收起 portico.yaml' : '看 portico.yaml 原文'}
           </Button>
@@ -165,33 +169,33 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
             {rawOpen === 'models' ? '收起 models.yaml' : '看 models.yaml 原文'}
           </Button>
           {raw?.redacted ? (
-            <span className="text-xs text-amber-700">
+            <span className="text-13 text-warn">
               原文里有 {raw.redacted} 处疑似明文密钥，已盖成 ***
             </span>
           ) : null}
         </div>
-        {rawError ? <p className="text-sm text-red-600">读取原文失败：{rawError}</p> : null}
+        {rawError ? <p className="text-sm text-bad">读取原文失败：{rawError}</p> : null}
         {rawOpen && raw ? (
-          <pre className="max-h-80 overflow-auto rounded-lg border border-slate-200 bg-slate-900 p-3 text-xs leading-relaxed text-slate-100">
+          <pre className="max-h-80 overflow-auto rounded-lg border border-line bg-slate-900 p-3 text-13 leading-relaxed text-slate-100">
             {raw.exists ? raw.text : '（这个文件还不存在）'}
           </pre>
         ) : null}
       </div>
 
       {error ? (
-        <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+        <div role="alert" className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-sm text-bad">
           {error}
         </div>
       ) : null}
       {notice ? (
-        <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
+        <div role="status" className="rounded-lg border border-emerald-200 bg-surface-2 px-3 py-2 text-sm text-emerald-800">
           {notice}
         </div>
       ) : null}
 
-      {settingsQuery.isLoading ? <p className="text-sm text-slate-400">正在读取配置…</p> : null}
+      {settingsQuery.isLoading ? <p className="text-sm text-ink-3">正在读取配置…</p> : null}
       {settingsQuery.isError ? (
-        <p className="text-sm text-red-600">读取配置失败：{settingsQuery.error.message}</p>
+        <p className="text-sm text-bad">读取配置失败：{settingsQuery.error.message}</p>
       ) : null}
 
       {vendors && models ? (
@@ -199,12 +203,12 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
           {/* ---------- 厂商 ---------- */}
           <section className="flex flex-col gap-3">
             <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold text-slate-700">厂商</h2>
-              <span className="text-xs text-slate-400">{snapshot?.config_path}</span>
+              <h2 className="text-sm font-semibold text-ink">厂商</h2>
+              <span className="text-13 text-ink-3">{snapshot?.config_path}</span>
             </div>
 
             {vendors.map((vendor, index) => (
-              <div key={index} className="rounded-lg border border-slate-200 bg-white p-3">
+              <div key={index} className="rounded-lg border border-line bg-surface p-3">
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <Field
                     label="provider（LiteLLM 认的名字）"
@@ -297,7 +301,7 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
                     )
                     if (!saved?.key) return null
                     return (
-                      <span className="text-xs text-slate-400">
+                      <span className="text-13 text-ink-3">
                         密钥{saved.key_configured ? '已配置' : '未配置'}
                       </span>
                     )
@@ -325,14 +329,14 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
           {/* ---------- 模型别名 ---------- */}
           <section className="flex flex-col gap-3">
             <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold text-slate-700">模型别名</h2>
-              <span className="text-xs text-slate-400">{snapshot?.models_path}</span>
+              <h2 className="text-sm font-semibold text-ink">模型别名</h2>
+              <span className="text-13 text-ink-3">{snapshot?.models_path}</span>
             </div>
 
             {aliasNames(models).map((alias) => (
-              <div key={alias} className="rounded-lg border border-slate-200 bg-white p-3">
+              <div key={alias} className="rounded-lg border border-line bg-surface p-3">
                 <div className="mb-2 flex items-center gap-2">
-                  <span className="font-mono text-sm text-slate-700">{alias}</span>
+                  <span className="font-mono text-sm text-ink">{alias}</span>
                   <Button
                     variant="danger"
                     onClick={() =>
@@ -437,7 +441,7 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
                 添加别名
               </Button>
               <div className="w-48">
-                <label className="flex flex-col gap-1 text-xs text-slate-500">
+                <label className="flex flex-col gap-1 text-13 text-ink-2">
                   默认别名
                   <select
                     className={INPUT}
@@ -478,18 +482,18 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
           {/* ---------- 密钥 ---------- */}
           <section className="flex flex-col gap-3">
             <div className="flex items-center gap-2">
-              <h2 className="text-sm font-semibold text-slate-700">密钥</h2>
-              <span className="text-xs text-slate-400">{snapshot?.secrets_path}</span>
+              <h2 className="text-sm font-semibold text-ink">密钥</h2>
+              <span className="text-13 text-ink-3">{snapshot?.secrets_path}</span>
             </div>
 
             <ul className="flex flex-col gap-1">
               {(snapshot?.secrets ?? []).map((secret) => (
                 <li
                   key={secret.name}
-                  className="flex items-center gap-2 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm"
+                  className="flex items-center gap-2 rounded-md border border-line bg-surface px-3 py-1.5 text-sm"
                 >
-                  <span className="font-mono text-slate-700">{secret.name}</span>
-                  <span className="text-xs text-slate-400">已配置</span>
+                  <span className="font-mono text-ink">{secret.name}</span>
+                  <span className="text-13 text-ink-3">已配置</span>
                   <Button
                     variant="danger"
                     className="ml-auto"
@@ -503,7 +507,7 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
                 </li>
               ))}
               {(snapshot?.secrets ?? []).length === 0 ? (
-                <li className="text-sm text-slate-400">还没有配置任何密钥。</li>
+                <li className="text-sm text-ink-3">还没有配置任何密钥。</li>
               ) : null}
             </ul>
 
@@ -536,6 +540,80 @@ export function SettingsPage({ onClose }: { onClose: () => void }) {
                 </Button>
               </div>
             </div>
+          </section>
+
+          {/* ---------- 外观 ---------- */}
+          <section className="flex flex-col gap-3">
+            <h2 className="text-sm font-semibold text-ink">外观</h2>
+            <div className="flex flex-wrap items-center gap-2">
+              {(
+                [
+                  ['system', '跟随系统'],
+                  ['light', '浅色'],
+                  ['dark', '深色'],
+                ] as const
+              ).map(([mode, label]) => (
+                <Button
+                  key={mode}
+                  variant={themeMode === mode ? 'primary' : 'secondary'}
+                  onClick={() => setThemeMode(mode)}
+                  aria-pressed={themeMode === mode}
+                >
+                  {label}
+                </Button>
+              ))}
+            </div>
+            <p className="text-13 text-ink-3">选择保存在本机浏览器，不写进配置文件。</p>
+          </section>
+
+          {/* ---------- 沙箱与 agent ---------- */}
+          <section className="flex flex-col gap-3">
+            <h2 className="text-sm font-semibold text-ink">沙箱与 agent</h2>
+            {agentQuery.isError ? (
+              <p className="text-13 text-bad">
+                读取 agent 配置失败：{agentQuery.error.message}
+              </p>
+            ) : agentQuery.data ? (
+              <div className="rounded-lg border border-line bg-surface p-3 text-13 text-ink-2">
+                <dl className="grid grid-cols-1 gap-x-6 gap-y-1.5 sm:grid-cols-2">
+                  <div>
+                    <dt className="text-ink-3">允许的目录</dt>
+                    <dd className="break-all font-mono text-[11.5px]">
+                      {agentQuery.data.allowed_roots.join('、') || '—'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-3">默认工作区</dt>
+                    <dd className="break-all font-mono text-[11.5px]">
+                      {agentQuery.data.default_workspace || '—'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-3">worktree 根</dt>
+                    <dd className="font-mono text-[11.5px]">{agentQuery.data.worktrees_root}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-3">工具循环上限</dt>
+                    <dd className="tnum">{agentQuery.data.max_rounds} 轮</dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-3">bash 沙箱</dt>
+                    <dd>{agentQuery.data.allow_bash_sandbox ? '启用（需逐个审批）' : '关闭（不注册 bash）'}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-ink-3">zgraph helper</dt>
+                    <dd className="break-all font-mono text-[11.5px]">
+                      {agentQuery.data.zgraph_tool_bin || '未配置（Python 执行器）'}
+                    </dd>
+                  </div>
+                </dl>
+                <p className="mt-2 text-[11px] text-ink-3">
+                  这一节只读；修改走配置文件（写入器会在后续里程碑覆盖 agent 段）。
+                </p>
+              </div>
+            ) : (
+              <p className="text-13 text-ink-3">读取中…</p>
+            )}
           </section>
         </>
       ) : null}
