@@ -37,6 +37,7 @@
 - 质量门（全绿）与合并报告：`docs/assets/ade-ui-quality-gate.png`、`docs/assets/ade-ui-merge.png`
 - 轨迹：`docs/assets/ade-ui-trajectory.png`；用量：`docs/assets/ade-ui-usage-turns.png`
 - 文件树 / Worktree / 设置（含技能）：`docs/assets/ade-ui-files.png`、`ade-ui-worktree.png`、`ade-ui-settings-skills.png`
+- 设置页重构（左导航 + 单行列表 + 展开编辑）：`docs/assets/ade-ui-settings-models.png`、`ade-ui-settings-vendor-edit.png`、`ade-ui-settings-sandbox.png`
 - 移动端（对话 / 会话抽屉 / 文件抽屉）：`docs/assets/ade-ui-mobile-chat.png`、`ade-ui-mobile-drawer.png`、`ade-ui-mobile-panel.png`
 
 ## 4. 证据命令
