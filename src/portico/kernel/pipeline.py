@@ -636,9 +636,15 @@ class ChatPipeline:
                 bound = _append_items(bound, phase.outputs)
                 turn.bound = bound
 
-        max_rounds = (
-            max(1, int(getattr(runtime, "max_rounds", 1) or 1)) if runtime is not None else 1
-        )
+        # 工具循环上限以 agent.max_rounds 为准（设置页可改，下一轮立即生效）；
+        # 没配时才回退到 tool.runtime 插件的配置（兼容老配置）。
+        agent_rounds = int(getattr(self._k.config.agent, "max_rounds", 0) or 0)
+        if agent_rounds > 0:
+            max_rounds = max(1, min(agent_rounds, 100))
+        else:
+            max_rounds = (
+                max(1, int(getattr(runtime, "max_rounds", 1) or 1)) if runtime is not None else 1
+            )
         while True:
             round_no = turn.rounds + 1
             round_started = time.monotonic()

@@ -26,7 +26,7 @@ import yaml
 from pydantic import ValidationError
 
 from .atomic import atomic_write_text
-from .config import KernelConfig, VendorConfig, load_config
+from .config import AgentConfig, KernelConfig, VendorConfig, load_config
 from .errors import ConfigError
 from .registry import ModelRegistry, RoutingConfig
 from .secrets import SecretStore
@@ -257,6 +257,58 @@ class SettingsWriter:
 
         raw = self._read_yaml(self._config_path)
         raw["vendors"] = cleaned
+        return self._commit_yaml(self._config_path, raw, verify=self._verify_config)
+
+    # ---------- 写：agent 段（沙箱与 worktree 边界） ----------
+
+    def write_agent(self, agent: dict[str, Any]) -> WriteResult:
+        """整体替换 `portico.yaml` 的 `agent` 段。
+
+        和厂商表走同一条写入路径（先 staged 复核、再 `.bak`、原子替换）；
+        额外做语义校验：允许目录必须存在、默认工作区必须落在允许目录内、
+        质量门命令不能为空。写坏的 agent 段会让工具/沙箱启动失败，不能赌。
+        """
+        if not isinstance(agent, dict):
+            raise SettingsError("agent 必须是映射")
+        try:
+            cleaned = AgentConfig.model_validate(agent).model_dump()
+        except ValidationError as exc:
+            raise SettingsError(f"agent 段非法：{exc}") from exc
+
+        roots = [Path(str(root)).expanduser() for root in cleaned["allowed_roots"] if str(root).strip()]
+        if not roots:
+            raise SettingsError("agent.allowed_roots 不能为空：至少给一个允许的目录")
+        for root in roots:
+            if not root.is_dir():
+                raise SettingsError(f"allowed_roots 里的目录不存在：{root}")
+
+        default_workspace = str(cleaned.get("default_workspace") or "").strip()
+        if default_workspace:
+            target = Path(default_workspace).expanduser().resolve()
+            resolved_roots = [root.resolve() for root in roots]
+            if not any(target == root or root in target.parents for root in resolved_roots):
+                raise SettingsError("default_workspace 必须落在 allowed_roots 之内")
+
+        worktrees_root = str(cleaned.get("worktrees_root") or ".ade/worktrees").strip()
+        if Path(worktrees_root).is_absolute() or ".." in Path(worktrees_root).parts:
+            raise SettingsError("worktrees_root 必须是仓库内的相对路径（不能绝对路径，也不能含 ..）")
+
+        if not 1 <= int(cleaned.get("max_rounds") or 0) <= 100:
+            raise SettingsError("max_rounds 必须在 1–100 之间")
+
+        commands = cleaned.get("quality_gate_commands") or []
+        if not isinstance(commands, list) or len(commands) > 20:
+            raise SettingsError("quality_gate_commands 必须是最多 20 条的列表")
+        for index, item in enumerate(commands):
+            if not isinstance(item, dict):
+                raise SettingsError(f"第 {index + 1} 条质量门命令必须是映射")
+            name = str(item.get("name") or "").strip()
+            command = str(item.get("command") or "").strip()
+            if not name or not command:
+                raise SettingsError(f"第 {index + 1} 条质量门命令的 name/command 不能为空")
+
+        raw = self._read_yaml(self._config_path)
+        raw["agent"] = cleaned
         return self._commit_yaml(self._config_path, raw, verify=self._verify_config)
 
     # ---------- 写：模型注册表 ----------

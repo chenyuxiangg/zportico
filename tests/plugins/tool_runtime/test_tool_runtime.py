@@ -467,6 +467,8 @@ async def test_unregistered_tool_is_only_forwarded(tmp_path):
 
 async def test_tool_loop_stops_at_max_rounds(tmp_path):
     harness, _ = await _boot(tmp_path, config={"max_rounds": 2})
+    # 管线以 agent.max_rounds 为准（tool.runtime 的配置只是没配时的回退）
+    harness.kernel.config.agent.max_rounds = 2
     try:
         llm: ScriptedLLM = harness.fake_llm  # type: ignore[assignment]
         llm.scripts = [_tool_call_events("c1", "echo", {"text": "hi"})]

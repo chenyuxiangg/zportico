@@ -479,17 +479,26 @@ class SkillUpdateOut(BaseModel):
     enabled: bool
 
 
+class AgentUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    agent: dict[str, Any]
+
+
 class AgentSettingsOut(BaseModel):
-    """agent 段（沙箱与 worktree 边界）的只读视图。"""
+    """agent 段（沙箱与 worktree 边界）的视图；PUT 同形状写回。"""
 
     allowed_roots: list[str] = Field(default_factory=list)
     default_workspace: str = ""
     worktrees_root: str = ".ade/worktrees"
     max_rounds: int = 12
     command_timeout_s: int = 120
+    max_output_chars: int = 20000
     allow_bash_sandbox: bool = True
     zgraph_tool_bin: str = ""
     skills_dirs: list[str] = Field(default_factory=list)
+    quality_gate_commands: list[dict[str, Any]] = Field(default_factory=list)
+    quality_gate_timeout_s: int = 900
     self_dev: bool = False
 
 
@@ -765,7 +774,6 @@ class Plugin(PluginBase):
         self._store: SessionStore | None = None
         self._conn: sqlite3.Connection | None = None
         self._pending: dict[str, dict[str, Any]] = {}
-        self._worktrees: WorktreeService | None = None
 
     # ---------- 生命周期 ----------
 
@@ -829,9 +837,11 @@ class Plugin(PluginBase):
 
     @property
     def worktrees(self) -> WorktreeService:
-        if self._worktrees is None:
-            raise GatewayError("worktree 服务尚未初始化", code="not_ready", status=503)
-        return self._worktrees
+        """每次按当前 agent 配置构造：设置页改了 worktrees_root 不需要重载本插件。"""
+        agent_cfg = getattr(self._ctx.runtime.config, "agent", None)
+        return WorktreeService(
+            worktrees_root=getattr(agent_cfg, "worktrees_root", ".ade/worktrees") or ".ade/worktrees"
+        )
 
     def _require_worktree_session(self, session_id: str) -> dict[str, Any]:
         """取一个 worktree 处于 active 状态的会话记录；否则给出明确错误。"""
@@ -1591,11 +1601,24 @@ class Plugin(PluginBase):
                 worktrees_root=agent.worktrees_root,
                 max_rounds=agent.max_rounds,
                 command_timeout_s=agent.command_timeout_s,
+                max_output_chars=agent.max_output_chars,
                 allow_bash_sandbox=agent.allow_bash_sandbox,
                 zgraph_tool_bin=agent.zgraph_tool_bin,
                 skills_dirs=list(agent.skills_dirs),
+                quality_gate_commands=[dict(item) for item in agent.quality_gate_commands],
+                quality_gate_timeout_s=agent.quality_gate_timeout_s,
                 self_dev=agent.self_dev,
             )
+
+        @router.put(
+            "/settings/agent",
+            response_model=SettingsWriteOut,
+            summary="写入 agent 段（沙箱与 worktree 边界）并让相关插件重新读取",
+            responses=ERROR_RESPONSES,
+        )
+        async def put_agent_settings(request: Request, body: AgentUpdate) -> SettingsWriteOut:
+            _require_local_origin(request)
+            return await _write_settings(runtime, lambda writer: writer.write_agent(body.agent))
 
         @router.get(
             "/settings/raw",

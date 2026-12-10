@@ -298,3 +298,59 @@ async def test_agent_settings_are_readable_and_read_only(client):
     assert data["allow_bash_sandbox"] is False
     assert data["worktrees_root"] == ".worktrees"
     assert data["max_rounds"] == 12
+
+
+async def test_put_agent_writes_and_applies(client, tmp_path: Path):
+    """设置页保存 agent 段：走唯一写入器，文件落盘、接口回读一致。"""
+    http, _, config_path = client
+    payload = {
+        "allowed_roots": [str(tmp_path)],
+        "default_workspace": str(tmp_path),
+        "worktrees_root": ".ade/worktrees",
+        "max_rounds": 8,
+        "allow_bash_sandbox": False,
+        "quality_gate_commands": [{"name": "pytest", "command": "pytest -q"}],
+        "quality_gate_timeout_s": 300,
+    }
+    resp = await http.put("/api/v1/settings/agent", json={"agent": payload})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["write"]["path"] == str(config_path)
+    assert body["write"]["backup"]
+
+    data = (await http.get("/api/v1/settings/agent")).json()
+    assert data["allowed_roots"] == [str(tmp_path)]
+    assert data["max_rounds"] == 8
+    assert data["allow_bash_sandbox"] is False
+    assert data["quality_gate_commands"] == [{"name": "pytest", "command": "pytest -q"}]
+
+    text = config_path.read_text(encoding="utf-8")
+    assert "agent:" in text
+    assert "max_rounds: 8" in text
+
+
+async def test_put_agent_invalid_keeps_file(client, tmp_path: Path):
+    http, _, config_path = client
+    before = config_path.read_bytes()
+    resp = await http.put(
+        "/api/v1/settings/agent",
+        json={
+            "agent": {
+                "allowed_roots": [str(tmp_path / "missing")],
+                "default_workspace": "",
+            }
+        },
+    )
+    assert resp.status_code == 400
+    assert resp.json()["error"]["code"] == "invalid_request"
+    assert config_path.read_bytes() == before
+
+
+async def test_put_agent_requires_local_origin(client, tmp_path: Path):
+    http, _, _ = client
+    resp = await http.put(
+        "/api/v1/settings/agent",
+        json={"agent": {"allowed_roots": [str(tmp_path)]}},
+        headers={"origin": "https://evil.example"},
+    )
+    assert resp.status_code == 403

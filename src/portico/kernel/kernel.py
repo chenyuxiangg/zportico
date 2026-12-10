@@ -228,12 +228,15 @@ class Kernel:
         """
         fresh = load_config(self.config_path) if self.config_path else load_config()
         self.config.vendors = fresh.vendors
+        # agent 段在插件 setup 时被读取（沙箱开关 / skills 目录 / helper 路径），也一并换新
+        self.config.agent = fresh.agent
         self.registry.load(self.config.models_file)
         await self.refresh_catalog()
 
         reloaded: list[str] = []
         skipped: list[str] = []
-        for plugin_id in ("llm.litellm",):
+        # 读 agent 配置的插件：工具执行器（沙箱/helper）与技能（目录）
+        for plugin_id in ("llm.litellm", "tools.code", "skills.ade"):
             if not self.plugins.is_active(plugin_id):
                 continue
             if self.plugins.hard_dependents(plugin_id):
