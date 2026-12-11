@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
-import type { ApprovalDecision, RequestOverrides } from '../../api/types'
+import type { ApprovalDecision, Project, RequestOverrides } from '../../api/types'
 import { draftKey, useUiStore } from '../../lib/uiStore'
 import { useMediaQuery, MOBILE_QUERY } from '../../lib/useMediaQuery'
 import { Composer } from './Composer'
@@ -22,6 +22,7 @@ import {
   validateDraft,
   type OverrideDraft,
 } from './sessionOverrides'
+import { ProjectDialog } from './ProjectDialog'
 import { SessionSidebar } from './SessionSidebar'
 import { TopBar, type MainView } from './TopBar'
 import { UsageView } from './UsageView'
@@ -54,6 +55,7 @@ export function ChatPage() {
       : new URLSearchParams(window.location.search).get('view')
     return requested === 'events' || requested === 'usage' ? requested : 'chat'
   })
+  const [projectDialogOpen, setProjectDialogOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(() =>
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('settings') === '1',
@@ -75,6 +77,15 @@ export function ChatPage() {
   const sessionsQuery = useQuery({
     queryKey: ['sessions'],
     queryFn: () => api.listSessions({ limit: 100 }),
+  })
+  const projectsQuery = useQuery({
+    queryKey: ['projects'],
+    queryFn: api.listProjects,
+  })
+  const workspacesQuery = useQuery({
+    queryKey: ['workspaces'],
+    queryFn: api.workspaces,
+    enabled: projectDialogOpen,
   })
   const modelsQuery = useQuery({
     queryKey: ['models'],
@@ -126,6 +137,7 @@ export function ChatPage() {
   })
 
   const sessions = sessionsQuery.data?.items ?? []
+  const projects = projectsQuery.data?.items ?? []
   const messages = messagesQuery.data?.items ?? []
   const tools = toolsQuery.data?.items ?? []
   const activeTools = toolsOn ? tools : []
@@ -237,6 +249,37 @@ export function ChatPage() {
       setRestError(err instanceof Error ? err.message : '新建会话失败')
     }
   }, [selectedModel, setActiveSessionId, reset])
+
+  const handleCreateInProject = useCallback(
+    async (projectId: string) => {
+      setRestError(null)
+      setSettingsOpen(false)
+      setProjectDialogOpen(false)
+      try {
+        const session = await api.createSession({
+          project_id: projectId,
+          ...(selectedModel ? { model: selectedModel } : {}),
+        })
+        setActiveSessionId(session.id)
+        setPendingUser(null)
+        reset()
+        await queryClient.invalidateQueries({ queryKey: ['projects'] })
+        await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '新建项目对话失败')
+      }
+    },
+    [selectedModel, setActiveSessionId, reset, queryClient],
+  )
+
+  const handleProjectCreated = useCallback(
+    async (project: Project) => {
+      setProjectDialogOpen(false)
+      await queryClient.invalidateQueries({ queryKey: ['projects'] })
+      await handleCreateInProject(project.id)
+    },
+    [handleCreateInProject, queryClient],
+  )
 
   const handleDelete = useCallback(
     async (id: string) => {
@@ -382,12 +425,17 @@ export function ChatPage() {
   }, [contextWindow, state.usage, messages])
 
   const workspaceLabel = useMemo(() => {
-    const path = activeSession?.workspace ?? null
-    if (!path) return null
-    return path.split('/').filter(Boolean).pop() ?? path
-  }, [activeSession?.workspace])
+    if (!activeSession) return null
+    if (activeSession.project_id) {
+      return projects.find((item) => item.id === activeSession.project_id)?.name ?? '项目'
+    }
+    return '普通对话'
+  }, [activeSession, projects])
 
-  const title = activeSession?.title || 'ZPortico'
+  const activeProject = activeSession?.project_id
+    ? projects.find((item) => item.id === activeSession.project_id)
+    : undefined
+  const title = activeSession?.title || activeProject?.name || 'ZPortico'
   const healthHint = healthQuery.isError
     ? '网关未就绪'
     : healthQuery.data?.status === 'ok'
@@ -413,8 +461,17 @@ export function ChatPage() {
                 handleSelect(id)
                 toggleSidebar()
               }}
+              projects={projects}
               onCreate={() => {
                 void handleCreate()
+                toggleSidebar()
+              }}
+              onCreateProject={() => {
+                setProjectDialogOpen(true)
+                toggleSidebar()
+              }}
+              onCreateInProject={(projectId) => {
+                void handleCreateInProject(projectId)
                 toggleSidebar()
               }}
               onDelete={handleDelete}
@@ -431,8 +488,11 @@ export function ChatPage() {
           sessions={sessions}
           activeId={activeSessionId}
           loading={sessionsQuery.isLoading}
+          projects={projects}
           onSelect={handleSelect}
           onCreate={handleCreate}
+          onCreateProject={() => setProjectDialogOpen(true)}
+          onCreateInProject={(projectId) => void handleCreateInProject(projectId)}
           onDelete={handleDelete}
           onOpenSettings={() => setSettingsOpen(true)}
           workspaceLabel={workspaceLabel}
@@ -520,6 +580,14 @@ export function ChatPage() {
           </>
         )}
       </div>
+
+      {projectDialogOpen ? (
+        <ProjectDialog
+          workspaces={workspacesQuery.data}
+          onClose={() => setProjectDialogOpen(false)}
+          onCreated={(project) => void handleProjectCreated(project)}
+        />
+      ) : null}
 
       {!settingsOpen && !isMobile ? <RightPanel session={activeSession} /> : null}
       {!settingsOpen && isMobile && panelOpen ? (

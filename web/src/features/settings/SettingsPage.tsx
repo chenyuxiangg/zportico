@@ -593,10 +593,10 @@ export function SettingsPage({
   )
 
   return (
-    <div className="flex h-full min-h-0">
-      {/* 左导航 */}
-      <aside className="flex w-[200px] shrink-0 flex-col border-r border-line bg-surface-2">
-        <div className="flex items-center gap-2 px-4 pb-2 pt-4">
+    <div className="flex h-full min-h-0 flex-col md:flex-row">
+      {/* 导航：桌面在左侧，手机在顶部横排 */}
+      <aside className="flex w-full shrink-0 flex-col border-b border-line bg-surface-2 md:w-[200px] md:border-b-0 md:border-r">
+        <div className="flex items-center gap-2 px-4 pb-1 pt-3 md:pb-2 md:pt-4">
           <span className="text-15 font-semibold text-ink">设置</span>
           <button
             type="button"
@@ -606,14 +606,17 @@ export function SettingsPage({
             返回对话
           </button>
         </div>
-        <nav className="flex flex-col gap-0.5 px-2" aria-label="设置分区">
+        <nav
+          className="flex flex-row gap-1 overflow-x-auto px-2 pb-2 md:flex-col md:gap-0.5 md:overflow-visible md:pb-0"
+          aria-label="设置分区"
+        >
           {TABS.map((item) => (
             <button
               key={item.key}
               type="button"
               onClick={() => setTab(item.key)}
               aria-current={tab === item.key ? 'page' : undefined}
-              className={`flex h-8 items-center rounded-[7px] px-2.5 text-13 ${
+              className={`flex h-8 shrink-0 items-center rounded-[7px] px-2.5 text-13 md:w-full ${
                 tab === item.key
                   ? 'bg-selected font-medium text-accent-strong'
                   : 'text-ink-2 hover:bg-surface'

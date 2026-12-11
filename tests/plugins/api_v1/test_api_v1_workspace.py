@@ -108,7 +108,11 @@ async def test_create_session_with_workspace_inside_root(client, demo_repo: Path
 async def test_create_session_default_workspace(client, demo_repo: Path):
     http, _ = client
     session = (await http.post("/api/v1/sessions", json={})).json()
-    assert session["workspace"] == str(demo_repo.parent)
+    # 普通对话：默认工作区根下按 session id 建目录，不绑定仓库
+    assert session["workspace"] == str(demo_repo.parent / "sessions" / session["id"])
+    assert Path(session["workspace"]).is_dir()
+    assert session["repo"] is None
+    assert session["project_id"] is None
 
 
 async def test_create_session_workspace_outside_root_rejected(client, tmp_path: Path):
@@ -161,3 +165,51 @@ async def test_session_detail_roundtrips_workspace(client, demo_repo: Path):
     assert detail["branch"] == f"ade/{created['id']}"
     listing = (await http.get("/api/v1/sessions")).json()
     assert listing["items"][0]["workspace"] == detail["workspace"]
+
+
+async def test_create_project_clones_repo_and_lists(client, code_root: Path, demo_repo: Path):
+    http, _ = client
+    workspace = code_root / "proj1"
+    resp = await http.post(
+        "/api/v1/projects",
+        json={"name": "Demo 项目", "workspace": str(workspace), "repo_url": str(demo_repo)},
+    )
+    assert resp.status_code == 201, resp.text
+    project = resp.json()
+    assert project["workspace"] == str(workspace)
+    assert project["repo_url"] == str(demo_repo)
+    assert (workspace / ".git").exists()
+
+    listed = (await http.get("/api/v1/projects")).json()
+    assert [item["id"] for item in listed["items"]] == [project["id"]]
+
+
+async def test_project_session_opens_worktree(client, code_root: Path, demo_repo: Path):
+    http, _ = client
+    workspace = code_root / "proj2"
+    project = (
+        await http.post(
+            "/api/v1/projects",
+            json={"workspace": str(workspace), "repo_url": str(demo_repo)},
+        )
+    ).json()
+    resp = await http.post("/api/v1/sessions", json={"project_id": project["id"]})
+    assert resp.status_code == 201, resp.text
+    session = resp.json()
+    assert session["project_id"] == project["id"]
+    assert session["repo"] == str(workspace)
+    assert session["worktree_status"] == "active"
+    assert session["workspace"] == str(workspace / ".ade" / "worktrees" / session["id"])
+
+
+async def test_project_rejects_nonempty_non_repo_workspace(client, code_root: Path, demo_repo: Path):
+    http, _ = client
+    workspace = code_root / "busy"
+    workspace.mkdir()
+    (workspace / "x.txt").write_text("x")
+    resp = await http.post(
+        "/api/v1/projects",
+        json={"workspace": str(workspace), "repo_url": str(demo_repo)},
+    )
+    assert resp.status_code == 400
+    assert "不是 git 仓库" in resp.json()["error"]["message"]

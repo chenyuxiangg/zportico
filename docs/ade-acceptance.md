@@ -109,3 +109,12 @@ PY
 - 隐藏 `/usr/bin/bwrap` 后重启：启动日志出现「本次不提供 bash 工具」，
   直接调用报 `sandbox_unavailable`，恢复镜像后正常；
 - `PUT /settings/agent` 200，写入 `/app/config/portico.yaml` 且生成 `.bak`。
+
+
+## 12. 工作区模型与项目（2026-12-11）
+
+- 普通对话：新建后 `workspace = <default>/sessions/<session_id>`，目录自动创建，`repo=null`；
+- 项目：创建时 clone 仓库到指定工作区，项目内对话自动开 worktree；
+- 界面截图：`docs/assets/ade-ui-projects.png`、`ade-ui-project-dialog.png`、
+  `ade-ui-tools-hidden.png`、`ade-ui-settings-mobile-tabs.png`；
+- 工具调用默认隐藏，待审批卡片保留；手机设置导航在顶部横向排列（5 个 tab，同一行）。

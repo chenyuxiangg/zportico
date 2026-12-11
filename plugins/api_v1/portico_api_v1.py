@@ -16,7 +16,9 @@ import hmac
 import inspect
 import json
 import logging
+import os
 import re
+import signal
 import sqlite3
 import time
 from collections.abc import AsyncIterator
@@ -232,6 +234,66 @@ def resolve_workspace(path: str, allowed_roots: list[str]) -> Path:
     return resolved
 
 
+def resolve_allowed_target(path: str, allowed_roots: list[str]) -> Path:
+    """校验项目工作区路径：落在 allowed root 内，允许尚不存在（随后创建）。"""
+    if not path or not path.strip():
+        raise InvalidRequest("工作区路径为空")
+    resolved = Path(path).expanduser().resolve()
+    for root in resolve_allowed_roots(allowed_roots):
+        if resolved == root or root in resolved.parents:
+            break
+    else:
+        raise InvalidRequest(
+            f"工作区不在允许的目录范围内：{path}（allowed_roots：{allowed_roots or '未配置'}）"
+        )
+    if resolved == root:
+        raise InvalidRequest("项目工作区必须是 allowed root 下的子目录，不能是根目录本身")
+    if is_sensitive_path(resolved):
+        raise InvalidRequest(f"工作区路径不允许：{path}")
+    return resolved
+
+
+async def _run_git(args: list[str], *, timeout_s: float = 300.0) -> None:
+    """运行 git 命令；失败时把 stderr 尾部带回 400。"""
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "/bin/false",
+    }
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        *args,
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        await proc.communicate()
+        raise InvalidRequest(f"git 操作超时（{timeout_s:g}s）：{' '.join(args[:2])}") from None
+    if proc.returncode != 0:
+        detail = stderr.decode("utf-8", errors="replace").strip().splitlines()[-3:]
+        raise InvalidRequest(f"git 操作失败：{' '.join(args[:2])}：{' / '.join(detail)}")
+
+
+async def _sync_project_workspace(workspace: Path, repo_url: str) -> None:
+    """把项目代码仓拉到工作区：空目录 clone，已有仓库 fetch + pull --ff-only。"""
+    if workspace.exists() and any(workspace.iterdir()):
+        if not is_git_repo(workspace):
+            raise InvalidRequest(f"工作区已存在且不是 git 仓库：{workspace}")
+        await _run_git(["-C", str(workspace), "fetch", "--all", "--prune"])
+        await _run_git(["-C", str(workspace), "pull", "--ff-only"])
+    else:
+        workspace.parent.mkdir(parents=True, exist_ok=True)
+        await _run_git(["clone", "--", repo_url, str(workspace)])
+    if not is_git_repo(workspace):
+        raise InvalidRequest(f"代码仓拉取后仍不是 git 仓库：{workspace}")
+
+
 def is_git_repo(path: Path) -> bool:
     """目录是 git 仓库（含 worktree：.git 可以是目录或文件）。"""
     marker = path / ".git"
@@ -350,6 +412,30 @@ class SessionCreate(BaseModel):
     repo: str | None = None
     #: worktree 的基线引用（分支/标签/commit），缺省取仓库当前 HEAD。
     base_ref: str | None = None
+    #: 归属项目；指定后工作区/仓库由项目决定。
+    project_id: str | None = None
+
+
+class ProjectCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    workspace: str
+    repo_url: str
+
+
+class ProjectOut(BaseModel):
+    id: str
+    name: str
+    workspace: str
+    repo_url: str
+    created_at: str
+    updated_at: str
+    session_count: int = 0
+
+
+class ProjectsOut(BaseModel):
+    items: list[ProjectOut]
 
 
 class SessionPatch(BaseModel):
@@ -590,6 +676,7 @@ class SessionOut(BaseModel):
     branch: str | None = None
     base_ref: str | None = None
     worktree_status: str = "none"
+    project_id: str | None = None
 
 
 class WorkspaceChild(BaseModel):
@@ -1128,6 +1215,42 @@ class Plugin(PluginBase):
                 default=routing.get("default"),
             )
 
+        @router.get("/projects", response_model=ProjectsOut, summary="项目列表")
+        async def list_projects(request: Request) -> ProjectsOut:
+            return ProjectsOut(items=[ProjectOut(**item) for item in self.store.list_projects()])
+
+        @router.get("/projects/{project_id}", response_model=ProjectOut, summary="项目详情")
+        async def get_project(request: Request, project_id: str) -> ProjectOut:
+            project = self.store.get_project(project_id)
+            if project is None:
+                raise NotFound(f"未知项目：{project_id}")
+            return ProjectOut(**project)
+
+        @router.post(
+            "/projects",
+            response_model=ProjectOut,
+            status_code=201,
+            summary="新建项目（绑定工作区并拉取代码仓）",
+            responses=ERROR_RESPONSES,
+        )
+        async def create_project(request: Request, body: ProjectCreate) -> ProjectOut:
+            agent = runtime.config.agent
+            repo_url = body.repo_url.strip()
+            if not repo_url:
+                raise InvalidRequest("repo_url 不能为空")
+            workspace = resolve_allowed_target(body.workspace, agent.allowed_roots)
+            await _sync_project_workspace(workspace, repo_url)
+            name = (body.name or "").strip()
+            if not name:
+                name = Path(repo_url.rstrip("/")).name
+                if name.endswith(".git"):
+                    name = name[:-4]
+                name = name or workspace.name
+            project = self.store.create_project(
+                name=name, workspace=str(workspace), repo_url=repo_url
+            )
+            return ProjectOut(**project)
+
         @router.get(
             "/workspaces",
             response_model=WorkspacesOut,
@@ -1228,26 +1351,53 @@ class Plugin(PluginBase):
         ) -> SessionOut:
             del idempotency_key  # M0 忽略幂等键
             agent = runtime.config.agent
-            workspace = None
-            repo = None
-            if body.workspace:
-                workspace = str(resolve_workspace(body.workspace, agent.allowed_roots))
+            workspace: str | None = None
+            repo: str | None = None
+            session_id: str | None = None
+            project_id = body.project_id
+            if project_id:
+                project = self.store.get_project(project_id)
+                if project is None:
+                    raise NotFound(f"未知项目：{project_id}")
+                if body.workspace or body.repo:
+                    raise InvalidRequest("项目会话的工作区与代码仓由项目决定")
+                workspace = project["workspace"]
+                repo = project["workspace"]
+                if not is_git_repo(Path(repo)):
+                    raise InvalidRequest(f"项目工作区不是 git 仓库：{repo}")
+            elif body.workspace or body.repo:
+                # 兼容旧客户端：显式指定工作区 / 仓库时保留原行为。
+                if body.workspace:
+                    workspace = str(resolve_workspace(body.workspace, agent.allowed_roots))
+                if body.repo:
+                    repo_path = resolve_workspace(body.repo, agent.allowed_roots)
+                    if not is_git_repo(repo_path):
+                        raise InvalidRequest(f"绑定的目录不是 git 仓库：{body.repo}")
+                    repo = str(repo_path)
+                    workspace = workspace or repo
+                elif workspace and is_git_repo(Path(workspace)):
+                    # 旧客户端：显式给一个 git 工作区时，仍自动开 worktree。
+                    repo = workspace
             else:
-                # 没指定就取默认工作区（同样必须落在 allowed_roots 内）。
-                workspace = default_workspace(agent.allowed_roots, agent.default_workspace)
-            if body.repo:
-                repo_path = resolve_workspace(body.repo, agent.allowed_roots)
-                if not is_git_repo(repo_path):
-                    raise InvalidRequest(f"绑定的目录不是 git 仓库：{body.repo}")
-                repo = str(repo_path)
-            elif workspace and is_git_repo(Path(workspace)):
-                repo = workspace
+                # 普通对话：以默认工作区为根，每会话一个 sessions/<id> 目录。
+                root = default_workspace(agent.allowed_roots, agent.default_workspace)
+                if root:
+                    session_id = new_id("sess")
+                    session_dir = Path(root) / "sessions" / session_id
+                    try:
+                        session_dir.mkdir(parents=True, exist_ok=True)
+                    except OSError as exc:
+                        raise InvalidRequest(f"无法创建会话工作区：{exc}") from exc
+                    workspace = str(session_dir)
+                # 没有配置默认工作区时保持 workspace=None（测试/最小配置可用）。
             session = self.store.create_session(
+                session_id=session_id,
                 title=body.title,
                 model=body.model,
                 workspace=workspace,
                 repo=repo,
                 base_ref=body.base_ref,
+                project_id=project_id,
             )
             if repo:
                 # ADE：绑定仓库的会话自动开 worktree；失败降级为目录工作区并在状态里标出。
