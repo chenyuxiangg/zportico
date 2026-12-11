@@ -235,3 +235,14 @@
 - Dockerfile 已拆分为「依赖层 + 源码层」，后续源码改动只推小层；
 - 验证：容器 healthy、登录 401/认证、`/projects` 200、普通对话
   `/workspaces/sessions/<id>` 自动创建、6 个厂商保留。
+
+### CI 修复：self-hosted runner（2026-12-11）
+
+- 问题根因：GitHub 托管 runner → 阿里云公共 ACR 的 439MB 依赖层跨境上传超时；
+  且 runner 在国内下载 `actions/*` 也很慢。
+- 方案：在 `ali_hy` 注册 self-hosted runner（labels `self-hosted,linux,x64,zportico`），
+  workflow 改为零 action 的纯 shell（git fetch + docker login/build/push），
+  使用 VPC 端点与本地构建缓存。
+- `v0.1.9`：CI success，镜像 `v0.1.9`/`latest` 与部署容器 digest 一致
+  `sha256:ae43cc52…`；容器 healthy、登录 401、10 插件 active。
+- 旧 tag `v0.1.6`–`v0.1.8`（CI 失败/卡住）已删除，保留 `v0.1.4`、`v0.1.5`、`v0.1.9`。
