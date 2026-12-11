@@ -204,3 +204,14 @@
 - 关键改动：Buildx 只 `load`，由独立步骤 `docker push` 推 ACR（Buildx 直推会在
   `exporting to image` 阶段卡到 60 分钟超时）；登录改为显式 `docker login --password-stdin`；
 - 失败历史：v0.1.0–v0.1.2 ACR 登录 401；v0.1.3 直推超时。
+
+### 登录鉴权与 v0.1.5（2026-12-11）
+
+- 新增单用户密码登录：`PORTICO_AUTH_PASSWORD` 开启；HMAC 签名 HttpOnly Cookie
+  （默认 24h、改密即失效）、`/api/` 未登录返回 401、登录失败每 IP 每分钟 10 次限速；
+- 前端登录页 + App 鉴权门 + 401 自动回登录；设置页「高级」可退出登录；
+- 已登录时允许公网 Host 保存设置（仍校验 Origin 同源；实测同源 200 / 跨源 403）；
+- `v0.1.5` CI 成功并部署到 `ali_hy`：密码存 `/opt/zportico/.env`（0600），
+  不写入 `portico.yaml`；公网未登录 401、登录后设置可写、6 个厂商保留；
+- 安全边界：HTTP 下密码与 Cookie 明文，公网建议 HTTPS 反代或 SSH 隧道；
+  单密码共享，不是多用户权限系统。
