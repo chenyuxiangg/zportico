@@ -44,3 +44,25 @@ POST /api/v1/sessions
 - 右上角 `+` 新建项目，弹窗填名称、工作区、代码仓；创建成功后自动 clone 并打开第一个对话；
 - 普通对话使用「新建会话」；
 - 对话界面默认不展示工具调用卡片，只在工具等待确认时显示审批卡片。
+
+
+## Agent 提交与推送
+
+agent 在沙箱里可以改代码、`git commit`（镜像已配置 system 级 git 身份），但沙箱**没有网络**，
+不能直接 `git push`。需要推送时使用新增的审批工具 `git_push`：
+
+1. 部署端配置 GitHub token（不要写进聊天）：
+
+```bash
+# /opt/zportico/.env（0600）
+PORTICO_GIT_TOKEN=github_pat_xxx
+```
+
+   fine-grained PAT 只需目标仓库的 `Contents: Read and write`。
+2. `cd /opt/zportico && docker compose up -d` 让容器读取新环境变量。
+3. 让 agent 在工作区/项目 worktree 里修改并 commit，然后调用 `git_push`。
+4. 工具需要人工审批；只允许推送当前分支（或显式 branch），`main`/`master` 会被拒绝。
+5. token 只用于 host 侧 `git push` 的 HTTP header，不会传给模型、不会出现在沙箱环境或工具参数里；
+   只允许发往 `github.com` 的 HTTPS remote。
+
+工具失败时会返回 git stderr，便于判断是权限、分支还是网络问题。

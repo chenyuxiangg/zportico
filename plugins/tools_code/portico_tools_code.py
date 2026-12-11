@@ -16,6 +16,7 @@ ADE 的工具面，见 docs/design/ade-design-v1.html §3.3 与 docs/mvp-scope.m
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import difflib
 import fnmatch
@@ -413,6 +414,129 @@ async def _bash(arguments: dict[str, Any], fs: WorkspaceFS, cfg: Config) -> Tool
     return ToolResult(value=summary, meta=meta)
 
 
+# ---------- git push（host 侧，审批门控） ----------
+
+_PROTECTED_BRANCHES = {"main", "master"}
+_REMOTE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+
+def _github_https_push_url(remote_url: str) -> str | None:
+    """把 GitHub SSH remote 转成 HTTPS（令牌走 HTTP header，不写进 URL）。"""
+    value = remote_url.strip()
+    match = re.match(r"^git@github\.com:([^/]+/[^/]+?)(?:\.git)?$", value)
+    if match:
+        return f"https://github.com/{match.group(1)}.git"
+    match = re.match(r"^ssh://git@github\.com/([^/]+/[^/]+?)(?:\.git)?$", value)
+    if match:
+        return f"https://github.com/{match.group(1)}.git"
+    return None
+
+
+async def _run_host_git(
+    root: Path, args: list[str], *, env: dict[str, str], timeout_s: float
+) -> tuple[int, bytes, bytes]:
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        "-C",
+        str(root),
+        *args,
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        await proc.communicate()
+        raise ToolError("git_push_timeout", f"git push 超过 {timeout_s:g} 秒，已终止。") from None
+    return proc.returncode or 0, stdout, stderr
+
+
+async def _git_push(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
+    """把当前分支推到远端；只在宿主进程执行，令牌来自 PORTICO_GIT_TOKEN。"""
+    root = fs.root
+    if not (root / ".git").exists():
+        raise ToolError("not_a_repo", "当前工作区不是 git 仓库，无法推送。")
+    token = os.environ.get("PORTICO_GIT_TOKEN", "").strip()
+    remote = str(arguments.get("remote") or "origin").strip()
+    if not _REMOTE_RE.fullmatch(remote):
+        raise ToolError("invalid_args", "remote 名称非法")
+    branch_arg = str(arguments.get("branch") or "").strip()
+
+    base_env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "/bin/false",
+    }
+    code, out, err = await _run_host_git(
+        root, ["rev-parse", "--abbrev-ref", "HEAD"], env=base_env, timeout_s=30
+    )
+    if code != 0:
+        raise ToolError("git_push_failed", f"无法读取当前分支：{err.decode(errors='replace')[-300:]}")
+    current = out.decode(errors="replace").strip()
+    branch = branch_arg or current
+    if branch == "HEAD" or branch == "":
+        raise ToolError("git_push_failed", "当前是 detached HEAD；请指定分支或先切分支。")
+    if not _BRANCH_RE.fullmatch(branch) or ".." in branch or branch.endswith("/"):
+        raise ToolError("invalid_args", f"分支名非法：{branch}")
+    if branch in _PROTECTED_BRANCHES:
+        raise ToolError("protected_branch", f"不允许直接推送受保护分支 {branch}。")
+
+    code, out, err = await _run_host_git(
+        root, ["remote", "get-url", remote], env=base_env, timeout_s=30
+    )
+    if code != 0:
+        raise ToolError("git_push_failed", f"没有配置远端 {remote}：{err.decode(errors='replace')[-300:]}")
+    remote_url = out.decode(errors="replace").strip()
+    push_url = _github_https_push_url(remote_url)
+    target = push_url or remote_url
+    if target.startswith(("http://", "https://")) and not re.fullmatch(
+        r"https://github\.com/[^/]+/[^/]+(?:\.git)?", target
+    ):
+        # 令牌只能发给 github.com；防止仓库配置被改成恶意远端后泄露 PAT
+        raise ToolError("unsupported_remote", "git_push 只支持 github.com 的 HTTPS remote。")
+    env = dict(base_env)
+    if target.startswith(("http://", "https://")):
+        if not token:
+            raise ToolError(
+                "git_token_missing",
+                "未配置 PORTICO_GIT_TOKEN；请在部署端 .env 中设置 GitHub PAT 后重启。",
+            )
+        auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "http.extraHeader"
+        env["GIT_CONFIG_VALUE_0"] = f"Authorization: Basic {auth}"
+
+    started = time.monotonic()
+    code, stdout, stderr = await _run_host_git(
+        root,
+        ["push", target, f"HEAD:refs/heads/{branch}"],
+        env=env,
+        timeout_s=180.0,
+    )
+    duration_ms = int((time.monotonic() - started) * 1000)
+    sections: list[str] = []
+    if stdout:
+        sections.append("[stdout]\n" + _head_tail(stdout).decode("utf-8", errors="replace"))
+    if stderr:
+        sections.append("[stderr]\n" + _head_tail(stderr).decode("utf-8", errors="replace"))
+    summary = "\n".join(sections) if sections else "（无输出）"
+    summary += f"\n[exit code: {code}]"
+    return ToolResult(
+        value=summary,
+        meta={
+            "remote": remote,
+            "branch": branch,
+            "exit_code": code,
+            "duration_ms": duration_ms,
+        },
+    )
+
+
 # ---------- 规格 ----------
 
 
@@ -522,6 +646,25 @@ def _specs(cfg: Config, *, allow_bash: bool) -> list[ToolSpec]:
             "requires_approval": True,
             "timeout_s": BASH_MAX_TIMEOUT_S + 15.0,
         },
+        "git_push": {
+            "description": "把当前工作区分支推送到 git 远端（origin）。需要人工确认；令牌由部署方配置，不会传给模型。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "remote": {
+                        "type": "string",
+                        "description": "远端名，缺省 origin",
+                    },
+                    "branch": {
+                        "type": "string",
+                        "description": "要推送的分支，缺省当前分支（不允许 main/master）",
+                    },
+                },
+                "additionalProperties": False,
+            },
+            "requires_approval": True,
+            "timeout_s": 210.0,
+        },
     }
     names = [name for name in cfg.enabled_tools if name in defs and (allow_bash or name != "bash")]
     return [ToolSpec(name=name, provider=PLUGIN_ID, **defs[name]) for name in names]
@@ -536,7 +679,7 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled_tools: list[str] = Field(
-        default_factory=lambda: ["read", "glob", "grep", "write", "edit", "bash"]
+        default_factory=lambda: ["read", "glob", "grep", "write", "edit", "bash", "git_push"]
     )
     #: 与内核 agent.allow_bash_sandbox 取与：任一层关掉都不注册 bash（fail-closed）。
     allow_bash: bool = True
@@ -609,6 +752,8 @@ class CodeTools:
                 return _edit(arguments, fs)
             if name == "bash":
                 return await _bash(arguments, fs, self._cfg)
+            if name == "git_push":
+                return await _git_push(arguments, fs)
         except ToolError as exc:
             raise ValueError(f"[{exc.code}] {exc.message}") from exc
         except GatewayError as exc:

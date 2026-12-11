@@ -32,6 +32,10 @@ RUN if [ -n "$APT_MIRROR" ]; then \
 
 WORKDIR /app
 
+# agent 在 worktree 里本地 commit 需要身份
+RUN git config --system user.name "ZPortico Agent" \
+    && git config --system user.email "zportico-agent@localhost"
+
 COPY pyproject.toml README.md ./
 # 依赖层只依赖 pyproject.toml：源码变更不会让 400MB+ 的依赖层重装/重推
 RUN if [ -n "$PIP_INDEX_URL" ]; then \

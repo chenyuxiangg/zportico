@@ -21,6 +21,7 @@ services:
       - ./workspaces:/workspaces
     environment:
       TZ: Asia/Shanghai
+      PORTICO_GIT_TOKEN: ${PORTICO_GIT_TOKEN:-}
     # bubblewrap 需要在容器内创建 user namespace。若宿主机/内核不允许，
     # 可把 agent.bash_sandbox 设为 none（不建议），或改用宿主机原生部署。
     security_opt:

@@ -1,4 +1,4 @@
-"""契约测试：tools.code 的六个代码工具（ADE M1-c）。
+"""契约测试：tools.code 的七个代码工具（含 git_push）（ADE M1-c）。
 
 分两层：
 - 提供者直测：每个工具的语义、上限与围栏拒绝（context 里传会话工作区）；
@@ -54,8 +54,8 @@ def approval_map(tools: CodeTools) -> dict[str, bool]:
 # ---------- 注册表 ----------
 
 
-def test_registers_six_tools(tools: CodeTools):
-    assert spec_names(tools) == ["read", "glob", "grep", "write", "edit", "bash"]
+def test_registers_tools(tools: CodeTools):
+    assert spec_names(tools) == ["read", "glob", "grep", "write", "edit", "bash", "git_push"]
 
 
 def test_approval_semantics(tools: CodeTools):
@@ -66,6 +66,7 @@ def test_approval_semantics(tools: CodeTools):
     assert approvals["write"] is True
     assert approvals["edit"] is True
     assert approvals["bash"] is True
+    assert approvals["git_push"] is True
 
 
 def test_bash_can_be_disabled(tmp_path: Path):
@@ -305,6 +306,7 @@ async def test_runtime_approval_flow(rt_client, tmp_path: Path):
         "write",
         "edit",
         "bash",
+        "git_push",
     }
 
     def call(cid: str) -> ToolCall:
