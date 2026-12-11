@@ -84,6 +84,33 @@ cap_add:
 Docker Desktop（macOS/Windows）跑的是 Linux 虚拟机，嵌套 user namespace 常被禁；
 容器起不来 bash 时优先改用宿主机原生部署，或临时把沙箱设为 `none`。
 
+## 从阿里云 ACR 拉取（含 VPC 端点）
+
+CI 发布到：
+
+- 公网：`crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico`
+- VPC（同地域 ECS 用，不计公网流量）：
+  `crpi-d990qy21vgojj2m7-vpc.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico`
+
+```bash
+docker pull crpi-d990qy21vgojj2m7-vpc.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico:latest
+```
+
+`latest` 每次打 tag 时更新；需要固定版本就用 `v0.1.4` 这样的 tag。
+VPC 端点只解析到内网地址（本环境为 `registry-vpc.cn-heyuan.aliyuncs.com`），
+必须在同地域 VPC 内使用；公网机器请用公网端点。
+
+部署参考（`ali_hy` 当前即此布局）：
+
+```
+/opt/zportico
+├── docker-compose.yml   # image 指向 VPC 地址 + config/data/workspaces 挂载
+├── update.sh            # docker compose pull && up -d
+├── config/portico.yaml
+├── data/                # SQLite / secrets.yaml
+└── workspaces/          # agent 工作区
+```
+
 ## 验证沙箱
 
 在宿主机（原生）或容器内：

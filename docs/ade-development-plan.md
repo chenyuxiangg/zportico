@@ -185,6 +185,18 @@
   `provenance: false` 保持单 manifest。
 - 文档：[docs/ci.md](ci.md)（ACR 仓库前提、Secrets、发布与拉取命令、本地复现）。
 
+### 部署到 ali_hy（2026-12-11）
+
+- 失败 tag `v0.1.0`–`v0.1.3` 已删除，只保留 `v0.1.4`；
+- `ali_hy`（cn-heyuan）通过 **VPC 端点**拉取镜像：
+  `crpi-d990qy21vgojj2m7-vpc.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico`
+  （与公网端点 digest 一致：`sha256:4d6a6db0…`）；
+- 部署目录 `/opt/zportico`：compose（`latest` + config/data/workspaces 挂载 +
+  seccomp/apparmor unconfined + SYS_ADMIN + 日志轮转）、`update.sh`；
+- 验证：容器 healthy、10 插件 active、web `<title>ZPortico</title>`、
+  bwrap 0.8.0、设置写入生成 `.bak`、沙箱执行 `RO_OK / NO_NET`；
+- 公网 8787 未在安全组放行；设置/密钥写入只接受回环 Host，建议 SSH 隧道。
+
 ### CI 首次成功（2026-12-11）
 
 - `v0.1.4`：GitHub Actions 构建 + 推送 ACR 成功，同时更新 `latest`；
