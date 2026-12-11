@@ -1,6 +1,8 @@
 name: Release image to Aliyun ACR
 
-# 每次推送 tag 都构建镜像并推送到 ACR；普通分支 push 不触发。
+# 每次推送 tag 都构建镜像并推送到 ACR。
+# 运行在 ali_hy 的 self-hosted runner 上：不依赖 actions/* 官方 action
+# （这台机器访问 GitHub 下载 action 很慢），只用 runner 自带的 git / docker。
 on:
   push:
     tags:
@@ -14,35 +16,35 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # ali_hy 上的 self-hosted runner 走 VPC 端点推送（同地域、不走公网）
+  # 同地域 VPC 端点，不走公网
   REGISTRY: crpi-d990qy21vgojj2m7-vpc.cn-heyuan.personal.cr.aliyuncs.com
-  IMAGE_NAME: crpi-d990qy21vgojj2m7-vpc.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico
+  IMAGE: crpi-d990qy21vgojj2m7-vpc.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico
 
 jobs:
   build-and-push:
     name: Build and push linux/amd64 image
     runs-on: [self-hosted, linux, x64, zportico]
-    timeout-minutes: 60
-    # 删除 tag 也会触发 push 事件，这里跳过，避免 checkout 已删除的 ref
+    timeout-minutes: 45
     if: ${{ !github.event.deleted }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Check ACR secrets
+      - name: Checkout tag (shell, no actions)
         env:
-          ACR_USERNAME: ${{ secrets.ALIYUN_ACR_USERNAME }}
-          ACR_PASSWORD: ${{ secrets.ALIYUN_ACR_PASSWORD }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ -z "$ACR_USERNAME" ] || [ -z "$ACR_PASSWORD" ]; then
-            echo "::error::缺少 ALIYUN_ACR_USERNAME / ALIYUN_ACR_PASSWORD（Repository secrets）"
-            exit 1
-          fi
+          set -eu
+          cd "$RUNNER_TEMP"
+          rm -rf "$GITHUB_WORKSPACE"
+          mkdir -p "$GITHUB_WORKSPACE"
+          cd "$GITHUB_WORKSPACE"
+          git init -q .
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin "${GITHUB_REF}"
+          git checkout -q FETCH_HEAD
+          git remote remove origin
+          git clean -ffdx
+          echo "checked out $(git rev-parse --short HEAD) (${GITHUB_REF_NAME})"
 
-      - name: Log in to Aliyun ACR
+      - name: Log in to Aliyun ACR (VPC)
         env:
           ACR_USERNAME: ${{ secrets.ALIYUN_ACR_USERNAME }}
           ACR_PASSWORD: ${{ secrets.ALIYUN_ACR_PASSWORD }}
@@ -52,54 +54,24 @@ jobs:
           password=$(printf '%s' "$ACR_PASSWORD" | tr -d '\r\n')
           printf '%s' "$password" | docker login --username "$username" --password-stdin "$REGISTRY"
 
-      - name: Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.IMAGE_NAME }}
-          tags: |
-            type=ref,event=tag
-            type=raw,value=latest
-          labels: |
-            org.opencontainers.image.title=ZPortico
-            org.opencontainers.image.version=${{ github.ref_name }}
-            org.opencontainers.image.revision=${{ github.sha }}
-
-      # 先构建并 --load 到本机 daemon；推送交给独立的 docker push 步骤。
-      # 与 riscv-sim 的做法一致：BuildKit 直推 ACR 在 exporting 阶段容易卡住。
       - name: Build image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64
-          load: true
-          # 与 ali_hy 预推送镜像保持一致，CI 可复用 ACR 中已有的依赖层
-          build-args: |
-            APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
-            PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
-            NPM_REGISTRY=https://registry.npmmirror.com
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          # 本机构建缓存，避免跨境 GHA 缓存
-          cache-from: type=local,src=/opt/actions-runner/.buildx-cache
-          cache-to: type=local,dest=/opt/actions-runner/.buildx-cache,mode=max
-          provenance: false
+        run: |
+          set -eu
+          cd "$GITHUB_WORKSPACE"
+          TAG=$(printf '%s' "${GITHUB_REF_NAME}" | tr '/ ' '--')
+          docker build --provenance=false \
+            --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+            --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+            --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+            -t "${IMAGE}:${TAG}" -t "${IMAGE}:latest" .
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
 
       - name: Push image to ACR
         run: |
           set -eu
-          while IFS= read -r tag; do
-            [ -n "$tag" ] || continue
-            echo "==> docker push $tag"
-            docker push "$tag"
-          done <<< "${{ steps.meta.outputs.tags }}"
-
-      - name: Verify pushed manifest
-        run: |
-          set -eu
-          first="$(echo "${{ steps.meta.outputs.tags }}" | head -n1)"
-          docker buildx imagetools inspect "$first" | sed -n '1,12p'
+          docker push "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:latest"
+          docker manifest inspect "${IMAGE}:${TAG}" | sed -n '1,12p'
 
       - name: Write job summary
         run: |
@@ -107,7 +79,7 @@ jobs:
             echo "### ZPortico image pushed"
             echo ""
             echo '```'
-            echo "${{ steps.meta.outputs.tags }}"
+            echo "${IMAGE}:${TAG}"
+            echo "${IMAGE}:latest"
             echo '```'
-            echo ""
           } >> "$GITHUB_STEP_SUMMARY"
