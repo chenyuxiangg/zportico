@@ -33,15 +33,19 @@ RUN if [ -n "$APT_MIRROR" ]; then \
 WORKDIR /app
 
 COPY pyproject.toml README.md ./
+# 依赖层只依赖 pyproject.toml：源码变更不会让 400MB+ 的依赖层重装/重推
+RUN if [ -n "$PIP_INDEX_URL" ]; then \
+      pip config set global.index-url "$PIP_INDEX_URL"; \
+    fi \
+    && python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))" > /tmp/requirements.txt \
+    && pip install --upgrade pip \
+    && pip install -r /tmp/requirements.txt
+
 COPY src ./src
 COPY plugins ./plugins
 COPY deploy ./deploy
 COPY --from=web /build/web/dist ./web/dist
-
-RUN if [ -n "$PIP_INDEX_URL" ]; then \
-      pip config set global.index-url "$PIP_INDEX_URL"; \
-    fi \
-    && pip install --upgrade pip && pip install .
+RUN pip install --no-deps .
 
 RUN mkdir -p /app/config /data /workspaces \
     && chmod 755 /app/deploy/docker-entrypoint.sh

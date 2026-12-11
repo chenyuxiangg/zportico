@@ -69,6 +69,13 @@ docker buildx imagetools inspect  # 回读 manifest
 这与 `riscv-sim` 仓库的做法一致（同一个 ACR、同一个 GitHub runner）。
 本项目镜像压缩后约 **210MB / 13 层**，v0.1.4 已用该路径成功推送。
 
+## 推送大层卡住时
+
+GitHub runner 推公共 ACR 端点时，数百 MB 的依赖层可能长时间没有进度。项目已把 Dockerfile
+拆成「依赖层（只依赖 pyproject）→ 源码层」：改业务代码只重推小层；首次/依赖变更时仍可能较慢。
+若 CI 长时间停在 `Push image to ACR`，可在 `ali_hy`（同地域）用 VPC 端点构建并推送，
+再执行 `/opt/zportico/update.sh`，不必阻塞发布。
+
 ## 工作流细节
 
 - 运行环境：`ubuntu-24.04`（GitHub 托管）+ `docker/setup-buildx-action`；
