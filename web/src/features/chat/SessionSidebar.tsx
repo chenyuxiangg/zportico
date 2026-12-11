@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Settings } from 'lucide-react'
+import { Pencil, Settings } from 'lucide-react'
 
 import type { Project, Session } from '../../api/types'
 import { ChevronIcon, PlusIcon, TrashIcon } from '../../components/icons'
@@ -15,6 +15,7 @@ interface SessionSidebarProps {
   onCreateProject: () => void
   onCreateInProject: (projectId: string) => void
   onDelete: (id: string) => void
+  onRename: (id: string, title: string) => void
   onOpenSettings: () => void
   workspaceLabel?: string | null
 }
@@ -25,14 +26,23 @@ function SessionRow({
   indented,
   onSelect,
   onDelete,
+  onRename,
 }: {
   session: Session
   active: boolean
   indented?: boolean
   onSelect: (id: string) => void
   onDelete: (id: string) => void
+  onRename: (id: string, title: string) => void
 }) {
   const isWorktree = session.worktree_status === 'active' && session.branch
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState(session.title || '')
+  const save = () => {
+    const next = draft.trim()
+    setEditing(false)
+    if (next && next !== (session.title || '')) onRename(session.id, next)
+  }
   return (
     <li>
       <div
@@ -40,9 +50,30 @@ function SessionRow({
           indented ? 'ml-1' : ''
         } ${active ? 'bg-selected' : 'hover:bg-surface'}`}
       >
+        {editing ? (
+          <input
+            autoFocus
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onBlur={save}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') save()
+              if (event.key === 'Escape') {
+                setEditing(false)
+                setDraft(session.title || '')
+              }
+            }}
+            aria-label="会话标题"
+            className="h-6 min-w-0 flex-1 rounded border border-line-strong bg-surface px-1.5 text-13 text-ink focus:outline-none"
+          />
+        ) : (
         <button
           type="button"
           onClick={() => onSelect(session.id)}
+          onDoubleClick={() => {
+            setDraft(session.title || '')
+            setEditing(true)
+          }}
           aria-current={active ? 'true' : undefined}
           title={session.title || '未命名会话'}
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
@@ -66,14 +97,30 @@ function SessionRow({
             {formatTime(session.updated_at)}
           </span>
         </button>
+        )}
+        {editing ? null : (
+          <>
+        <button
+          type="button"
+          onClick={() => {
+            setDraft(session.title || '')
+            setEditing(true)
+          }}
+          aria-label={`重命名会话：${session.title || '未命名会话'}`}
+          className="shrink-0 rounded p-1 text-ink-3 opacity-100 transition-opacity duration-150 hover:text-ink focus-visible:opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100"
+        >
+          <Pencil className="h-3.5 w-3.5" />
+        </button>
         <button
           type="button"
           onClick={() => onDelete(session.id)}
           aria-label={`删除会话：${session.title || '未命名会话'}`}
-          className="shrink-0 rounded p-1 text-ink-3 opacity-0 transition-opacity duration-150 hover:text-bad focus-visible:opacity-100 [@media(hover:hover)]:group-hover:opacity-100"
+          className="shrink-0 rounded p-1 text-ink-3 opacity-100 transition-opacity duration-150 hover:text-bad focus-visible:opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100"
         >
           <TrashIcon className="h-3.5 w-3.5" />
         </button>
+          </>
+        )}
       </div>
     </li>
   )
@@ -93,6 +140,7 @@ export function SessionSidebar({
   onCreateProject,
   onCreateInProject,
   onDelete,
+  onRename,
   onOpenSettings,
   workspaceLabel,
 }: SessionSidebarProps) {
@@ -236,6 +284,7 @@ export function SessionSidebar({
                             active={session.id === activeId}
                             onSelect={onSelect}
                             onDelete={onDelete}
+                            onRename={onRename}
                           />
                         ))
                       ) : (
@@ -264,6 +313,7 @@ export function SessionSidebar({
                   active={session.id === activeId}
                   onSelect={onSelect}
                   onDelete={onDelete}
+                  onRename={onRename}
                 />
               ))}
             </ul>
