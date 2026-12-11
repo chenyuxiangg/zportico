@@ -59,6 +59,41 @@ export interface Session {
   base_ref?: string | null
   /** none / active / merged / degraded。 */
   worktree_status?: string
+  /** 归属项目；普通对话为空。 */
+  project_id?: string | null
+}
+
+/** 项目：一组共享工作区/代码仓的对话。 */
+export interface Project {
+  id: string
+  name: string
+  workspace: string
+  repo_url: string
+  created_at: string
+  updated_at: string
+  session_count: number
+}
+
+export interface ProjectsResponse {
+  items: Project[]
+}
+
+export interface WorkspaceChild {
+  name: string
+  path: string
+  is_repo: boolean
+}
+
+export interface WorkspaceRoot {
+  path: string
+  name: string
+  exists: boolean
+  children: WorkspaceChild[]
+}
+
+export interface WorkspacesResponse {
+  items: WorkspaceRoot[]
+  default: string | null
 }
 
 /** worktree 里变更的一个文件（GET /sessions/{id}/worktree）。 */

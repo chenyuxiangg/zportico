@@ -48,7 +48,14 @@ export function MessageList({
   const empty = messages.length === 0 && !pendingUser && stream.status === 'idle'
   // 调用与结果在库里是两条记录：结果并进调用卡片，单独的结果条目不再重复渲染
   const { outputs, merged } = pairToolResults(messages)
-  const visible = messages.filter((message) => isRenderable(message) && !merged.has(message.id))
+  // 工具调用默认不展示；只有等待确认的调用保留卡片（否则无法批准）
+  const pending = pendingCallIds ?? new Set<string>()
+  const visible = messages.filter((message) => {
+    if (!isRenderable(message) || merged.has(message.id)) return false
+    if (message.role === 'tool') return false
+    if (message.item_type === 'function_call') return pending.has(callIdOf(message))
+    return true
+  })
 
   return (
     <div className="mx-auto flex w-full min-w-0 max-w-3xl flex-1 flex-col gap-5 overflow-y-auto px-3 py-4 md:px-5 md:py-6">
@@ -99,14 +106,16 @@ export function MessageList({
         <div className="flex flex-col gap-1" aria-live="polite" aria-busy={stream.status === 'streaming'}>
           {stream.reasoning ? <ReasoningBlock content={stream.reasoning} /> : null}
 
-          {stream.tools.map((tool) => (
-            <ToolCallCard
-              key={tool.call_id}
-              tool={tool}
-              onDecide={onDecideTool}
-              deciding={decidingTool}
-            />
-          ))}
+          {stream.tools
+            .filter((tool) => pending.has(tool.call_id))
+            .map((tool) => (
+              <ToolCallCard
+                key={tool.call_id}
+                tool={tool}
+                onDecide={onDecideTool}
+                deciding={decidingTool}
+              />
+            ))}
 
           {stream.text ? (
             <div className="w-full text-14 leading-relaxed text-ink">

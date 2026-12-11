@@ -8,6 +8,8 @@
 import type {
   AgentSettingsResponse,
   AuthStatus,
+  Project,
+  ProjectsResponse,
   ApiErrorBody,
   ApprovalDecision,
   CatalogResponse,
@@ -21,6 +23,7 @@ import type {
   Session,
   SkillListResponse,
   WorktreeStatusResponse,
+  WorkspacesResponse,
   MergeResponse,
   FileListResponse,
   FileContentResponse,
@@ -127,8 +130,15 @@ export const api = {
   listSessions: (opts: { cursor?: string; limit?: number } = {}) =>
     request<Page<Session>>(`/sessions${query({ cursor: opts.cursor, limit: opts.limit })}`),
 
-  createSession: (body: { title?: string; model?: string } = {}) =>
+  createSession: (body: { title?: string; model?: string; project_id?: string } = {}) =>
     request<Session>('/sessions', { method: 'POST', body: JSON.stringify(body) }),
+
+  listProjects: () => request<ProjectsResponse>('/projects'),
+
+  createProject: (body: { name?: string; workspace: string; repo_url: string }) =>
+    request<Project>('/projects', { method: 'POST', body: JSON.stringify(body) }),
+
+  workspaces: () => request<WorkspacesResponse>('/workspaces'),
 
   getSession: (id: string) => request<Session>(`/sessions/${encodeURIComponent(id)}`),
 

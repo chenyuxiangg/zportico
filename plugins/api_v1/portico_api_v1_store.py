@@ -57,6 +57,20 @@ def _session_dict(row: sqlite3.Row) -> dict[str, Any]:
         "branch": row["branch"] if "branch" in keys else None,
         "base_ref": row["base_ref"] if "base_ref" in keys else None,
         "worktree_status": row["worktree_status"] if "worktree_status" in keys else "none",
+        "project_id": row["project_id"] if "project_id" in keys else None,
+    }
+
+
+def _project_dict(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
+    return {
+        "id": row["id"],
+        "name": row["name"] or "",
+        "workspace": row["workspace"],
+        "repo_url": row["repo_url"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "session_count": int(row["session_count"]) if "session_count" in keys else 0,
     }
 
 
@@ -131,6 +145,7 @@ class SessionStore:
     def create_session(
         self,
         *,
+        session_id: str | None = None,
         title: str | None = None,
         model: str | None = None,
         workspace: str | None = None,
@@ -138,15 +153,16 @@ class SessionStore:
         branch: str | None = None,
         base_ref: str | None = None,
         worktree_status: str = "none",
+        project_id: str | None = None,
     ) -> dict[str, Any]:
-        session_id = new_id("sess")
+        session_id = session_id or new_id("sess")
         now = utcnow_iso()
         with self._conn:
             self._conn.execute(
                 "INSERT INTO sessions"
                 " (id, title, model, created_at, updated_at,"
-                "  workspace, repo, branch, base_ref, worktree_status)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "  workspace, repo, branch, base_ref, worktree_status, project_id)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     session_id,
                     title or "",
@@ -158,6 +174,7 @@ class SessionStore:
                     branch,
                     base_ref,
                     worktree_status,
+                    project_id,
                 ),
             )
         return self.get_session(session_id)  # type: ignore[return-value]
@@ -266,6 +283,34 @@ class SessionStore:
                 "UPDATE sessions SET updated_at = ? WHERE id = ?",
                 (utcnow_iso(), session_id),
             )
+
+    # ---------- 项目 ----------
+
+    def create_project(self, *, name: str, workspace: str, repo_url: str) -> dict[str, Any]:
+        project_id = new_id("proj")
+        now = utcnow_iso()
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO projects (id, name, workspace, repo_url, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (project_id, name, workspace, repo_url, now, now),
+            )
+        return self.get_project(project_id)  # type: ignore[return-value]
+
+    def get_project(self, project_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT p.*, (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id)"
+            " AS session_count FROM projects p WHERE p.id = ?",
+            (project_id,),
+        ).fetchone()
+        return _project_dict(row) if row is not None else None
+
+    def list_projects(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT p.*, (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id)"
+            " AS session_count FROM projects p ORDER BY p.created_at DESC, p.id DESC"
+        ).fetchall()
+        return [_project_dict(row) for row in rows]
 
     # ---------- 消息与条目 ----------
 

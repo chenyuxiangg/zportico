@@ -1,45 +1,141 @@
 import { useMemo, useState } from 'react'
-
-import type { Session } from '../../api/types'
 import { Settings } from 'lucide-react'
 
-import { PlusIcon, TrashIcon } from '../../components/icons'
+import type { Project, Session } from '../../api/types'
+import { ChevronIcon, PlusIcon, TrashIcon } from '../../components/icons'
 import { formatTime } from '../../lib/format'
 
 interface SessionSidebarProps {
   sessions: Session[]
+  projects: Project[]
   activeId: string | null
   loading: boolean
   onSelect: (id: string) => void
   onCreate: () => void
+  onCreateProject: () => void
+  onCreateInProject: (projectId: string) => void
   onDelete: (id: string) => void
   onOpenSettings: () => void
-  /** 当前工作区的短名（页脚展示）。 */
   workspaceLabel?: string | null
 }
 
+function SessionRow({
+  session,
+  active,
+  indented,
+  onSelect,
+  onDelete,
+}: {
+  session: Session
+  active: boolean
+  indented?: boolean
+  onSelect: (id: string) => void
+  onDelete: (id: string) => void
+}) {
+  const isWorktree = session.worktree_status === 'active' && session.branch
+  return (
+    <li>
+      <div
+        className={`group flex h-8 items-center gap-1 rounded-[7px] px-2 ${
+          indented ? 'ml-1' : ''
+        } ${active ? 'bg-selected' : 'hover:bg-surface'}`}
+      >
+        <button
+          type="button"
+          onClick={() => onSelect(session.id)}
+          aria-current={active ? 'true' : undefined}
+          title={session.title || '未命名会话'}
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+        >
+          <span
+            className={`min-w-0 flex-1 truncate text-13 font-medium ${
+              active ? 'text-accent-strong' : 'text-ink'
+            }`}
+          >
+            {session.title || '未命名会话'}
+          </span>
+          {isWorktree ? (
+            <span
+              className="shrink-0 rounded bg-accent-soft px-1 py-px text-[10px] text-accent"
+              aria-label={`分支 ${session.branch}`}
+            >
+              ⑂
+            </span>
+          ) : null}
+          <span className="tnum shrink-0 text-[10.5px] text-ink-3">
+            {formatTime(session.updated_at)}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => onDelete(session.id)}
+          aria-label={`删除会话：${session.title || '未命名会话'}`}
+          className="shrink-0 rounded p-1 text-ink-3 opacity-0 transition-opacity duration-150 hover:text-bad focus-visible:opacity-100 [@media(hover:hover)]:group-hover:opacity-100"
+        >
+          <TrashIcon className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    </li>
+  )
+}
+
 /**
- * 左侧会话列表（v2）：品牌 + 主操作 + 搜索 + 单行会话。
- * 单行只留标题与相对时间；删除只在 hover 的设备上出现，避免噪声。
+ * 左侧列表：品牌 + 新建 + 搜索 + 项目分组 / 普通对话。
+ * 普通对话不归属项目；项目内可以继续新建对话。
  */
 export function SessionSidebar({
   sessions,
+  projects,
   activeId,
   loading,
   onSelect,
   onCreate,
+  onCreateProject,
+  onCreateInProject,
   onDelete,
   onOpenSettings,
   workspaceLabel,
 }: SessionSidebarProps) {
   const [query, setQuery] = useState('')
-  const filtered = useMemo(() => {
-    const keyword = query.trim().toLowerCase()
-    if (!keyword) return sessions
-    return sessions.filter((session) =>
-      (session.title || '未命名会话').toLowerCase().includes(keyword),
-    )
-  }, [sessions, query])
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const keyword = query.trim().toLowerCase()
+  const matches = (session: Session) =>
+    !keyword || (session.title || '未命名会话').toLowerCase().includes(keyword)
+
+  const plain = useMemo(
+    () => sessions.filter((session) => !session.project_id && matches(session)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sessions, keyword],
+  )
+  const byProject = useMemo(() => {
+    const map: Record<string, Session[]> = {}
+    for (const session of sessions) {
+      if (!session.project_id) continue
+      map[session.project_id] = map[session.project_id] ?? []
+      map[session.project_id].push(session)
+    }
+    return map
+  }, [sessions])
+
+  const visibleProjects = useMemo(
+    () =>
+      projects
+        .map((project) => {
+          const nameMatches = !keyword || project.name.toLowerCase().includes(keyword)
+          const items = (byProject[project.id] ?? []).filter(
+            (session) => nameMatches || matches(session),
+          )
+          return { project, items, nameMatches }
+        })
+        .filter((entry) => !keyword || entry.nameMatches || entry.items.length > 0),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [projects, byProject, keyword],
+  )
+
+  const toggle = (projectId: string) =>
+    setCollapsed((current) => ({ ...current, [projectId]: !current[projectId] }))
+
+  const empty = !loading && plain.length === 0 && visibleProjects.length === 0
 
   return (
     <aside className="flex h-full w-[236px] shrink-0 flex-col border-r border-line bg-surface-2">
@@ -54,14 +150,23 @@ export function SessionSidebar({
         <span className="ml-auto text-[10.5px] text-ink-3">v0.1.0</span>
       </div>
 
-      <div className="px-3 pb-2.5">
+      <div className="flex gap-1.5 px-3 pb-2.5">
         <button
           type="button"
           onClick={onCreate}
-          className="flex h-[30px] w-full items-center justify-center gap-1.5 rounded-[var(--radius-control)] bg-[#16181d] text-13 font-medium text-white transition-colors duration-150 hover:bg-[#26292e]"
+          className="flex h-[30px] flex-1 items-center justify-center gap-1.5 rounded-[var(--radius-control)] bg-[#16181d] text-13 font-medium text-white transition-colors duration-150 hover:bg-[#26292e]"
         >
           <PlusIcon className="h-3.5 w-3.5" />
           新建会话
+        </button>
+        <button
+          type="button"
+          onClick={onCreateProject}
+          aria-label="新建项目"
+          title="新建项目"
+          className="flex h-[30px] w-9 items-center justify-center rounded-[var(--radius-control)] border border-line-strong bg-surface text-ink-2 hover:bg-surface-2"
+        >
+          <PlusIcon className="h-3.5 w-3.5" />
         </button>
       </div>
 
@@ -70,69 +175,100 @@ export function SessionSidebar({
           type="search"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          placeholder="搜索会话…"
-          aria-label="搜索会话"
+          placeholder="搜索会话或项目…"
+          aria-label="搜索会话或项目"
           className="h-7 w-full rounded-[7px] border border-line-strong bg-surface px-2.5 text-13 text-ink placeholder:text-ink-3 focus:outline-none"
         />
       </div>
 
-      <nav className="flex-1 overflow-y-auto px-2 pb-3" aria-label="会话列表">
+      <nav className="flex-1 overflow-y-auto px-2 pb-3" aria-label="会话与项目列表">
         {loading && <p className="px-2 py-2 text-13 text-ink-3">加载中…</p>}
-        {!loading && filtered.length === 0 && (
+        {empty && (
           <p className="px-2 py-2 text-13 text-ink-3">
-            {sessions.length === 0 ? '还没有会话' : '没有匹配的会话'}
+            {sessions.length === 0 && projects.length === 0 ? '还没有会话' : '没有匹配的会话'}
           </p>
         )}
-        <ul className="space-y-0.5">
-          {filtered.map((session) => {
-            const active = session.id === activeId
-            const isWorktree = session.worktree_status === 'active' && session.branch
-            return (
-              <li key={session.id}>
-                <div
-                  className={`group flex h-8 items-center gap-1 rounded-[7px] px-2 ${
-                    active ? 'bg-selected' : 'hover:bg-surface'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => onSelect(session.id)}
-                    aria-current={active ? 'true' : undefined}
-                    title={session.title || '未命名会话'}
-                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                  >
-                    <span
-                      className={`min-w-0 flex-1 truncate text-13 font-medium ${
-                        active ? 'text-accent-strong' : 'text-ink'
-                      }`}
+
+        {visibleProjects.length > 0 ? (
+          <div className="mb-2">
+            <p className="px-2 pb-1 pt-1 text-[10.5px] font-medium uppercase tracking-wide text-ink-3">
+              项目
+            </p>
+            {visibleProjects.map(({ project, items }) => {
+              const open = !collapsed[project.id]
+              return (
+                <div key={project.id} className="mb-0.5">
+                  <div className="group flex h-8 items-center gap-1 rounded-[7px] px-2 hover:bg-surface">
+                    <button
+                      type="button"
+                      onClick={() => toggle(project.id)}
+                      aria-expanded={open}
+                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                     >
-                      {session.title || '未命名会话'}
-                    </span>
-                    {isWorktree ? (
-                      <span
-                        className="shrink-0 rounded bg-accent-soft px-1 py-px text-[10px] text-accent"
-                        aria-label={`分支 ${session.branch}`}
-                      >
-                        ⑂
+                      <ChevronIcon
+                        className={`h-3 w-3 shrink-0 text-ink-3 transition-transform duration-150 ${
+                          open ? 'rotate-90' : ''
+                        }`}
+                      />
+                      <span className="truncate text-13 font-medium text-ink">{project.name}</span>
+                      <span className="tnum shrink-0 text-[10.5px] text-ink-3">
+                        {project.session_count}
                       </span>
-                    ) : null}
-                    <span className="tnum shrink-0 text-[10.5px] text-ink-3">
-                      {formatTime(session.updated_at)}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onDelete(session.id)}
-                    aria-label={`删除会话：${session.title || '未命名会话'}`}
-                    className="shrink-0 rounded p-1 text-ink-3 opacity-0 transition-opacity duration-150 hover:text-bad focus-visible:opacity-100 [@media(hover:hover)]:group-hover:opacity-100"
-                  >
-                    <TrashIcon className="h-3.5 w-3.5" />
-                  </button>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onCreateInProject(project.id)}
+                      aria-label={`在项目 ${project.name} 中新建对话`}
+                      title="在项目中新建对话"
+                      className="shrink-0 rounded p-1 text-ink-3 hover:text-ink"
+                    >
+                      <PlusIcon className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  {open ? (
+                    <ul className="mt-0.5 space-y-0.5 border-l border-line pl-1.5">
+                      {items.length > 0 ? (
+                        items.map((session) => (
+                          <SessionRow
+                            key={session.id}
+                            session={session}
+                            indented
+                            active={session.id === activeId}
+                            onSelect={onSelect}
+                            onDelete={onDelete}
+                          />
+                        ))
+                      ) : (
+                        <li className="px-2 py-1 text-[11px] text-ink-3">暂无对话</li>
+                      )}
+                    </ul>
+                  ) : null}
                 </div>
-              </li>
-            )
-          })}
-        </ul>
+              )
+            })}
+          </div>
+        ) : null}
+
+        {plain.length > 0 || visibleProjects.length === 0 ? (
+          <div>
+            {visibleProjects.length > 0 ? (
+              <p className="px-2 pb-1 pt-1 text-[10.5px] font-medium uppercase tracking-wide text-ink-3">
+                对话
+              </p>
+            ) : null}
+            <ul className="space-y-0.5">
+              {plain.map((session) => (
+                <SessionRow
+                  key={session.id}
+                  session={session}
+                  active={session.id === activeId}
+                  onSelect={onSelect}
+                  onDelete={onDelete}
+                />
+              ))}
+            </ul>
+          </div>
+        ) : null}
       </nav>
 
       <div className="flex items-center gap-2 border-t border-line px-3 py-2.5 text-12 text-ink-2">
@@ -145,7 +281,10 @@ export function SessionSidebar({
         >
           <Settings className="h-[20px] w-[20px]" strokeWidth={1.6} aria-hidden="true" />
         </button>
-        <span className="ml-auto max-w-[110px] truncate text-[11px] text-ink-3" title={workspaceLabel ?? ''}>
+        <span
+          className="ml-auto max-w-[110px] truncate text-[11px] text-ink-3"
+          title={workspaceLabel ?? ''}
+        >
           {workspaceLabel ?? '未选择工作区'}
         </span>
       </div>
