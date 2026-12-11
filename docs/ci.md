@@ -77,7 +77,8 @@ docker buildx imagetools inspect  # 回读 manifest
 - `provenance: false`：ACR 个人版对 attestation manifest 支持不一，保持单 manifest；
 - 构建失败（源码、npm/pip、登录、推送）都会让工作流红灯，不会产生半成品 tag；
 - 失败历史：`v0.1.0`–`v0.1.2` 因 ACR 登录 401，`v0.1.3` 因 Buildx 直推超时；
-  这些失败 tag 已删除，仓库只保留首个成功发布 `v0.1.4`（`latest` 指向它）。
+  这些失败 tag 已删除；成功发布为 `v0.1.4`（首个）与 `v0.1.5`（登录鉴权），
+  `latest` 指向最新成功 tag。
 
 ## 本地复现
 
