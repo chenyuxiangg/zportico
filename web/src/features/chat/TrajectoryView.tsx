@@ -1,10 +1,10 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 
-import { api } from '../../api/client'
 import type { SessionEvent } from '../../api/types'
 import { ChevronIcon } from '../../components/icons'
 import { formatTokens } from '../../lib/format'
+import { fetchTrajectoryEvents } from './trajectoryEvents'
 
 interface TrajectoryViewProps {
   sessionId: string | null
@@ -181,18 +181,10 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
   const [openRow, setOpenRow] = useState<string | null>(null)
   const eventsQuery = useQuery({
     queryKey: ['trajectory', sessionId],
-    queryFn: async () => {
-      // 接口单页上限 200：翻页取全量（最多 5 页），轨迹才有完整账本
-      const items: import('../../api/types').SessionEvent[] = []
-      let cursor: string | undefined
-      for (let page = 0; page < 5; page += 1) {
-        const data = await api.listEvents(sessionId ?? '', { limit: 200, cursor })
-        items.push(...data.items)
-        if (!data.next_cursor) break
-        cursor = data.next_cursor
-      }
-      return { items }
-    },
+    queryFn: async () => ({
+      // 翻到没有 next_cursor 为止；不能截断多轮会话
+      items: await fetchTrajectoryEvents(sessionId ?? ''),
+    }),
     enabled: Boolean(sessionId),
     retry: false,
   })
