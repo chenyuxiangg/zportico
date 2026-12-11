@@ -213,3 +213,23 @@ async def test_project_rejects_nonempty_non_repo_workspace(client, code_root: Pa
     )
     assert resp.status_code == 400
     assert "不是 git 仓库" in resp.json()["error"]["message"]
+
+
+async def test_github_https_url_conversion(client):
+    import sys
+
+    api = sys.modules["portico_api_v1"]
+    assert api._github_https_url("git@github.com:owner/repo.git") == "https://github.com/owner/repo.git"
+    assert api._github_https_url("ssh://git@github.com/owner/repo.git") == "https://github.com/owner/repo.git"
+    assert api._github_https_url("https://github.com/owner/repo.git") is None
+
+
+async def test_project_creates_nested_workspace_parents(client, code_root: Path, demo_repo: Path):
+    http, _ = client
+    workspace = code_root / "nested" / "deep" / "proj"
+    resp = await http.post(
+        "/api/v1/projects",
+        json={"workspace": str(workspace), "repo_url": str(demo_repo)},
+    )
+    assert resp.status_code == 201, resp.text
+    assert (workspace / ".git").exists()

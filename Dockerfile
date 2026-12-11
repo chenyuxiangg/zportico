@@ -27,7 +27,7 @@ RUN if [ -n "$APT_MIRROR" ]; then \
     fi \
     && apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 update \
     && apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
-       bubblewrap git ca-certificates \
+       bubblewrap git ca-certificates openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
