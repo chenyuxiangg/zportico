@@ -7,6 +7,7 @@
 
 import type {
   AgentSettingsResponse,
+  AuthStatus,
   ApiErrorBody,
   ApprovalDecision,
   CatalogResponse,
@@ -88,7 +89,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (init.body !== undefined && !headers.has('content-type')) {
     headers.set('content-type', 'application/json')
   }
-  const res = await fetch(`${BASE}${path}`, { ...init, headers })
+  const res = await fetch(`${BASE}${path}`, { ...init, headers, credentials: 'same-origin' })
+  if (res.status === 401 && !path.startsWith('/auth/') && typeof window !== 'undefined') {
+    window.dispatchEvent(new Event('portico:unauthorized'))
+  }
   if (!res.ok) throw await toApiError(res)
   if (res.status === 204) return undefined as T
   return (await res.json()) as T
@@ -106,6 +110,16 @@ function query(params: Record<string, string | number | undefined>): string {
 
 /** 网关 REST 接口。 */
 export const api = {
+  authStatus: () => request<AuthStatus>('/auth/status'),
+
+  login: (password: string) =>
+    request<AuthStatus>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    }),
+
+  logout: () => request<AuthStatus>('/auth/logout', { method: 'POST' }),
+
   health: () => request<HealthResponse>('/health'),
 
   models: () => request<ModelsResponse>('/models'),

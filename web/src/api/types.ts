@@ -337,6 +337,12 @@ export interface TurnResponse {
 }
 
 /** GET /api/v1/health 的响应。 */
+/** GET /api/v1/auth/status 的响应。 */
+export interface AuthStatus {
+  enabled: boolean
+  authenticated: boolean
+}
+
 export interface HealthResponse {
   status: string
   version?: string
