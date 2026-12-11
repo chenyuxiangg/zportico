@@ -111,6 +111,38 @@ VPC 端点只解析到内网地址（本环境为 `registry-vpc.cn-heyuan.aliyun
 └── workspaces/          # agent 工作区
 ```
 
+## 迁移已有配置
+
+新部署不会自动继承开发机的 `~/.portico`，需要手动导入：
+
+```bash
+# 只合并 vendors 段，保留容器里的 root/data/server/agent/storage
+python3 - <<'PY'
+import yaml, pathlib
+local = yaml.safe_load(pathlib.Path.home().joinpath('.portico/portico.yaml').read_text())
+server = yaml.safe_load(open('/opt/zportico/config/portico.yaml'))
+server['vendors'] = local.get('vendors', [])
+server['models_file'] = '/app/config/models.yaml'
+pathlib.Path('/opt/zportico/config/portico.yaml').write_text(yaml.safe_dump(server, sort_keys=False))
+PY
+scp ~/.portico/models.yaml  host:/opt/zportico/config/models.yaml
+scp ~/.portico/secrets.yaml host:/opt/zportico/data/secrets.yaml
+ssh host 'chmod 600 /opt/zportico/data/secrets.yaml && cd /opt/zportico && docker compose restart'
+```
+
+## 公网访问与回环限制
+
+设置/密钥写入只接受回环 Host（`127.0.0.1` / `localhost`）。公网 IP 或反代
+访问时浏览器可以把页面打开，但保存会报「写设置只允许通过本机回环地址访问」。
+推荐 SSH 隧道，而不是把 8787 暴露到公网：
+
+```bash
+ssh -N -L 8787:127.0.0.1:8787 root@<server>
+# http://127.0.0.1:8787
+```
+
+应用没有登录鉴权；公网暴露等于把模型额度和工作区交给所有人。
+
 ## 验证沙箱
 
 在宿主机（原生）或容器内：
