@@ -31,27 +31,15 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # 临时诊断：只校验用户名哈希与密码长度，不打印明文（问题定位后移除）
-      - name: Verify ACR credential shape
+      - name: Check ACR secrets
         env:
           ACR_USERNAME: ${{ secrets.ALIYUN_ACR_USERNAME }}
           ACR_PASSWORD: ${{ secrets.ALIYUN_ACR_PASSWORD }}
         run: |
-          set -eu
-          expected=f7e0d12eb10e1a8109747646aa421e5aa7079660709970061b09e1b9dd798012
-          actual=$(printf '%s' "$ACR_USERNAME" | sha256sum | awk '{print $1}')
-          if [ "$actual" != "$expected" ]; then
-            echo "::error::ALIYUN_ACR_USERNAME 与本地验证的用户名不一致（检查是否填成命名空间/邮箱/AccessKey）"
+          if [ -z "$ACR_USERNAME" ] || [ -z "$ACR_PASSWORD" ]; then
+            echo "::error::缺少 ALIYUN_ACR_USERNAME / ALIYUN_ACR_PASSWORD（Repository secrets）"
             exit 1
           fi
-          if [ "${#ACR_PASSWORD}" -ne 11 ]; then
-            echo "::error::ALIYUN_ACR_PASSWORD 长度与本地验证不一致（期望 11），可能有空格/换行或填错密码类型"
-            exit 1
-          fi
-          echo "credential shape ok"
-
-      - name: Runner egress IP (for ACR allowlist debugging)
-        run: echo "egress_ip=$(curl -s --max-time 5 https://api.ipify.org || echo unknown)"
 
       - name: Log in to Aliyun ACR
         env:
@@ -76,20 +64,35 @@ jobs:
             org.opencontainers.image.version=${{ github.ref_name }}
             org.opencontainers.image.revision=${{ github.sha }}
 
-      - name: Build and push
-        id: build
+      # 先构建并 --load 到本机 daemon；推送交给独立的 docker push 步骤。
+      # 与 riscv-sim 的做法一致：BuildKit 直推 ACR 在 exporting 阶段容易卡住。
+      - name: Build image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
-          push: true
+          load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          # ACR 个人版对 attestation manifest 支持不一，关掉让镜像保持简单
           provenance: false
+
+      - name: Push image to ACR
+        run: |
+          set -eu
+          echo "${{ steps.meta.outputs.tags }}" | while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            echo "==> docker push $tag"
+            docker push "$tag"
+          done
+
+      - name: Verify pushed manifest
+        run: |
+          set -eu
+          first="$(echo "${{ steps.meta.outputs.tags }}" | head -n1)"
+          docker buildx imagetools inspect "$first" | sed -n '1,12p'
 
       - name: Write job summary
         run: |
@@ -100,5 +103,4 @@ jobs:
             echo "${{ steps.meta.outputs.tags }}"
             echo '```'
             echo ""
-            echo "digest: \`${{ steps.build.outputs.digest }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
