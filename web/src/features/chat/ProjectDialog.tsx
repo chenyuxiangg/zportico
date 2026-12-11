@@ -100,7 +100,7 @@ export function ProjectDialog({ workspaces, onClose, onCreated }: ProjectDialogP
             <input
               value={repoUrl}
               onChange={(event) => setRepoUrl(event.target.value)}
-              placeholder="git@github.com:you/repo.git"
+              placeholder="https://github.com/you/repo.git"
               className="h-9 rounded-md border border-line-strong bg-surface px-2.5 font-mono text-13 text-ink focus:outline-none"
             />
           </label>

@@ -259,6 +259,8 @@ async def _run_git(args: list[str], *, timeout_s: float = 300.0) -> None:
         **os.environ,
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_ASKPASS": "/bin/false",
+        # 容器里没有交互终端；首次连接接受 GitHub 新主机键，但拒绝变更后的键
+        "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
     }
     proc = await asyncio.create_subprocess_exec(
         "git",
@@ -280,6 +282,41 @@ async def _run_git(args: list[str], *, timeout_s: float = 300.0) -> None:
         raise InvalidRequest(f"git 操作失败：{' '.join(args[:2])}：{' / '.join(detail)}")
 
 
+def _github_https_url(repo_url: str) -> str | None:
+    """把 GitHub 的 SSH 地址转成 HTTPS；非 GitHub 返回 None。"""
+    match = re.match(r"^git@github\.com:([^/]+/[^/]+?)(?:\.git)?$", repo_url.strip())
+    if match:
+        return f"https://github.com/{match.group(1)}.git"
+    match = re.match(r"^ssh://git@github\.com/([^/]+/[^/]+?)(?:\.git)?$", repo_url.strip())
+    if match:
+        return f"https://github.com/{match.group(1)}.git"
+    return None
+
+
+async def _clone_repo(repo_url: str, workspace: Path) -> None:
+    """克隆仓库；GitHub SSH 没有可用私钥时回退 HTTPS（公开仓库可直接用）。"""
+    try:
+        await _run_git(["clone", "--", repo_url, str(workspace)])
+        return
+    except InvalidRequest as exc:
+        message = str(exc)
+        fallback = _github_https_url(repo_url)
+        if fallback and (
+            "Permission denied (publickey)" in message
+            or "cannot run ssh" in message
+            or "Host key verification failed" in message
+        ):
+            await _run_git(["clone", "--", fallback, str(workspace)])
+            return
+        if "Permission denied (publickey)" in message or "cannot run ssh" in message:
+            raise InvalidRequest(
+                "无法通过 SSH 拉取代码仓：容器没有对应的 SSH 私钥。"
+                "公开仓库请改用 HTTPS 地址（https://github.com/you/repo.git）；"
+                "私有仓库请给容器挂载部署密钥，或改用带凭据的 HTTPS 地址。"
+            ) from exc
+        raise
+
+
 async def _sync_project_workspace(workspace: Path, repo_url: str) -> None:
     """把项目代码仓拉到工作区：空目录 clone，已有仓库 fetch + pull --ff-only。"""
     if workspace.exists() and any(workspace.iterdir()):
@@ -289,7 +326,7 @@ async def _sync_project_workspace(workspace: Path, repo_url: str) -> None:
         await _run_git(["-C", str(workspace), "pull", "--ff-only"])
     else:
         workspace.parent.mkdir(parents=True, exist_ok=True)
-        await _run_git(["clone", "--", repo_url, str(workspace)])
+        await _clone_repo(repo_url, workspace)
     if not is_git_repo(workspace):
         raise InvalidRequest(f"代码仓拉取后仍不是 git 仓库：{workspace}")
 
