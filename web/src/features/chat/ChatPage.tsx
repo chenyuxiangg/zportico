@@ -281,6 +281,19 @@ export function ChatPage() {
     [handleCreateInProject, queryClient],
   )
 
+  const handleRename = useCallback(
+    async (id: string, title: string) => {
+      setRestError(null)
+      try {
+        await api.updateSession(id, { title })
+        await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '重命名失败')
+      }
+    },
+    [queryClient],
+  )
+
   const handleDelete = useCallback(
     async (id: string) => {
       setRestError(null)
@@ -475,6 +488,7 @@ export function ChatPage() {
                 toggleSidebar()
               }}
               onDelete={handleDelete}
+              onRename={handleRename}
               onOpenSettings={() => {
                 setSettingsOpen(true)
                 toggleSidebar()
@@ -494,6 +508,7 @@ export function ChatPage() {
           onCreateProject={() => setProjectDialogOpen(true)}
           onCreateInProject={(projectId) => void handleCreateInProject(projectId)}
           onDelete={handleDelete}
+          onRename={handleRename}
           onOpenSettings={() => setSettingsOpen(true)}
           workspaceLabel={workspaceLabel}
         />
