@@ -278,7 +278,8 @@ async def _run_git(args: list[str], *, timeout_s: float = 300.0) -> None:
         await proc.communicate()
         raise InvalidRequest(f"git 操作超时（{timeout_s:g}s）：{' '.join(args[:2])}") from None
     if proc.returncode != 0:
-        detail = stderr.decode("utf-8", errors="replace").strip().splitlines()[-3:]
+        lines = stderr.decode("utf-8", errors="replace").strip().splitlines()
+        detail = lines[-8:] if lines else ["（git 无 stderr）"]
         raise InvalidRequest(f"git 操作失败：{' '.join(args[:2])}：{' / '.join(detail)}")
 
 
@@ -298,23 +299,22 @@ async def _clone_repo(repo_url: str, workspace: Path) -> None:
     try:
         await _run_git(["clone", "--", repo_url, str(workspace)])
         return
-    except InvalidRequest as exc:
-        message = str(exc)
+    except InvalidRequest as ssh_exc:
         fallback = _github_https_url(repo_url)
-        if fallback and (
-            "Permission denied (publickey)" in message
-            or "cannot run ssh" in message
-            or "Host key verification failed" in message
-        ):
-            await _run_git(["clone", "--", fallback, str(workspace)])
-            return
-        if "Permission denied (publickey)" in message or "cannot run ssh" in message:
-            raise InvalidRequest(
-                "无法通过 SSH 拉取代码仓：容器没有对应的 SSH 私钥。"
-                "公开仓库请改用 HTTPS 地址（https://github.com/you/repo.git）；"
-                "私有仓库请给容器挂载部署密钥，或改用带凭据的 HTTPS 地址。"
-            ) from exc
-        raise
+        if fallback:
+            try:
+                await _run_git(["clone", "--", fallback, str(workspace)])
+                return
+            except InvalidRequest as https_exc:
+                raise InvalidRequest(
+                    "SSH 与 HTTPS 克隆都失败。公开仓库请改用 HTTPS 地址；"
+                    "私有仓库请给容器挂载 SSH deploy key，或使用带凭据的 HTTPS 地址。"
+                    f"\nSSH：{ssh_exc}\nHTTPS：{https_exc}"
+                ) from https_exc
+        raise InvalidRequest(
+            "无法拉取代码仓。GitHub 公开仓库请使用 HTTPS 地址；私有仓库请配置部署密钥。"
+            f"\n{ssh_exc}"
+        ) from ssh_exc
 
 
 async def _sync_project_workspace(workspace: Path, repo_url: str) -> None:

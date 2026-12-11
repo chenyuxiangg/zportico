@@ -34,7 +34,7 @@ POST /api/v1/sessions
 
 - 项目工作区必须在 `agent.allowed_roots` 内，且不能是 allowed root 本身；
 - 工作区已存在且非空时，必须是 git 仓库，否则 400；
-- 公开仓库建议直接填 HTTPS 地址；填 `git@github.com:...` 时，若容器没有 SSH 私钥会自动回退 HTTPS（公开仓库可成功）；
+- 公开仓库建议直接填 HTTPS 地址；填 `git@github.com:...` 时，SSH 克隆失败会自动再尝试 HTTPS（公开仓库可成功）；
 - 私有仓库需要给容器挂载 deploy key（如 `-v ./ssh:/root/.ssh:ro`），或改用带凭据的 HTTPS 地址；
 - 项目对话的 worktree 基线默认项目仓库 HEAD，可在创建会话时传 `base_ref`。
 
