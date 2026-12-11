@@ -73,6 +73,11 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64
           load: true
+          # 与 ali_hy 预推送镜像保持一致，CI 可复用 ACR 中已有的依赖层
+          build-args: |
+            APT_MIRROR=mirrors.tuna.tsinghua.edu.cn
+            PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+            NPM_REGISTRY=https://registry.npmmirror.com
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
