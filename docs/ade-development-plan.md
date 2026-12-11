@@ -184,3 +184,11 @@
 - 使用 `ALIYUN_ACR_USERNAME` / `ALIYUN_ACR_PASSWORD` 两个仓库 Secret；GHA 缓存加速重复构建；
   `provenance: false` 保持单 manifest。
 - 文档：[docs/ci.md](ci.md)（ACR 仓库前提、Secrets、发布与拉取命令、本地复现）。
+
+### CI 首次成功（2026-12-11）
+
+- `v0.1.4`：GitHub Actions 构建 + 推送 ACR 成功，同时更新 `latest`；
+- 镜像压缩后约 210MB / 13 层，运行冒烟通过（health 200、10 插件、bwrap 0.8.0）；
+- 关键改动：Buildx 只 `load`，由独立步骤 `docker push` 推 ACR（Buildx 直推会在
+  `exporting to image` 阶段卡到 60 分钟超时）；登录改为显式 `docker login --password-stdin`；
+- 失败历史：v0.1.0–v0.1.2 ACR 登录 401；v0.1.3 直推超时。

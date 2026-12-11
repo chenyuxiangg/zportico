@@ -4,8 +4,9 @@
 [`.github/workflows/release-image.yml`](../.github/workflows/release-image.yml)：
 
 1. checkout tag 对应的提交；
-2. 用 Buildx 构建 `linux/amd64` 镜像（与 `Dockerfile` / `docker-compose.yml` 相同）；
-3. 推送到阿里云 ACR：
+2. 用 Buildx 构建 `linux/amd64` 镜像并 `--load` 到本机 Docker daemon
+   （与 `Dockerfile` / `docker-compose.yml` 相同）；
+3. 用 `docker push` 逐个 tag 推送到阿里云 ACR：
    `crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico`
 
 普通分支 push 和 Pull Request **不会**触发该工作流。
@@ -54,13 +55,29 @@ git push origin v0.1.0
 docker pull crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico:v0.1.0
 ```
 
+## 为什么用 `docker push` 而不是 Buildx 直推
+
+实测 Buildx 直推（`push: true`）在 ACR 个人版上会卡在 `exporting to image`，
+60 分钟超时被取消；构建本身已经完成。现在改成：
+
+```yaml
+docker/build-push-action  # load: true，只构建
+docker push               # 独立步骤，逐 tag 推送
+docker buildx imagetools inspect  # 回读 manifest
+```
+
+这与 `riscv-sim` 仓库的做法一致（同一个 ACR、同一个 GitHub runner）。
+本项目镜像压缩后约 **210MB / 13 层**，v0.1.4 已用该路径成功推送。
+
 ## 工作流细节
 
-- 运行环境：`ubuntu-24.04` + `docker/setup-buildx-action`；
+- 运行环境：`ubuntu-24.04`（GitHub 托管）+ `docker/setup-buildx-action`；
 - 平台：仅 `linux/amd64`（与当前 bubblewrap / 镜像验证环境一致）；
 - 缓存：`type=gha`，重复构建会复用 npm/pip 层；
 - `provenance: false`：ACR 个人版对 attestation manifest 支持不一，保持单 manifest；
-- 构建失败（源码、npm/pip、登录、推送）都会让工作流红灯，不会产生半成品 tag。
+- 构建失败（源码、npm/pip、登录、推送）都会让工作流红灯，不会产生半成品 tag；
+- 失败历史：`v0.1.0`–`v0.1.2` 因 ACR 登录 401，`v0.1.3` 因 Buildx 直推超时；
+  `v0.1.4` 是首个成功发布（含 `latest`）。
 
 ## 本地复现
 

@@ -82,11 +82,11 @@ jobs:
       - name: Push image to ACR
         run: |
           set -eu
-          echo "${{ steps.meta.outputs.tags }}" | while IFS= read -r tag; do
+          while IFS= read -r tag; do
             [ -n "$tag" ] || continue
             echo "==> docker push $tag"
             docker push "$tag"
-          done
+          done <<< "${{ steps.meta.outputs.tags }}"
 
       - name: Verify pushed manifest
         run: |
