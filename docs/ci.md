@@ -1,125 +1,77 @@
-# CI：打 tag 自动构建并推送 ACR
+# CI：tag 触发 self-hosted runner，构建并推送 ACR
 
-仓库使用 GitHub Actions。每次向 GitHub **推送 tag**（任何 tag）都会触发
-[`.github/workflows/release-image.yml`](../.github/workflows/release-image.yml)：
+仓库使用 GitHub Actions，但 **runner 运行在 `ali_hy`**（cn-heyuan），构建与推送都走同地域
+**VPC 端点**，不再从 GitHub 美国机房跨境上传镜像。
 
-1. checkout tag 对应的提交；
-2. 用 Buildx 构建 `linux/amd64` 镜像并 `--load` 到本机 Docker daemon
-   （与 `Dockerfile` / `docker-compose.yml` 相同）；
-3. 用 `docker push` 逐个 tag 推送到阿里云 ACR：
-   `crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico`
+```
+git push tag
+  → GitHub Actions（只负责调度）
+  → ali_hy self-hosted runner
+      → git fetch tag（GITHUB_TOKEN）
+      → docker build --provenance=false
+      → docker login / docker push → VPC ACR
+```
 
-普通分支 push 和 Pull Request **不会**触发该工作流。
+## Runner
 
-## 一次性准备
+- 主机：`ali_hy`（Ubuntu 22.04，Docker 29，root）
+- 安装目录：`/opt/actions-runner`
+- 标签：`self-hosted,linux,x64,zportico`
+- systemd：`/etc/systemd/system/actions-runner-zportico.service`
+  （直接执行 `run.sh`；当前 runner 包没有自带 `svc.sh`）
+- 注册名：`zportico-runner-2`
 
-### 1. ACR 仓库
+常用命令：
 
-在阿里云「容器镜像服务 → 个人实例」（地域：**cn-heyuan**）中确认：
+```bash
+systemctl status actions-runner-zportico.service
+systemctl restart actions-runner-zportico.service
+journalctl -u actions-runner-zportico.service -n 50 --no-pager
+```
 
-- 命名空间：`zyzs`
-- 仓库：`zportico`
+新增/重新注册 runner 需要仓库一次性的 registration token
+（Settings → Actions → Runners → New self-hosted runner → Linux x64）。
 
-仓库地址应与工作流里的 `IMAGE_NAME` 一致。若仓库还没有，先在控制台创建（私有即可）。
+## Workflow
 
-### 2. GitHub Secrets
+`release-image.yml` 故意**不使用任何 `actions/*` 官方 action**：这台机器从 GitHub
+下载 action 很慢，之前 `actions/checkout` 会卡在 `Set up job`。现在全部用 shell：
 
-在 GitHub 仓库 **Settings → Secrets and variables → Actions** 添加：
+1. `git init` + `git fetch --depth 1 origin "$GITHUB_REF"`（带 `GITHUB_TOKEN`）
+2. `docker login` 到 VPC ACR（Secrets：`ALIYUN_ACR_USERNAME` / `ALIYUN_ACR_PASSWORD`）
+3. `docker build --provenance=false`（镜像 tag = Git tag，另推 `latest`）
+4. `docker push` + `docker manifest inspect` 回读
 
-| Secret | 值 |
-| --- | --- |
-| `ALIYUN_ACR_USERNAME` | ACR 访问凭证里的用户名（阿里云账号或 RAM 用户） |
-| `ALIYUN_ACR_PASSWORD` | ACR 访问凭证里设置的固定密码（不是阿里云登录密码） |
+镜像 tag 规则：
 
-建议用只授予该 ACR 仓库推送权限的 RAM 用户，密码定期轮换；泄露后立即在
-ACR 控制台重置访问凭证并更新 Secret。
+- 每个 Git tag 对应同名镜像 tag（含 `/` 的 tag 会替换成 `-`）
+- `latest` 每次 tag 更新
+
+## 镜像与缓存
+
+- 镜像仓库：`crpi-d990qy21vgojj2m7-vpc.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico`
+- 公网等价地址（给 VPC 外使用）：
+  `crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico`
+- Dockerfile 把依赖层（只依赖 `pyproject.toml`）和源码层分开；改业务代码只重建小层
+- 构建缓存使用 runner 本机 `/opt/actions-runner/.buildx-cache`，不走 GHA 跨境缓存
 
 ## 发布
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.9
+git push origin v0.1.9
 ```
 
-推送后在仓库 **Actions → Release image to Aliyun ACR** 查看进度；成功时 Job Summary
-会列出镜像 tag 与 digest。
-
-镜像 tag：
-
-- `v0.1.0`（即 Git tag 名；含 `/` 的 tag 会被 metadata-action 规范化成 `-`）
-- `latest`（每次 tag 都会移动）
-
-拉取：
+Actions 成功后到 `ali_hy`：
 
 ```bash
-docker pull crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico:v0.1.0
+cd /opt/zportico && ./update.sh
 ```
 
-## 为什么用 `docker push` 而不是 Buildx 直推
+## 已知问题
 
-实测 Buildx 直推（`push: true`）在 ACR 个人版上会卡在 `exporting to image`，
-60 分钟超时被取消；构建本身已经完成。现在改成：
-
-```yaml
-docker/build-push-action  # load: true，只构建
-docker push               # 独立步骤，逐 tag 推送
-docker buildx imagetools inspect  # 回读 manifest
-```
-
-这与 `riscv-sim` 仓库的做法一致（同一个 ACR、同一个 GitHub runner）。
-本项目镜像压缩后约 **210MB / 13 层**，v0.1.4 已用该路径成功推送。
-
-## 推送大层卡住时
-
-GitHub runner 推公共 ACR 端点时，数百 MB 的依赖层可能长时间没有进度。项目已把 Dockerfile
-拆成「依赖层（只依赖 pyproject）→ 源码层」：改业务代码只重推小层；首次/依赖变更时仍可能较慢。
-若 CI 长时间停在 `Push image to ACR`，可在 `ali_hy`（同地域）用 VPC 端点构建并推送，
-再执行 `/opt/zportico/update.sh`，不必阻塞发布。
-
-## 工作流细节
-
-- 运行环境：`ubuntu-24.04`（GitHub 托管）+ `docker/setup-buildx-action`；
-- 平台：仅 `linux/amd64`（与当前 bubblewrap / 镜像验证环境一致）；
-- 缓存：`type=gha`，重复构建会复用 npm/pip 层；
-- `provenance: false`：ACR 个人版对 attestation manifest 支持不一，保持单 manifest；
-- 构建失败（源码、npm/pip、登录、推送）都会让工作流红灯，不会产生半成品 tag；
-- 失败历史：`v0.1.0`–`v0.1.2` 因 ACR 登录 401，`v0.1.3` 因 Buildx 直推超时；
-  这些失败 tag 已删除；成功发布为 `v0.1.4`（首个）与 `v0.1.5`（登录鉴权），
-  `latest` 指向最新成功 tag。
-
-## 本地复现
-
-```bash
-# 只构建，不推送
-docker buildx build --platform linux/amd64 -t zportico:local .
-
-# 登录 ACR 后手动推送（一般不需要）
-docker login crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com
-docker tag zportico:local crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico:manual
-docker push crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico:manual
-```
-
-## 常见失败
-
-### `Log in to Aliyun ACR` 报 `unauthorized: authentication required`
-
-说明 ACR 拒绝了 Secrets 里的用户名/密码，构建与推送还没开始。按顺序检查：
-
-1. **Secret 类型**：必须放在 **Settings → Secrets and variables → Actions → Repository secrets**；
-   放在 Environment secrets / Dependabot secrets 里，工作流默认读不到（账号为空同样会 401）。
-2. **Secret 名称**：精确为 `ALIYUN_ACR_USERNAME`、`ALIYUN_ACR_PASSWORD`，不要有前后空格。
-3. **用户名**：阿里云「容器镜像服务 → 个人实例 → 访问凭证」里显示的用户名（通常是阿里云账号或 RAM 用户），
-   **不是**命名空间 `zyzs`，也不是 AccessKey ID。
-4. **密码**：同一页面设置的 **Registry 登录密码**，不是阿里云登录密码，也不是 AccessKey Secret。
-5. **权限**：RAM 用户需要该实例/命名空间的推送权限（如 `AliyunContainerRegistryFullAccess`）。
-6. **网络**：使用公网地址；如果 ACR 开了 VPC/私有端点或 IP 白名单，GitHub 托管 runner 连不上。
-
-本地先验证同一组凭证：
-
-```bash
-echo "$ACR_PASSWORD" | docker login crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com \
-  -u "$ACR_USERNAME" --password-stdin
-```
-
-成功后再更新 GitHub Secrets，然后到 Actions 打开失败的 run → **Re-run all jobs**；
-或者重新打一个 tag（例如 `v0.1.1`）触发。登录失败不会产生任何镜像，也不会占用 `latest`。
+- 旧 runner `zportico-runner` 仍有一个卡住的 v0.1.8 历史 job；等它超时后在
+  GitHub → Settings → Actions → Runners 删除旧 runner 即可，不影响新 runner。
+- 如果仓库是 **public**，self-hosted runner 有被不可信 PR 执行代码的风险；
+  建议仓库私有，或至少只允许自己合并 PR。
+- 私有仓库的 checkout 依赖 `GITHUB_TOKEN` 的 `contents:read`；需要额外私有依赖时再配凭据。
