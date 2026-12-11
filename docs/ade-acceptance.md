@@ -118,3 +118,9 @@ PY
 - 界面截图：`docs/assets/ade-ui-projects.png`、`ade-ui-project-dialog.png`、
   `ade-ui-tools-hidden.png`、`ade-ui-settings-mobile-tabs.png`；
 - 工具调用默认隐藏，待审批卡片保留；手机设置导航在顶部横向排列（5 个 tab，同一行）。
+
+
+## 13. 轨迹分页（2026-12-11）
+
+10 轮 / 1107 条事件的会话，修复前轨迹最多 5 页只显示 6 轮；修复后完整显示 10 轮。
+截图：`docs/assets/ade-ui-trajectory-10.png`。
