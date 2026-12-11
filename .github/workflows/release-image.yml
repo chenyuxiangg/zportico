@@ -14,13 +14,14 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  REGISTRY: crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com
-  IMAGE_NAME: crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico
+  # ali_hy 上的 self-hosted runner 走 VPC 端点推送（同地域、不走公网）
+  REGISTRY: crpi-d990qy21vgojj2m7-vpc.cn-heyuan.personal.cr.aliyuncs.com
+  IMAGE_NAME: crpi-d990qy21vgojj2m7-vpc.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico
 
 jobs:
   build-and-push:
     name: Build and push linux/amd64 image
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, zportico]
     timeout-minutes: 60
     # 删除 tag 也会触发 push 事件，这里跳过，避免 checkout 已删除的 ref
     if: ${{ !github.event.deleted }}
@@ -80,8 +81,9 @@ jobs:
             NPM_REGISTRY=https://registry.npmmirror.com
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # 本机构建缓存，避免跨境 GHA 缓存
+          cache-from: type=local,src=/opt/actions-runner/.buildx-cache
+          cache-to: type=local,dest=/opt/actions-runner/.buildx-cache,mode=max
           provenance: false
 
       - name: Push image to ACR
