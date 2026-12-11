@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import FastAPI
 
 from .. import __version__
+from .auth import AuthMiddleware
 from .config import KernelConfig, load_config
 from .kernel import Kernel
 
@@ -37,6 +38,8 @@ def create_app(
         openapi_url="/api/openapi.json",
     )
     app.state.kernel = kernel
+    # 密码由 PORTICO_AUTH_PASSWORD 提供；未设置时中间件直接放行。
+    app.add_middleware(AuthMiddleware)
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> dict[str, Any]:

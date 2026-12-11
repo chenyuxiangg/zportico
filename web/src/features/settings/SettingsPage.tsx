@@ -894,6 +894,19 @@ export function SettingsPage({
                   ) : null}
                 </div>
 
+                <div className="flex items-center justify-between rounded-[var(--radius-card)] border border-line bg-surface px-3 py-2">
+                  <span className="text-13 text-ink-2">登录会话</span>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      void api.logout().then(() => window.location.reload())
+                    }}
+                  >
+                    退出登录
+                  </Button>
+                </div>
+
                 <div className="flex flex-col gap-2">
                   <SectionHeader title="密钥">
                   </SectionHeader>

@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import inspect
 import json
 import logging
 import re
 import sqlite3
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -30,7 +32,23 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.exceptions import HTTPException
 
 from portico import __version__
-from portico.kernel.errors import Conflict, GatewayError, InvalidRequest, NotFound, PermissionDenied
+from portico.kernel.auth import (
+    COOKIE_NAME,
+    auth_enabled,
+    auth_password,
+    cookie_secure,
+    is_authenticated,
+    issue_session,
+)
+from portico.kernel.errors import (
+    AuthError,
+    Conflict,
+    GatewayError,
+    InvalidRequest,
+    NotFound,
+    PermissionDenied,
+    RateLimited,
+)
 from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS, is_sensitive_path
 from portico.kernel.plugins import affected_plugin_ids
 from portico.kernel.prompt import build_system_blocks
@@ -163,8 +181,10 @@ def _require_local_origin(request: Request) -> None:
     """
     host = request.headers.get("host") or ""
     name = _host_name(host)
-    if name not in _LOOPBACK_HOSTS and not name.startswith("127."):
-        raise PermissionDenied("写设置只允许通过本机回环地址访问（127.0.0.1 / localhost）")
+    # 登录鉴权开启且已登录时，允许从公网 Host 写设置；鉴权关闭/未登录仍只允许回环。
+    if not (auth_enabled() and is_authenticated(request)):
+        if name not in _LOOPBACK_HOSTS and not name.startswith("127."):
+            raise PermissionDenied("写设置只允许通过本机回环地址访问（127.0.0.1 / localhost）")
     origin = request.headers.get("origin")
     if origin:
         expected = f"{request.url.scheme}://{host}"
@@ -483,6 +503,44 @@ class AgentUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     agent: dict[str, Any]
+
+
+class LoginIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    password: str = Field(min_length=1, max_length=256)
+
+
+class AuthOut(BaseModel):
+    enabled: bool
+    authenticated: bool
+
+
+#: 简单登录限速：每 IP 每分钟最多 10 次失败。
+_LOGIN_WINDOW_S = 60.0
+_LOGIN_MAX_FAILURES = 10
+_LOGIN_ATTEMPTS: dict[str, list[float]] = {}
+
+
+def _login_guard(ip: str) -> None:
+    now = time.monotonic()
+    attempts = [item for item in _LOGIN_ATTEMPTS.get(ip, []) if now - item < _LOGIN_WINDOW_S]
+    _LOGIN_ATTEMPTS[ip] = attempts
+    if len(attempts) >= _LOGIN_MAX_FAILURES:
+        raise RateLimited("登录尝试过多，请一分钟后再试")
+
+
+def _login_failed(ip: str) -> None:
+    _LOGIN_ATTEMPTS.setdefault(ip, []).append(time.monotonic())
+
+
+def _login_succeeded(ip: str) -> None:
+    _LOGIN_ATTEMPTS.pop(ip, None)
+
+
+def reset_login_attempts() -> None:
+    """测试用：清空限速状态。"""
+    _LOGIN_ATTEMPTS.clear()
 
 
 class AgentSettingsOut(BaseModel):
@@ -1007,6 +1065,38 @@ class Plugin(PluginBase):
         )
         cfg: Config = self._ctx.config
         runtime = self._ctx.runtime
+
+        @router.get("/auth/status", response_model=AuthOut, summary="登录状态")
+        async def auth_status(request: Request) -> AuthOut:
+            return AuthOut(enabled=auth_enabled(), authenticated=is_authenticated(request))
+
+        @router.post("/auth/login", response_model=AuthOut, summary="密码登录")
+        async def auth_login(request: Request, body: LoginIn, response: Response) -> AuthOut:
+            password = auth_password()
+            if not password:
+                return AuthOut(enabled=False, authenticated=True)
+            ip = request.client.host if request.client else "unknown"
+            _login_guard(ip)
+            if not hmac.compare_digest(password, body.password):
+                _login_failed(ip)
+                raise AuthError("密码错误")
+            _login_succeeded(ip)
+            token, max_age = issue_session(password)
+            response.set_cookie(
+                COOKIE_NAME,
+                token,
+                max_age=max_age,
+                httponly=True,
+                samesite="lax",
+                secure=cookie_secure(),
+                path="/",
+            )
+            return AuthOut(enabled=True, authenticated=True)
+
+        @router.post("/auth/logout", response_model=AuthOut, summary="退出登录")
+        async def auth_logout(response: Response) -> AuthOut:
+            response.delete_cookie(COOKIE_NAME, path="/")
+            return AuthOut(enabled=auth_enabled(), authenticated=False)
 
         @router.get("/health", response_model=HealthOut, summary="健康检查")
         async def health(request: Request) -> HealthOut:
