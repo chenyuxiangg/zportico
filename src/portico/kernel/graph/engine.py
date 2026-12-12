@@ -169,6 +169,20 @@ class GraphRun:
         state.status = NodeStatus.WaitingHuman
         return state
 
+    def decide_human(self, node_id: str, *, approved: bool) -> NodeState:
+        """人工决策：批准 → Completed（发布输入作为产出）；驳回 → Cancelled。"""
+        state = self._require(node_id, NodeStatus.WaitingHuman)
+        if approved:
+            state.status = NodeStatus.Completed
+            state.output = state.input
+            publish(self.graph, node_id, state.input, self.edge_states)
+        else:
+            state.status = NodeStatus.Cancelled
+        self._cascade_skip()
+        self._refresh_ready()
+        self._check_settle()
+        return state
+
     def write_edge(self, edge_id: str, data: Any) -> None:
         """显式向一条边写数据（人工节点 / 外部注入）。"""
         edge = next((edge for edge in self.graph.edges if edge.id == edge_id), None)

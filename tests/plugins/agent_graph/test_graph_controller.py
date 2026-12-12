@@ -124,3 +124,22 @@ async def test_skip_cascades(service, graph_controller_cls):
     recovered = service.run_for("s1")
     assert recovered.node_states["b"].status is NodeStatus.Skipped
     assert recovered.node_states["end"].status is NodeStatus.Skipped
+
+
+async def test_human_decision_resumes(service, graph_controller_cls):
+    controller = _bound(service, graph_controller_cls)
+    await controller.execute(
+        "graph_activate", {"node_id": "enter"}, context={"session_id": "s1"}
+    )
+    await controller.execute(
+        "graph_complete", {"node_id": "enter", "output": {}}, context={"session_id": "s1"}
+    )
+    await controller.execute(
+        "graph_human", {"node_id": "a"}, context={"session_id": "s1"}
+    )
+    assert service.run_for("s1").node_states["a"].status is NodeStatus.WaitingHuman
+    result = controller.decide_human("s1", "a", approved=True)
+    assert result["status"] == "Completed"
+    recovered = service.run_for("s1")
+    assert recovered.node_states["a"].status is NodeStatus.Completed
+    assert recovered.node_states["b"].status is NodeStatus.Ready

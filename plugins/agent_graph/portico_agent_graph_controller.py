@@ -311,6 +311,21 @@ class GraphController:
         self._session_model.pop(session_id, None)
         self._session_workspace.pop(session_id, None)
 
+    def decide_human(self, session_id: str, node_id: str, *, approved: bool) -> dict[str, Any]:
+        """人工决策端点：WaitingHuman → Completed / Cancelled 并落库。"""
+        run = self._run(session_id)
+        state = run.decide_human(node_id, approved=approved)
+        self._service.save_run(session_id, run)
+        self._emit(
+            "graph.node.human_decided",
+            {"session_id": session_id, "node_id": node_id, "approved": approved},
+        )
+        return {
+            "node_id": node_id,
+            "status": state.status.value,
+            "run_status": run.status.value,
+        }
+
     # ---- tool_provider ----
 
     def tools(self) -> list[ToolSpec]:

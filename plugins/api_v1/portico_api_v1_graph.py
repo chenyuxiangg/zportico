@@ -12,6 +12,7 @@ from fastapi import APIRouter
 
 from portico.kernel.errors import InvalidRequest, NotFound
 from portico.kernel.graph import (
+    GRAPH_CONTROLLER_CAPABILITY,
     GRAPH_ENGINE_CAPABILITY,
     GraphDefinition,
     GraphLoadError,
@@ -139,3 +140,19 @@ def register_graph_routes(router: APIRouter, *, runtime: Any) -> None:
         if snapshot is None:
             raise NotFound(f"会话 {session_id} 未绑定图")
         return snapshot
+
+    @router.post(
+        "/sessions/{session_id}/graph/nodes/{node_id}/decision",
+        summary="人工决策（graph_human 节点恢复）",
+    )
+    async def decide_graph_node(session_id: str, node_id: str, body: dict) -> dict[str, Any]:
+        decision = str(body.get("decision") or "")
+        if decision not in ("approved", "rejected"):
+            raise InvalidRequest("decision 必须是 approved 或 rejected")
+        controller = runtime.capabilities.get(GRAPH_CONTROLLER_CAPABILITY)
+        if controller is None:
+            raise NotFound("图控制器未启用")
+        try:
+            return controller.decide_human(session_id, node_id, approved=decision == "approved")
+        except Exception as exc:  # noqa: BLE001 - 非 WaitingHuman 等统一转 400
+            raise InvalidRequest(str(exc)) from exc
