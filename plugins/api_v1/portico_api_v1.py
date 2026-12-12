@@ -1811,11 +1811,19 @@ class Plugin(PluginBase):
             session_id: str,
             cursor: str | None = Query(default=None, description="游标"),
             limit: int = Query(default=200, ge=1, le=cfg.max_page_size),
+            types: str | None = Query(
+                default=None,
+                description="逗号分隔的事件类型；轨迹只取 turn/step/tool 账本事件",
+            ),
         ) -> EventListOut:
             if self.store.get_session(session_id) is None:
                 raise NotFound(f"未知会话：{session_id}")
+            selected = [item.strip() for item in (types or "").split(",") if item.strip()]
             items, next_cursor = self.store.list_events(
-                session_id=session_id, cursor=cursor, limit=limit
+                session_id=session_id,
+                cursor=cursor,
+                limit=limit,
+                types=selected or None,
             )
             return EventListOut(items=[EventOut(**item) for item in items], next_cursor=next_cursor)
 

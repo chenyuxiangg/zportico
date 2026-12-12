@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 
-import type { ApprovalDecision, Message } from '../../api/types'
+import type { ApprovalDecision, Message, ToolApproval } from '../../api/types'
 import { formatTime } from '../../lib/format'
 import { Markdown } from '../../components/Markdown'
 import { ErrorBar } from './ErrorBar'
@@ -25,6 +25,8 @@ interface MessageListProps {
   decidingTool?: boolean
   /** 还在等确认的 call_id（刷新后历史里的卡片也要能批准）。 */
   pendingCallIds?: Set<string>
+  /** 服务端 pending 审批记录：即使消息里没有对应 function_call，也要显示卡片。 */
+  pendingApprovals?: ToolApproval[]
 }
 
 const TOOL_ACTIVITY: Record<string, string> = {
@@ -71,6 +73,7 @@ export function MessageList({
   onDecideTool,
   decidingTool,
   pendingCallIds,
+  pendingApprovals,
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const stickRef = useRef(true)
@@ -115,9 +118,15 @@ export function MessageList({
 
   // 新消息或流式增量：只有用户本来就在底部时才跟随，避免打断阅读历史
   useEffect(() => {
-    if (pendingUser) stickRef.current = true
     if (stickRef.current) scrollToBottom()
-  }, [pendingUser, messages.length, stream.text, stream.reasoning, stream.status])
+  }, [messages.length, stream.text, stream.reasoning, stream.status])
+
+  // 只在“刚发出用户消息”这一刻拉到底；之后用户上滑不再被每帧重置
+  useEffect(() => {
+    if (!pendingUser) return
+    stickRef.current = true
+    scrollToBottom()
+  }, [pendingUser])
 
   const empty = messages.length === 0 && !pendingUser && stream.status === 'idle'
   // 调用与结果在库里是两条记录：结果并进调用卡片，单独的结果条目不再重复渲染
@@ -135,6 +144,17 @@ export function MessageList({
     visible
       .filter((message) => message.item_type === 'function_call')
       .map((message) => callIdOf(message)),
+  )
+  const streamPendingIds = new Set(
+    stream.tools.filter((tool) => pending.has(tool.call_id)).map((tool) => tool.call_id),
+  )
+  // 会话在“审批挂起”后结束/刷新时，function_call 消息可能不存在；
+  // 用服务端 pending 记录补卡片，否则用户只看到对话停住。
+  const orphanApprovals = (pendingApprovals ?? []).filter(
+    (approval) =>
+      pending.has(approval.call_id) &&
+      !visiblePendingCallIds.has(approval.call_id) &&
+      !streamPendingIds.has(approval.call_id),
   )
 
   return (
@@ -181,6 +201,23 @@ export function MessageList({
           </div>
         )
       })}
+
+      {orphanApprovals.map((approval) => (
+        <ToolCallCard
+          key={approval.call_id}
+          tool={{
+            call_id: approval.call_id,
+            name: approval.name,
+            arguments: JSON.stringify(approval.arguments),
+            requires_approval: true,
+            awaitingApproval: true,
+            status: '待确认',
+            reason: '等待人工确认',
+          }}
+          onDecide={onDecideTool}
+          deciding={decidingTool}
+        />
+      ))}
 
       {pendingUser ? (
         <div className="flex justify-end">

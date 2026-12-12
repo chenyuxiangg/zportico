@@ -182,6 +182,7 @@ function WorktreeTab({ session }: { session: Session }) {
     queryKey: ['worktree', session.id],
     queryFn: () => api.getWorktree(session.id),
     enabled: session.worktree_status === 'active' || session.worktree_status === 'merged',
+    refetchInterval: 3000,
     retry: false,
   })
   const status = statusQuery.data

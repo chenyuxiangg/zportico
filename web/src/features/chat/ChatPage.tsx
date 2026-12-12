@@ -590,6 +590,7 @@ export function ChatPage() {
                 onDecideTool={handleDecideTool}
                 decidingTool={decidingTool}
                 pendingCallIds={pendingCallIds}
+                pendingApprovals={approvalsQuery.data?.items ?? []}
               />
             ) : view === 'events' ? (
               <TrajectoryView sessionId={activeSessionId} />

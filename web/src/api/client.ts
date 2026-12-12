@@ -216,9 +216,16 @@ export const api = {
   reloadCatalog: () => request<CatalogResponse>('/catalog/reload', { method: 'POST' }),
 
   /** 会话事件流（列表接口返回的是瘦身载荷）。 */
-  listEvents: (sessionId: string, opts: { cursor?: string; limit?: number } = {}) =>
+  listEvents: (
+    sessionId: string,
+    opts: { cursor?: string; limit?: number; types?: string } = {},
+  ) =>
     request<EventListResponse>(
-      `/sessions/${encodeURIComponent(sessionId)}/events${query({ cursor: opts.cursor, limit: opts.limit })}`,
+      `/sessions/${encodeURIComponent(sessionId)}/events${query({
+        cursor: opts.cursor,
+        limit: opts.limit,
+        types: opts.types,
+      })}`,
     ),
 
   /** 一轮生成的事件流（完整载荷，用于回放）。 */

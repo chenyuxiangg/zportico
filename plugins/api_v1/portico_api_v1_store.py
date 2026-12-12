@@ -562,11 +562,20 @@ class SessionStore:
         }
 
     def list_events(
-        self, *, session_id: str, cursor: str | None = None, limit: int = 200
+        self,
+        *,
+        session_id: str,
+        cursor: str | None = None,
+        limit: int = 200,
+        types: list[str] | None = None,
     ) -> tuple[list[dict[str, Any]], str | None]:
-        """按时间升序返回事件流，游标分页；载荷是瘦身过的摘要。"""
+        """按时间升序返回事件流，游标分页；可按事件类型过滤（轨迹只取账本事件）。"""
         sql = "SELECT * FROM session_events WHERE session_id = ?"
         params: list[Any] = [session_id]
+        if types:
+            placeholders = ",".join("?" for _ in types)
+            sql += f" AND type IN ({placeholders})"
+            params.extend(types)
         if cursor:
             created_at, ident = decode_cursor(cursor)
             sql += " AND (created_at > ? OR (created_at = ? AND id > ?))"

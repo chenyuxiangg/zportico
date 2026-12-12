@@ -60,6 +60,7 @@ OPENAI_COMPATIBLE_PROVIDERS: frozenset[str] = frozenset(
         "moonshot",
         "zai",
         "minimax",
+        "volcengine",
         "dashscope",
         "together_ai",
         "togetherai",
