@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
-import type { ApprovalDecision, Project, RequestOverrides } from '../../api/types'
+import type { ApprovalDecision, GraphSnapshot, Project, RequestOverrides } from '../../api/types'
 import { draftKey, useUiStore } from '../../lib/uiStore'
 import { useMediaQuery, MOBILE_QUERY } from '../../lib/useMediaQuery'
 import { Composer } from './Composer'
@@ -152,6 +152,20 @@ export function ChatPage() {
       void queryClient.invalidateQueries({ queryKey: ['worktree'] })
     },
   })
+
+  // 图工具结果携带最新快照（meta.graph）：直接写入查询缓存，避免等轮询间隔。
+  const latestGraph = useMemo(() => {
+    for (let index = state.tools.length - 1; index >= 0; index -= 1) {
+      const graph = state.tools[index]?.meta?.graph
+      if (graph && typeof graph === 'object') return graph as GraphSnapshot
+    }
+    return null
+  }, [state.tools])
+
+  useEffect(() => {
+    if (!activeSessionId || !latestGraph) return
+    queryClient.setQueryData(['session-graph', activeSessionId], latestGraph)
+  }, [activeSessionId, latestGraph, queryClient])
 
   const sessions = sessionsQuery.data?.items ?? []
   const projects = projectsQuery.data?.items ?? []

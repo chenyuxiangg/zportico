@@ -394,7 +394,10 @@ class GraphController:
             raise KeyError(f"未知图控制工具：{name}")
         result = handler(run, dict(arguments or {}))
         self._service.save_run(session_id, run)
-        return ToolResult(value=result, meta={"tool": name, "run_status": run.status.value})
+        return ToolResult(
+            value=result,
+            meta={"tool": name, "run_status": run.status.value, "graph": run.snapshot()},
+        )
 
     # ---- 子 Agent / 子图派发 ----
 
@@ -402,7 +405,14 @@ class GraphController:
         node_id = _require_str(arguments, "node_id")
         instruction = arguments.get("instruction")
         result = await self._dispatch(session_id, node_id, instruction)
-        return ToolResult(value=result, meta={"tool": "graph_dispatch", "node_id": node_id})
+        return ToolResult(
+            value=result,
+            meta={
+                "tool": "graph_dispatch",
+                "node_id": node_id,
+                "graph": self._run(session_id).snapshot(),
+            },
+        )
 
     async def _advance_tool(self, session_id: str) -> ToolResult:
         run = self._run(session_id)
@@ -440,7 +450,7 @@ class GraphController:
         )
         return ToolResult(
             value={"dispatched": results, "run_status": run.status.value},
-            meta={"tool": "graph_advance", "count": len(results)},
+            meta={"tool": "graph_advance", "count": len(results), "graph": run.snapshot()},
         )
 
     async def _dispatch(
