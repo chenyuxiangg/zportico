@@ -54,6 +54,9 @@ jobs:
           password=$(printf '%s' "$ACR_PASSWORD" | tr -d '\r\n')
           printf '%s' "$password" | docker login --username "$username" --password-stdin "$REGISTRY"
 
+      - name: Compute app version
+        run: echo "APP_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
       - name: Build and test dev image
         run: |
           set -eu
@@ -62,6 +65,7 @@ jobs:
             --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
             --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
             --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+            --build-arg APP_VERSION="${APP_VERSION}" \
             -t "${IMAGE}:dev" .
           docker run --rm -e CI=1 "${IMAGE}:dev" sh -c 'cd /app && PYTHONPATH=src python -m pytest tests -q && cd web && npx tsc --noEmit && npx vitest run && PLAYWRIGHT_CHROMIUM=/usr/bin/chromium npx playwright test'
 
@@ -74,6 +78,7 @@ jobs:
             --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
             --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
             --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+            --build-arg APP_VERSION="${APP_VERSION}" \
             -t "${IMAGE}:${TAG}" -t "${IMAGE}:latest" .
           echo "TAG=${TAG}" >> "$GITHUB_ENV"
 

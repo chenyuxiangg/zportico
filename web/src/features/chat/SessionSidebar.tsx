@@ -4,6 +4,7 @@ import { Pencil, RefreshCw, Settings } from 'lucide-react'
 import type { Project, Session } from '../../api/types'
 import { ChevronIcon, PlusIcon, TrashIcon } from '../../components/icons'
 import { formatTime } from '../../lib/format'
+import { APP_VERSION } from '../../lib/version'
 
 interface SessionSidebarProps {
   sessions: Session[]
@@ -207,7 +208,7 @@ export function SessionSidebar({
           Z
         </span>
         <span className="font-brand text-15 font-semibold tracking-tight text-ink">ZPortico</span>
-        <span className="ml-auto text-[10.5px] text-ink-3">v0.1.0</span>
+        <span className="ml-auto text-[10.5px] text-ink-3">v{APP_VERSION}</span>
       </div>
 
       <div className="flex gap-1.5 px-3 pb-2.5">
