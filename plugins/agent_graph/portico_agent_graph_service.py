@@ -77,6 +77,11 @@ class GraphService:
     def list_models(self) -> list[dict[str, Any]]:
         return self._store.list_models()
 
+    def delete_model(self, graph_id: str) -> None:
+        """从目录删除一张图资产（内存缓存 + 存储）。"""
+        self._catalog.pop(graph_id, None)
+        self._store.delete_model(graph_id)
+
     def _compile_from_payload(self, payload: str, graph_id: str) -> CompiledGraph:
         definition = GraphDefinition.model_validate(json.loads(payload))
         compiled = compile_graph(definition, graph_hash_of(definition), payload)
