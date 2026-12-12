@@ -202,6 +202,7 @@ td code{font-size:12px}
           <tr><td>中途插话</td><td>先<b>暂停回答</b>（挂起图，等用户说完再继续）</td></tr>
           <tr><td>clarify 回环</td><td><b>复用 tool_resume</b>：提问建模为图控制工具 <code>graph_ask_user</code>（<code>requires_approval</code>），走审批挂起 + 恢复</td></tr>
           <tr><td>主 Agent 工具面</td><td><b>只能用图控制工具</b>（纯调度器，实际工作全交给子 Agent）</td></tr>
+          <tr><td>节点模型</td><td>可选 <code>node.model</code>（模型别名或 provider/model）+ <code>node.reasoning_effort</code>（思考强度，如 low/medium/high）覆盖子 Agent，缺省继承会话；主 Agent 恒用会话模型</td></tr>
           <tr><td>节点 output</td><td><b>统一 JSON 结构</b>（gate 依赖点分路径解析）</td></tr>
           <tr><td>复盘输入</td><td>所有节点的<b>操作过程</b>（过程复盘，非仅结果）</td></tr>
           <tr><td>并发</td><td>多就绪节点<b>无依赖则并发</b>，并发上限 <b>8</b></td></tr>
@@ -288,7 +289,7 @@ plugins/mcp_runtime/           <span class="syn-c">← 新增：MCP 管理插件
           <tr><th><code>type</code></th><th>含义</th><th>字段</th><th>执行方式</th></tr>
           <tr><td><code>enter</code></td><td>入口标记节点</td><td>仅 <code>name</code></td><td>引擎透传：输出 = 父上下文注入的入口输入</td></tr>
           <tr><td><code>end</code></td><td>终点标记节点</td><td>仅 <code>name</code></td><td>引擎聚合：输入汇总为最终结论，不发布</td></tr>
-          <tr><td><code>step</code></td><td>叶子步骤节点</td><td><code>step</code> + 可选 <code>skill/mcp</code> + <code>inputs/outputs/trigger/dispatch/max_attempts/side_effect</code></td><td>派发子 Agent（独立上下文，§7.4）</td></tr>
+          <tr><td><code>step</code></td><td>叶子步骤节点</td><td><code>step</code> + 可选 <code>skill/mcp/model/reasoning_effort</code> + <code>inputs/outputs/trigger/dispatch/max_attempts/side_effect</code></td><td>派发子 Agent（独立上下文，§7.4）</td></tr>
           <tr><td><code>subgraph</code></td><td>复合节点（内部是一张图）</td><td><code>graph</code>（子图 <b>ID</b>）+ <code>inputs/outputs</code> + <code>input_mapping/output_mapping</code></td><td>递归执行子图 run，子图 <code>end</code> 输出 = 本节点输出</td></tr>
         </table></div>
         <p class="tnote"><code>step</code> 与 <code>subgraph</code> 互斥：叶子节点写 <code>step</code>，复合节点写 <code>graph</code>；<code>skill/mcp</code> 只对 <code>step</code> 节点有意义。</p>
@@ -330,7 +331,7 @@ plugins/mcp_runtime/           <span class="syn-c">← 新增：MCP 管理插件
           <tr><td><code>version</code></td><td>string</td><td>恒 <code>"1.0"</code></td><td><code>DSL_SCHEMA_VERSION</code></td></tr>
           <tr><td><code>failure_policy</code></td><td><code>fail</code>\|<code>recover</code></td><td>失败策略（缺省 <code>fail</code>）</td><td>—（新增）</td></tr>
           <tr><td><code>review</code></td><td>object</td><td><code>{enabled, step}</code>；缺省按图角色（顶层 <code>true</code> / 子图 <code>false</code>）</td><td>—（新增）</td></tr>
-          <tr><td><code>nodes[]</code></td><td>object</td><td>节点列表，含 <code>id/type/name/step/skill/mcp/inputs/outputs/trigger/dispatch/max_attempts/side_effect</code>；<code>subgraph</code> 额外含 <code>graph/input_mapping/output_mapping</code></td><td><code>GraphNode</code></td></tr>
+          <tr><td><code>nodes[]</code></td><td>object</td><td>节点列表，含 <code>id/type/name/step/skill/mcp/model/reasoning_effort/inputs/outputs/trigger/dispatch/max_attempts/side_effect</code>；<code>subgraph</code> 额外含 <code>graph/input_mapping/output_mapping</code></td><td><code>GraphNode</code></td></tr>
           <tr><td><code>edges[]</code></td><td>object</td><td>边实体列表，含 <code>id/from/to/to_port/gate/on_gate_false</code>（P1 加 <code>select/schema</code>）</td><td><code>GraphEdge</code></td></tr>
         </table></div>
         <p class="tnote">端口与数据类型照抄 zgraph：<code>PortType ∈ {string, number, boolean, object, any}</code>；<code>trigger ∈ {all, any}</code>（缺省 <code>all</code>）；<code>dispatch ∈ {inline, subagent}</code>（缺省 <code>subagent</code>）。</p>
@@ -442,6 +443,8 @@ plugins/mcp_runtime/           <span class="syn-c">← 新增：MCP 管理插件
     graph: str | <span class="syn-b">None</span> = <span class="syn-b">None</span>          <span class="syn-c"># 仅 subgraph 节点：子图 ID</span>
     skill: str | <span class="syn-b">None</span> = <span class="syn-b">None</span>
     mcp: McpNodeConfig | <span class="syn-b">None</span> = <span class="syn-b">None</span>
+    model: str | <span class="syn-b">None</span> = <span class="syn-b">None</span>        <span class="syn-c"># 可选：覆盖本节点子 Agent 模型（别名或 provider/model）</span>
+    reasoning_effort: str | <span class="syn-b">None</span> = <span class="syn-b">None</span>  <span class="syn-c"># 可选：思考强度（low/medium/high），透传 params.reasoning_effort</span>
     inputs: list[InputPort] = [InputPort(name=<span class="syn">"in"</span>)]
     outputs: list[OutputPort] = [OutputPort(name=<span class="syn">"out"</span>)]
     trigger: Trigger = Trigger.all
@@ -518,7 +521,7 @@ _TRANSITIONS = { (Pending,WaitingHuman), (Pending,Ready), (Pending,Cancelled), (
 
         <h3>7.3 子 Agent 派发 + 节点上下文隔离</h3>
         <ol>
-          <li>构造<b>子会话请求</b>：<code>conversation_id = f"{session_id}/node/{node_id}/{instance_id}"</code>（<b>不能用父会话 id</b>，否则触发 <code>ConcurrencyGate</code> 死锁；子会话既规避锁冲突，又天然形成独立 trace）。</li>
+          <li>构造<b>子会话请求</b>：<code>conversation_id = f"{session_id}/node/{node_id}/{instance_id}"</code>（<b>不能用父会话 id</b>，否则触发 <code>ConcurrencyGate</code> 死锁；子会话既规避锁冲突，又天然形成独立 trace）；<code>child_req.model = node.model</code>、<code>child_req.params.reasoning_effort = node.reasoning_effort</code>（若声明，缺省继承会话）。</li>
           <li>子请求 <code>system_blocks</code> = 主 Agent 角色 + <code>node.step</code> + <code>node.skill</code> 正文 + <code>node.mcp</code> 工具 schema。<b>不带主会话历史、不带兄弟节点中间推理</b>——只从前序节点出边接收数据。</li>
           <li>子请求 <code>tools</code> = 该节点 skill 工具 + MCP 工具（节点作用域，不混入图控制工具）。</li>
           <li>调 <code>kernel.stream_chat(child_req, child_rc)</code> 复用<b>整条现有管线</b>，把子 Agent 最终 assistant 文本收集为 <code>output</code>。</li>
@@ -689,7 +692,7 @@ _TRANSITIONS = { (Pending,WaitingHuman), (Pending,Ready), (Pending,Cancelled), (
         <div class="tw"><table>
           <tr><th>层级</th><th>可配置字段</th><th>控件</th></tr>
           <tr><td>图级</td><td><code>id / name / description / failure_policy / review.enabled / review.step</code></td><td>文本 + 下拉 + 开关</td></tr>
-          <tr><td>节点级</td><td><code>id / type / name / step / skill / mcp.servers / mcp.allow / inputs[]{name,type,required,description} / outputs[]{name,type,description} / trigger / dispatch / max_attempts / side_effect</code>；<code>subgraph</code> 节点加 <code>graph</code>（ID 引用）+ <code>input_mapping/output_mapping</code></td><td>表单 + skill 下拉（读 <code>SKILLS_CAPABILITY</code>）+ MCP 编辑器 + 端口列表 + 枚举下拉</td></tr>
+          <tr><td>节点级</td><td><code>id / type / name / step / skill / mcp.servers / mcp.allow / model / reasoning_effort / inputs[]{name,type,required,description} / outputs[]{name,type,description} / trigger / dispatch / max_attempts / side_effect</code>；<code>subgraph</code> 节点加 <code>graph</code>（ID 引用）+ <code>input_mapping/output_mapping</code></td><td>表单 + skill 下拉（读 <code>SKILLS_CAPABILITY</code>）+ model 下拉（读模型注册表别名）+ 思考强度下拉（low/medium/high）+ MCP 编辑器 + 端口列表 + 枚举下拉</td></tr>
           <tr><td>边级</td><td><code>from / to / to_port / gate.function / gate.params / on_gate_false</code>（P1 加 <code>select / schema</code>）</td><td>连线拖拽 + 边属性面板 + 门控编辑（按 op 动态表单）</td></tr>
         </table></div>
 
