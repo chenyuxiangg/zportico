@@ -311,3 +311,20 @@ async def test_repeat_tool_calls_inject_model_reminder(client):
         for message in messages
         for part in message.get("content", [])
     )
+
+
+async def test_tool_execution_emits_start_event(client):
+    """工具真正执行前发 tool.start，前端可显示活动状态。"""
+    http, harness = client
+    harness.fake_llm.scripts = [
+        tool_call_script("call_1", "echo", {"text": "hi"}),
+        text_script("完成"),
+    ]
+    result = await _run(http, harness)
+    types = types_of(result["events"])
+    assert "tool.start" in types
+    start = next(e for e in result["events"] if e["type"] == "tool.start")
+    assert start["payload"]["call_id"] == "call_1"
+    assert start["payload"]["name"] == "echo"
+    assert start["payload"]["status"] == "running"
+    assert types.index("tool.start") < types.index("tool_result")

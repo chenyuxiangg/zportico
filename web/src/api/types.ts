@@ -516,6 +516,14 @@ export interface ToolResultEvent {
   meta?: Record<string, unknown>
 }
 
+/** 工具开始执行（宿主工具或沙箱工具）。 */
+export interface ToolStartEvent {
+  call_id: string
+  name: string
+  arguments?: unknown
+  status?: string
+}
+
 /** 工具调用在等人工确认。 */
 export interface ToolApprovalRequiredEvent {
   call_id: string
@@ -564,6 +572,7 @@ export type StreamEvent =
   | { type: 'tool_call.delta'; data: ToolCallDeltaEvent }
   | { type: 'tool_call.done'; data: ToolCallDoneEvent }
   | { type: 'tool.approval_required'; data: ToolApprovalRequiredEvent }
+  | { type: 'tool.start'; data: ToolStartEvent }
   | { type: 'tool_result'; data: ToolResultEvent }
   | { type: 'citation'; data: CitationEvent }
   | { type: 'usage'; data: UsageEvent }

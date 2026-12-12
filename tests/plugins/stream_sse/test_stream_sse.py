@@ -82,8 +82,9 @@ async def test_tool_and_citation_events(tmp_path):
             type="tool_call.done", seq=2, call_id="c1", name="search", arguments={"q": "x"},
             raw={"requires_approval": True},
         ),
-        StreamEvent(type="tool_result", seq=3, call_id="c1", output={"hits": 2}, status="ok"),
-        StreamEvent(type="citation", seq=4, citation={"doc_id": "d1", "title": "T", "score": 0.9}),
+        StreamEvent(type="tool.start", seq=3, call_id="c1", name="search", status="running"),
+        StreamEvent(type="tool_result", seq=4, call_id="c1", output={"hits": 2}, status="ok"),
+        StreamEvent(type="citation", seq=5, citation={"doc_id": "d1", "title": "T", "score": 0.9}),
     ]
     frames = [
         json.loads(f.split("data: ", 1)[1])
@@ -92,8 +93,9 @@ async def test_tool_and_citation_events(tmp_path):
     ]
     assert frames[0]["arguments"] == '{"q":'
     assert frames[1]["arguments"] == {"q": "x"} and frames[1]["requires_approval"] is True
-    assert frames[2]["output"] == {"hits": 2} and frames[2]["status"] == "ok"
-    assert frames[3]["doc_id"] == "d1" and frames[3]["score"] == 0.9
+    assert frames[2]["status"] == "running" and frames[2]["call_id"] == "c1"
+    assert frames[3]["output"] == {"hits": 2} and frames[3]["status"] == "ok"
+    assert frames[4]["doc_id"] == "d1" and frames[4]["score"] == 0.9
     await h.stop()
 
 

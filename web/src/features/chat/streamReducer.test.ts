@@ -218,3 +218,17 @@ describe('streamReducer', () => {
     expect(state.text).toBe('你好')
   })
 })
+
+it('tool.start 把工具标记为 running，结果后收敛', () => {
+  let state = streamReducer(initialStreamState, { type: 'start' })
+  state = applyEvent(state, {
+    type: 'tool.start',
+    data: { call_id: 'c1', name: 'bash', arguments: { command: 'ls' }, status: 'running' },
+  })
+  expect(state.tools[0]).toMatchObject({ status: 'running', name: 'bash' })
+  state = applyEvent(state, {
+    type: 'tool_result',
+    data: { call_id: 'c1', name: 'bash', output: 'ok', status: 'ok' },
+  })
+  expect(state.tools[0].status).toBe('ok')
+})

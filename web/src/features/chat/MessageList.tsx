@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import type { ApprovalDecision, Message } from '../../api/types'
 import { formatTime } from '../../lib/format'
@@ -27,6 +27,29 @@ interface MessageListProps {
   pendingCallIds?: Set<string>
 }
 
+const TOOL_ACTIVITY: Record<string, string> = {
+  bash: '执行 bash',
+  read: '读取文件',
+  glob: '查找文件',
+  grep: '搜索代码',
+  write: '写入文件',
+  edit: '修改文件',
+  git_push: '推送代码',
+  skill: '加载技能',
+  now: '读取时间',
+  echo: '调用工具',
+  read_text_file: '读取文件',
+}
+
+function toolActivity(name: string): string {
+  return TOOL_ACTIVITY[name] ?? `调用 ${name || '工具'}`
+}
+
+function formatElapsed(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`
+  return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, '0')}s`
+}
+
 /** 第几轮：按出现顺序数 turn_id（首次出现即一轮）。 */
 function turnNumber(messages: Message[], turnId: string | null | undefined): number {
   if (!turnId) return 0
@@ -51,6 +74,33 @@ export function MessageList({
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const stickRef = useRef(true)
+  const startedAtRef = useRef<number | null>(null)
+  const [elapsed, setElapsed] = useState(0)
+
+  // 生成期间每秒更新活动计时；结束/失败后归零
+  useEffect(() => {
+    if (stream.status !== 'streaming') {
+      startedAtRef.current = null
+      setElapsed(0)
+      return
+    }
+    if (startedAtRef.current === null) startedAtRef.current = Date.now()
+    const tick = () => setElapsed(Math.floor((Date.now() - (startedAtRef.current ?? Date.now())) / 1000))
+    tick()
+    const timer = window.setInterval(tick, 1000)
+    return () => window.clearInterval(timer)
+  }, [stream.status])
+
+  const runningTools = stream.tools.filter((tool) => tool.status === 'running')
+  const waitingTools = stream.tools.filter((tool) => tool.awaitingApproval)
+  const activity =
+    runningTools.length > 1
+      ? `正在执行 ${runningTools.length} 个工具…`
+      : runningTools.length === 1
+        ? `正在${toolActivity(runningTools[0].name)}…`
+        : waitingTools.length > 0
+          ? '等待工具确认…'
+          : '正在思考…'
 
   const scrollToBottom = () => {
     const el = scrollRef.current
@@ -153,8 +203,14 @@ export function MessageList({
             <div className="w-full text-14 leading-relaxed text-ink">
               <Markdown>{stream.text}</Markdown>
             </div>
-          ) : stream.status === 'streaming' ? (
-            <p className="text-13 text-ink-3">正在思考…</p>
+          ) : null}
+
+          {stream.status === 'streaming' ? (
+            <div className="flex items-center gap-2 text-13 text-ink-3" aria-live="polite" aria-busy="true">
+              <span className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-line-strong border-t-accent" />
+              <span>{activity}</span>
+              <span className="tnum text-[11px] text-ink-3">{formatElapsed(elapsed)}</span>
+            </div>
           ) : null}
 
           {stream.citations.length > 0 ? (
