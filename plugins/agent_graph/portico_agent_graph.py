@@ -51,7 +51,7 @@ class Plugin(PluginBase):
             raise
         self._conn = conn
         service = GraphService(GraphStore(conn))
-        controller = GraphController(service)
+        controller = GraphController(service, runtime=ctx.runtime)
         agent = getattr(ctx.runtime.config, "agent", None)
         paths = list(getattr(agent, "graph_paths", []) or [])
         try:
