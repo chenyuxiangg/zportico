@@ -237,6 +237,11 @@ class ApprovalStore:
         params.append(limit)
         return [self._row(row) for row in self._conn.execute(sql, params).fetchall()]
 
+    def delete_for_session(self, session_id: str) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM tool_approvals WHERE session_id = ?", (session_id,))
+            self._conn.execute("DELETE FROM tool_grants WHERE session_id = ?", (session_id,))
+
     def has_grant(self, session_id: str, name: str) -> bool:
         row = self._conn.execute(
             "SELECT 1 FROM tool_grants WHERE session_id = ? AND name = ?", (session_id, name)
@@ -461,6 +466,9 @@ class ToolRuntime:
 
     def list_all_approvals(self, *, status: str | None = None) -> list[ToolApproval]:
         return self._store.list_all(status=status)
+
+    def purge_session(self, session_id: str) -> None:
+        self._store.delete_for_session(session_id)
 
     def decide_approval(
         self, call_id: str, *, session_id: str, decision: ApprovalDecision

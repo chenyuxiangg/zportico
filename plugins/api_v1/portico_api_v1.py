@@ -1778,6 +1778,10 @@ class Plugin(PluginBase):
                     )
             if not self.store.delete_session(session_id):
                 raise NotFound(f"未知会话：{session_id}")
+            tool_runtime = self._ctx.capabilities.get("tool_runtime")
+            if tool_runtime is not None:
+                with contextlib.suppress(Exception):
+                    tool_runtime.purge_session(session_id)
             return Response(status_code=204)
 
         @router.get(
@@ -2069,7 +2073,12 @@ class Plugin(PluginBase):
         ) -> ApprovalListOut:
             del request
             runtime = self._tool_runtime()
-            records = runtime.list_all_approvals(status=status)
+            # 已删除会话的审批记录会残留在 tool_runtime DB；全局提示不能指向不存在的会话
+            records = [
+                record
+                for record in runtime.list_all_approvals(status=status)
+                if self.store.get_session(record.session_id) is not None
+            ]
             return ApprovalListOut(items=[_approval_out(a) for a in records])
 
         @router.get(

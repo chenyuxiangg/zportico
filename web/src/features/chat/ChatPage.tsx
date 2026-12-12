@@ -131,7 +131,9 @@ export function ChatPage() {
     refetchInterval: 5_000,
     retry: false,
   })
-  const allPending = allApprovalsQuery.data?.items ?? []
+  const allPending = (allApprovalsQuery.data?.items ?? []).filter((item) =>
+    sessions.some((session) => session.id === item.session_id),
+  )
   const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.settings })
   const secretNames = (settingsQuery.data?.secrets ?? []).map((secret) => secret.name)
 
