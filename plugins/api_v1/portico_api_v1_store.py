@@ -305,6 +305,12 @@ class SessionStore:
         ).fetchone()
         return _project_dict(row) if row is not None else None
 
+    def touch_project(self, project_id: str) -> dict[str, Any] | None:
+        now = utcnow_iso()
+        with self._conn:
+            self._conn.execute("UPDATE projects SET updated_at = ? WHERE id = ?", (now, project_id))
+        return self.get_project(project_id)
+
     def list_projects(self) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT p.*, (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id)"

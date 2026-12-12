@@ -1,0 +1,1029 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zportico_with_graph · 会话级图模型驱动方案</title>
+<meta name="description" content="把 graph_framework（zgraph）的图模型思想移植进 zportico：内核图模型基建 + 主 Agent 监督者 + 子 Agent 派发 + 子图组合。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Serif+Display&family=Outfit:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" media="print" onload="this.media='all'">
+<style>
+:root{
+  --bg:#f7f5f0; --card:#ffffff; --line:#e9e3d6; --line-soft:#f0ebdf;
+  --ink:#14171e; --ink-2:#3a4256; --ink-3:#7c7a72; --ink-4:#a8a397;
+  --primary:#2f6f5e; --primary-2:#4a8e7c; --accent:#c97b3f; --risk:#b06367; --info:#3f6f8f;
+  --code-bg:#20242e; --code-h:#282d39; --code-ink:#e6e3da;
+  --font-serif:"DM Serif Display","Songti SC","STSong","Noto Serif CJK SC","Source Han Serif SC","SimSun",serif;
+  --font-sans:"Outfit","PingFang SC","HarmonyOS Sans SC","Microsoft YaHei","Noto Sans SC","Noto Sans CJK SC",sans-serif;
+  --font-mono:"JetBrains Mono","SFMono-Regular",Menlo,Consolas,"Noto Sans Mono CJK SC",monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:24px}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--font-sans);font-size:15px;line-height:1.66;-webkit-font-smoothing:antialiased}
+body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:-1;
+  background:radial-gradient(60vw 60vw at 100% 0%,rgba(47,111,94,.07),transparent 60%),radial-gradient(50vw 50vw at 0% 100%,rgba(201,123,63,.06),transparent 60%)}
+a{color:var(--primary);text-decoration:none;border-bottom:1px solid rgba(47,111,94,.3)}
+a:hover{border-bottom-color:var(--primary)}
+code{font-family:var(--font-mono);font-size:.9em;background:rgba(47,111,94,.08);padding:1px 5px;border-radius:5px;color:#23594b}
+.wrap{max-width:1200px;margin:0 auto;padding:0 28px}
+.progress{position:fixed;left:0;top:0;height:3px;width:0;background:linear-gradient(90deg,var(--primary),var(--accent));z-index:60}
+
+/* layout: toc + main */
+.shell{display:grid;grid-template-columns:232px minmax(0,1fr);gap:44px;align-items:start;padding-bottom:90px}
+.toc{position:sticky;top:24px;font-size:13px;max-height:calc(100dvh - 48px);overflow-y:auto;padding-top:10px}
+.toc h5{font-size:11px;letter-spacing:.16em;color:var(--ink-4);margin:0 0 10px;font-weight:600}
+.toc a{display:flex;gap:8px;padding:4px 0 4px 12px;color:var(--ink-3);border-left:2px solid transparent;border-bottom:none;line-height:1.45}
+.toc a .no{font-family:var(--font-mono);font-size:11px;color:var(--ink-4);padding-top:1px}
+.toc a:hover{color:var(--ink)}
+.toc a.active{color:var(--primary);border-left-color:var(--primary);font-weight:600}
+.toc a.active .no{color:var(--primary)}
+
+/* hero */
+.hero{padding:50px 0 6px}
+.eyebrow{font-size:12px;letter-spacing:.16em;color:var(--primary);font-weight:600;margin-bottom:12px}
+.hero h1{font-family:var(--font-serif);font-weight:600;font-size:38px;line-height:1.2;letter-spacing:-.005em;margin:0 0 12px}
+.hero h1 em{font-style:normal;color:var(--primary)}
+.hero .sub{font-size:16px;color:var(--ink-2);max-width:68ch;margin:0 0 16px}
+.meta{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px}
+.meta span{font-size:12px;color:var(--ink-3);border:1px solid var(--line);background:rgba(255,255,255,.7);border-radius:999px;padding:3px 10px}
+
+.callout{background:linear-gradient(180deg,rgba(47,111,94,.09),rgba(47,111,94,.04));border:1px solid rgba(47,111,94,.26);border-radius:18px;padding:20px 22px;margin:14px 0}
+.callout .label{font-size:11.5px;letter-spacing:.14em;color:var(--primary);font-weight:600;margin-bottom:8px}
+.callout p{margin:0 0 8px}
+.callout ol{margin:8px 0 0;padding-left:20px}
+.callout li{margin:4px 0}
+.callout.warn{background:rgba(201,123,63,.08);border-color:rgba(201,123,63,.32)}
+.callout.warn .label{color:var(--accent)}
+.callout.neutral{background:#fff;border-color:var(--line)}
+.callout.neutral .label{color:var(--ink-3)}
+.callout.decide{background:rgba(63,111,143,.08);border-color:rgba(63,111,143,.3)}
+.callout.decide .label{color:var(--info)}
+
+/* sections */
+.sec{padding:38px 0 6px;border-top:1px solid var(--line)}
+.sec.first{border-top:none;padding-top:6px}
+.sec-h{display:flex;align-items:baseline;gap:14px;margin-bottom:4px}
+.sec-no{font-family:var(--font-serif);font-size:30px;color:var(--primary);line-height:1}
+.sec h2{font-family:var(--font-serif);font-size:25px;font-weight:600;margin:0;letter-spacing:-.005em;line-height:1.3}
+.sec-lead{color:var(--ink-2);margin:8px 0 18px;max-width:72ch}
+h3{font-size:16.5px;font-weight:600;margin:30px 0 10px}
+h4{font-size:14.5px;font-weight:600;margin:18px 0 4px}
+p{margin:0 0 10px}
+ul,ol{margin:0 0 12px;padding-left:20px}
+li{margin:3px 0}
+.lead-in{font-size:13px;color:var(--ink-3);margin:-4px 0 12px}
+
+/* cards & grids */
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:16px 18px;box-shadow:0 2px 8px rgba(0,0,0,.04)}
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.grid3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.grid2 .card,.grid3 .card{display:flex;gap:12px;align-items:flex-start}
+.grid2 .card .num,.grid3 .card .num{font-family:var(--font-serif);font-size:22px;color:var(--primary);line-height:1.1;flex:none;width:26px}
+.grid2 .card p,.grid3 .card p{margin:0;font-size:13.5px;color:var(--ink-2)}
+.grid2 .card .num.alt,.grid3 .card .num.alt{color:var(--accent)}
+.grid2 .card .num.alt2,.grid3 .card .num.alt2{color:var(--info)}
+
+/* tables */
+.tw{overflow-x:auto;border:1px solid var(--line);border-radius:14px;background:#fff;margin:12px 0 8px;box-shadow:0 2px 8px rgba(0,0,0,.03)}
+table{border-collapse:collapse;width:100%;font-size:13.5px;min-width:680px}
+th{text-align:left;font-weight:600;color:var(--ink-2);background:#fbf9f4;padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:9px 12px;border-bottom:1px solid var(--line-soft);vertical-align:top}
+tr:last-child td{border-bottom:none}
+td code{font-size:12px}
+.yes{color:var(--primary);font-weight:600}
+.no{color:var(--risk);font-weight:600}
+.mid{color:var(--accent);font-weight:600}
+.tnote{font-size:12px;color:var(--ink-3);margin:0 0 14px}
+
+/* kv */
+.kv{display:grid;grid-template-columns:150px 1fr;border:1px solid var(--line);border-radius:14px;background:#fff;overflow:hidden;margin:12px 0}
+.kv>div{padding:9px 12px;border-bottom:1px dashed var(--line-soft);font-size:13.5px}
+.kv>div:nth-child(odd){color:var(--ink-3);font-weight:600;background:#fcfaf5}
+.kv>div:nth-last-child(-n+2){border-bottom:none}
+
+/* code */
+.code{margin:12px 0 8px;border-radius:14px;overflow:hidden;background:var(--code-bg);border:1px solid #2c3140}
+.code-h{display:flex;justify-content:space-between;align-items:center;padding:7px 12px;background:var(--code-h);color:#a9b0c0;font:12px var(--font-mono)}
+.code-h>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;margin-right:10px}
+.code-h button{font:11.5px var(--font-sans);color:#c9cfdb;background:transparent;border:1px solid #444b5c;border-radius:6px;padding:2px 8px;cursor:pointer;white-space:nowrap;flex:none}
+.code-h button:hover{background:#343a49;color:#fff}
+.code pre{margin:0;padding:12px 14px;overflow-x:auto;font:12.5px/1.62 var(--font-mono);color:var(--code-ink);tab-size:2}
+.code pre code{background:none;padding:0;color:inherit;font-size:inherit;border-radius:0}
+.syn{color:#7fd1a8}.syn-b{color:#e2b86b}.syn-c{color:#7d8496}.syn-k{color:#c792ea}
+
+/* misc */
+.badge{display:inline-block;font-size:11.5px;font-weight:600;padding:2px 9px;border-radius:999px;margin-right:6px;vertical-align:2px}
+.badge.d{background:rgba(63,111,143,.14);color:var(--info)}
+.badge.n{background:rgba(47,111,94,.14);color:var(--primary)}
+.badge.r{background:rgba(201,123,63,.14);color:var(--accent)}
+.foot{color:var(--ink-3);font-size:12.5px;border-top:1px solid var(--line);padding:22px 0 40px;margin-top:20px}
+@media (max-width:900px){.shell{grid-template-columns:1fr}.toc{display:none}.hero h1{font-size:30px}.grid2,.grid3{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="progress" id="progress"></div>
+
+<div class="wrap">
+  <header class="hero">
+    <div class="eyebrow">PORTICO · GRAPH MODEL DRIVEN AGENT</div>
+    <h1>zportico_with_graph<em> · 会话级图模型驱动方案</em></h1>
+    <p class="sub">把 <code>graph_framework</code>（本地仓库名 <b>zgraph</b>，remote <code>github.com/chenyuxiangg/graph_framework</code>）的<b>图模型思想</b>移植进 zportico：内核负责「图模型基建 + 节点状态机 + 边数据流 + 门控」，主 Agent 负责「严格按图执行、控制节点状态、分派子 Agent」；图可作为资产被其它图节点引用（子图）。会话没有绑定图模型时，主 Agent <b>退化为现有 Agent loop</b>。</p>
+    <div class="meta">
+      <span>分支 feat/zportico-with-graph</span>
+      <span>复用 zgraph v0.5.0（Apache-2.0）</span>
+      <span>内核 Python 翻译 · 不引 Rust</span>
+      <span>更新 2026-12-12</span>
+    </div>
+  </header>
+
+  <div class="shell">
+    <nav class="toc" id="toc">
+      <h5>目录</h5>
+      <a href="#s1"><span class="no">01</span>概述与结论</a>
+      <a href="#s2"><span class="no">02</span>关键决策</a>
+      <a href="#s3"><span class="no">03</span>设计原则</a>
+      <a href="#s4"><span class="no">04</span>总体架构</a>
+      <a href="#s5"><span class="no">05</span>图模型</a>
+      <a href="#s6"><span class="no">06</span>内核图模型基建</a>
+      <a href="#s7"><span class="no">07</span>主 Agent 与图控制器</a>
+      <a href="#s8"><span class="no">08</span>会话绑定 API</a>
+      <a href="#s9"><span class="no">09</span>存储与可观测</a>
+      <a href="#s10"><span class="no">10</span>前端设计</a>
+      <a href="#s11"><span class="no">11</span>复用对照表</a>
+      <a href="#s12"><span class="no">12</span>分阶段落地</a>
+      <a href="#s13"><span class="no">13</span>风险与边界</a>
+      <a href="#s14"><span class="no">14</span>交付物与下一步</a>
+    </nav>
+
+    <main>
+
+      <!-- 01 -->
+      <section class="sec first" id="s1">
+        <div class="sec-h"><span class="sec-no">01</span><h2>概述与结论</h2></div>
+        <div class="callout">
+          <div class="label">ONE-SENTENCE ANSWER</div>
+          <p>把 zgraph 最值钱的「<b>结构 + 状态机 + 门控 + 边数据流</b>」移植成 Portico 内核里一套<b>确定性的、可审计的图模型基建</b>，再用 Portico 现有的 LLM Agent loop 去驱动它；<b>没图就退化为现状</b>。</p>
+        </div>
+        <div class="tw"><table>
+          <tr><th>问题</th><th>结论</th></tr>
+          <tr><td>复用什么</td><td>zgraph 的<b>概念 + 纯函数逻辑 + 校验语义 + 测试思想</b>（图定义、节点状态机、迁移矩阵、边索引/投递、门控求值、graph_hash、skill/MCP 资产模型、subgraph 节点）；<b>不引 Rust 运行时、不改 zgraph</b></td></tr>
+          <tr><td>不复用什么</td><td>zgraph 的 Rust 内核调度器（run-centric 确定性事件循环）、worker 子进程协议、SQLite trace/replay 那一套</td></tr>
+          <tr><td>核心差异</td><td>zgraph 是「图 = 程序，内核调度执行」；本方案是「图 = 主 Agent 的执行蓝图，内核<b>约束</b>状态合法性、主 Agent <b>驱动</b>状态推进」</td></tr>
+          <tr><td>落地形态</td><td>内核新增 <code>src/portico/kernel/graph/</code>（纯 Python、可测、无插件依赖）；插件新增 <code>plugins/agent_graph/</code>（主 Agent 监督者 + 子 Agent 派发 + 图控制工具 + 会话绑定）；新增 <code>plugins/mcp_runtime/</code>（MCP 管理，P1）</td></tr>
+          <tr><td>退化保证</td><td>管线只在「会话已绑定图模型 且 <code>graph_controller</code> 能力存在」时进入图模式；否则逐字节走现有 <code>ChatPipeline._run_rounds</code></td></tr>
+        </table></div>
+        <p class="tnote">前序分析：<a href="../zgraph-assessment.md">zgraph-assessment.md</a>（价值评估）与 <a href="../zgraph-integration.md">zgraph-integration.md</a>（L1/L2/L3 三档）。本方案既不是 L1（只借工具/沙箱）、也不是 L2/L3（把 zgraph 当聊天引擎 / PyO3 嵌入），而是第四条路——把「图」概念移植成内核一等公民，由 Portico 自己的 LLM 主 Agent 当调度者。</p>
+      </section>
+
+      <!-- 02 -->
+      <section class="sec" id="s2">
+        <div class="sec-h"><span class="sec-no">02</span><h2>关键决策</h2></div>
+        <p class="sec-lead">已与用户确认的全部决策，内化到 §5–§7。</p>
+        <div class="grid3">
+          <div class="card"><div class="num">1</div><p><b>严格按图推进</b>：无增删节点/边、无绕行、无跳序的工具；系统<b>默认在 <code>end</code> 前注入 <code>__review__</code> 复盘节点</b>。</p></div>
+          <div class="card"><div class="num alt">2</div><p><b><code>dispatch</code> 缺省 = <code>subagent</code></b>：每个节点只拥有<b>自己的上下文</b>，不继承前序节点上下文，只从前序节点<b>出边</b>接收信息。</p></div>
+          <div class="card"><div class="num alt2">3</div><p><b>节点失败可配置</b>：<code>failure_policy: "fail" | "recover"</code>（图级，缺省 <code>fail</code>）。</p></div>
+        </div>
+        <div class="callout decide" style="margin-top:14px">
+          <div class="label">DECISION LOG</div>
+          <ol>
+            <li><b>自由度</b>：v1 用「内核强制就绪 + 迁移矩阵 + DAG 无改写」实现严格推进；P2 再议「图内允许显式环/返工」。</li>
+            <li><b>上下文隔离</b>：子 Agent 的 system = 节点 <code>step</code> + <code>skill</code> + <code>mcp</code> 工具 + 入边数据；<b>不带</b>主会话历史、不带兄弟节点中间推理。</li>
+            <li><b>失败语义</b>：<code>fail</code> = 冷峻失败，<code>recover</code> = 重试 ≤ <code>max_attempts</code> → 降级 skip 级联；required 入边不可满足的下游随上游一起级联 Skipped。</li>
+            <li><b>复盘细节</b>：<code>review.step</code> 允许覆盖；子图复盘<b>默认关</b>（<code>subgraph</code> 引用的子图 <code>review.enabled</code> 缺省 <code>false</code>），顶层图缺省 <code>true</code>，每张图可显式覆盖。</li>
+            <li><b>子图引用</b>：只按 <b>ID</b> 引用，不把子图展开进父图 JSON；图资产可由任意文件路径的 <code>.json</code> 装载（用户配置 <code>agent.graph_paths</code> 指定加载路径）。</li>
+          </ol>
+        </div>
+        <h4 style="margin-top:18px">补充决策（第二批）</h4>
+        <div class="tw"><table>
+          <tr><th>主题</th><th>决策</th></tr>
+          <tr><td>绑图时机</td><td>会话<b>创建时绑图</b>，对话过程中禁止绑图/解绑</td></tr>
+          <tr><td>中途插话</td><td>先<b>暂停回答</b>（挂起图，等用户说完再继续）</td></tr>
+          <tr><td>clarify 回环</td><td><b>复用 tool_resume</b>：提问建模为图控制工具 <code>graph_ask_user</code>（<code>requires_approval</code>），走审批挂起 + 恢复</td></tr>
+          <tr><td>主 Agent 工具面</td><td><b>只能用图控制工具</b>（纯调度器，实际工作全交给子 Agent）</td></tr>
+          <tr><td>节点 output</td><td><b>统一 JSON 结构</b>（gate 依赖点分路径解析）</td></tr>
+          <tr><td>复盘输入</td><td>所有节点的<b>操作过程</b>（过程复盘，非仅结果）</td></tr>
+          <tr><td>并发</td><td>多就绪节点<b>无依赖则并发</b>，并发上限 <b>8</b></td></tr>
+          <tr><td>速率 / 预算</td><td><b>不限</b>（token 速率不限、不设预算上限，仅按 node_id 记账）</td></tr>
+          <tr><td>graph_hash</td><td>覆盖<b>全字段</b>，<b>子图引用纳入父图 hash</b></td></tr>
+          <tr><td>图更新</td><td>已绑定会话<b>用旧图</b>（不动态变更，除非重开会话）</td></tr>
+          <tr><td>id 规范</td><td>全小写、字母/数字/下划线、不能数字开头；<code>enter/end/__review__</code> 撞名 → 加载报错</td></tr>
+          <tr><td>审批模式</td><td>子 Agent 工具走 tool_runtime 审批，tool_runtime 增加<b>全局放行模式 manual/auto/partition</b></td></tr>
+          <tr><td>MCP 生命周期</td><td>server <b>全局所有会话复用</b>（网关级单例）</td></tr>
+        </table></div>
+      </section>
+
+      <!-- 03 -->
+      <section class="sec" id="s3">
+        <div class="sec-h"><span class="sec-no">03</span><h2>设计原则</h2></div>
+        <div class="grid2">
+          <div class="card"><div class="num">1</div><p><b>会话中心，不是 run 中心</b>：zgraph 的 run 是一次性确定性执行；Portico 是长命会话。图挂到<b>会话</b>上，节点态与边数据是会话持久状态，可跨多轮推进、可挂起（审批 / 人工节点 / 子 Agent 未回）。</p></div>
+          <div class="card"><div class="num">2</div><p><b>主 Agent = 监督者</b>：主 Agent 通过一组<b>图控制工具</b>推进图；内核只做合法性守卫（迁移矩阵、就绪判定、门控、边索引），不做「该跑哪个节点」的决策。</p></div>
+          <div class="card"><div class="num">3</div><p><b>复用 = 抄语义 + 抄测试 + 抄上限</b>：把 Rust 纯逻辑翻译成等语义 Python，并照搬其边界测试；不抄运行时。</p></div>
+          <div class="card"><div class="num">4</div><p><b>无图 = 现状</b>：图模式是管线的一条<b>分支</b>；现有 <code>_run_rounds</code> / <code>_tool_phase</code> / 审批 / SSE / 压缩 / 计量全部复用。</p></div>
+        </div>
+      </section>
+
+      <!-- 04 -->
+      <section class="sec" id="s4">
+        <div class="sec-h"><span class="sec-no">04</span><h2>总体架构</h2></div>
+        <div class="code">
+          <div class="code-h"><span>architecture · 模块归属</span><button type="button" data-copy>复制</button></div>
+          <pre><code>zportico 内核（微内核 + 插件总线）
+├─ kernel/graph/               <span class="syn-c">← 新增：图模型基建（纯 Python，确定性、可审计）</span>
+│   ├─ dsl.py                  图定义类型（pydantic，对应 zgraph-dsl/types.rs）
+│   ├─ loader.py               JSON 加载 + R 校验 + graph_hash + 复盘节点注入 + 图资产路径发现
+│   ├─ compile.py              CompiledGraph/CompiledNode/CompiledEdge/EdgeIndex（对应 graph.rs）
+│   ├─ state.py                节点/Run 状态机 + 迁移矩阵（对应 kernel/types.rs）
+│   ├─ gate.py                 门控求值 check_output/compare/manual（对应 gate.rs）
+│   ├─ flow.py                 边数据流/投递 Delivery（对应 run.rs 的发布-门控-投递概念）
+│   └─ engine.py               GraphEngine：图资产目录 + 会话绑定 + GraphRun 控制原语
+├─ pipeline.py                 改：加一条「图模式」分支（约 10 行），无图不改行为
+└─ tooling.py                  加：GRAPH_CONTROLLER_CAPABILITY / MCP_RUNTIME_CAPABILITY 常量
+
+plugins/agent_graph/           <span class="syn-c">← 新增：主 Agent 监督者（图控制器插件）</span>
+├─ portico_agent_graph.py      graph_controller 能力：bind/run_graph_mode/快照注入/工具集
+├─ graph_tools.py              图控制工具（activate/complete/fail/skip/write_edge/dispatch/human）
+├─ subagent.py                 子 Agent 派发（复用 kernel.pipeline，独立子会话）
+├─ migrations/                 图模型/会话绑定/节点态/边态 四张表
+└─ plugin.toml
+
+plugins/mcp_runtime/           <span class="syn-c">← 新增：MCP 管理插件（P1，复用 zgraph mcp/ 的 servers/allow + mcp__ 前缀）</span></code></pre>
+        </div>
+        <div class="code">
+          <div class="code-h"><span>dataflow · 请求走向</span><button type="button" data-copy>复制</button></div>
+          <pre><code>用户消息 ─▶ ChatPipeline.stream()
+             ├─ 会话无图 ────────────────▶ 现有 _run_rounds（原样，逐字节等价）
+             └─ 会话有图 ─▶ graph_controller.run_graph_mode()
+                              ├─ 注入：图结构 + 节点态 + 边数据（system block "graph"）
+                              ├─ 注册：图控制工具（activate/complete/...）
+                              └─ 复用 _run_rounds（模型↔工具循环）
+                                   ├─ step 节点 → 子 Agent（子会话，复用 pipeline）
+                                   ├─ subgraph 节点 → 嵌套 GraphRun（递归执行子图）
+                                   └─ complete_node → 内核 gate + 投递到出边 → 下游节点就绪</code></pre>
+        </div>
+      </section>
+
+      <!-- 05 -->
+      <section class="sec" id="s5">
+        <div class="sec-h"><span class="sec-no">05</span><h2>图模型</h2></div>
+        <p class="sec-lead">图模型是本方案的一等公民：兼容 zgraph DSL 的<b>结构骨架</b>（nodes/edges/ports/trigger/gate），并扩展「完整图定义、节点四类、边实体、子图引用、图资产路径加载」。</p>
+
+        <h3>5.1 完整图定义（结构不变量）</h3>
+        <div class="callout">
+          <div class="label">COMPLETE GRAPH</div>
+          <p>一个完整图 = <b>enter + end + 任意数量中间节点</b>。落地为以下结构不变量（loader R 校验强制执行）：</p>
+          <ol>
+            <li>节点数 <b>≥ 2</b>；</li>
+            <li>恰有一个 <code>enter</code>（入口）与恰有一个 <code>end</code>（终点）；</li>
+            <li><code>enter</code> 入度 = 0，<code>end</code> 出度 = 0；</li>
+            <li>连通 DAG：其余每个节点从 <code>enter</code> 可达、且能到达 <code>end</code>。</li>
+          </ol>
+        </div>
+        <p>这取代了 zgraph 的 <code>entry_points</code> 列表 + 多 sink 的宽松假设；入口/终点是显式的两个标记节点。复盘节点 <code>__review__</code> 注入在 <code>end</code> 之前（§5.7），注入后拓扑为 <code>enter → … → __review__ → end</code>。</p>
+
+        <h3>5.2 节点四类</h3>
+        <div class="tw"><table>
+          <tr><th><code>type</code></th><th>含义</th><th>字段</th><th>执行方式</th></tr>
+          <tr><td><code>enter</code></td><td>入口标记节点</td><td>仅 <code>name</code></td><td>引擎透传：输出 = 父上下文注入的入口输入</td></tr>
+          <tr><td><code>end</code></td><td>终点标记节点</td><td>仅 <code>name</code></td><td>引擎聚合：输入汇总为最终结论，不发布</td></tr>
+          <tr><td><code>step</code></td><td>叶子步骤节点</td><td><code>step</code> + 可选 <code>skill/mcp</code> + <code>inputs/outputs/trigger/dispatch/max_attempts/side_effect</code></td><td>派发子 Agent（独立上下文，§7.4）</td></tr>
+          <tr><td><code>subgraph</code></td><td>复合节点（内部是一张图）</td><td><code>graph</code>（子图 <b>ID</b>）+ <code>inputs/outputs</code> + <code>input_mapping/output_mapping</code></td><td>递归执行子图 run，子图 <code>end</code> 输出 = 本节点输出</td></tr>
+        </table></div>
+        <p class="tnote"><code>step</code> 与 <code>subgraph</code> 互斥：叶子节点写 <code>step</code>，复合节点写 <code>graph</code>；<code>skill/mcp</code> 只对 <code>step</code> 节点有意义。</p>
+
+        <h3>5.3 边作为实体</h3>
+        <p>边是顶层列表里的<b>实体</b>，节点不内联写边；「入边/出边」是编译期 <code>EdgeIndex</code> 的派生视图（<code>incoming_edges(node)</code> / <code>outgoing_edges(node)</code>）。每条边 = 静态接线（from/to/to_port/gate）+ 运行时数据槽（<code>EdgeState.data</code>）。</p>
+
+        <h3>5.4 图模型 JSON</h3>
+        <div class="code">
+          <div class="code-h"><span>graph.json · 示例（enter/end + step + subgraph）</span><button type="button" data-copy>复制</button></div>
+          <pre><code>{
+  <span class="syn-k">"id"</span>: <span class="syn">"software-sop"</span>,                    <span class="syn-c">// 全局唯一引用键（子图引用它；文件图缺省=文件名去扩展名）</span>
+  <span class="syn-k">"version"</span>: <span class="syn">"1.0"</span>,
+  <span class="syn-k">"name"</span>: <span class="syn">"软件工程 SOP"</span>,
+  <span class="syn-k">"failure_policy"</span>: <span class="syn">"fail"</span>,                  <span class="syn-c">// "fail"（缺省）| "recover"</span>
+  <span class="syn-k">"review"</span>: { <span class="syn-k">"enabled"</span>: <span class="syn-b">true</span>, <span class="syn-k">"step"</span>: <span class="syn">"回顾全链路产出…"</span> },
+  <span class="syn-k">"nodes"</span>: [
+    { <span class="syn-k">"id"</span>: <span class="syn">"enter"</span>, <span class="syn-k">"type"</span>: <span class="syn">"enter"</span>, <span class="syn-k">"name"</span>: <span class="syn">"入口"</span> },
+    { <span class="syn-k">"id"</span>: <span class="syn">"clarify"</span>, <span class="syn-k">"type"</span>: <span class="syn">"step"</span>, <span class="syn-k">"name"</span>: <span class="syn">"需求澄清"</span>,
+      <span class="syn-k">"step"</span>: <span class="syn">"与用户澄清需求与验收标准，产出需求清单（JSON）。"</span>,
+      <span class="syn-k">"skill"</span>: <span class="syn">"requirement-analysis"</span>,
+      <span class="syn-k">"mcp"</span>: { <span class="syn-k">"servers"</span>: [<span class="syn">"jira"</span>], <span class="syn-k">"allow"</span>: [<span class="syn">"mcp__jira__search_issues"</span>] } },
+    { <span class="syn-k">"id"</span>: <span class="syn">"build_and_test"</span>, <span class="syn-k">"type"</span>: <span class="syn">"subgraph"</span>,
+      <span class="syn-k">"graph"</span>: <span class="syn">"gm_build_test"</span> },                          <span class="syn-c">// 只按 ID 引用，不展开</span>
+    { <span class="syn-k">"id"</span>: <span class="syn">"end"</span>, <span class="syn-k">"type"</span>: <span class="syn">"end"</span>, <span class="syn-k">"name"</span>: <span class="syn">"终点"</span> }
+  ],
+  <span class="syn-k">"edges"</span>: [
+    { <span class="syn-k">"id"</span>: <span class="syn">"e1"</span>, <span class="syn-k">"from"</span>: <span class="syn">"enter"</span>, <span class="syn">"to"</span>: <span class="syn">"clarify"</span> },
+    { <span class="syn-k">"id"</span>: <span class="syn">"e2"</span>, <span class="syn">"from"</span>: <span class="syn">"clarify"</span>, <span class="syn">"to"</span>: <span class="syn">"build_and_test"</span> },
+    { <span class="syn-k">"id"</span>: <span class="syn">"e3"</span>, <span class="syn">"from"</span>: <span class="syn">"build_and_test"</span>, <span class="syn">"to"</span>: <span class="syn">"end"</span> }
+  ]
+}</code></pre>
+        </div>
+
+        <div class="tw"><table>
+          <tr><th>字段</th><th>类型</th><th>说明</th><th>zgraph 对应</th></tr>
+          <tr><td><code>id</code></td><td>string</td><td><b>全局唯一引用键</b>（子图引用 + 文件图命名）</td><td>—（新增）</td></tr>
+          <tr><td><code>name</code> / <code>description</code></td><td>string</td><td>展示名 / 描述</td><td><code>GraphMetadata</code></td></tr>
+          <tr><td><code>version</code></td><td>string</td><td>恒 <code>"1.0"</code></td><td><code>DSL_SCHEMA_VERSION</code></td></tr>
+          <tr><td><code>failure_policy</code></td><td><code>fail</code>\|<code>recover</code></td><td>失败策略（缺省 <code>fail</code>）</td><td>—（新增）</td></tr>
+          <tr><td><code>review</code></td><td>object</td><td><code>{enabled, step}</code>；缺省按图角色（顶层 <code>true</code> / 子图 <code>false</code>）</td><td>—（新增）</td></tr>
+          <tr><td><code>nodes[]</code></td><td>object</td><td>节点列表，含 <code>id/type/name/step/skill/mcp/inputs/outputs/trigger/dispatch/max_attempts/side_effect</code>；<code>subgraph</code> 额外含 <code>graph/input_mapping/output_mapping</code></td><td><code>GraphNode</code></td></tr>
+          <tr><td><code>edges[]</code></td><td>object</td><td>边实体列表，含 <code>id/from/to/to_port/gate/on_gate_false</code>（P1 加 <code>select/schema</code>）</td><td><code>GraphEdge</code></td></tr>
+        </table></div>
+        <p class="tnote">端口与数据类型照抄 zgraph：<code>PortType ∈ {string, number, boolean, object, any}</code>；<code>trigger ∈ {all, any}</code>（缺省 <code>all</code>）；<code>dispatch ∈ {inline, subagent}</code>（缺省 <code>subagent</code>）。</p>
+
+        <h3>5.5 边数据流（静态契约 vs 运行时数据）</h3>
+        <p>边的 JSON <b>只定义「接线 + 类型契约 + 可选门控」，不存数据值</b>；真正的数据在运行时经 <code>EdgeState.data</code> 槽传递——<b>JSON 是接线图，运行时是数据管道</b>。</p>
+        <div class="kv">
+          <div>静态（JSON）</div><div><code>CompiledEdge {from, to, to_port, gate, on_gate_false}</code> —— 声明「谁连谁、连到哪个端口、门怎么判」。</div>
+          <div>运行时</div><div><code>EdgeState {data, delivered, verdict, delivered_at}</code> —— 边的数据槽，数据从源节点产出经投递写入。</div>
+        </div>
+        <div class="code">
+          <div class="code-h"><span>edge flow · clarify → build_and_test（经 e2）</span><button type="button" data-copy>复制</button></div>
+          <pre><code>1. clarify 子 Agent 产出 output = { <span class="syn-k">"requirements"</span>: [...], <span class="syn-k">"approved"</span>: <span class="syn-b">true</span> }
+2. complete(clarify, output)  → clarify.status = Completed
+3. publish 沿出边 e2 (clarify→build_and_test)
+4. e2.gate（若有）对 output 求值 → verdict
+5. passed → e2.EdgeState.data = output; e2.delivered = <span class="syn-b">true</span>
+6. build_and_test 就绪时 input = { <span class="syn-k">"in"</span>: output }   <span class="syn-c">// 按 to_port 组装</span></code></pre>
+        </div>
+        <div class="tw"><table>
+          <tr><th>模式</th><th>行为</th><th>阶段</th></tr>
+          <tr><td><b>整包传递（现状）</b></td><td>源节点 <code>output</code> 整体投递到目标端口（zgraph 语义）</td><td>v1</td></tr>
+          <tr><td><b>字段级提取 <code>select</code></b></td><td>边声明点分路径，只取 <code>output.&lt;path&gt;</code> 投递</td><td>P1</td></tr>
+          <tr><td><b>数据契约 <code>schema</code></b></td><td>边声明 JSON Schema，运行期校验 + 结构化提示</td><td>P1</td></tr>
+          <tr><td><b>多端口映射 <code>mapping</code></b></td><td>从 output 拆字段到多个目标端口（照抄 zgraph <code>input_mapping</code>）</td><td>P2</td></tr>
+        </table></div>
+
+        <h3>5.6 门控（gate）</h3>
+        <p>边级可选门控，语义照抄 zgraph <code>gate.rs</code>：<code>check_output</code>（<code>{path, equals|in|exists}</code>）、<code>compare</code>（<code>eq/ne/gt/gte/lt/lte/in/not_in</code>，数值仅接受 JSON number）、<code>manual</code>（<code>default</code>）。<b>I7 不变式</b>：求值异常一律 <code>passed=false + error</code>，绝不抛错、绝不使 run Failed；<code>verdict</code> 只进 trace。门控失败按 <code>on_gate_false</code>（<code>settle</code> 级联 Skipped / <code>defer</code> 挂起）。</p>
+
+        <h3>5.7 自动复盘节点</h3>
+        <p>加载/编译时，若 <code>review.enabled != false</code>，引擎在 <code>end</code> 前做一次确定性改写：创建 <code>__review__</code> 节点（<code>name="复盘"</code>、<code>step=review.step</code>、<code>dispatch=subagent</code>、<code>fan_in</code>），把 <code>X → end</code> 重接为 <code>X → __review__</code>，再新增 <code>__review__ → end</code>。</p>
+        <p><code>review.enabled</code> 缺省值按「图角色」解析：<b>顶层图（会话绑定的图）缺省 <code>true</code>；被 <code>subgraph</code> 引用的子图缺省 <code>false</code></b>；两者都可用显式 <code>review</code> 覆盖。改写发生在编译期，不参与用户侧 <code>graph_hash</code>。</p>
+
+        <h3>5.8 失败策略</h3>
+        <div class="tw"><table>
+          <tr><th><code>failure_policy</code></th><th>节点 Crashed 后的行为</th><th>适用</th></tr>
+          <tr><td><code>fail</code>（缺省）</td><td>整图冷峻失败，run → <code>Failed</code>（zgraph 语义）</td><td>不可降级的正式流程 / 合规场景</td></tr>
+          <tr><td><code>recover</code></td><td>主 Agent 可重试（≤ <code>max_attempts</code>）→ 仍失败则 <code>graph_skip</code> 降级；required 入边不可满足的下游<b>级联 Skipped</b>（与 zgraph <code>settle</code> 级联一致）</td><td>探索性 / 容错场景</td></tr>
+        </table></div>
+
+        <h3>5.9 子图引用与图资产加载</h3>
+        <p>子图节点<b>只按 ID 引用</b>，不把子图展开进父图 JSON；ID 在「图资产目录」里解析。图资产有两种来源：</p>
+        <ul>
+          <li><b>文件态（声明式）</b>：用户配置 <code>agent.graph_paths</code> 指定加载路径（目录 / glob），loader 扫描 <code>*.json</code>，每个文件是一张图，其 <code>id</code>（缺省 = 文件名去扩展名）作为引用键。</li>
+          <li><b>注册态（经 API）</b>：<code>POST /graph-models</code> 注册进目录（§8）。</li>
+        </ul>
+        <div class="code">
+          <div class="code-h"><span>config.yaml · 图资产加载路径</span><button type="button" data-copy>复制</button></div>
+          <pre><code>agent:
+  graph_paths:
+    - ~/.portico/graphs            <span class="syn-c"># 目录，递归扫 *.json</span>
+    - ~/projects/sop/graphs
+    - ./graphs/*.json              <span class="syn-c"># 也支持 glob</span></code></pre>
+        </div>
+        <p>引用解析规则：<code>graph: "id"</code> 在「文件态 ∪ 注册态」合并目录里按 ID 查找；找不到 → <code>GRAPH_NOT_FOUND</code>；引用环 → <code>GRAPH_REFERENCE_CYCLE</code>；嵌套深度超限（≤4，可配）→ <code>GRAPH_DEPTH_EXCEEDED</code>。</p>
+        <ul>
+          <li><b>id 命名规范</b>：全小写、字母/数字/下划线、不能数字开头；<code>enter / end / __review__</code> 为保留字，用户节点撞名 → 加载时报 <code>GRAPH_RESERVED_ID</code>。</li>
+          <li><b>GRAPH_ID_CONFLICT</b>：文件态与注册态出现同名 <code>id</code> 时 fail-closed 报 <code>GRAPH_ID_CONFLICT</code>（列出两处来源），不静默覆盖。</li>
+          <li><b>rescan 语义</b>：文件图变更后，<b>启动时加载 + 手动 <code>POST /graph-models/rescan</code></b> 重扫；不做自动 watch（P1）。rescan 只影响未来绑定与子图引用解析，不影响已绑定会话（用旧图）。</li>
+        </ul>
+        <h4>5.9.1 子图组合语义（数据流）</h4>
+        <div class="code">
+          <div class="code-h"><span>subgraph dataflow</span><button type="button" data-copy>复制</button></div>
+          <pre><code>父图 build_and_test 节点（type=subgraph, graph=gm_build_test）
+  入边 ──▶ 父节点 input ──▶ 子图 enter 的输入（input_mapping：父端口 → 子 enter 端口）
+                                │
+                            子图内部：enter → build → test → end（子图也是一张完整图）
+                                │
+  子图 end 的输出 ──▶ 父节点 output ──▶ 父节点出边（output_mapping：子 end 端口 → 父端口）</code></pre>
+        </div>
+        <p>映射表照抄 zgraph <code>SubgraphDefinition.input_mapping / output_mapping</code>：<code>input_mapping</code> = 父端口 → <code>"&lt;子图 enter&gt;.&lt;port&gt;"</code>；<code>output_mapping</code> = 父端口 → <code>"&lt;子图 end&gt;.&lt;port&gt;"</code>；未声明按同名端口 identity 映射。子图递归执行 = 嵌套 GraphRun，由<b>同一会话主 Agent</b>驱动；子图的 <code>review</code>/<code>failure_policy</code> 用<b>子图自己的声明</b>。</p>
+        <div class="code">
+          <div class="code-h"><span>subgraph 节点完整 schema（input/output_mapping）</span><button type="button" data-copy>复制</button></div>
+          <pre><code>{
+  <span class="syn-k">"id"</span>: <span class="syn">"build_and_test"</span>, <span class="syn-k">"type"</span>: <span class="syn">"subgraph"</span>, <span class="syn-k">"graph"</span>: <span class="syn">"gm_build_test"</span>,
+  <span class="syn-k">"inputs"</span>:  [ {<span class="syn-k">"port"</span>: <span class="syn">"plan"</span>,   <span class="syn-k">"type"</span>: <span class="syn">"object"</span>, <span class="syn-k">"required"</span>: <span class="syn-b">true</span>},
+               {<span class="syn-k">"port"</span>: <span class="syn">"config"</span>, <span class="syn-k">"type"</span>: <span class="syn">"object"</span>, <span class="syn-k">"required"</span>: <span class="syn-b">false</span>} ],
+  <span class="syn-k">"outputs"</span>: [ {<span class="syn-k">"port"</span>: <span class="syn">"report"</span>, <span class="syn-k">"type"</span>: <span class="syn">"object"</span>} ],
+  <span class="syn-k">"input_mapping"</span>:  { <span class="syn-k">"plan"</span>: <span class="syn">"enter.plan"</span>, <span class="syn-k">"config"</span>: <span class="syn">"enter.config"</span> },
+  <span class="syn-k">"output_mapping"</span>: { <span class="syn-k">"report"</span>: <span class="syn">"end.report"</span> }
+}</code></pre>
+        </div>
+        <p><b>方向语义</b>：<code>input_mapping</code> 的 key = 父节点 input 端口、value = <code>"&lt;enter&gt;.&lt;enter 输出端口&gt;"</code>（父端口值注入子图入口输入字段）；<code>output_mapping</code> 的 key = 父节点 output 端口、value = <code>"&lt;end&gt;.&lt;end 输入端口&gt;"</code>（子图 end 输入端口值回流成父端口产出）。</p>
+        <p><b>校验规则</b>：① <code>input_mapping</code> 的 key ⊆ 父节点 inputs 端口，value 的端口 ∈ 子图 enter 的 outputs；② <code>output_mapping</code> 的 key ⊆ 父节点 outputs 端口，value 的端口 ∈ 子图 end 的 inputs；③ 父节点每个 required 输入端口必须被 <code>input_mapping</code>（或 identity）覆盖。</p>
+      </section>
+
+      <!-- 06 -->
+      <section class="sec" id="s6">
+        <div class="sec-h"><span class="sec-no">06</span><h2>内核图模型基建（kernel/graph/）</h2></div>
+        <p class="sec-lead">纯数据 + 纯函数，不碰插件、不碰存储、不发事件，与 zgraph <code>zgraph-dsl</code> + <code>zgraph-kernel</code> 的纯逻辑一一对应，全部可单测。</p>
+
+        <h3>6.1 dsl.py（图定义类型）</h3>
+        <div class="code">
+          <div class="code-h"><span>kernel/graph/dsl.py · 对应 zgraph-dsl/src/types.rs</span><button type="button" data-copy>复制</button></div>
+          <pre><code><span class="syn-k">class</span> <span class="syn">PortType</span>(str, Enum): string/number/boolean/object/any
+<span class="syn-k">class</span> <span class="syn">Trigger</span>(str, Enum): all/any
+<span class="syn-k">class</span> <span class="syn">NodeType</span>(str, Enum): enter/end/step/subgraph
+<span class="syn-k">class</span> <span class="syn">FailurePolicy</span>(str, Enum): fail/recover
+<span class="syn-k">class</span> <span class="syn">Dispatch</span>(str, Enum): inline/subagent
+<span class="syn-k">class</span> <span class="syn">GateFunction</span>(str, Enum): check_output/compare/manual
+<span class="syn-k">class</span> <span class="syn">OnGateFalse</span>(str, Enum): settle/defer
+
+<span class="syn-k">class</span> <span class="syn">GraphNode</span>(BaseModel):
+    id: str
+    type: NodeType = NodeType.step
+    name: str = <span class="syn">""</span>
+    step: str = <span class="syn">""</span>
+    graph: str | <span class="syn-b">None</span> = <span class="syn-b">None</span>          <span class="syn-c"># 仅 subgraph 节点：子图 ID</span>
+    skill: str | <span class="syn-b">None</span> = <span class="syn-b">None</span>
+    mcp: McpNodeConfig | <span class="syn-b">None</span> = <span class="syn-b">None</span>
+    inputs: list[InputPort] = [InputPort(name=<span class="syn">"in"</span>)]
+    outputs: list[OutputPort] = [OutputPort(name=<span class="syn">"out"</span>)]
+    trigger: Trigger = Trigger.all
+    dispatch: Dispatch = Dispatch.subagent      <span class="syn-c"># 缺省子 Agent</span>
+    max_attempts: int = <span class="syn-b">1</span>
+    side_effect: str = <span class="syn">"none"</span>        <span class="syn-c"># none | idempotent | non_idempotent</span>
+    input_mapping: dict[str, str] = {}   <span class="syn-c"># 仅 subgraph：父端口 → enter.端口</span>
+    output_mapping: dict[str, str] = {}  <span class="syn-c"># 仅 subgraph：end.端口 → 父端口</span>
+
+<span class="syn-k">class</span> <span class="syn">GraphEdge</span>(BaseModel):
+    id: str | <span class="syn-b">None</span> = <span class="syn-b">None</span>
+    from_node: str = Field(alias=<span class="syn">"from"</span>)
+    to_node: str = Field(alias=<span class="syn">"to"</span>)
+    to_port: str = <span class="syn">"in"</span>
+    gate: GateDefinition | <span class="syn-b">None</span> = <span class="syn-b">None</span>
+    on_gate_false: OnGateFalse = OnGateFalse.settle</code></pre>
+        </div>
+
+        <h3>6.2 loader.py（加载 + 校验 + graph_hash + 图资产发现）</h3>
+        <ul>
+          <li><b>R 校验子集</b>（从 zgraph R1–R16 裁剪）：版本、结构、节点 id 唯一、边唯一（<code>(from,to)</code> 至多一条 + <code>(to,to_port)</code> 至多一条入边）、边引用完整、完整图不变量（enter/end）、required 端口覆盖、DAG 无环、skill/mcp 格式与上限。</li>
+          <li><b>graph_hash</b>：zgraph 用 BLAKE3，Python stdlib 用 <code>hashlib.blake2b(..., digest_size=8).hexdigest()</code>（同 BLAKE 族、16 hex、确定性）；hash 只覆盖用户声明部分，派生复盘节点不参与。</li>
+          <li><b>图资产发现</b>：按 <code>agent.graph_paths</code> 扫 <code>*.json</code> 建目录（§5.9）。</li>
+        </ul>
+
+        <h3>6.3 state.py（状态机 + 迁移矩阵）</h3>
+        <div class="code">
+          <div class="code-h"><span>kernel/graph/state.py · 逐字照抄 zgraph 迁移矩阵</span><button type="button" data-copy>复制</button></div>
+          <pre><code><span class="syn-k">class</span> <span class="syn">NodeStatus</span>(str, Enum):
+    Pending/Ready/Running/WaitingHuman/Completed/Crashed/TimedOut/Cancelled/Skipped
+
+_TRANSITIONS = { (Pending,WaitingHuman), (Pending,Ready), (Pending,Cancelled), (Pending,Skipped),
+    (Ready,Running), (Ready,Cancelled), (Running,Completed), (Running,Crashed),
+    (Running,TimedOut), (Running,Cancelled), (WaitingHuman,Completed),
+    (WaitingHuman,TimedOut), (WaitingHuman,Cancelled) }
+
+<span class="syn-c"># recover 模式额外允许 Running→Ready（重试）；can_transition(a, b, recover=False)</span>
+<span class="syn-k">class</span> <span class="syn">RunStatus</span>(str, Enum): Running/Paused/Completed/Failed/Cancelled</code></pre>
+        </div>
+        <p class="tnote">语义差异：zgraph 由内核决定迁移；这里由主 Agent 通过图控制工具发起，内核用同一张矩阵做合法性守卫。主 Agent 永远无法造出 <code>Completed → Running</code> 等非法迁移，也无法在入边未就绪时推进 <code>Ready</code>。</p>
+
+        <h3>6.4 compile.py（编译产物 + EdgeIndex）</h3>
+        <p><code>CompiledGraph / CompiledNode / CompiledEdge / EdgeIndex</code> 逐函数移植自 <code>graph.rs</code>；<code>EdgeIndex</code> 三张索引表（outgoing / incoming / incoming_by_node）照抄。复盘节点注入、子图 ID 解析也在此阶段完成（子图展开为 <code>CompiledGraph</code> 的引用，运行期递归执行）。</p>
+
+        <h3>6.5 gate.py / flow.py / engine.py</h3>
+        <ul>
+          <li><b>gate.py</b>：<code>evaluate_gate / resolve_path</code> 逐函数移植 <code>gate.rs</code>（I7 不变式）。</li>
+          <li><b>flow.py</b>：<code>EdgeState / Delivery / publish / node_ready / node_input</code>——发布 → 门控 → 投递，就绪判定（<code>all/any</code> + <code>fan_in</code> 聚合）。</li>
+          <li><b>engine.py</b>：<code>GraphRun</code> 控制原语（activate/complete/fail/skip/write_edge/is_complete/snapshot，每个先守卫）+ <code>GraphEngine</code>（图资产目录 + 会话绑定 + 持久化）。</li>
+        </ul>
+      </section>
+
+      <!-- 07 -->
+      <section class="sec" id="s7">
+        <div class="sec-h"><span class="sec-no">07</span><h2>主 Agent 与图控制器（plugins/agent_graph/）</h2></div>
+
+        <h3>7.1 管线接入（最小改动）</h3>
+        <p><code>ChatPipeline.stream()</code> / <code>complete()</code> 在 <code>_route</code> 之后、<code>_run_rounds</code> 之前加一个分支：</p>
+        <div class="code">
+          <div class="code-h"><span>pipeline.py · 约 10 行分支，无图不改行为</span><button type="button" data-copy>复制</button></div>
+          <pre><code>controller = kernel.capabilities.get(GRAPH_CONTROLLER_CAPABILITY)
+<span class="syn-k">if</span> controller <span class="syn-k">is not</span> <span class="syn-b">None</span>:
+    graph_run = <span class="syn-k">await</span> controller.bind(bound)        <span class="syn-c"># 按 conversation_id 查会话绑定</span>
+    <span class="syn-k">if</span> graph_run <span class="syn-k">is not</span> <span class="syn-b">None</span>:
+        <span class="syn-k">async for</span> ev <span class="syn-k">in</span> controller.run_graph_mode(bound, req, rc, deployment, provider, graph_run):
+            <span class="syn-k">yield</span> ev
+        <span class="syn-k">return</span>
+<span class="syn-c"># 否则：现有 _run_rounds（一行不动）</span></code></pre>
+        </div>
+        <p><b>退化保证</b>：<code>graph_controller</code> 能力缺失、会话没绑定图、图已 <code>Completed/Failed</code>（收口后回到普通对话），三条路都落到现有 <code>_run_rounds</code>。</p>
+
+        <h3>7.2 严格按图推进</h3>
+        <p>图控制工具是<b>受限原语</b>，不含任何「增删节点/边、改拓扑、绕行、跳序」能力；内核用「就绪守卫 + 迁移矩阵 + DAG 无改写」强制严格推进。主 Agent 职责收窄为：派发就绪节点 → 收集产出 → 写回出边 → 推进下游；运行复盘节点；必要时与用户澄清（<code>graph_human</code>）；汇总最终回复。便捷原语 <code>graph_advance</code> 一次自动激活全部就绪节点。</p>
+
+        <h3>7.3 子 Agent 派发 + 节点上下文隔离</h3>
+        <ol>
+          <li>构造<b>子会话请求</b>：<code>conversation_id = f"{session_id}/node/{node_id}/{instance_id}"</code>（<b>不能用父会话 id</b>，否则触发 <code>ConcurrencyGate</code> 死锁；子会话既规避锁冲突，又天然形成独立 trace）。</li>
+          <li>子请求 <code>system_blocks</code> = 主 Agent 角色 + <code>node.step</code> + <code>node.skill</code> 正文 + <code>node.mcp</code> 工具 schema。<b>不带主会话历史、不带兄弟节点中间推理</b>——只从前序节点出边接收数据。</li>
+          <li>子请求 <code>tools</code> = 该节点 skill 工具 + MCP 工具（节点作用域，不混入图控制工具）。</li>
+          <li>调 <code>kernel.stream_chat(child_req, child_rc)</code> 复用<b>整条现有管线</b>，把子 Agent 最终 assistant 文本收集为 <code>output</code>。</li>
+          <li><code>run.complete(node_id, output)</code> → 发布到出边。</li>
+        </ol>
+        <p class="tnote">子 Agent 复用现有管线：也能用工具、也能触发审批、也进计量（<code>UsageRecord.node_id</code> 填 <code>node_id</code>，<code>task_id</code> 填子会话 id）。</p>
+
+        <h3>7.4 skill / MCP 装载</h3>
+        <h4>落地形式：统一管理插件 + 声明式资产（不是每 skill/mcp 一个插件）</h4>
+        <p>skill、MCP 是「<b>资产/资源</b>」，不是「插件」——它们数量多、变化快、需按节点动态装载子集；做成插件会背上 <code>plugin.toml</code> 清单 + 钩子签名 + 依赖环校验，节点级装载还会退化成「按需启停插件」。</p>
+        <div class="tw"><table>
+          <tr><th></th><th>skill</th><th>MCP</th></tr>
+          <tr><td>管理插件</td><td><code>plugins/skills/</code>（skills.ade，<b>已存在</b>）</td><td><code>plugins/mcp_runtime/</code>（<b>新增</b>，P1）</td></tr>
+          <tr><td>单个资产形态</td><td>一个 <code>&lt;name&gt;/SKILL.md</code> 目录</td><td>一份命名 server 配置：stdio <code>{command,args,env}</code> 或 http <code>{url,headers}</code></td></tr>
+          <tr><td>集中注册表</td><td>多根目录发现（workspace→user→config→bundled）</td><td>单一 registry（照抄 zgraph <code>&lt;assets&gt;/mcp_servers.json</code>）</td></tr>
+          <tr><td>提供能力</td><td><code>SKILLS_CAPABILITY</code> + <code>skill</code> 工具</td><td><code>MCP_RUNTIME_CAPABILITY</code> + 工具以 <code>mcp__&lt;server&gt;__&lt;tool&gt;</code> 注册进 <code>tool_provider</code></td></tr>
+          <tr><td>节点字段</td><td><code>node.skill = "目录名"</code></td><td><code>node.mcp = {servers:[...], allow:[...]}</code></td></tr>
+        </table></div>
+        <p class="tnote">节点激活时，<code>graph_controller</code> 从 skill 管理插件 <code>load</code> 正文、从 MCP 管理插件 <code>resolve(servers, allow)</code> 拿到该节点工具子集，注入子 Agent 执行上下文。MCP 属 P1：schema 从 v1 就支持，运行时能力缺失则回灌明确的 <code>mcp_unavailable</code>（fail-closed）。</p>
+        <ul>
+          <li><b>MCP 生命周期</b>：server 为<b>网关级单例，全局所有会话复用</b>（stdio 子进程或 HTTP 连接常驻）；单次 <code>tools/call</code> 超时缺省 30s、启动/握手超时缺省 10s；空闲回收属 P1。</li>
+          <li><b>审批模式</b>：子 Agent 的 skill/MCP 工具走 tool_runtime 审批，tool_runtime 增加<b>全局放行模式</b>（会话/图级配置）：<code>manual</code>（逐次审批，现状）/ <code>auto</code>（图内全放行）/ <code>partition</code>（<b>部分工具放行</b>——白名单 <code>auto_approve: ["read","grep","mcp__jira__*"]</code>，命中即放行、未命中走审批）。</li>
+        </ul>
+
+        <h3>7.5 图控制工具契约（JSON Schema）</h3>
+        <p>10 个工具由 <code>graph_controller</code> 以 <code>tool_provider</code> 注册，复用现有 <code>ToolSpec → decide/execute/审批</code> 链路；每个工具 1:1 映射到 <code>GraphRun</code> 已守卫原语。缺省 <code>requires_approval=false</code>，仅 <code>graph_write_edge / graph_human</code> 需确认。</p>
+        <div class="code">
+          <div class="code-h"><span>tool_defs.json · 10 个图控制工具（完整 parameters schema）</span><button type="button" data-copy>复制</button></div>
+          <pre><code>[
+  { <span class="syn-k">"name"</span>: <span class="syn">"graph_snapshot"</span>,         <span class="syn-k">"requires_approval"</span>: <span class="syn-b">false</span>, <span class="syn-k">"parameters"</span>: { <span class="syn-k">"type"</span>:<span class="syn">"object"</span>, <span class="syn-k">"properties"</span>:{}, <span class="syn-k">"additionalProperties"</span>:<span class="syn-b">false</span> } },
+  { <span class="syn-k">"name"</span>: <span class="syn">"graph_read_node_input"</span>, <span class="syn-k">"requires_approval"</span>: <span class="syn-b">false</span>,
+    <span class="syn-k">"parameters"</span>: { <span class="syn-k">"type"</span>:<span class="syn">"object"</span>, <span class="syn-k">"properties"</span>:{ <span class="syn-k">"node_id"</span>:{<span class="syn-k">"type"</span>:<span class="syn">"string"</span>} }, <span class="syn-k">"required"</span>:[<span class="syn">"node_id"</span>], <span class="syn-k">"additionalProperties"</span>:<span class="syn-b">false</span> } },
+  { <span class="syn-k">"name"</span>: <span class="syn">"graph_activate"</span>,        <span class="syn-k">"requires_approval"</span>: <span class="syn-b">false</span>,
+    <span class="syn-k">"parameters"</span>: { <span class="syn-k">"type"</span>:<span class="syn">"object"</span>, <span class="syn-k">"properties"</span>:{ <span class="syn-k">"node_id"</span>:{<span class="syn-k">"type"</span>:<span class="syn">"string"</span>} }, <span class="syn-k">"required"</span>:[<span class="syn">"node_id"</span>], <span class="syn-k">"additionalProperties"</span>:<span class="syn-b">false</span> } },
+  { <span class="syn-k">"name"</span>: <span class="syn">"graph_complete"</span>,        <span class="syn-k">"requires_approval"</span>: <span class="syn-b">false</span>,
+    <span class="syn-k">"parameters"</span>: { <span class="syn-k">"type"</span>:<span class="syn">"object"</span>,
+      <span class="syn-k">"properties"</span>:{ <span class="syn-k">"node_id"</span>:{<span class="syn-k">"type"</span>:<span class="syn">"string"</span>}, <span class="syn-k">"output"</span>:{<span class="syn-k">"description"</span>:<span class="syn">"节点产出（任意 JSON）"</span>} },
+      <span class="syn-k">"required"</span>:[<span class="syn">"node_id"</span>,<span class="syn">"output"</span>], <span class="syn-k">"additionalProperties"</span>:<span class="syn-b">false</span> } },
+  { <span class="syn-k">"name"</span>: <span class="syn">"graph_dispatch"</span>,        <span class="syn-k">"requires_approval"</span>: <span class="syn-b">false</span>,
+    <span class="syn-k">"parameters"</span>: { <span class="syn-k">"type"</span>:<span class="syn">"object"</span>,
+      <span class="syn-k">"properties"</span>:{ <span class="syn-k">"node_id"</span>:{<span class="syn-k">"type"</span>:<span class="syn">"string"</span>}, <span class="syn-k">"instruction"</span>:{<span class="syn-k">"type"</span>:<span class="syn">"string"</span>} },
+      <span class="syn-k">"required"</span>:[<span class="syn">"node_id"</span>], <span class="syn-k">"additionalProperties"</span>:<span class="syn-b">false</span> } },
+  { <span class="syn-k">"name"</span>: <span class="syn">"graph_fail"</span>,            <span class="syn-k">"requires_approval"</span>: <span class="syn-b">false</span>,
+    <span class="syn-k">"parameters"</span>: { <span class="syn-k">"type"</span>:<span class="syn">"object"</span>,
+      <span class="syn-k">"properties"</span>:{ <span class="syn-k">"node_id"</span>:{<span class="syn-k">"type"</span>:<span class="syn">"string"</span>}, <span class="syn-k">"error"</span>:{<span class="syn-k">"type"</span>:<span class="syn">"string"</span>} },
+      <span class="syn-k">"required"</span>:[<span class="syn">"node_id"</span>,<span class="syn">"error"</span>], <span class="syn-k">"additionalProperties"</span>:<span class="syn-b">false</span> } },
+  { <span class="syn-k">"name"</span>: <span class="syn">"graph_skip"</span>,            <span class="syn-k">"requires_approval"</span>: <span class="syn-b">false</span>,
+    <span class="syn-k">"parameters"</span>: { <span class="syn-k">"type"</span>:<span class="syn">"object"</span>,
+      <span class="syn-k">"properties"</span>:{ <span class="syn-k">"node_id"</span>:{<span class="syn-k">"type"</span>:<span class="syn">"string"</span>}, <span class="syn-k">"reason"</span>:{<span class="syn-k">"type"</span>:<span class="syn">"string"</span>} },
+      <span class="syn-k">"required"</span>:[<span class="syn">"node_id"</span>], <span class="syn-k">"additionalProperties"</span>:<span class="syn-b">false</span> } },
+  { <span class="syn-k">"name"</span>: <span class="syn">"graph_write_edge"</span>,      <span class="syn-k">"requires_approval"</span>: <span class="syn-b">true</span>,
+    <span class="syn-k">"parameters"</span>: { <span class="syn-k">"type"</span>:<span class="syn">"object"</span>,
+      <span class="syn-k">"properties"</span>:{ <span class="syn-k">"edge_id"</span>:{<span class="syn-k">"type"</span>:<span class="syn">"string"</span>}, <span class="syn-k">"data"</span>:{<span class="syn-k">"description"</span>:<span class="syn">"写入边槽的 JSON"</span>} },
+      <span class="syn-k">"required"</span>:[<span class="syn">"edge_id"</span>,<span class="syn">"data"</span>], <span class="syn-k">"additionalProperties"</span>:<span class="syn-b">false</span> } },
+  { <span class="syn-k">"name"</span>: <span class="syn">"graph_advance"</span>,         <span class="syn-k">"requires_approval"</span>: <span class="syn-b">false</span>, <span class="syn-k">"parameters"</span>: { <span class="syn-k">"type"</span>:<span class="syn">"object"</span>, <span class="syn-k">"properties"</span>:{}, <span class="syn-k">"additionalProperties"</span>:<span class="syn-b">false</span> } },
+  { <span class="syn-k">"name"</span>: <span class="syn">"graph_human"</span>,           <span class="syn-k">"requires_approval"</span>: <span class="syn-b">true</span>,
+    <span class="syn-k">"parameters"</span>: { <span class="syn-k">"type"</span>:<span class="syn">"object"</span>, <span class="syn-k">"properties"</span>:{ <span class="syn-k">"node_id"</span>:{<span class="syn-k">"type"</span>:<span class="syn">"string"</span>} }, <span class="syn-k">"required"</span>:[<span class="syn">"node_id"</span>], <span class="syn-k">"additionalProperties"</span>:<span class="syn-b">false</span> } }
+]</code></pre>
+        </div>
+        <p class="tnote">结果统一放进 <code>ToolOutcome.meta</code>（<code>node_id/edge_id/delivery/verdict</code>），模型只见 <code>output</code> 文本、界面按 <code>meta</code> 渲染。</p>
+        <p class="tnote">第 11 个工具 <code>graph_ask_user(question)</code>：clarify 回环用，<code>requires_approval=true</code>，走审批挂起 + <code>tool_resume</code> 恢复，返回用户回答。</p>
+
+        <h3>7.6 子 Agent 超时 / 取消 / 并发 / 速率 / 预算</h3>
+        <div class="tw"><table>
+          <tr><th>维度</th><th>语义</th></tr>
+          <tr><td><b>超时</b></td><td>节点级 <code>timeout_ms</code>（缺省 <b>15min（900s）</b>，DSL 可覆盖），子 Agent 整体超时 → <code>TimedOut</code>；内部 LLM/工具超时沿用 pipeline。fail 策略 → run Failed；recover → 重试或 skip</td></tr>
+          <tr><td><b>取消</b></td><td>run 级取消 → 活跃节点全部 <code>Cancelled</code>，子 Agent 复用 pipeline 取消传播；单节点取消 → <code>Cancelled</code>，recover 可重试</td></tr>
+          <tr><td><b>并发</b></td><td><code>Semaphore(8)</code>；无依赖的多 <code>Ready</code> 节点并发派发</td></tr>
+          <tr><td><b>速率</b></td><td><b>不限</b>（token 速率不限，仅记账）</td></tr>
+          <tr><td><b>预算</b></td><td><b>不限</b>（不设预算上限，仅按 node_id 记账）</td></tr>
+        </table></div>
+      </section>
+
+      <!-- 08 -->
+      <section class="sec" id="s8">
+        <div class="sec-h"><span class="sec-no">08</span><h2>会话绑定 API</h2></div>
+        <p class="sec-lead">由 <code>api_v1</code> 插件扩展；图模型目录 + 会话绑定 + 运行态快照 + 人工决策四块。鉴权/审批沿用现有 <code>PORTICO_AUTH_PASSWORD</code> 与 tool_runtime 审批端点。</p>
+        <div class="tw"><table>
+          <tr><th>方法 + 路径</th><th>作用</th><th>说明</th></tr>
+          <tr><td><code>POST /api/v1/graph-models</code></td><td>注册图模型</td><td>body = <code>GraphDefinition</code>（§5）；返回 <code>id + graph_hash + 校验错误</code></td></tr>
+          <tr><td><code>GET /api/v1/graph-models</code></td><td>列出图模型</td><td>文件态（<code>graph_paths</code>）∪ 注册态，摘要（id/name/hash/node/edge 数）</td></tr>
+          <tr><td><code>GET /api/v1/graph-models/{id}</code></td><td>取图模型</td><td>DSL 原文 + 编译态（含 <code>__review__</code> 注入）</td></tr>
+          <tr><td><code>POST /api/v1/graph-models/rescan</code></td><td>重扫文件图</td><td>重新扫描 <code>graph_paths</code>，刷新文件态目录</td></tr>
+          <tr><td><code>PUT /api/v1/graph-models/{id}</code></td><td>更新</td><td>重新校验 + 重新 hash</td></tr>
+          <tr><td><code>DELETE /api/v1/graph-models/{id}</code></td><td>删除</td><td>被绑定时拒绝（先解绑）；文件态只从索引移除不删文件</td></tr>
+          <tr><td><code>POST /api/v1/sessions/{id}/graph</code></td><td>绑定图模型</td><td>body <code>{"graph_model_id": "..."}</code>；一个会话一个图，重复绑定 = 覆盖</td></tr>
+          <tr><td><code>DELETE /api/v1/sessions/{id}/graph</code></td><td>解绑</td><td>回到普通 Agent loop（节点态/边数据归档）</td></tr>
+          <tr><td><code>GET /api/v1/sessions/{id}/graph</code></td><td>运行态快照</td><td>run_status + 节点态 + 边数据（供前端渲染）</td></tr>
+          <tr><td><code>POST /api/v1/sessions/{id}/graph/nodes/{node_id}/decision</code></td><td>人工决策</td><td>body <code>{"decision": "approved"|"rejected"}</code>；驱动 <code>WaitingHuman</code> 恢复</td></tr>
+        </table></div>
+        <div class="code">
+          <div class="code-h"><span>examples · 关键端点请求/响应</span><button type="button" data-copy>复制</button></div>
+          <pre><code><span class="syn-c">// POST /api/v1/graph-models（body = GraphDefinition §5 全文）→ 201</span>
+{ <span class="syn-k">"id"</span>: <span class="syn">"software-sop"</span>, <span class="syn-k">"graph_hash"</span>: <span class="syn">"3f9a..."</span>,
+  <span class="syn-k">"node_count"</span>: 4, <span class="syn-k">"edge_count"</span>: 3, <span class="syn-k">"review_injected"</span>: <span class="syn-b">true</span> }
+
+<span class="syn-c">// POST /api/v1/sessions/{id}/graph   → 200</span>
+{ <span class="syn-k">"session_id"</span>: <span class="syn">"..."</span>, <span class="syn-k">"graph_model_id"</span>: <span class="syn">"software-sop"</span>, <span class="syn-k">"status"</span>: <span class="syn">"Running"</span> }
+
+<span class="syn-c">// GET /api/v1/sessions/{id}/graph    → 200</span>
+{ <span class="syn-k">"graph_model_id"</span>: <span class="syn">"software-sop"</span>, <span class="syn-k">"run_status"</span>: <span class="syn">"Running"</span>,
+  <span class="syn-k">"nodes"</span>: { <span class="syn">"clarify"</span>: { <span class="syn-k">"status"</span>: <span class="syn">"Completed"</span>, <span class="syn-k">"attempt"</span>: 1 } },
+  <span class="syn-k">"edges"</span>: { <span class="syn">"e2"</span>: { <span class="syn-k">"delivered"</span>: <span class="syn-b">true</span>, <span class="syn-k">"verdict"</span>: <span class="syn-b">null</span> } } }</code></pre>
+        </div>
+        <p class="tnote">错误码沿用 <code>api_v1</code> 约定：<code>404</code> 图模型/会话不存在、<code>409</code> 绑定冲突、<code>422</code> 图定义校验失败（返回 <code>GraphLoadError.errors</code>）。</p>
+      </section>
+
+      <!-- 09 -->
+      <section class="sec" id="s9">
+        <div class="sec-h"><span class="sec-no">09</span><h2>存储与可观测</h2></div>
+
+        <h3>9.1 存储（plugins/agent_graph/migrations，插件自持 SQLite）</h3>
+        <div class="tw"><table>
+          <tr><th>表</th><th>关键列</th><th>用途</th></tr>
+          <tr><td><code>graph_models</code></td><td><code>id, name, version, dsl_json, graph_hash, source(file|api), created_at</code></td><td>图模型目录（文件态 ∪ 注册态）</td></tr>
+          <tr><td><code>session_graphs</code></td><td><code>session_id, graph_model_id, status, created_at</code></td><td>会话→图绑定（空 = 无图 = 退化）</td></tr>
+          <tr><td><code>graph_node_states</code></td><td><code>session_id, node_id, parent_node_id, status, attempt, input_json, output_json, error, updated_at</code></td><td>节点态持久化（<code>parent_node_id</code> 支持子图 run 树）</td></tr>
+          <tr><td><code>graph_edge_states</code></td><td><code>session_id, edge_index, edge_id, data_json, delivered, verdict, updated_at</code></td><td>边数据持久化</td></tr>
+        </table></div>
+        <ul>
+          <li>复用 <code>UsageRecord.node_id</code> / <code>task_id</code>：子 Agent 计量归到节点，主 Agent 图控制轮归到会话——即 zgraph「run/node/agent 三级可观测」在 Portico 的落点。</li>
+          <li>复用 <code>tooling.ToolOutcome.meta</code>：图控制工具把 <code>node_id/edge_id/delivery/verdict</code> 放进 <code>meta</code>，前端据此渲染，不回灌模型。</li>
+        </ul>
+
+        <h3>9.2 事件与 SSE</h3>
+        <ul>
+          <li><b>EventBus 新事件</b>（append-only）：<code>graph.run_started / node.activated / node.completed / node.failed / node.skipped / edge.delivered / gate.evaluated / run_completed</code>。</li>
+          <li><b>StreamEvent 新类型</b>（append-only）：<code>graph.run / graph.node</code>，携带 <code>node_id/status/meta</code>；SSE 插件透传，前端据此画图进度/节点着色。</li>
+        </ul>
+
+        <h3>9.3 排障定位（图哪里出问题怎么定位）</h3>
+        <p>定位四层：<b>身份 → 事件 → 状态 → 追溯</b>。身份链为 <code>run → node → (子 run → 子 node → …)</code>，子图 run 记 <code>parent_node_id</code>，trace 呈<b>树形</b>。</p>
+        <div class="tw"><table>
+          <tr><th>故障现象</th><th>定位手段</th><th>数据来源</th></tr>
+          <tr><td>节点 Crashed / 失败</td><td><code>node.error</code> + <code>attempt</code> + 该节点子 Agent 完整 trace</td><td><code>graph_node_states</code> + 事件</td></tr>
+          <tr><td>门控没放行</td><td>该边 <code>verdict</code> + <code>gate.params</code> + 源节点 <code>output</code></td><td><code>graph_edge_states.verdict</code></td></tr>
+          <tr><td>下游永不就绪（卡住）</td><td>列出 Pending 节点及其「缺失的 required 入边」</td><td><code>node_ready</code> 反向诊断 + <code>edge_states</code></td></tr>
+          <tr><td>整图静默 / 死锁</td><td><code>RUN_DEADLOCK</code>：无 Running/Ready/WaitingHuman 却有 Pending</td><td>run 状态 + <code>is_active</code></td></tr>
+          <tr><td>成本 / 耗时异常</td><td>按节点聚合 <code>usage</code> 排序</td><td><code>UsageRecord.node_id/task_id</code></td></tr>
+          <tr><td>结果不对（溯源）</td><td>沿入边回溯 + 逐跳重放（审计级，非确定性重放）</td><td>边 lineage + 重放</td></tr>
+          <tr><td>子图 / 引用问题</td><td><code>GRAPH_NOT_FOUND / GRAPH_REFERENCE_CYCLE / GRAPH_DEPTH_EXCEEDED</code></td><td>图资产目录 + 引用解析</td></tr>
+        </table></div>
+        <p><b>错误码闭集</b>（照抄 zgraph 00 §0.4）：<code>NODE_TIMEOUT / NODE_BUSINESS_ERROR / NODE_INTERNAL / RUN_DEADLOCK / RUN_ILLEGAL_TRANSITION / RUN_CANCELLED / BUDGET_EXCEEDED / HARNESS_MAX_ITERATIONS / HARNESS_UNKNOWN_TOOL / HARNESS_LLM_ERROR / HARNESS_MCP_ERROR / HARNESS_SKILL_INVALID / GRAPH_NOT_FOUND / GRAPH_REFERENCE_CYCLE / GRAPH_DEPTH_EXCEEDED / GRAPH_ID_CONFLICT / GRAPH_RESERVED_ID</code>。</p>
+
+        <h3>9.4 挂起 / 恢复重入点（跨网关重启）</h3>
+        <p><b>核心原则：图状态机是唯一真相源。</b>恢复 = 从持久化状态重建 <code>GraphRun</code>，把「执行结果不确定」的非终态回退到 <code>Ready</code> 交给主 Agent 重派，终态与已投递的边一律不动。持久化粒度：每次状态迁移后立即落库节点态 + 边态。</p>
+        <div class="tw"><table>
+          <tr><th>持久化状态</th><th>重启后含义</th><th>重入动作</th></tr>
+          <tr><td><code>Pending</code> / <code>Ready</code></td><td>未激活 / 已就绪</td><td>原样保留，等主 Agent 继续</td></tr>
+          <tr><td><code>Running</code></td><td>子 Agent 执行中，结果未回</td><td><b>回退 <code>Ready</code></b>（子 Agent 进程已随网关消失，视为执行中断，可重派）</td></tr>
+          <tr><td><code>WaitingHuman</code></td><td>等人工决策</td><td>原样保留，等审批端点</td></tr>
+          <tr><td><code>Completed</code> / <code>Crashed</code> / <code>TimedOut</code> / <code>Cancelled</code> / <code>Skipped</code></td><td>终态</td><td>原样保留，不动</td></tr>
+        </table></div>
+        <ul>
+          <li><b>子 Agent 产物</b>：已 <code>complete</code>（边已投递）→ 已持久化不动；未 <code>complete</code> → output 未落库，回退 <code>Ready</code> 重派。</li>
+          <li><b>触发方式</b>：<b>惰性恢复</b>（用户下次发消息先跑一次 <code>Running→Ready</code> 回退再继续），避免启动扫全库；启动时可选后台扫描 + 写 <code>graph.node_recovered</code> 审计事件。</li>
+          <li><b>幂等边界</b>：图节点是 LLM 子 Agent、非确定性函数，「恢复重派」是重新执行该步骤而非位级回放；节点 DSL 标注 <code>side_effect</code>：<code>none</code>（缺省，无副作用，可自动重派）/ <code>idempotent</code>（有副作用但幂等，可自动重派）/ <code>non_idempotent</code>（非幂等副作用，恢复时 <code>Running → WaitingHuman</code>，人工确认后重派）。显式声明，不做自动推断。</li>
+        </ul>
+        <p class="tnote">子 Agent 内部的工具审批挂起复用现有 tool_runtime 审批表 + <code>tool_resume</code>，已是现成机制，无需图态额外处理。</p>
+      </section>
+
+      <!-- 10 -->
+      <section class="sec" id="s10">
+        <div class="sec-h"><span class="sec-no">10</span><h2>前端设计</h2></div>
+        <p class="sec-lead">两大视图：<b>设计时（图节点编辑器）</b>与<b>运行时（执行可视化）</b>；共用同一套节点/边渲染组件，仅状态源不同。</p>
+
+        <h3>10.1 可配置点清单（编辑器要覆盖的全部点）</h3>
+        <div class="tw"><table>
+          <tr><th>层级</th><th>可配置字段</th><th>控件</th></tr>
+          <tr><td>图级</td><td><code>id / name / description / failure_policy / review.enabled / review.step</code></td><td>文本 + 下拉 + 开关</td></tr>
+          <tr><td>节点级</td><td><code>id / type / name / step / skill / mcp.servers / mcp.allow / inputs[]{name,type,required,description} / outputs[]{name,type,description} / trigger / dispatch / max_attempts / side_effect</code>；<code>subgraph</code> 节点加 <code>graph</code>（ID 引用）+ <code>input_mapping/output_mapping</code></td><td>表单 + skill 下拉（读 <code>SKILLS_CAPABILITY</code>）+ MCP 编辑器 + 端口列表 + 枚举下拉</td></tr>
+          <tr><td>边级</td><td><code>from / to / to_port / gate.function / gate.params / on_gate_false</code>（P1 加 <code>select / schema</code>）</td><td>连线拖拽 + 边属性面板 + 门控编辑（按 op 动态表单）</td></tr>
+        </table></div>
+
+        <h3>10.2 图节点编辑器：四区域布局</h3>
+        <p class="sec-lead">以下为设计时编辑器的<b>真实实现效果渲染</b>（电脑端四区域 + iOS 端自适应），非字符画。</p>
+
+        <style>
+          /* ---------- 电脑端编辑器 mockup ---------- */
+          .edm-scroll{overflow-x:auto;margin:6px 0 4px}
+          .edm-window{min-width:880px;background:#fff;border:1px solid var(--line);border-radius:16px;box-shadow:0 12px 48px rgba(20,23,30,.14);overflow:hidden}
+          .edm-titlebar{display:flex;align-items:center;gap:10px;padding:10px 14px;background:#fbf9f4;border-bottom:1px solid var(--line)}
+          .edm-dots{display:flex;gap:6px}
+          .edm-dots i{width:11px;height:11px;border-radius:50%;display:block}
+          .edm-dots i:nth-child(1){background:#f26d6d}
+          .edm-dots i:nth-child(2){background:#f5c451}
+          .edm-dots i:nth-child(3){background:#62c554}
+          .edm-titlebar .t{font:12px var(--font-mono);color:var(--ink-3);margin-left:4px}
+          .edm-toolbar{display:flex;align-items:center;gap:9px;padding:10px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+          .edm-toolbar .gname{font-weight:600;font-size:14px;color:var(--ink)}
+          .edm-btn{font-size:12px;padding:5px 11px;border-radius:7px;border:1px solid var(--line);background:#fff;color:var(--ink-2);white-space:nowrap}
+          .edm-btn.pri{background:var(--primary);border-color:var(--primary);color:#fff;font-weight:600}
+          .edm-btn.ok{color:var(--primary);border-color:rgba(47,111,94,.45)}
+          .edm-hash{font:11px var(--font-mono);color:var(--ink-3);background:var(--line-soft);border-radius:6px;padding:4px 8px}
+          .edm-seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden;margin-left:auto}
+          .edm-seg span{padding:4px 11px;font-size:12px;color:var(--ink-3)}
+          .edm-seg span.on{background:var(--primary);color:#fff}
+          .edm-body{display:grid;grid-template-columns:128px 1fr 232px}
+          .edm-left{border-right:1px solid var(--line);padding:14px 12px;background:#fcfaf5}
+          .edm-left h5,.edm-right h5{font-size:10.5px;letter-spacing:.14em;color:var(--ink-4);margin:0 0 10px;font-weight:700}
+          .edm-palette{display:flex;flex-direction:column;gap:8px}
+          .edm-chip{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:#fff;font-size:12.5px;color:var(--ink-2);cursor:grab;box-shadow:0 1px 3px rgba(20,23,30,.04)}
+          .edm-chip .dot{width:9px;height:9px;border-radius:3px;flex:none}
+          .edm-chip small{color:var(--ink-4);font-size:10.5px;margin-left:auto}
+          .dot.step{background:var(--primary)} .dot.sub{background:var(--info)} .dot.ent{background:#b9bfca} .dot.end{background:#b9bfca}
+          .edm-canvas{position:relative;background-image:linear-gradient(rgba(20,23,30,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(20,23,30,.035) 1px,transparent 1px);background-size:20px 20px;padding:14px}
+          .edm-canvas svg{display:block;width:100%;height:auto}
+          .edm-canvas text{font:10px var(--font-mono);fill:#a8a397}
+          .enode{background:#fff;border:1px solid var(--line);border-radius:11px;padding:10px 11px;box-shadow:0 3px 12px rgba(20,23,30,.08);height:100%;box-sizing:border-box;display:flex;flex-direction:column;justify-content:center;font-family:var(--font-sans)}
+          .enode-h{display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;color:var(--ink)}
+          .enode-sub{font-size:10.5px;color:var(--ink-3);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+          .enode.sel{outline:2px solid var(--primary);outline-offset:2px}
+          .enode.review{border-style:dashed;border-color:var(--accent);background:#fffdf6}
+          .enode.review .enode-h{color:var(--accent)}
+          .edm-badge{display:inline-block;font-size:9.5px;font-weight:700;padding:1px 7px;border-radius:999px;line-height:1.6}
+          .edm-badge.step{background:rgba(47,111,94,.13);color:var(--primary)}
+          .edm-badge.sub{background:rgba(63,111,143,.13);color:var(--info)}
+          .edm-badge.enter,.edm-badge.end{background:rgba(20,23,30,.08);color:var(--ink-3)}
+          .edm-badge.review{background:rgba(201,123,63,.16);color:var(--accent)}
+          .edm-right{border-left:1px solid var(--line);padding:14px;background:#fff}
+          .edm-field{margin-bottom:10px}
+          .edm-field>label{display:block;font-size:11px;color:var(--ink-3);margin-bottom:4px;font-weight:600}
+          .edm-input{width:100%;font-size:12.5px;padding:6px 8px;border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--ink);box-sizing:border-box}
+          .edm-input.area{min-height:50px;resize:none;font-family:var(--font-sans);line-height:1.5}
+          .edm-chips{display:flex;flex-wrap:wrap;gap:5px}
+          .edm-chip2{font:11px var(--font-mono);color:var(--ink-2);background:var(--line-soft);border-radius:6px;padding:3px 7px}
+          .edm-valbar{display:flex;align-items:center;gap:10px;padding:9px 14px;border-top:1px solid var(--line);background:#f7faf8;font-size:12px;color:var(--ink-2)}
+          .edm-valbar .ok{color:var(--primary);font-weight:700}
+          .edm-valbar .dot{width:7px;height:7px;border-radius:50%;background:var(--primary);display:inline-block;margin-right:5px}
+
+          /* ---------- iOS 端 mockup ---------- */
+          .mob-wrap{text-align:center;margin:26px 0 8px}
+          .mob-phone{display:inline-block;width:320px;background:#000;border-radius:44px;padding:10px;box-shadow:0 18px 60px rgba(20,23,30,.25)}
+          .mob-screen{background:#f6f7f9;border-radius:34px;overflow:hidden;position:relative}
+          .mob-notch{position:absolute;top:8px;left:50%;transform:translateX(-50%);width:96px;height:22px;background:#000;border-radius:12px;z-index:5}
+          .mob-status{display:flex;justify-content:space-between;align-items:center;padding:12px 22px 6px;font:11px var(--font-sans);color:#1c1c1e;font-weight:600}
+          .mob-nav{display:flex;align-items:center;justify-content:space-between;padding:8px 16px}
+          .mob-nav .title{font-size:15px;font-weight:700;color:#1c1c1e}
+          .mob-nav .save{font-size:12px;color:var(--primary);font-weight:600}
+          .mob-canvas{position:relative;margin:4px 0;padding:0 0 0 14px;overflow:hidden}
+          .mob-canvas .strip{display:flex;gap:10px;align-items:center;width:max-content}
+          .mob-fade{position:absolute;right:0;top:0;bottom:0;width:44px;background:linear-gradient(90deg,rgba(246,247,249,0),rgba(246,247,249,1));pointer-events:none}
+          .mnode{background:#fff;border:1px solid #e6e8ec;border-radius:12px;padding:10px 12px;min-width:96px;box-shadow:0 2px 8px rgba(20,23,30,.06);text-align:left}
+          .mnode.review{border-style:dashed;border-color:var(--accent)}
+          .mnode .h{display:flex;align-items:center;gap:5px;font-size:11.5px;font-weight:700;color:var(--ink)}
+          .mnode .s{font-size:9.5px;color:var(--ink-3);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:88px}
+          .mnode.sel{outline:2px solid var(--primary);outline-offset:1px}
+          .mcon{display:flex;align-items:center;color:#b9bfca;padding:0 4px}
+          .mob-sheet{background:#fff;border-radius:18px 18px 0 0;margin-top:6px;padding:14px 16px 10px;box-shadow:0 -6px 20px rgba(20,23,30,.08)}
+          .mob-sheet .grab{width:38px;height:4px;border-radius:2px;background:#d9dce2;margin:0 auto 12px}
+          .mob-sheet .sh{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+          .mob-sheet .sh b{font-size:13.5px;color:var(--ink)}
+          .mob-sheet .sh span{font-size:11px;color:var(--ink-4)}
+          .mob-field{margin-bottom:9px}
+          .mob-field label{display:block;font-size:10.5px;color:var(--ink-3);margin-bottom:3px;font-weight:600}
+          .mob-input{width:100%;font-size:12px;padding:7px 9px;border:1px solid #e6e8ec;border-radius:9px;background:#fbfbfd;color:var(--ink);box-sizing:border-box}
+          .mob-tabbar{display:flex;justify-content:space-around;padding:10px 8px 22px;background:#fff;border-top:1px solid #eceef2}
+          .mob-tabbar span{font-size:10.5px;color:var(--ink-4)}
+          .mob-tabbar span.on{color:var(--primary);font-weight:700}
+          .mob-home{position:absolute;bottom:7px;left:50%;transform:translateX(-50%);width:120px;height:4px;border-radius:2px;background:#1c1c1e}
+          .edm-cap{font-size:12px;color:var(--ink-4);text-align:center;margin:6px 0 0;letter-spacing:.04em}
+        </style>
+
+        <div class="edm-scroll">
+          <div class="edm-window">
+            <div class="edm-titlebar"><span class="edm-dots"><i></i><i></i><i></i></span><span class="t">zportico · 图模型编辑器</span></div>
+            <div class="edm-toolbar">
+              <span class="gname">软件工程 SOP</span>
+              <span class="edm-btn pri">保存</span>
+              <span class="edm-btn ok">校验</span>
+              <span class="edm-hash">hash 3f9a…c2</span>
+              <span class="edm-seg"><span class="on">可视化</span><span>JSON</span></span>
+            </div>
+            <div class="edm-body">
+              <aside class="edm-left">
+                <h5>节点面板</h5>
+                <div class="edm-palette">
+                  <div class="edm-chip"><span class="dot step"></span>step<small>步骤</small></div>
+                  <div class="edm-chip"><span class="dot sub"></span>subgraph<small>子图</small></div>
+                  <div class="edm-chip"><span class="dot ent"></span>enter<small>入口</small></div>
+                  <div class="edm-chip"><span class="dot end"></span>end<small>终点</small></div>
+                </div>
+              </aside>
+              <div class="edm-canvas">
+                <svg viewBox="0 0 820 340" preserveAspectRatio="xMidYMid meet">
+                  <defs>
+                    <marker id="edm-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                      <path d="M0,0 L10,5 L0,10 z" fill="#9aa0ad"></path>
+                    </marker>
+                  </defs>
+                  <line x1="126" y1="170" x2="170" y2="170" stroke="#b9bfca" stroke-width="1.6" marker-end="url(#edm-arrow)"></line>
+                  <text x="138" y="161">e1</text>
+                  <line x1="316" y1="170" x2="360" y2="170" stroke="#b9bfca" stroke-width="1.6" marker-end="url(#edm-arrow)"></line>
+                  <text x="328" y="161">e2</text>
+                  <line x1="534" y1="170" x2="578" y2="170" stroke="#b9bfca" stroke-width="1.6" marker-end="url(#edm-arrow)"></line>
+                  <text x="546" y="161">e3</text>
+                  <line x1="700" y1="170" x2="730" y2="170" stroke="#b9bfca" stroke-width="1.6" marker-end="url(#edm-arrow)"></line>
+                  <text x="706" y="161">e4</text>
+
+                  <foreignObject x="30" y="138" width="96" height="64">
+                    <div xmlns="http://www.w3.org/1999/xhtml" class="enode"><div class="enode-h"><span>enter</span><span class="edm-badge enter">enter</span></div><div class="enode-sub">入口透传</div></div>
+                  </foreignObject>
+                  <foreignObject x="176" y="138" width="140" height="64">
+                    <div xmlns="http://www.w3.org/1999/xhtml" class="enode sel"><div class="enode-h"><span>clarify</span><span class="edm-badge step">step</span></div><div class="enode-sub">需求澄清 · 产出清单</div></div>
+                  </foreignObject>
+                  <foreignObject x="366" y="138" width="168" height="64">
+                    <div xmlns="http://www.w3.org/1999/xhtml" class="enode"><div class="enode-h"><span>build_and_test</span><span class="edm-badge sub">subgraph</span></div><div class="enode-sub">graph: gm_build_test</div></div>
+                  </foreignObject>
+                  <foreignObject x="584" y="138" width="116" height="64">
+                    <div xmlns="http://www.w3.org/1999/xhtml" class="enode review"><div class="enode-h"><span>__review__</span><span class="edm-badge review">复盘</span></div><div class="enode-sub">系统注入</div></div>
+                  </foreignObject>
+                  <foreignObject x="736" y="138" width="80" height="64">
+                    <div xmlns="http://www.w3.org/1999/xhtml" class="enode"><div class="enode-h"><span>end</span><span class="edm-badge end">end</span></div><div class="enode-sub">汇总输出</div></div>
+                  </foreignObject>
+                </svg>
+              </div>
+              <aside class="edm-right">
+                <h5>属性 · clarify</h5>
+                <div class="edm-field"><label>类型</label><div><span class="edm-badge step">step</span></div></div>
+                <div class="edm-field"><label>节点名称</label><input class="edm-input" value="需求澄清"></div>
+                <div class="edm-field"><label>步骤描述 step</label><textarea class="edm-input area">与用户澄清需求与验收标准，产出需求清单（JSON）。</textarea></div>
+                <div class="edm-field"><label>skill</label><input class="edm-input" value="requirement-analysis"></div>
+                <div class="edm-field"><label>dispatch</label><input class="edm-input" value="subagent"></div>
+                <div class="edm-field"><label>mcp</label><div class="edm-chips"><span class="edm-chip2">jira</span><span class="edm-chip2">mcp__jira__search_issues</span></div></div>
+                <div class="edm-field"><label>inputs / outputs</label><div class="edm-chips"><span class="edm-chip2">in · any · required</span><span class="edm-chip2">out · object</span></div></div>
+              </aside>
+            </div>
+            <div class="edm-valbar"><span class="ok"><span class="dot"></span>校验通过</span><span>5 节点 · 4 边</span><span>已注入 __review__</span></div>
+          </div>
+        </div>
+        <p class="edm-cap">电脑端 · 1280×800</p>
+
+        <div class="mob-wrap">
+          <div class="mob-phone">
+            <div class="mob-screen">
+              <div class="mob-notch"></div>
+              <div class="mob-status"><span>9:41</span><span>●●● 🔋</span></div>
+              <div class="mob-nav"><span class="title">图模型编辑器</span><span class="save">保存</span></div>
+              <div class="mob-canvas">
+                <div class="strip">
+                  <div class="mnode"><div class="h">enter <span class="edm-badge enter">enter</span></div><div class="s">入口透传</div></div>
+                  <div class="mcon">→</div>
+                  <div class="mnode sel"><div class="h">clarify <span class="edm-badge step">step</span></div><div class="s">需求澄清</div></div>
+                  <div class="mcon">→</div>
+                  <div class="mnode"><div class="h">build_and_test <span class="edm-badge sub">subgraph</span></div><div class="s">gm_build_test</div></div>
+                  <div class="mcon">→</div>
+                  <div class="mnode review"><div class="h">__review__ <span class="edm-badge review">复盘</span></div><div class="s">系统注入</div></div>
+                  <div class="mcon">→</div>
+                  <div class="mnode"><div class="h">end <span class="edm-badge end">end</span></div><div class="s">汇总输出</div></div>
+                </div>
+                <div class="mob-fade"></div>
+              </div>
+              <div class="mob-sheet">
+                <div class="grab"></div>
+                <div class="sh"><b>clarify</b><span>step · 滑动查看全图</span></div>
+                <div class="mob-field"><label>步骤描述 step</label><input class="mob-input" value="与用户澄清需求与验收标准…"></div>
+                <div class="mob-field"><label>skill</label><input class="mob-input" value="requirement-analysis"></div>
+                <div class="mob-field"><label>dispatch</label><input class="mob-input" value="subagent"></div>
+              </div>
+              <div class="mob-tabbar"><span class="on">节点</span><span>画布</span><span>校验 ✓</span></div>
+              <div class="mob-home"></div>
+            </div>
+          </div>
+        </div>
+        <p class="edm-cap">iOS 端 · 390×844</p>
+        <ul>
+          <li><b>画布交互</b>：拖入节点 → 拖拽连线（有向）→ 选中编辑；<code>subgraph</code> 节点只显示引用 <code>graph: "id"</code>（不展开，可双击跳转到被引用图）；<code>__review__</code> 系统注入节点灰色虚线（不可删，可改 step）。</li>
+          <li><b>双模式同步</b>：可视化 ↔ JSON 双向映射；JSON 面板 lint + 错误行号定位。</li>
+          <li><b>校验反馈</b>：复用 loader 校验——重复 id / 边引用缺失 / 环 / enter-end 不变量违反 / 子图 ID 未找到等，红点落在对应节点/边。</li>
+          <li><b>图资产浏览器</b>：列出 <code>graph_paths</code> 扫描到的文件图 + API 注册图，支持「打开→编辑→另存」。</li>
+        </ul>
+        <p class="tnote">技术选型：自研轻量 SVG DAG（复用 ADE 轨迹页范式，避免重依赖）；布局用 <code>dagre</code>（P1）；若需完整拖拽交互再评估 <code>React Flow</code>；JSON 编辑用 <code>Monaco/CodeMirror</code>（P1，MVP 用 <code>&lt;textarea&gt;</code> + 错误行号）。</p>
+        <h4>10.2.1 编辑器交互规格</h4>
+        <ul>
+          <li>从节点<b>出端口</b>拖出连线、松手 snap 到目标<b>入端口</b>；拖拽节点时连线跟随；支持框选、撤销/重做（Ctrl/Cmd+Z）、删除键、复制粘贴。</li>
+          <li>快捷键：<code>N</code> 新建 step、<code>G</code> 新建 subgraph、<code>Cmd+S</code> 保存、<code>Cmd+/</code> 切换可视化↔JSON。</li>
+        </ul>
+        <h4>10.2.2 JSON 校验错误 → 画布定位</h4>
+        <p>loader 错误<b>结构化</b>：每条返回 <code>{code, path, node_id?, edge_id?, message}</code>；有 <code>node_id/edge_id</code> → 红点定位到对应节点/边坐标并高亮；图级错误（DAG 环等）→ 顶部错误条 + 高亮环上边。</p>
+        <h4>10.2.3 运行时边数据气泡字段</h4>
+        <p><code>edge_id + delivered + verdict（gate 判定值）+ data 摘要（JSON 折叠、超长截断）+ delivered_at + source(node_id)</code>——即「谁产出、什么时候、传了什么、门怎么判」四要素，承接 §9.3 溯源。</p>
+
+        <h3>10.3 运行时可视化</h3>
+        <p><b>需要，且强烈建议</b>——「严格按图推进 + 子 Agent 上下文隔离」下，无运行时可视化就是黑盒。</p>
+        <div class="tw"><table>
+          <tr><th>模块</th><th>内容</th></tr>
+          <tr><td><b>节点状态着色</b></td><td>9 态颜色：Pending 灰 / Ready 蓝 / Running 琥珀+呼吸 / WaitingHuman 紫 / Completed 绿 / Crashed 红 / TimedOut 橙红 / Cancelled 灰删除线 / Skipped 浅灰虚线；<code>__review__</code> 高亮标记</td></tr>
+          <tr><td><b>边数据流动画</b></td><td>投递时边脉冲高亮 + 数据摘要气泡；<code>delivered</code> 实线、未投递虚线、<code>verdict=false</code> 红线</td></tr>
+          <tr><td><b>节点详情抽屉</b></td><td><code>input/output/error/attempt/usage/latency</code> + 该节点子 Agent 消息历史（跳转子会话轨迹）</td></tr>
+          <tr><td><b>子图展开/折叠</b></td><td><code>subgraph</code> 节点可展开成内层图（递归着色），折叠时只显示引用 ID + 内层 run 状态</td></tr>
+          <tr><td><b>时间线 / 甘特</b></td><td>每节点横向条 start/end/耗时/token/cost，按 run 树分组</td></tr>
+          <tr><td><b>运行控制</b></td><td>暂停 / 取消 run；<code>graph_human</code> 节点审批按钮（approve/reject，复用审批 UI）</td></tr>
+          <tr><td><b>结束态</b></td><td>最终 <code>run_status</code> + 复盘节点输出汇总 + 降级节点列表</td></tr>
+        </table></div>
+        <p class="tnote">数据来源：SSE <code>graph.node / graph.run / tool_result.meta</code> 增量更新；首屏/断线用 <code>GET /sessions/{id}/graph</code> 快照兜底。</p>
+      </section>
+
+      <!-- 11 -->
+      <section class="sec" id="s11">
+        <div class="sec-h"><span class="sec-no">11</span><h2>复用对照表（zgraph → zportico）</h2></div>
+        <div class="tw"><table>
+          <tr><th>zgraph 资产</th><th>位置</th><th>移植到</th><th>复用方式</th><th>复用度</th></tr>
+          <tr><td>DSL 类型</td><td><code>zgraph-dsl/src/types.rs</code></td><td><code>kernel/graph/dsl.py</code></td><td>概念+结构照抄，pydantic 重写；去 python_node/foreach，增 enter/end/step/subgraph + name/step/skill/mcp/dispatch</td><td class="yes">高</td></tr>
+          <tr><td>校验 R1–R16</td><td><code>zgraph-dsl/src/lib.rs</code></td><td><code>kernel/graph/loader.py</code></td><td>校验子集照抄（结构/唯一/引用/入口/上限），边界测试照抄</td><td class="yes">高</td></tr>
+          <tr><td>graph_hash</td><td><code>zgraph-dsl/src/hash.rs</code></td><td><code>kernel/graph/loader.py</code></td><td>语义照抄，BLAKE3→<code>hashlib.blake2b</code></td><td class="yes">高</td></tr>
+          <tr><td>编译产物 + EdgeIndex</td><td><code>zgraph-kernel/src/graph.rs</code></td><td><code>kernel/graph/compile.py</code></td><td>逐函数移植（compile_nodes/edges/build_edge_index）</td><td class="yes">高</td></tr>
+          <tr><td>状态机 + 迁移矩阵</td><td><code>zgraph-kernel/src/types.rs</code></td><td><code>kernel/graph/state.py</code></td><td>逐字照抄 <code>InstanceStatus</code>/<code>RunStatus</code>/<code>can_transition_to</code></td><td class="yes">高</td></tr>
+          <tr><td>门控求值</td><td><code>zgraph-kernel/src/gate.rs</code></td><td><code>kernel/graph/gate.py</code></td><td>逐函数移植 + I7 不变式</td><td class="yes">高</td></tr>
+          <tr><td>发布-门控-投递 Delivery</td><td><code>zgraph-kernel/src/run.rs</code></td><td><code>kernel/graph/flow.py</code></td><td>概念移植（扇出、就绪、gate、settle/defer）</td><td class="mid">中高</td></tr>
+          <tr><td>subgraph 节点 + input/output_mapping</td><td><code>zgraph-dsl/src/types.rs</code></td><td><code>kernel/graph/dsl.py + compile.py</code></td><td>概念照抄；zgraph v1 只校验不执行，本方案给全执行语义</td><td class="mid">中高</td></tr>
+          <tr><td>NodeContext（快照/全局变量）</td><td><code>zgraph-kernel/src/context.rs</code></td><td><code>kernel/graph/engine.py</code></td><td>概念移植（不可变快照 + 边数据只读 + deadline）</td><td class="mid">中</td></tr>
+          <tr><td>AgentConfig（tools/skills/mcp）</td><td><code>zgraph-harness/src/config.rs</code></td><td>节点执行上下文</td><td>概念复用：<code>node.step</code>≈role_prompt、<code>node.skill</code>、<code>node.mcp</code></td><td class="mid">中</td></tr>
+          <tr><td>skills（SKILL.md/skill_view）</td><td><code>zgraph-harness/src/skills.rs</code></td><td><b>已有</b> <code>plugins/skills/</code></td><td>直接复用（调 <code>SKILLS_CAPABILITY</code>）</td><td class="yes">复用现成</td></tr>
+          <tr><td>MCP（McpRegistry/servers/allow）</td><td><code>zgraph-harness/src/mcp/</code></td><td><b>新增</b> <code>plugins/mcp_runtime/</code></td><td>概念+命名照抄（P1）</td><td class="mid">中（P1）</td></tr>
+          <tr><td>agent loop / 预算</td><td><code>zgraph-harness/src/agent_loop.rs</code></td><td><b>已有</b> <code>kernel/pipeline.py</code></td><td>不移植：复用 Portico 自己的 loop，预算 P1 借字段</td><td class="yes">复用现成</td></tr>
+          <tr><td>工具/沙箱（jail/bash/files）</td><td><code>zgraph-harness/src/builtin/</code></td><td><b>已有</b> <code>plugins/tools_code/</code></td><td>不移植：已按 zgraph-integration.md L1 落地</td><td class="yes">复用现成</td></tr>
+        </table></div>
+      </section>
+
+      <!-- 12 -->
+      <section class="sec" id="s12">
+        <div class="sec-h"><span class="sec-no">12</span><h2>分阶段落地</h2></div>
+        <div class="tw"><table>
+          <tr><th>阶段</th><th>内容</th><th>验收</th><th>估</th></tr>
+          <tr><td><b>M0 图基建</b></td><td><code>kernel/graph/</code> dsl/loader/compile/state/gate/flow/engine + 单测（照抄 zgraph gate/状态机/唯一性/逃逸等边界用例，≥30 条）</td><td><code>pytest tests/kernel_graph</code> 全绿；非法 JSON/非法迁移/环/引用缺失/门控边界全部拒绝</td><td>3–4 人日</td></tr>
+          <tr><td><b>M1 引擎+存储</b></td><td><code>engine.py</code> + 四张表 + 图资产发现（<code>graph_paths</code>）+ 会话绑定 + 快照/持久化</td><td>文件图扫描、会话绑定/解绑、挂起重启恢复</td><td>2–3 人日</td></tr>
+          <tr><td><b>M2 主 Agent 监督者</b></td><td><code>run_graph_mode</code> + 图控制工具 + 管线分支 + 退化回归</td><td>有图走图模式、无图逐字节等价（跑现有全量回归）；单线性图端到端推进</td><td>3–4 人日</td></tr>
+          <tr><td><b>M3 子 Agent + skill + 复盘</b></td><td><code>subagent.py</code> + <code>graph_dispatch</code> + 节点 skill 装载 + 复盘注入</td><td>子会话隔离（不死锁）、skill 按节点注入、<code>__review__</code> 注入、计量 <code>node_id</code> 正确</td><td>2–3 人日</td></tr>
+          <tr><td><b>M4 子图 + 门控 + 可观测</b></td><td>子图递归执行 + <code>input/output_mapping</code> + <code>on_gate_false</code> 全语义 + <code>graph_human</code> + <code>failure_policy</code> 两档 + 事件/SSE/前端</td><td>子图端到端、gate 分支、settle/defer、fail/recover、人工决策、轨迹页节点状态</td><td>3–4 人日</td></tr>
+          <tr><td><b>P1 MCP + 预算 + 环/返工</b></td><td><code>mcp_runtime</code> + <code>max_tokens/max_cost</code> + 环与 defer 返工语义</td><td>节点 MCP 工具装载、超预算 <code>BUDGET_EXCEEDED</code>、带环图返工</td><td>待定</td></tr>
+        </table></div>
+        <p class="tnote">MVP（M0–M4）约 <b>13–18 人日</b>，与 zgraph-integration.md 的 L1（~10 人日）同量级，但拿到的是「图模型驱动的主 Agent + 子图组合」，不是「只接工具」。</p>
+        <h3>12.1 端到端验收清单（MVP 出口）</h3>
+        <ul>
+          <li>完整 SOP 跑通：<code>enter → 多 step → __review__ → end</code> 端到端推进，节点态/边数据正确。</li>
+          <li>子图递归：父 <code>subgraph</code> 节点引用子图 ID，递归执行，子图 <code>end</code> 产出回填父节点。</li>
+          <li>失败重试：<code>recover</code> 下节点失败 → 重试 ≤ <code>max_attempts</code> → 降级 skip 级联。</li>
+          <li>审批挂起恢复：<code>graph_human</code> / 工具审批挂起 → 用户决策 → 恢复继续。</li>
+          <li>断线重连恢复：网关重启后，<code>Running</code> 回退 <code>Ready</code> 重派、<code>WaitingHuman</code> 保留、终态不动，图可继续。</li>
+        </ul>
+      </section>
+
+      <!-- 13 -->
+      <section class="sec" id="s13">
+        <div class="sec-h"><span class="sec-no">13</span><h2>风险与边界</h2></div>
+        <ol>
+          <li><b>不引 Rust</b>：图基建是 Python 翻译，不碰 zgraph 的 Rust 运行时 / worker 协议 / trace 表。</li>
+          <li><b>许可</b>：<code>kernel/graph/</code> 的 state.py/gate.py 等是逐函数翻译 zgraph（Apache-2.0）纯逻辑，需附 <code>NOTICE</code> 声明来源；仓库根目前无 <code>LICENSE</code>，落地前补齐。</li>
+          <li><b>两个 loop 的边界</b>：图模式复用 <code>_run_rounds</code>，不是并行跑 zgraph 的 <code>agent_loop</code>。</li>
+          <li><b>图 ≠ 确定性 run</b>：主 Agent 驱动意味着同一张图每次执行路径可能不同（LLM 决策），可复现性从「内核确定性」降级为「结构/状态/门控可审计」。</li>
+          <li><b>子会话/子图规模</b>：子 Agent 复用全量管线，深度/并发要设上限（子图嵌套 ≤4、<code>graph_dispatch</code> 默认串行，P1 再开并行扇出）。</li>
+          <li><b>图资产发现</b>：<code>graph_paths</code> 扫描的文件图在文件变更后需 <code>rescan</code> 或启动时刷新；文件态与注册态 ID 冲突时 fail-closed 并报 <code>GRAPH_ID_CONFLICT</code>。</li>
+          <li><b>MCP 缺口</b>：Portico 当前无 MCP；schema 先行、运行时 fail-closed，P1 补能力。</li>
+        </ol>
+      </section>
+
+      <!-- 14 -->
+      <section class="sec" id="s14">
+        <div class="sec-h"><span class="sec-no">14</span><h2>交付物与下一步</h2></div>
+        <div class="grid2">
+          <div class="card"><div class="num">1</div><p><code>src/portico/kernel/graph/{dsl,loader,compile,state,gate,flow,engine}.py</code> + <code>tests/kernel_graph/</code>（M0）</p></div>
+          <div class="card"><div class="num">2</div><p><code>plugins/agent_graph/</code>（plugin.toml + 控制器 + 图工具 + 子 Agent + 子图递归 + migrations）（M1–M4）</p></div>
+          <div class="card"><div class="num">3</div><p><code>plugins/mcp_runtime/</code>（P1）</p></div>
+          <div class="card"><div class="num">4</div><p>前端：图资产浏览器 + 图节点编辑器 + 运行时可视化（复用 ADE 轨迹页范式）</p></div>
+        </div>
+        <div class="callout warn" style="margin-top:16px">
+          <div class="label">NEXT STEP</div>
+          <p>设计已收敛（§1–§14），<b>尚未写任何代码</b>。你确认设计冻结后，我按 M0 落地 <code>kernel/graph/</code> 代码骨架 + 边界单测。可选继续细化：子图 <code>input_mapping/output_mapping</code> 完整字段 schema、<code>select/schema</code> 边契约是否进 v1、或编辑器里子图节点的交互细节。</p>
+        </div>
+      </section>
+
+      <div class="foot">zportico_with_graph · 会话级图模型驱动方案 · 复用 graph_framework（zgraph v0.5.0，Apache-2.0）概念/逻辑/代码 · 2026-12-12</div>
+    </main>
+  </div>
+</div>
+
+<script>
+(function(){
+  var bar=document.getElementById('progress');
+  var links=[].slice.call(document.querySelectorAll('#toc a'));
+  function onScroll(){
+    var h=document.documentElement;
+    var p=(h.scrollTop/(h.scrollHeight-h.clientHeight))*100;
+    if(bar)bar.style.width=p+'%';
+    var cur=null;
+    links.forEach(function(a){
+      var id=a.getAttribute('href').slice(1);
+      var el=document.getElementById(id);
+      if(el&&el.getBoundingClientRect().top<=120)cur=a;
+    });
+    links.forEach(function(a){a.classList.remove('active')});
+    if(cur)cur.classList.add('active');
+  }
+  document.addEventListener('scroll',onScroll,{passive:true});
+  onScroll();
+  [].slice.call(document.querySelectorAll('[data-copy]')).forEach(function(b){
+    b.addEventListener('click',function(){
+      var pre=b.closest('.code').querySelector('pre');
+      var text=pre?pre.innerText:'';
+      if(navigator.clipboard&&navigator.clipboard.writeText){
+        navigator.clipboard.writeText(text).then(function(){var t=b.textContent;b.textContent='已复制';setTimeout(function(){b.textContent=t;},1200);});
+      }
+    });
+  });
+})();
+</script>
+</body>
+</html>

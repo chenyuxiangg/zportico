@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Pencil, Settings } from 'lucide-react'
+import { Pencil, RefreshCw, Settings } from 'lucide-react'
 
 import type { Project, Session } from '../../api/types'
 import { ChevronIcon, PlusIcon, TrashIcon } from '../../components/icons'
@@ -14,6 +14,7 @@ interface SessionSidebarProps {
   onCreate: () => void
   onCreateProject: () => void
   onCreateInProject: (projectId: string) => void
+  onSyncProject: (projectId: string) => Promise<void>
   onDelete: (id: string) => void
   onRename: (id: string, title: string) => void
   onOpenSettings: () => void
@@ -139,6 +140,7 @@ export function SessionSidebar({
   onCreate,
   onCreateProject,
   onCreateInProject,
+  onSyncProject,
   onDelete,
   onRename,
   onOpenSettings,
@@ -146,6 +148,16 @@ export function SessionSidebar({
 }: SessionSidebarProps) {
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const [syncingProject, setSyncingProject] = useState<string | null>(null)
+  const syncProject = async (projectId: string) => {
+    if (syncingProject) return
+    setSyncingProject(projectId)
+    try {
+      await onSyncProject(projectId)
+    } finally {
+      setSyncingProject(null)
+    }
+  }
   const keyword = query.trim().toLowerCase()
   const matches = (session: Session) =>
     !keyword || (session.title || '未命名会话').toLowerCase().includes(keyword)
@@ -262,6 +274,18 @@ export function SessionSidebar({
                       <span className="tnum shrink-0 text-[10.5px] text-ink-3">
                         {project.session_count}
                       </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void syncProject(project.id)}
+                      disabled={syncingProject !== null}
+                      aria-label={`同步项目 ${project.name} 的代码`}
+                      title="从远端同步项目代码（服务端执行；已有会话 worktree 不变）"
+                      className="shrink-0 rounded p-1 text-ink-3 hover:text-ink disabled:opacity-40"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${syncingProject === project.id ? 'animate-spin' : ''}`}
+                      />
                     </button>
                     <button
                       type="button"

@@ -47,6 +47,7 @@ export function ChatPage() {
   const setDraft = useUiStore((state) => state.setDraft)
 
   const [restError, setRestError] = useState<string | null>(null)
+  const [syncNotice, setSyncNotice] = useState<string | null>(null)
   const [pendingUser, setPendingUser] = useState<string | null>(null)
   const [view, setView] = useState<MainView>(() => {
     // ?view=events|usage 深链（验收/分享用）
@@ -294,6 +295,24 @@ export function ChatPage() {
     [queryClient],
   )
 
+  const handleSyncProject = useCallback(
+    async (projectId: string) => {
+      setRestError(null)
+      setSyncNotice(null)
+      try {
+        const result = await api.syncProject(projectId)
+        setSyncNotice(
+          `项目已同步到 ${result.head.slice(0, 7)}；已有会话的 worktree 不变，新建会话使用新基线。`,
+        )
+        await queryClient.invalidateQueries({ queryKey: ['projects'] })
+        await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '同步项目失败')
+      }
+    },
+    [queryClient],
+  )
+
   const handleDelete = useCallback(
     async (id: string) => {
       setRestError(null)
@@ -489,6 +508,7 @@ export function ChatPage() {
               }}
               onDelete={handleDelete}
               onRename={handleRename}
+              onSyncProject={handleSyncProject}
               onOpenSettings={() => {
                 setSettingsOpen(true)
                 toggleSidebar()
@@ -509,6 +529,7 @@ export function ChatPage() {
           onCreateInProject={(projectId) => void handleCreateInProject(projectId)}
           onDelete={handleDelete}
           onRename={handleRename}
+          onSyncProject={handleSyncProject}
           onOpenSettings={() => setSettingsOpen(true)}
           workspaceLabel={workspaceLabel}
         />
@@ -535,6 +556,11 @@ export function ChatPage() {
             {restError ? (
               <div role="alert" className="border-b border-line bg-surface-2 px-4 py-1.5 text-13 text-bad">
                 {restError}
+              </div>
+            ) : null}
+            {syncNotice ? (
+              <div role="status" className="border-b border-line bg-surface-2 px-4 py-1.5 text-13 text-ok">
+                {syncNotice}
               </div>
             ) : null}
             {healthHint ? (

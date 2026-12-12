@@ -475,6 +475,11 @@ class ProjectsOut(BaseModel):
     items: list[ProjectOut]
 
 
+class ProjectSyncOut(BaseModel):
+    project: ProjectOut
+    head: str
+
+
 class SessionPatch(BaseModel):
     title: str | None = None
     model: str | None = None
@@ -1287,6 +1292,23 @@ class Plugin(PluginBase):
                 name=name, workspace=str(workspace), repo_url=repo_url
             )
             return ProjectOut(**project)
+
+        @router.post(
+            "/projects/{project_id}/sync",
+            response_model=ProjectSyncOut,
+            summary="同步项目仓库（服务端 fetch + pull --ff-only）",
+            responses=ERROR_RESPONSES,
+        )
+        async def sync_project(request: Request, project_id: str) -> ProjectSyncOut:
+            del request
+            project = self.store.get_project(project_id)
+            if project is None:
+                raise NotFound(f"未知项目：{project_id}")
+            workspace = Path(project["workspace"])
+            await _sync_project_workspace(workspace, str(project["repo_url"]))
+            head = await asyncio.to_thread(self.worktrees.head_sha, workspace)
+            updated = self.store.touch_project(project_id) or project
+            return ProjectSyncOut(project=ProjectOut(**updated), head=head)
 
         @router.get(
             "/workspaces",
