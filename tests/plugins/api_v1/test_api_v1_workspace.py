@@ -21,7 +21,7 @@ PLUGIN_DIR = REPO_ROOT / "plugins" / "api_v1"
 def make_repo(path: Path) -> Path:
     """真实 git 仓库（带一次空提交），worktree 创建才不会降级。"""
     path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
     subprocess.run(
         [
             "git",

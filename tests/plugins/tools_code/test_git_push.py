@@ -17,10 +17,10 @@ def _git(path: Path, *args: str) -> None:
 @pytest.fixture
 def repo(tmp_path: Path) -> tuple[Path, Path]:
     remote = tmp_path / "remote.git"
-    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+    subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(remote)], check=True)
     work = tmp_path / "work"
     work.mkdir()
-    subprocess.run(["git", "init", "-q", str(work)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
     _git(work, "config", "user.email", "t@example.com")
     _git(work, "config", "user.name", "t")
     (work / "README.md").write_text("hi\n")
