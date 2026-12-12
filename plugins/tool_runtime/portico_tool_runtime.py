@@ -334,6 +334,12 @@ class ToolRuntime:
             return ToolDecision(action="passthrough", reason=f"工具 {call.name} 未在网关注册")
 
         if not self._needs_approval(spec, session_id, requested_approval):
+            # 用户之前对本工具选了「本会话始终允许」时，后续并行调用直接执行；
+            # 但旧的 pending approval 记录必须同步关闭，否则界面/轨迹会一直挂着。
+            approval = self._store.get(call.call_id)
+            if approval is not None and approval.status == "pending":
+                decision = "always" if self._store.has_grant(session_id, spec.name) else "approve"
+                self._store.set_status(call.call_id, status="approved", decision=decision)
             return ToolDecision(action="execute", reason="无需审批")
 
         approval = self._store.get(call.call_id)

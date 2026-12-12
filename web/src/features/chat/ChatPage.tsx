@@ -380,6 +380,8 @@ export function ChatPage() {
           reset()
         }
         await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+        // 项目卡片上的会话计数来自 projects 查询；删除会话后必须一起刷新
+        await queryClient.invalidateQueries({ queryKey: ['projects'] })
       } catch (err) {
         setRestError(err instanceof Error ? err.message : '删除会话失败')
       }

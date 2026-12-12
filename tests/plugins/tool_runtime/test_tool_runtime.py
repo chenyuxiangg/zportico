@@ -567,3 +567,16 @@ def test_readme_shape_is_stable():
     assert unsupported_keywords(spec.parameters) == []
     assert validate_arguments(spec.parameters, {"a": "1"}) == []
     assert ContentPart(type="text", text="x").type == "text"
+
+
+async def test_grant_closes_other_pending_approvals(runtime):
+    """选“本会话始终允许”后，已挂起的同类调用要同步关闭，不能永远 pending。"""
+    c1 = ToolCall(call_id="c1", name="read_text_file", arguments={"path": "a.md"})
+    c2 = ToolCall(call_id="c2", name="read_text_file", arguments={"path": "b.md"})
+    assert (await runtime.decide(c1, session_id="s1")).action == "suspend"
+    assert (await runtime.decide(c2, session_id="s1")).action == "suspend"
+    runtime.decide_approval("c1", session_id="s1", decision="always")
+    decision = await runtime.decide(c2, session_id="s1")
+    assert decision.action == "execute"
+    approval = runtime.list_approvals(session_id="s1", status="approved")
+    assert {item.call_id for item in approval} >= {"c1", "c2"}
