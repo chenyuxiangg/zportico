@@ -44,7 +44,7 @@ try:  # 包路径导入（测试 / 未来包化）
     from .tools_code_zgraph import ZgraphBackend, resolve_helper_bin
 except ImportError:  # 内核的扁平模块导入（plugin 目录在 sys.path）
     from tools_code_errors import ToolError
-    from tools_code_linux import LINUX_SANDBOX_MODES, build_bwrap_argv, find_bwrap
+    from tools_code_linux import LINUX_SANDBOX_MODES, build_bwrap_argv, find_bwrap, in_container
     from tools_code_zgraph import ZgraphBackend, resolve_helper_bin
 
 LOGGER = logging.getLogger("portico.plugin.tools.code")

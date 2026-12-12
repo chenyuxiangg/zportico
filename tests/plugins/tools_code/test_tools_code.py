@@ -365,3 +365,16 @@ async def test_runtime_executes_read_without_approval(rt_client, tmp_path: Path)
     assert outcome.status == "ok"
     assert "print('ok')" in outcome.output
     assert outcome.meta["path"] == "src/m.py"
+
+
+def test_flat_import_exposes_in_container():
+    """部署时插件目录在 sys.path 走扁平导入，不能漏 in_container。"""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[3]
+    env = {**os.environ, "PYTHONPATH": str(repo / "plugins" / "tools_code")}
+    code = "import portico_tools_code as m; assert callable(m.in_container)"
+    subprocess.run([sys.executable, "-c", code], cwd=repo, env=env, check=True)

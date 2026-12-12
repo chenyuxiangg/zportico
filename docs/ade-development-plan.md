@@ -266,3 +266,12 @@
 - 原因：空行被写进 `extra_models` 字符串后，渲染时又过滤空字符串，新行立即消失。
 - 修复：编辑器改用独立的 `extraRows: string[]` 状态，允许空行；保存时再 trim/过滤。
 - 本地验证：新增行出现、输入并保存后 `PUT /settings/vendors` 200，`extra_models` 落库。
+
+### 工具循环上限与 bash 修复（2026-12-12）
+
+- 第 6 轮会话在 12 个模型/工具回合后停止：`agent.max_rounds` 默认 12，最后一轮
+  `read` 被拦为“工具调用轮次已达上限，本次未执行”，因此没有最终回答。
+- 根因之一是 bash 工具在部署环境不可用：扁平导入分支漏了 `in_container`，
+  所有 bash 调用报 `name 'in_container' is not defined`，agent 改用 read 反复读文件，
+  很快耗尽轮次。修复导入并补扁平导入回归测试。
+- 复杂任务可在设置页把 agent.max_rounds 调高（1–100，下一轮生效）；默认仍为 12。
