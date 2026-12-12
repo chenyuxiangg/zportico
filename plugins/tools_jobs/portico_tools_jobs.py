@@ -1,0 +1,350 @@
+"""tools.jobs：受控后台命令 + job 查询/输出/终止。
+
+启动路径复用 tools.code 的 Linux bwrap 约束（只读根、工作区可写、无网络），
+输出落 data_dir；job 元数据落 SQLite。进程不跨网关重启存活。
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import shutil
+import signal
+import sys
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict
+
+from portico.kernel.storage import migrate
+from portico.kernel.tooling import ToolResult, ToolSpec
+from portico.sdk import PluginBase
+
+try:
+    from .tools_code_linux import build_bwrap_argv, find_bwrap, in_container
+except ImportError:  # pragma: no cover - flat plugin import
+    try:
+        from tools_code_linux import build_bwrap_argv, find_bwrap, in_container
+    except ImportError:
+        # macOS/测试环境不需要 bwrap；Linux 启动时会 fail-closed。
+        build_bwrap_argv = None  # type: ignore[assignment]
+        find_bwrap = None  # type: ignore[assignment]
+
+        def in_container() -> bool:  # type: ignore[misc]
+            return False
+
+PLUGIN_ID = "tools.jobs"
+MAX_OUTPUT = 32768
+
+
+class Config(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    db_name: str = "jobs.db"
+    bash_sandbox: str = "auto"
+    bwrap_bin: str = ""
+    max_runtime_s: float = 3600.0
+    max_jobs_per_session: int = 20
+
+
+def _build_env(workspace: Path) -> dict[str, str]:
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(workspace)}
+    for key, value in os.environ.items():
+        if key.startswith("LC_") or key in ("LANG", "TERM"):
+            env[key] = value
+    tmp = workspace / ".tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    env["TMPDIR"] = str(tmp)
+    return env
+
+
+class JobStore:
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def create(self, *, job_id: str, session_id: str, command: str, stdout: str, stderr: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO jobs (id, session_id, command, status, stdout_path, stderr_path, started_at)"
+                " VALUES (?, ?, ?, 'running', ?, ?, datetime('now'))",
+                (job_id, session_id, command, stdout, stderr),
+            )
+
+    def finish(self, job_id: str, *, status: str, exit_code: int | None) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE jobs SET status = ?, exit_code = ?, ended_at = datetime('now') WHERE id = ?",
+                (status, exit_code, job_id),
+            )
+
+    def get(self, job_id: str, session_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM jobs WHERE id = ? AND session_id = ?", (job_id, session_id)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list(self, session_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM jobs WHERE session_id = ? ORDER BY started_at DESC", (session_id,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def running_count(self, session_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM jobs WHERE session_id = ? AND status = 'running'",
+            (session_id,),
+        ).fetchone()
+        return int(row["n"])
+
+    def mark_interrupted(self) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE jobs SET status = 'interrupted', ended_at = datetime('now') WHERE status = 'running'"
+            )
+
+
+class JobProvider:
+    plugin_id = PLUGIN_ID
+
+    def __init__(self, config: Config, store: JobStore, data_dir: Path) -> None:
+        self._cfg = config
+        self._store = store
+        self._data_dir = data_dir
+        self._procs: dict[str, asyncio.subprocess.Process] = {}
+        self._tasks: set[asyncio.Task[Any]] = set()
+
+    def tools(self) -> list[ToolSpec]:
+        return [
+            ToolSpec(
+                name="job_start",
+                description="Start a background command in the session workspace sandbox. Returns a job id; use job_output to inspect it.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "timeout_s": {"type": "number", "minimum": 1},
+                    },
+                    "required": ["command"],
+                    "additionalProperties": False,
+                },
+                requires_approval=True,
+                timeout_s=15.0,
+                provider=PLUGIN_ID,
+            ),
+            ToolSpec(
+                name="job_list",
+                description="List background jobs for this session.",
+                parameters={"type": "object", "properties": {}, "additionalProperties": False},
+                requires_approval=False,
+                timeout_s=10.0,
+                provider=PLUGIN_ID,
+            ),
+            ToolSpec(
+                name="job_output",
+                description="Read bounded stdout/stderr for a background job.",
+                parameters={
+                    "type": "object",
+                    "properties": {"job_id": {"type": "string"}},
+                    "required": ["job_id"],
+                    "additionalProperties": False,
+                },
+                requires_approval=False,
+                timeout_s=10.0,
+                provider=PLUGIN_ID,
+            ),
+            ToolSpec(
+                name="job_kill",
+                description="Terminate a background job and its process group.",
+                parameters={
+                    "type": "object",
+                    "properties": {"job_id": {"type": "string"}},
+                    "required": ["job_id"],
+                    "additionalProperties": False,
+                },
+                requires_approval=False,
+                timeout_s=10.0,
+                provider=PLUGIN_ID,
+            ),
+        ]
+
+    async def execute(self, name: str, arguments: dict[str, Any], *, context: Any = None) -> Any:
+        ctx = context or {}
+        session_id = str(ctx.get("session_id") or "")
+        workspace = str(ctx.get("workspace") or "")
+        if not session_id or not workspace:
+            raise ValueError("jobs 需要 session_id 和 workspace")
+        root = Path(workspace).resolve()
+        if name == "job_start":
+            return await self._start(session_id, root, arguments)
+        if name == "job_list":
+            return ToolResult(
+                value=self._render_list(self._store.list(session_id)),
+                meta={"jobs": self._store.list(session_id)},
+            )
+        job_id = str(arguments.get("job_id") or "")
+        job = self._store.get(job_id, session_id)
+        if job is None:
+            raise ValueError(f"未知 job：{job_id}")
+        if name == "job_output":
+            return ToolResult(value=self._read_output(job), meta={"job": job})
+        if name == "job_kill":
+            proc = self._procs.get(job_id)
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                self._store.finish(job_id, status="killed", exit_code=None)
+            return ToolResult(value=f"job {job_id} 已终止", meta={"job_id": job_id, "status": "killed"})
+        raise KeyError(f"未知 jobs 工具：{name}")
+
+    async def _start(self, session_id: str, root: Path, arguments: dict[str, Any]) -> ToolResult:
+        command = str(arguments.get("command") or "")
+        if not command.strip():
+            raise ValueError("command 不能为空")
+        if self._store.running_count(session_id) >= self._cfg.max_jobs_per_session:
+            raise ValueError("该会话后台 job 数量已达上限")
+        timeout_s = min(
+            max(1.0, float(arguments.get("timeout_s") or self._cfg.max_runtime_s)),
+            self._cfg.max_runtime_s,
+        )
+        job_id = f"job_{uuid4().hex[:12]}"
+        job_dir = self._data_dir / "jobs" / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        stdout_path = job_dir / "stdout.log"
+        stderr_path = job_dir / "stderr.log"
+        env = _build_env(root)
+        bash_bin = shutil.which("bash") or "/bin/bash"
+        argv = [bash_bin, "--noprofile", "--norc", "-c", command]
+        sandbox = "none"
+        if self._cfg.bash_sandbox != "none" and sys.platform.startswith("linux"):
+            if find_bwrap is None or build_bwrap_argv is None:
+                raise ValueError("jobs 沙箱不可用：需要 tools.code 的 bwrap 执行器")
+            bwrap = find_bwrap(self._cfg.bwrap_bin)
+            if bwrap is None:
+                raise ValueError("jobs 沙箱不可用：找不到 bubblewrap（bwrap）")
+            if bwrap is not None:
+                argv = build_bwrap_argv(
+                    bwrap=bwrap,
+                    workspace=root,
+                    command=command,
+                    env=env,
+                    bash=bash_bin,
+                    mount_proc=not in_container(),
+                )
+                sandbox = "bwrap"
+        out = stdout_path.open("wb")
+        err = stderr_path.open("wb")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=str(root),
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            out.close()
+            err.close()
+            raise ValueError(f"无法启动 job：{exc}") from exc
+        finally:
+            with contextlib.suppress(Exception):
+                out.close()
+                err.close()
+        self._store.create(
+            job_id=job_id,
+            session_id=session_id,
+            command=command,
+            stdout=str(stdout_path),
+            stderr=str(stderr_path),
+        )
+        self._procs[job_id] = proc
+
+        async def wait() -> None:
+            try:
+                code = await asyncio.wait_for(proc.wait(), timeout=timeout_s)
+                status = "exited" if code == 0 else "failed"
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                await proc.wait()
+                status = "timeout"
+                code = None
+            except asyncio.CancelledError:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
+            finally:
+                self._procs.pop(job_id, None)
+            self._store.finish(job_id, status=status, exit_code=code)
+
+        task = asyncio.create_task(wait())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return ToolResult(
+            value=f"started {job_id} ({sandbox})",
+            meta={"job_id": job_id, "status": "running", "sandbox": sandbox},
+        )
+
+    def _read_output(self, job: dict[str, Any]) -> str:
+        chunks = []
+        for label, key in (("[stdout]", "stdout_path"), ("[stderr]", "stderr_path")):
+            path = Path(job[key])
+            try:
+                data = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                data = ""
+            if len(data) > MAX_OUTPUT:
+                data = data[: MAX_OUTPUT // 2] + "\n…[truncated]…\n" + data[-MAX_OUTPUT // 2 :]
+            chunks.append(f"{label}\n{data or '（无输出）'}")
+        chunks.append(f"[status: {job['status']}]")
+        return "\n".join(chunks)
+
+    @staticmethod
+    def _render_list(jobs: list[dict[str, Any]]) -> str:
+        if not jobs:
+            return "没有后台 job。"
+        return "\n".join(
+            f"- {job['id']} [{job['status']}] {job['command'][:80]}" for job in jobs
+        )
+
+    async def teardown(self) -> None:
+        for task in list(self._tasks):
+            task.cancel()
+        for proc in list(self._procs.values()):
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        self._procs.clear()
+        self._store.mark_interrupted()
+
+
+class Plugin(PluginBase):
+    config_model = Config
+
+    def __init__(self) -> None:
+        self._conn: Any = None
+        self._provider: JobProvider | None = None
+
+    async def setup(self, ctx: Any) -> None:
+        conn = ctx.storage.sqlite(name=ctx.config.db_name)
+        try:
+            migrate(conn, ctx.plugin_id, Path(__file__).parent / "migrations")
+        except Exception:
+            conn.close()
+            raise
+        self._conn = conn
+        store = JobStore(conn)
+        store.mark_interrupted()
+        self._provider = JobProvider(ctx.config, store, Path(ctx.data_dir))
+        ctx.capabilities.provide("tool_provider", self._provider, priority=50)
+
+    async def teardown(self) -> None:
+        if self._provider is not None:
+            await self._provider.teardown()
+        self._provider = None
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+
+__all__ = ["Config", "JobProvider", "JobStore", "Plugin"]

@@ -2435,6 +2435,8 @@ class Plugin(PluginBase):
                 default_blocks = sorted(
                     [*default_blocks, *runtime_blocks], key=lambda b: (b.order, b.name)
                 )
+            else:
+                context_items = prompt_plan.context_items
             state = self._ctx.capabilities.get("agent_state")
             if state is not None:
                 todo_text = state.render_todos(session_id)
@@ -2459,8 +2461,6 @@ class Plugin(PluginBase):
                         )
                     )
                     default_blocks.sort(key=lambda b: (b.order, b.name))
-            else:
-                context_items = prompt_plan.context_items
         if context_items:
             items = [*context_items, *items]
         if compaction_item is not None:

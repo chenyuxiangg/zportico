@@ -96,7 +96,8 @@ def build_behavior_block() -> SystemBlock:
         ORDER_BEHAVIOR,
         (
             "Work like a careful senior engineer. Inspect the relevant files before editing; "
-            "for multi-step work, state a short plan, keep it current with todo_write, and use the fewest tools "
+            "for multi-step work, state a short plan, keep it current with todo_write, and use job_start "
+            "for long-running commands (poll job_output instead of busy-looping). Use the fewest tools "
             "needed, read each result, and do not repeat an identical failing call. Ask the user "
             "when a required fact is missing or a choice is genuinely ambiguous. Run the relevant "
             "tests/build (or self_check) before claiming completion; report evidence and remaining "
