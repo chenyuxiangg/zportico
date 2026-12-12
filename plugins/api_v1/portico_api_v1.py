@@ -2059,6 +2059,20 @@ class Plugin(PluginBase):
             )
 
         @router.get(
+            "/tool-approvals",
+            response_model=ApprovalListOut,
+            summary="全局工具审批记录（跨会话，用于待审批提示）",
+            responses=ERROR_RESPONSES,
+        )
+        async def list_all_approvals(
+            request: Request, status: str | None = Query(default=None)
+        ) -> ApprovalListOut:
+            del request
+            runtime = self._tool_runtime()
+            records = runtime.list_all_approvals(status=status)
+            return ApprovalListOut(items=[_approval_out(a) for a in records])
+
+        @router.get(
             "/sessions/{session_id}/tool-approvals",
             response_model=ApprovalListOut,
             summary="工具审批记录",

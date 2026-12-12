@@ -247,6 +247,9 @@ export const api = {
       `/sessions/${encodeURIComponent(sessionId)}/tool-approvals${query({ status })}`,
     ),
 
+  listAllToolApprovals: (status = 'pending') =>
+    request<ToolApprovalListResponse>(`/tool-approvals${query({ status })}`),
+
   /** 批准 / 拒绝一次工具调用；同一个决定重复提交是幂等的。 */
   decideToolApproval: (sessionId: string, callId: string, decision: ApprovalDecision) =>
     request<ToolApproval>(

@@ -125,6 +125,13 @@ export function ChatPage() {
     retry: false,
   })
   // 覆盖面板里要列出已有的密钥名；与设置页共用同一个查询键。
+  const allApprovalsQuery = useQuery({
+    queryKey: ['all-tool-approvals'],
+    queryFn: () => api.listAllToolApprovals('pending'),
+    refetchInterval: 5_000,
+    retry: false,
+  })
+  const allPending = allApprovalsQuery.data?.items ?? []
   const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.settings })
   const secretNames = (settingsQuery.data?.secrets ?? []).map((secret) => secret.name)
 
@@ -557,6 +564,17 @@ export function ChatPage() {
               <div role="alert" className="border-b border-line bg-surface-2 px-4 py-1.5 text-13 text-bad">
                 {restError}
               </div>
+            ) : null}
+            {allPending.length > 0 ? (
+              <button
+                type="button"
+                role="status"
+                onClick={() => setActiveSessionId(allPending[0].session_id)}
+                className="flex w-full items-center gap-2 border-b border-line bg-warn-soft px-4 py-1.5 text-left text-13 text-warn hover:brightness-[0.98]"
+              >
+                有 {allPending.length} 个工具调用等待确认
+                <span className="ml-auto text-[11px] underline">打开挂起会话</span>
+              </button>
             ) : null}
             {syncNotice ? (
               <div role="status" className="border-b border-line bg-surface-2 px-4 py-1.5 text-13 text-ok">

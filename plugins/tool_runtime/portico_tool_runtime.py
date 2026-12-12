@@ -227,6 +227,16 @@ class ApprovalStore:
         params.append(limit)
         return [self._row(row) for row in self._conn.execute(sql, params).fetchall()]
 
+    def list_all(self, *, status: str | None = None, limit: int = 100) -> list[ToolApproval]:
+        sql = "SELECT * FROM tool_approvals"
+        params: list[Any] = []
+        if status:
+            sql += " WHERE status = ?"
+            params.append(status)
+        sql += " ORDER BY created_at ASC LIMIT ?"
+        params.append(limit)
+        return [self._row(row) for row in self._conn.execute(sql, params).fetchall()]
+
     def has_grant(self, session_id: str, name: str) -> bool:
         row = self._conn.execute(
             "SELECT 1 FROM tool_grants WHERE session_id = ? AND name = ?", (session_id, name)
@@ -448,6 +458,9 @@ class ToolRuntime:
     def list_approvals(self, *, session_id: str, status: str | None = None) -> list[ToolApproval]:
         # 审批不设过期时间：pending 记录一直等到用户决定，或被新消息顶掉（close_approval）。
         return self._store.list(session_id=session_id, status=status)
+
+    def list_all_approvals(self, *, status: str | None = None) -> list[ToolApproval]:
+        return self._store.list_all(status=status)
 
     def decide_approval(
         self, call_id: str, *, session_id: str, decision: ApprovalDecision
