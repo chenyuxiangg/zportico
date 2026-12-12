@@ -20,7 +20,7 @@ async def _boot(tmp_path: Path):
     await harness.start()
     await harness.load(TOOL_RUNTIME_DIR)
     await harness.load(TOOLS_CODE_DIR)
-    await harness.load(JOBS_DIR)
+    await harness.load(JOBS_DIR, config={"bash_sandbox": "none"})
     runtime = harness.kernel.capabilities.require("tool_runtime")
     return harness, runtime, workspace
 
