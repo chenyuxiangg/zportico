@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 
 # LiteLLM 默认会从 GitHub 拉远端成本表；E2E 必须完全离线启动。
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
@@ -57,6 +58,16 @@ async def prepare() -> tuple[PluginHarness, object]:
     root = Path(tempfile.mkdtemp(prefix="zportico-e2e-"))
     code = root / "code"
     code.mkdir()
+    demo_repo = code / "demo-repo"
+    demo_repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(demo_repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(demo_repo), "config", "user.email", "e2e@example.com"], check=True
+    )
+    subprocess.run(["git", "-C", str(demo_repo), "config", "user.name", "e2e"], check=True)
+    (demo_repo / "README.md").write_text("demo\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(demo_repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(demo_repo), "commit", "-qm", "init"], check=True)
     models = root / "models.yaml"
     models.write_text(
         "models:\n  smart:\n    - {provider: fake, model: fake-model, priority: 1}\n"
@@ -87,6 +98,14 @@ async def prepare() -> tuple[PluginHarness, object]:
     harness.register_fakes()
     print("e2e: create app", flush=True)
     app = create_app(kernel=harness.kernel)
+
+    @app.get("/api/v1/e2e/info")
+    async def e2e_info() -> dict[str, str]:
+        return {
+            "workspace": str(code / "project-sync"),
+            "repo_url": str(demo_repo),
+        }
+
     print("e2e: startup", flush=True)
     await harness.kernel.startup(app)
     for name, directory in (

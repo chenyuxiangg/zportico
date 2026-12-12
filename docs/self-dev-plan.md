@@ -58,8 +58,8 @@
 - [x] Playwright 脚手架 + 假 LLM + 临时 data/config
 - [x] 覆盖登录、发消息、审批卡出现、批准后继续（3 passed）
 - [x] 审批后恢复（假 LLM 用 function_call_output 识别工具结果，本地 3 passed）
-- [x] 刷新滚动、轨迹、重命名、设置移动端（6 条 E2E，CI success）
-- [ ] 项目同步 E2E
+- [x] 刷新滚动、轨迹、重命名、设置移动端、项目同步（7 条 E2E）
+- [x] 项目同步 E2E
 - [x] `npm run e2e` 进 CI（dev 镜像 Chromium + 6 条 E2E，v0.1.30 实测 success）
 - [x] 隔离 E2E 预览（临时 data + 假 LLM + 真实浏览器，验证 worktree src）
 
