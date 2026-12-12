@@ -60,7 +60,7 @@
 - [x] 审批后恢复（假 LLM 用 function_call_output 识别工具结果，本地 3 passed）
 - [x] 刷新滚动、轨迹、重命名、设置移动端、项目同步（7 条 E2E）
 - [x] 项目同步 E2E
-- [x] `npm run e2e` 进 CI（dev 镜像 Chromium + 6 条 E2E，v0.1.30 实测 success）
+- [x] `npm run e2e` 进 CI（dev 镜像 Chromium + 7 条 E2E，v0.1.32 实测 success）
 - [x] 隔离 E2E 预览（临时 data + 假 LLM + 真实浏览器，验证 worktree src）
 
 验收：UI 改动在合并前能真实浏览器跑通；截图/失败 trace 可查。
