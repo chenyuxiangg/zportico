@@ -106,6 +106,8 @@ interface ProviderEditorState {
   removeSecret: boolean
   /** 自定义设置折叠是否展开。 */
   advancedOpen: boolean
+  /** 正在编辑的模型行（允许空行，不能从草稿字符串重新推导，否则空输入框会被过滤掉）。 */
+  extraRows: string[]
 }
 
 interface SectionHeaderProps {
@@ -275,7 +277,17 @@ export function SettingsPage({
     const draft = index === null ? emptyVendorDraft() : { ...(vendors ?? [])[index] }
     if (!draft) return
     setConfirmDelete(null)
-    setProviderEditor({ index, draft, secretValue: '', removeSecret: false, advancedOpen: false })
+    setProviderEditor({
+      index,
+      draft,
+      secretValue: '',
+      removeSecret: false,
+      advancedOpen: false,
+      extraRows: draft.extra_models
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean),
+    })
   }
 
   const patchProviderDraft = (patch: Partial<VendorDraft>) =>
@@ -303,10 +315,7 @@ export function SettingsPage({
     let keyRef = draft.key.trim()
     if (editor.secretValue.trim()) keyRef = `\${secret:${secretName}}`
     if (editor.removeSecret) keyRef = ''
-    const extra = draft.extra_models
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean)
+    const extra = editor.extraRows.map((item) => item.trim()).filter(Boolean)
     const nextVendor: VendorDraft = { ...draft, provider, key: keyRef, extra_models: extra.join(', ') }
 
     const nextVendors = [...vendors]
@@ -357,13 +366,9 @@ export function SettingsPage({
 
   const renderProviderEditor = () => {
     if (!providerEditor) return null
-    const { draft, index } = providerEditor
+    const { draft, index, extraRows } = providerEditor
     const saved = providerSaved(draft.provider)
     const discovered = catalogModels(draft.provider)
-    const extraRows = draft.extra_models
-      .split(',')
-      .map((item) => item.trim())
-      .filter(Boolean)
     return (
       <div className="flex flex-col gap-4 rounded-[var(--radius-card)] border border-line bg-surface p-4 shadow-card">
         <div className="flex items-center gap-2">
@@ -425,7 +430,7 @@ export function SettingsPage({
               type="button"
               className="ml-auto text-[11px] text-accent hover:underline"
               onClick={() =>
-                patchProviderDraft({ extra_models: [...extraRows, ''].join(', ') })
+                setProviderEditor({ ...providerEditor, extraRows: [...extraRows, ''] })
               }
             >
               ＋ 添加模型
@@ -441,7 +446,7 @@ export function SettingsPage({
                     onChange={(event) => {
                       const next = [...extraRows]
                       next[modelIndex] = event.target.value
-                      patchProviderDraft({ extra_models: next.join(', ') })
+                      setProviderEditor({ ...providerEditor, extraRows: next })
                     }}
                     className={MONO_INPUT}
                   />
@@ -450,8 +455,9 @@ export function SettingsPage({
                     size="sm"
                     aria-label="删除这个模型"
                     onClick={() =>
-                      patchProviderDraft({
-                        extra_models: extraRows.filter((_, i) => i !== modelIndex).join(', '),
+                      setProviderEditor({
+                        ...providerEditor,
+                        extraRows: extraRows.filter((_, i) => i !== modelIndex),
                       })
                     }
                   >
