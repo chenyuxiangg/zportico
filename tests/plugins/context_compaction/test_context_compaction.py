@@ -28,6 +28,7 @@ from portico.kernel.plugins import PluginState
 from portico.kernel.types import ContentPart, Deployment, Item, ModelCaps
 
 PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins" / "context_compaction"
+PRUNER_DIR = Path(__file__).resolve().parents[3] / "plugins" / "tool_result_pruner"
 
 MODELS = """
 models:
@@ -49,6 +50,8 @@ async def _boot(tmp_path: Path, *, models: str = MODELS, **config):
     await harness.start()
     record = await harness.load(PLUGIN_DIR, config=config or None)
     assert record.state is PluginState.ACTIVE, record.error
+    pruner = await harness.load(PRUNER_DIR)
+    assert pruner.state is PluginState.ACTIVE, pruner.error
     compactor = harness.kernel.capabilities.get("context_compactor")
     assert compactor is not None
     return harness, compactor

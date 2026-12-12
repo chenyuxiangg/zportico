@@ -37,6 +37,21 @@ from portico.kernel.types import (
 
 PLUGIN_ID = "agent.graph"
 
+GRAPH_TOOL_PROMPTS: dict[str, str] = {
+    "graph_activate": "## graph_activate\nActivate a Ready graph node; never skip Ready/edge rules.",
+    "graph_advance": "## graph_advance\nAdvance all Ready nodes in graph order and return the dispatched set.",
+    "graph_complete": "## graph_complete\nComplete a Running node with a JSON output that downstream nodes can consume.",
+    "graph_fail": "## graph_fail\nMark a node Failed with an explicit error; do not hide tool failures.",
+    "graph_skip": "## graph_skip\nSkip a node only when the graph definition permits it; record the reason.",
+    "graph_write_edge": "## graph_write_edge\nWrite a new edge only when the graph rules allow dynamic routing.",
+    "graph_snapshot": "## graph_snapshot\nReturn the current graph snapshot for inspection.",
+    "graph_read_node_input": "## graph_read_node_input\nRead a node's mapped input before executing it.",
+    "graph_human": "## graph_human\nPause a node for human approval/answer and wait for the decision endpoint.",
+    "graph_ask_user": "## graph_ask_user\nAsk the user a clarifying question and suspend the node.",
+    "graph_dispatch": "## graph_dispatch\nDispatch a Ready node as a child agent with its mapped input.",
+    "graph_rework": "## graph_rework\nRequest another attempt for a node when its output is insufficient.",
+}
+
 #: 并发派发上限（设计 §7.6：无依赖就绪节点并发，上限 8）。
 MAX_CONCURRENCY = 8
 
