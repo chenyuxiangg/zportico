@@ -258,8 +258,8 @@ async def test_usage_by_turn_aggregates_messages_and_steps(client):
     assert data["totals"]["cost_usd"] == pytest.approx(0.03)
 
 
-async def test_tool_loop_exhausted_writes_visible_notice(client):
-    """跑满工具轮次时，除隐藏的 tool result 外还要落一条用户可见提示。"""
+async def test_tool_loop_exhausted_does_not_write_visible_notice(client):
+    """显式硬上限耗尽时只留隐藏 tool result，不再给用户写可见提示。"""
     http, harness = client
     harness.kernel.config.agent.max_rounds = 1
     harness.fake_llm.scripts = [tool_call_script("call_1", "echo", {"text": "hi"})]
@@ -272,10 +272,42 @@ async def test_tool_loop_exhausted_writes_visible_notice(client):
     messages = (
         await http.get(f"/api/v1/sessions/{result['session_id']}/messages?limit=50")
     ).json()["items"]
-    texts = [
+    assistant_texts = [
         part.get("text", "")
         for message in messages
+        if message.get("role") == "assistant"
         for part in message.get("content", [])
         if isinstance(part, dict)
     ]
-    assert any("工具调用达到上限" in text and "最大工具轮次" in text for text in texts)
+    assert not any("工具调用达到上限" in text for text in assistant_texts)
+
+
+async def test_repeat_tool_calls_inject_model_reminder(client):
+    """连续 3 次相同工具+参数后，下一请求给模型注入提醒（不阻断、不落用户消息）。"""
+    http, harness = client
+    harness.kernel.config.agent.max_rounds = 0
+    harness.fake_llm.scripts = [
+        tool_call_script("call_1", "echo", {"text": "hi"}),
+        tool_call_script("call_2", "echo", {"text": "hi"}),
+        tool_call_script("call_3", "echo", {"text": "hi"}),
+        text_script("完成"),
+    ]
+    result = await _run(http, harness)
+    assert len(harness.fake_llm.requests) == 4
+    last = harness.fake_llm.requests[-1]
+    system_texts = [
+        part.text
+        for item in last.items
+        if item.role == "system"
+        for part in item.content
+        if part.text
+    ]
+    assert any("工具调用提醒" in text and "连续第 3 次" in text for text in system_texts)
+    messages = (
+        await http.get(f"/api/v1/sessions/{result['session_id']}/messages?limit=50")
+    ).json()["items"]
+    assert not any(
+        "工具调用提醒" in (part.get("text", "") if isinstance(part, dict) else "")
+        for message in messages
+        for part in message.get("content", [])
+    )

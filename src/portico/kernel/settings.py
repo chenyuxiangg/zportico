@@ -293,8 +293,9 @@ class SettingsWriter:
         if Path(worktrees_root).is_absolute() or ".." in Path(worktrees_root).parts:
             raise SettingsError("worktrees_root 必须是仓库内的相对路径（不能绝对路径，也不能含 ..）")
 
-        if not 1 <= int(cleaned.get("max_rounds") or 0) <= 100:
-            raise SettingsError("max_rounds 必须在 1–100 之间")
+        rounds = int(cleaned.get("max_rounds") or 0)
+        if not 0 <= rounds <= 100:
+            raise SettingsError("max_rounds 必须是 0（不限制）或 1–100")
 
         commands = cleaned.get("quality_gate_commands") or []
         if not isinstance(commands, list) or len(commands) > 20:
