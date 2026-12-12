@@ -164,6 +164,44 @@ async def test_approval_mode_always_gates_everything(tmp_path):
         await harness.stop()
 
 
+async def test_approval_mode_partition_only_allows_listed(tmp_path):
+    """partition：白名单内直接放行，白名单外一律问。"""
+    harness, rt = await _boot(
+        tmp_path, config={"approval_mode": "partition", "auto_approve": ["echo"]}
+    )
+    try:
+        allowed = await rt.decide(ToolCall(call_id="c1", name="echo"), session_id="s1")
+        assert allowed.action == "execute"
+        gated = await rt.decide(ToolCall(call_id="c2", name="read_text_file"), session_id="s1")
+        assert gated.action == "suspend"
+    finally:
+        await harness.stop()
+
+
+async def test_approval_mode_partition_supports_glob(tmp_path):
+    harness, rt = await _boot(
+        tmp_path, config={"approval_mode": "partition", "auto_approve": ["read_*"]}
+    )
+    try:
+        allowed = await rt.decide(ToolCall(call_id="c1", name="read_text_file"), session_id="s1")
+        assert allowed.action == "execute"
+        gated = await rt.decide(ToolCall(call_id="c2", name="echo"), session_id="s1")
+        assert gated.action == "suspend"
+    finally:
+        await harness.stop()
+
+
+async def test_approval_mode_manual_is_default_alias(tmp_path):
+    harness, rt = await _boot(tmp_path, config={"approval_mode": "manual"})
+    try:
+        assert (await rt.decide(ToolCall(call_id="c1", name="echo"), session_id="s1")).action == "execute"
+        assert (
+            await rt.decide(ToolCall(call_id="c2", name="read_text_file"), session_id="s1")
+        ).action == "suspend"
+    finally:
+        await harness.stop()
+
+
 # ---------- 审批面 ----------
 
 

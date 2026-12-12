@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import json
 import logging
 import sqlite3
@@ -65,8 +66,16 @@ class Config(BaseModel):
     db_name: str = "tool_runtime.db"
     #: 一次请求里最多几轮「模型调工具 → 回填 → 模型再想」。
     max_rounds: int = 4
-    #: per_tool = 按工具自己的 requires_approval；never = 一律不问；always = 一律问。
-    approval_mode: Literal["per_tool", "never", "always"] = "per_tool"
+    #: 全局放行模式（设计 manual/auto/partition）：
+    #: - manual：按工具自己的 requires_approval 问（旧名 per_tool 为别名）；
+    #: - auto：一律不问（旧名 never 为别名）；
+    #: - partition：只有 auto_approve 白名单内的工具放行，其余一律问（部分放行）。
+    #: - always：一律问（保留的旧模式）。
+    approval_mode: Literal[
+        "manual", "auto", "partition", "per_tool", "never", "always"
+    ] = "manual"
+    #: `partition` 模式的白名单：工具名，支持 `mcp__*` 这类通配。
+    auto_approve: list[str] = []
     #: 工具没声明超时时的默认值。
     default_timeout_s: float = 30.0
     #: 回灌给模型的输出上限。
@@ -312,12 +321,19 @@ class ToolRuntime:
 
     def _needs_approval(self, spec: ToolSpec, session_id: str, requested: bool) -> bool:
         mode = self._cfg.approval_mode
-        if mode == "never":
+        if mode in ("auto", "never"):
             return False
         if self._store.has_grant(session_id, spec.name):
             return False
         if mode == "always":
             return True
+        if mode == "partition":
+            # 部分放行：白名单内不问（支持 `mcp__*` 通配），其余一律问。
+            return not any(
+                fnmatch.fnmatch(spec.name, pattern)
+                for pattern in self._cfg.auto_approve
+            )
+        # manual / per_tool：按工具自己的 requires_approval。
         return bool(spec.requires_approval or requested)
 
     async def decide(

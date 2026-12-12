@@ -53,7 +53,27 @@ uv run portico serve             # 默认 127.0.0.1:8787
 
 然后按 §3 建一个绑定 `software_sop` 的会话，发一句需求，观察 `GraphPanel` 节点依次 Running→Completed，最后 `__review__` 复盘节点产出。`failure_policy` 设为 `recover` 可观察失败重试/降级。
 
-## 6. 已知限制
+## 6. 审批模式（子 Agent 工具）
+
+`~/.portico/portico.yaml` 的 `plugins.tool.runtime.config`：
+
+```yaml
+plugins:
+  tool.runtime:
+    config:
+      approval_mode: manual      # manual | auto | partition | always
+      auto_approve:              # 仅 partition 生效：命中的工具直接放行
+        - read_text_file
+        - grep
+        - mcp__jira__*
+```
+
+- `manual`（默认）：按工具自己的 `requires_approval` 问；
+- `auto`：一律不问；
+- `partition`：白名单 `auto_approve` 内放行、其余一律问（支持 `mcp__*` 通配）；
+- `always`：一律问（保留的旧模式）。
+
+## 7. 已知限制
 
 - **澄清回环**：`graph_ask_user` 目前把问题返回给主 Agent 转述，用户下一条消息即回答（未走 `tool_resume` 的自由文本答案回填；需要时再改核心审批链路）。
 - **图更新**：已绑定会话继续用绑定时的 `dsl_json`（「用旧图」），新会话才用新图。
