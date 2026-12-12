@@ -76,7 +76,8 @@ class AgentConfig(BaseModel):
     default_workspace: str = "~/code"
     #: 每会话一个 worktree 的存放位置（相对各仓库根）。
     worktrees_root: str = ".ade/worktrees"
-    max_rounds: int = 12
+    #: 0 = 不限制（DSH 风格）；正数 = 可选的硬上限（1–100）。
+    max_rounds: int = 0
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     #: zgraph-tool-exec 辅助二进制路径；留空走 PATH，找不到则 fail-closed。

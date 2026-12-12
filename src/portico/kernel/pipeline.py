@@ -211,8 +211,11 @@ class _Turn:
     suspended: bool = False
     #: 已经跑了几轮模型回合。
     rounds: int = 0
-    #: 是否因为工具轮次达到上限而停止（最后一轮调用未执行）。
+    #: 是否因为工具轮次达到上限而停止（可选正数上限时才会发生）。
     limit_reached: bool = False
+    #: 连续相同工具调用的状态（DSH 风格提醒用）。
+    repeat_key: str | None = None
+    repeat_count: int = 0
     #: 最后一轮真正发给模型的请求（压缩之后）。
     bound: CanonicalRequest | None = None
 
@@ -229,6 +232,31 @@ class _ToolPhase:
 
 #: 工具循环跑满轮次后，最后一轮的调用要收口，否则历史里会留下悬空的 tool_calls。
 _EXHAUSTED_REASON = "工具调用轮次已达上限，本次未执行。"
+
+#: DSH 风格的重复工具调用提醒阈值（仅提醒，不阻断）。
+_REPEAT_REMINDER_THRESHOLDS = (3, 5, 8)
+
+
+def _tool_call_key(call: ToolCall) -> str:
+    return json.dumps([call.name, call.arguments], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _repeat_reminders(turn: _Turn, calls: list[ToolCall]) -> list[str]:
+    """按“连续相同工具+参数”计数，返回本轮要注入下一请求的提醒文本。"""
+    notes: list[str] = []
+    for call in calls:
+        key = _tool_call_key(call)
+        if key == turn.repeat_key:
+            turn.repeat_count += 1
+        else:
+            turn.repeat_key = key
+            turn.repeat_count = 1
+        if turn.repeat_count in _REPEAT_REMINDER_THRESHOLDS:
+            notes.append(
+                f"[工具调用提醒] 你已经连续第 {turn.repeat_count} 次以相同参数调用工具 {call.name}。"
+                "请先检查上一次结果；如果信息已经足够，直接给出结论，不要重复调用；否则换一种方法。"
+            )
+    return notes
 
 
 def _merge_usage(total: Usage, delta: Usage) -> Usage:
@@ -639,14 +667,10 @@ class ChatPipeline:
                 turn.bound = bound
 
         # 工具循环上限以 agent.max_rounds 为准（设置页可改，下一轮立即生效）；
-        # 没配时才回退到 tool.runtime 插件的配置（兼容老配置）。
+        # 0 = 不限制（DSH 风格）；正数才是可选硬上限。
         agent_rounds = int(getattr(self._k.config.agent, "max_rounds", 0) or 0)
-        if agent_rounds > 0:
-            max_rounds = max(1, min(agent_rounds, 100))
-        else:
-            max_rounds = (
-                max(1, int(getattr(runtime, "max_rounds", 1) or 1)) if runtime is not None else 1
-            )
+        # 0 = 不限制（DSH 风格）；只有显式正数才启用硬上限。
+        max_rounds = max(1, min(agent_rounds, 100)) if agent_rounds > 0 else None
         while True:
             round_no = turn.rounds + 1
             round_started = time.monotonic()
@@ -724,7 +748,7 @@ class ChatPipeline:
             if runtime is None or not calls:
                 turn.items.extend(round_items)
                 return
-            if turn.rounds >= max_rounds:
+            if max_rounds is not None and turn.rounds >= max_rounds:
                 # 跑满轮次：最后一轮的调用必须收口，否则历史里留下悬空的 tool_calls，
                 # 下一次请求厂商会直接 400。
                 turn.limit_reached = True
@@ -759,8 +783,21 @@ class ChatPipeline:
             if not phase.outputs:
                 return
             # 下一轮模型要看到「助手这轮的正文与工具调用 + 工具结果」，用新请求承载，
-            # 不就地改已经交给厂商的那个对象。
+            # 不就地改已经交给厂商的那个对象。重复调用只在下一请求里提醒，不落用户消息。
             bound = _append_items(bound, [*round_items, *phase.outputs])
+            reminders = _repeat_reminders(turn, calls)
+            if reminders:
+                bound = _append_items(
+                    bound,
+                    [
+                        Item(
+                            type="message",
+                            role="system",
+                            content=[ContentPart(type="text", text=note)],
+                        )
+                        for note in reminders
+                    ],
+                )
             turn.bound = bound
 
     # ---------- 流式 ----------

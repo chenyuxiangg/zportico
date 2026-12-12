@@ -299,7 +299,7 @@ async def test_agent_settings_are_readable_and_read_only(client):
     assert data["allow_bash_sandbox"] is False
     assert data["bash_sandbox"] == "bwrap"
     assert data["worktrees_root"] == ".worktrees"
-    assert data["max_rounds"] == 12
+    assert data["max_rounds"] == 0
 
 
 async def test_put_agent_writes_and_applies(client, tmp_path: Path):

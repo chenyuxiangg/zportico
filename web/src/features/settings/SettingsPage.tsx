@@ -689,8 +689,8 @@ export function SettingsPage({
                         })
                       }
                       const rounds = Number(agentDraft.maxRounds)
-                      if (!Number.isInteger(rounds) || rounds < 1 || rounds > 100) {
-                        setError('工具循环上限必须是 1–100 的整数')
+                      if (!Number.isInteger(rounds) || rounds < 0 || rounds > 100) {
+                        setError('工具循环上限必须是 0（不限制）或 1–100 的整数')
                         return
                       }
                       const base = agentQuery.data
@@ -746,9 +746,9 @@ export function SettingsPage({
                     </div>
                     <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-3">
                       <Field
-                        label="工具循环上限"
+                        label="工具循环上限（0 = 不限制）"
                         type="number"
-                        min={1}
+                        min={0}
                         max={100}
                         value={agentDraft.maxRounds}
                         onChange={(value) => setAgentDraft({ ...agentDraft, maxRounds: value })}

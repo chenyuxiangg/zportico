@@ -373,7 +373,7 @@ def _agent_payload(tmp_path: Path) -> dict:
         "allowed_roots": [str(tmp_path)],
         "default_workspace": str(tmp_path),
         "worktrees_root": ".ade/worktrees",
-        "max_rounds": 12,
+        "max_rounds": 0,
         "allow_bash_sandbox": True,
         "quality_gate_commands": [{"name": "pytest", "command": "pytest -q"}],
         "quality_gate_timeout_s": 600,
@@ -428,7 +428,7 @@ def test_write_agent_rejects_empty_gate_command(writer: SettingsWriter, tmp_path
 def test_write_agent_invalid_does_not_touch_file(writer: SettingsWriter, tmp_path: Path) -> None:
     before = writer._config_path.read_bytes()
     payload = _agent_payload(tmp_path)
-    payload["max_rounds"] = 0
+    payload["max_rounds"] = 101
     with pytest.raises(SettingsError):
         writer.write_agent(payload)
     assert writer._config_path.read_bytes() == before

@@ -672,7 +672,7 @@ class AgentSettingsOut(BaseModel):
     allowed_roots: list[str] = Field(default_factory=list)
     default_workspace: str = ""
     worktrees_root: str = ".ade/worktrees"
-    max_rounds: int = 12
+    max_rounds: int = 0  # 0 = 不限制（DSH 风格）
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     allow_bash_sandbox: bool = True
@@ -2328,14 +2328,6 @@ class Plugin(PluginBase):
                         },
                     }
                 )
-            limit_item = next(
-                (
-                    item
-                    for item in trajectory
-                    if item["type"] == "turn.end" and item["payload"].get("limit_reached")
-                ),
-                None,
-            )
             for index, item in enumerate(trajectory):
                 store.append_event(
                     session_id=session_id,
@@ -2344,25 +2336,6 @@ class Plugin(PluginBase):
                     type=item["type"],
                     payload=item["payload"],
                 )
-            if limit_item is not None:
-                # 工具轮次耗尽时最后一条 tool result 会被前端隐藏；补一条可见消息，
-                # 否则用户只会看到对话“突然停住”。这条消息同时进入下一轮历史。
-                rounds = int(limit_item["payload"].get("rounds") or 0)
-                text = (
-                    f"提示：本轮工具调用达到上限（{rounds} 轮），最后一批工具调用没有执行。"
-                    "可以回复「继续」接着做，或在 设置 → 沙箱与 agent 调高「最大工具轮次」。"
-                )
-                try:
-                    store.add_message(
-                        session_id=session_id,
-                        role="assistant",
-                        content=[{"type": "text", "text": text}],
-                        parent_id=store.last_message_id(session_id),
-                        status="completed",
-                        turn_id=turn_id,
-                    )
-                except Exception as exc:  # noqa: BLE001 - 提示写失败不能影响收尾
-                    LOGGER.warning("写入轮次上限提示失败：%s", exc)
             # 与 _on_llm_completed 的分工：那边只写消息，这里收尾清理
             self._pending.pop(request_id, None)
             close = getattr(events, "aclose", None)

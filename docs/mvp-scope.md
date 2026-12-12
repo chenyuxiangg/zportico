@@ -94,7 +94,7 @@
 agent:
   allowed_roots: ["~/code", "~/work"]
   default_workspace: "~/code"
-  max_rounds: 12          # 当前 4 轮太少，代码任务常用 8–12 轮
+  max_rounds: 0           # 0 = 不限制（DSH 风格）；正数为可选硬上限
   command_timeout_s: 120
   max_output_chars: 20000
 ```
@@ -291,7 +291,7 @@ def build_system_blocks(*, workspace, tools, instructions, os_name, now) -> list
 | 路径逃逸/符号链接 | 读写工作区外 | `resolve()` 后 containment 校验；测试覆盖 `..` 与 symlink |
 | 大文件/大输出 | 撑爆上下文/UI | 读 1 MiB/10k 行、结果 32 KiB、行数上限、二进制拒绝 |
 | bash 取消不彻底 | 留孤儿进程/继续写文件 | `finally` kill 进程组；超时与客户端 abort 两条路径都测 |
-| 工具循环失控 | 无限调用/烧钱 | `max_rounds=12` + 每轮 token 预算 + 前端可停 |
+| 工具循环失控 | 无限调用/烧钱 | 默认不设硬上限；重复调用 3/5/8 次提醒 + 可选 `max_rounds` + 前端可停 |
 | 审批挂起后刷新 | 卡片丢状态 | 现有 5s 轮询 `/tool-approvals`；MVP 保留 |
 | 服务端停止缺失 | 关标签后上游才取消 | 客户端 abort 已能取消；P1 加 `/chat/stop` |
 | SQLite 同步阻塞 | 并发卡顿 | 单人使用可接受；P1 改线程池/异步 |
