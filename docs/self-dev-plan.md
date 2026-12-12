@@ -17,12 +17,12 @@
 
 | 优先级 | 缺口 | 现状 |
 | --- | --- | --- |
-| P0 | 沙箱密钥隔离 | bash 可读 `/data/secrets.yaml`、`/app/config`（已开始 mask） |
-| P0 | self_dev 约束 | 仅有配置字段，无目标仓库限制/强制门禁（已开始校验门禁） |
-| P0 | dev 工具链 | 容器无 pytest/node/npm；worktree 无 .venv/node_modules |
-| P0 | 真实质量门 | 线上 quality_gate_commands 为空 |
-| P0 | 浏览器 E2E | 只有 HTTP 级 tests/e2e；无 Playwright/Chromium |
-| P1 | agent self_check | agent 不能跑质量门/浏览器测试 |
+| P0 | 沙箱密钥隔离 | 已完成：线上 SECRET_BLOCKED / CONFIG_BLOCKED |
+| P0 | self_dev 约束 | 已完成：目标仓库 + 强制质量门 |
+| P0 | dev 工具链 | 已完成：`:dev` 镜像带 pytest/node/npm，CI 测试通过 |
+| P0 | 真实质量门 | 已完成：pytest/tsc/vitest/build 线上 PASS |
+| P0 | 浏览器 E2E | 进行中：脚手架 3 passed，审批恢复 fixme |
+| P1 | agent self_check | 已完成：线上工具实测 PASS |
 | P1 | 隔离预览 | 无临时实例/端口/浏览器预览 |
 | P1 | CI 测试 | workflow 只 build/push，无 pytest/vitest/e2e |
 | P2 | 自部署/回滚 | 人工 update.sh；无 canary/健康回滚 |
@@ -30,7 +30,7 @@
 
 ## 阶段
 
-### Stage 0：安全与约束（进行中）
+### Stage 0：安全与约束（已完成）
 
 - [x] bwrap mask `/data`、`/app/config`、`~/.ssh`
 - [x] self_dev 开启时强制至少一条 quality_gate_commands
@@ -48,6 +48,8 @@
 - 合并前强制 gate；失败时 agent 继续修
 - [x] CI 增加 dev 镜像测试（pytest/tsc/vitest）并推送 `:dev`
 - [x] 质量门按 self_dev_repo 作用域隔离
+- [x] 线上切 `:dev`，quality gates 配置完成；self_check 实测 PASS
+  （pytest 153s、tsc 6.9s、vitest 2.6s、build 12.1s）
 
 验收：agent 在 worktree 跑完整门禁全绿后，才能请求合并。
 
@@ -64,9 +66,9 @@
 
 ### Stage 3：agent self_check
 
-- 审批工具 `self_check`：宿主机跑 pytest/ruff/tsc/vitest/Playwright
-- 返回结构化结果；失败摘要回灌 agent
-- 预览实例启停与端口管理
+- [x] 审批工具 `self_check`：宿主机跑 quality_gate_commands
+- [x] 返回结构化结果；失败摘要回灌 agent
+- [ ] 预览实例启停与端口管理
 
 验收：agent 自己触发检查、根据失败继续修，人工只做最终合并。
 
