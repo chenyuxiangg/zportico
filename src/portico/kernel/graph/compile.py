@@ -52,6 +52,7 @@ class CompiledNode:
     side_effect: SideEffect
     synthetic: bool = False
     fan_in: bool = False
+    timeout_ms: int = 900_000
     #: 仅 subgraph 节点：父端口 → 子图 enter 端口 / 子图 end 端口 → 父端口。
     input_mapping: dict[str, str] = field(default_factory=dict)
     output_mapping: dict[str, str] = field(default_factory=dict)
@@ -182,6 +183,7 @@ def _compile_node(node: GraphNode) -> CompiledNode:
         dispatch=node.dispatch,
         max_attempts=node.max_attempts,
         side_effect=node.side_effect,
+        timeout_ms=node.timeout_ms,
         input_mapping=dict(node.input_mapping),
         output_mapping=dict(node.output_mapping),
     )

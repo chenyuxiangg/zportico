@@ -156,11 +156,13 @@ async def test_advance_dispatches_ready_steps(service, graph_controller_cls):
     await _enter(controller)
     result = await controller.execute("graph_advance", {}, context={"session_id": "s1"})
     dispatched = [entry["node_id"] for entry in result.value["dispatched"]]
-    assert dispatched == ["a", "b"]
+    assert dispatched == ["a"]
     run = service.run_for("s1")
     assert run.node_states["a"].status is NodeStatus.Completed
-    assert run.node_states["b"].status is NodeStatus.Completed
-    assert run.node_states["end"].status is NodeStatus.Ready
+    assert run.node_states["b"].status is NodeStatus.Ready
+    # 第二次 advance 派发 b（依赖推进后）
+    result2 = await controller.execute("graph_advance", {}, context={"session_id": "s1"})
+    assert [entry["node_id"] for entry in result2.value["dispatched"]] == ["b"]
 
 
 async def test_dispatch_not_ready_raises(service, graph_controller_cls):

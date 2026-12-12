@@ -7,6 +7,7 @@ M4：`subgraph` 节点递归执行、门控 settle/defer、`graph_ask_user`、�
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 from uuid import uuid4
@@ -27,6 +28,17 @@ from portico.kernel.types import (
 )
 
 PLUGIN_ID = "agent.graph"
+
+#: 并发派发上限（设计 §7.6：无依赖就绪节点并发，上限 8）。
+MAX_CONCURRENCY = 8
+
+
+class NodeTimeout(Exception):
+    """子 Agent 执行超过节点 `timeout_ms`。"""
+
+
+async def _drain(agen: Any) -> list[StreamEvent]:
+    return [event async for event in agen]
 
 
 def _def(
@@ -357,22 +369,41 @@ class GraphController:
 
     async def _advance_tool(self, session_id: str) -> ToolResult:
         run = self._run(session_id)
-        dispatched: list[dict[str, Any]] = []
-        for node_id in list(run.graph.node_order):
-            state = run.node_states[node_id]
-            node = run.graph.nodes[node_id]
-            if state.status is not NodeStatus.Ready:
-                continue
-            if node.type in (NodeType.enter, NodeType.end):
-                continue
-            dispatched.append(await self._dispatch(session_id, node_id, None))
+        targets = [
+            node_id
+            for node_id in run.graph.node_order
+            if run.node_states[node_id].status is NodeStatus.Ready
+            and run.graph.nodes[node_id].type not in (NodeType.enter, NodeType.end)
+        ]
+        if not targets:
+            return ToolResult(
+                value={"dispatched": [], "run_status": run.status.value},
+                meta={"tool": "graph_advance", "count": 0},
+            )
+        # 先串行激活（同一 run 单线程，避免在 await 间互相踩状态），再并发派发子 Agent。
+        states = {node_id: run.activate(node_id) for node_id in targets}
+        semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
+
+        async def dispatch_one(node_id: str) -> Any:
+            async with semaphore:
+                return await self._execute_activated(
+                    run, session_id, node_id, states[node_id], None
+                )
+
+        outputs = await asyncio.gather(*(dispatch_one(node_id) for node_id in targets))
+        results: list[dict[str, Any]] = []
+        for node_id, output in zip(targets, outputs, strict=True):
+            if run.node_states[node_id].status is NodeStatus.Running:
+                run.complete(node_id, output)
+            results.append({"node_id": node_id, "status": run.node_states[node_id].status.value})
+        self._service.save_run(session_id, run)
         self._emit(
             "graph.run.settled",
-            {"session_id": session_id, "run_status": run.status.value, "count": len(dispatched)},
+            {"session_id": session_id, "run_status": run.status.value, "count": len(results)},
         )
         return ToolResult(
-            value={"dispatched": dispatched, "run_status": run.status.value},
-            meta={"tool": "graph_advance", "count": len(dispatched)},
+            value={"dispatched": results, "run_status": run.status.value},
+            meta={"tool": "graph_advance", "count": len(results)},
         )
 
     async def _dispatch(
@@ -402,21 +433,34 @@ class GraphController:
         self, run: GraphRun, session_id: str, node_id: str, instruction: str | None
     ) -> Any:
         """在给定 run 上执行一个节点（不落库；由调用方负责持久化）。"""
-        node = run.graph.nodes[node_id]
         state = run.activate(node_id)
         self._emit("graph.node.activated", {"session_id": session_id, "node_id": node_id})
-        if node.type is NodeType.subgraph:
-            output = await self._run_subgraph(session_id, run, node, state, instruction)
-        elif node.type is NodeType.enter or node.type is NodeType.end:
-            output = state.input
-        else:
-            output = await self._call_subagent(session_id, run, node, state, instruction)
+        try:
+            output = await self._execute_activated(run, session_id, node_id, state, instruction)
+        except NodeTimeout:
+            run.timeout(node_id)
+            self._emit(
+                "graph.node.timeout",
+                {"session_id": session_id, "node_id": node_id, "status": "TimedOut"},
+            )
+            return None
         run.complete(node_id, output)
         self._emit(
             "graph.node.completed",
             {"session_id": session_id, "node_id": node_id, "status": "Completed"},
         )
         return output
+
+    async def _execute_activated(
+        self, run: GraphRun, session_id: str, node_id: str, state: Any, instruction: str | None
+    ) -> Any:
+        """在已激活（Running）的节点上执行实际工作。"""
+        node = run.graph.nodes[node_id]
+        if node.type is NodeType.subgraph:
+            return await self._run_subgraph(session_id, run, node, state, instruction)
+        if node.type is NodeType.enter or node.type is NodeType.end:
+            return state.input
+        return await self._call_subagent(session_id, run, node, state, instruction)
 
     async def _call_subagent(
         self,
@@ -439,7 +483,13 @@ class GraphController:
             client="graph",
             endpoint="graph.dispatch",
         )
-        events = [event async for event in self._runtime.stream_chat(child, rc)]
+        timeout_s = max(0.001, node.timeout_ms / 1000)
+        try:
+            events = await asyncio.wait_for(
+                _drain(self._runtime.stream_chat(child, rc)), timeout=timeout_s
+            )
+        except TimeoutError:
+            raise NodeTimeout(node.id) from None
         return _collect_output(events)
 
     async def _run_subgraph(

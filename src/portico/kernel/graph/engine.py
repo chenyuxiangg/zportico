@@ -158,6 +158,9 @@ class GraphRun:
         """Running 节点超时。"""
         state = self._require(node_id, NodeStatus.Running)
         state.status = NodeStatus.TimedOut
+        if self.graph.failure_policy is FailurePolicy.fail:
+            self.status = RunStatus.Failed
+            return state
         self._cascade_skip()
         self._refresh_ready()
         self._check_settle()
@@ -266,7 +269,8 @@ class GraphRun:
         if self.status is not RunStatus.Running or not self.is_complete():
             return
         crashed = any(
-            state.status is NodeStatus.Crashed for state in self.node_states.values()
+            state.status in (NodeStatus.Crashed, NodeStatus.TimedOut)
+            for state in self.node_states.values()
         )
         self.status = RunStatus.Failed if crashed else RunStatus.Completed
 
