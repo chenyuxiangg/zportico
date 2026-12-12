@@ -1,15 +1,15 @@
 """agent.graph：主 Agent 监督者（图控制器）。
 
-M2：主 Agent 在现有 `_run_rounds` 工具循环里调用图控制工具推进图。
-M3：新增 `graph_dispatch` / `graph_advance` —— 把 `step` 节点派发给独立上下文的
-子 Agent（子会话复用整条 pipeline），并装载节点 skill / model / reasoning_effort；
-`__review__` 复盘节点的输入取「全链路过程」。
+M2：工具循环里推进图。M3：`graph_dispatch`/`graph_advance` 派发子 Agent，
+装载 skill / model / reasoning_effort，复盘取全链路过程。
+M4：`subgraph` 节点递归执行、门控 settle/defer、`graph_ask_user`、图事件。
 """
 
 from __future__ import annotations
 
 import json
 from typing import Any
+from uuid import uuid4
 
 from portico_agent_graph_service import GraphService
 
@@ -60,16 +60,8 @@ _TOOLS: list[ToolSpec] = [
         "读取当前图结构、节点状态与边数据快照（也可直接用系统注入的 graph 块）。",
         {"type": "object", "properties": {}, "additionalProperties": False},
     ),
-    _def(
-        "graph_read_node_input",
-        "读取某节点聚合后的入边输入（按 to_port 组装）。",
-        _NODE_PARAMS,
-    ),
-    _def(
-        "graph_activate",
-        "激活一个已就绪节点（Ready→Running）。未就绪会被内核拒绝。",
-        _NODE_PARAMS,
-    ),
+    _def("graph_read_node_input", "读取某节点聚合后的入边输入（按 to_port 组装）。", _NODE_PARAMS),
+    _def("graph_activate", "激活一个已就绪节点（Ready→Running）。未就绪会被内核拒绝。", _NODE_PARAMS),
     _def(
         "graph_complete",
         "完成一个 Running 节点并发布产出到出边（触发门控与投递）。output 为任意 JSON。",
@@ -141,11 +133,16 @@ _TOOLS: list[ToolSpec] = [
         },
         requires_approval=True,
     ),
+    _def("graph_human", "挂起节点等待人工决策（Pending→WaitingHuman）。", _NODE_PARAMS, requires_approval=True),
     _def(
-        "graph_human",
-        "挂起节点等待人工决策（Pending→WaitingHuman）。",
-        _NODE_PARAMS,
-        requires_approval=True,
+        "graph_ask_user",
+        "向用户提出澄清问题（clarify 回环）；把问题原样返回给主 Agent 转述。",
+        {
+            "type": "object",
+            "properties": {"question": {"type": "string"}},
+            "required": ["question"],
+            "additionalProperties": False,
+        },
     ),
 ]
 
@@ -177,7 +174,7 @@ def render_graph_block(run: GraphRun) -> str:
         "",
         "规则：严格按图推进；只能对 Ready 节点 graph_activate / graph_dispatch；"
         "完成后用 graph_complete（output 为 JSON）；失败 graph_fail；跳过 graph_skip；"
-        "写边 graph_write_edge；等人工 graph_human。不要绕图或跳序。",
+        "写边 graph_write_edge；等人工 graph_human；澄清 graph_ask_user。不要绕图或跳序。",
     ]
     return "\n".join(lines)
 
@@ -212,16 +209,13 @@ def _handle_complete(run: GraphRun, arguments: dict[str, Any]) -> Any:
     node_id = _require_str(arguments, "node_id")
     deliveries = run.complete(node_id, arguments.get("output"))
     ready = [
-        node_id_
-        for node_id_, state in run.node_states.items()
-        if state.status is NodeStatus.Ready
+        node_id_ for node_id_, state in run.node_states.items() if state.status is NodeStatus.Ready
     ]
     return {
         "node_id": node_id,
         "status": run.node_states[node_id].status.value,
         "deliveries": [
-            {"edge_id": d.edge_id, "to_node": d.to_node, "to_port": d.to_port}
-            for d in deliveries
+            {"edge_id": d.edge_id, "to_node": d.to_node, "to_port": d.to_port} for d in deliveries
         ],
         "ready_next": ready,
     }
@@ -251,6 +245,11 @@ def _handle_human(run: GraphRun, arguments: dict[str, Any]) -> Any:
     return {"node_id": node_id, "status": state.status.value}
 
 
+def _handle_ask_user(run: GraphRun, arguments: dict[str, Any]) -> Any:
+    del run
+    return {"question": _require_str(arguments, "question"), "status": "asking"}
+
+
 _HANDLERS = {
     "graph_snapshot": _handle_snapshot,
     "graph_read_node_input": _handle_read_node_input,
@@ -260,6 +259,7 @@ _HANDLERS = {
     "graph_skip": _handle_skip,
     "graph_write_edge": _handle_write_edge,
     "graph_human": _handle_human,
+    "graph_ask_user": _handle_ask_user,
 }
 
 
@@ -295,7 +295,7 @@ class GraphController:
         return run
 
     def prepare(self, bound: CanonicalRequest, run: GraphRun) -> CanonicalRequest:
-        """注入 graph 系统块 + 图控制工具（缺省工具集为空时也可靠它工作）。"""
+        """注入 graph 系统块 + 图控制工具。"""
         bound = bound.with_system_block(
             "graph", render_graph_block(run), order=45, source=PLUGIN_ID
         )
@@ -332,7 +332,7 @@ class GraphController:
         self._service.save_run(session_id, run)
         return ToolResult(value=result, meta={"tool": name, "run_status": run.status.value})
 
-    # ---- 子 Agent 派发 ----
+    # ---- 子 Agent / 子图派发 ----
 
     async def _dispatch_tool(self, session_id: str, arguments: dict[str, Any]) -> ToolResult:
         node_id = _require_str(arguments, "node_id")
@@ -351,6 +351,10 @@ class GraphController:
             if node.type in (NodeType.enter, NodeType.end):
                 continue
             dispatched.append(await self._dispatch(session_id, node_id, None))
+        self._emit(
+            "graph.run.settled",
+            {"session_id": session_id, "run_status": run.status.value, "count": len(dispatched)},
+        )
         return ToolResult(
             value={"dispatched": dispatched, "run_status": run.status.value},
             meta={"tool": "graph_advance", "count": len(dispatched)},
@@ -362,8 +366,51 @@ class GraphController:
         if self._runtime is None:
             raise GraphRunError("图控制器未绑定运行时，无法派发子 Agent")
         run = self._run(session_id)
+        await self._execute_node_inline(run, session_id, node_id, instruction)
+        self._service.save_run(session_id, run)
+        if run.is_complete():
+            self._emit(
+                "graph.run.completed",
+                {"session_id": session_id, "run_status": run.status.value},
+            )
+        return {
+            "node_id": node_id,
+            "status": run.node_states[node_id].status.value,
+            "output": run.node_states[node_id].output,
+            "deliveries": [],
+            "ready_next": [
+                nid for nid, s in run.node_states.items() if s.status is NodeStatus.Ready
+            ],
+        }
+
+    async def _execute_node_inline(
+        self, run: GraphRun, session_id: str, node_id: str, instruction: str | None
+    ) -> Any:
+        """在给定 run 上执行一个节点（不落库；由调用方负责持久化）。"""
         node = run.graph.nodes[node_id]
         state = run.activate(node_id)
+        self._emit("graph.node.activated", {"session_id": session_id, "node_id": node_id})
+        if node.type is NodeType.subgraph:
+            output = await self._run_subgraph(session_id, run, node, state, instruction)
+        elif node.type is NodeType.enter or node.type is NodeType.end:
+            output = state.input
+        else:
+            output = await self._call_subagent(session_id, run, node, state, instruction)
+        run.complete(node_id, output)
+        self._emit(
+            "graph.node.completed",
+            {"session_id": session_id, "node_id": node_id, "status": "Completed"},
+        )
+        return output
+
+    async def _call_subagent(
+        self,
+        session_id: str,
+        run: GraphRun,
+        node: Any,
+        state: Any,
+        instruction: str | None,
+    ) -> Any:
         user_text = (
             _review_prompt(run, instruction)
             if node.synthetic
@@ -378,29 +425,55 @@ class GraphController:
             endpoint="graph.dispatch",
         )
         events = [event async for event in self._runtime.stream_chat(child, rc)]
-        output = _collect_output(events)
-        deliveries = run.complete(node_id, output)
-        self._service.save_run(session_id, run)
-        return {
-            "node_id": node_id,
-            "status": run.node_states[node_id].status.value,
-            "output": output,
-            "deliveries": [
-                {"edge_id": d.edge_id, "to_node": d.to_node, "to_port": d.to_port}
-                for d in deliveries
-            ],
-            "ready_next": [
-                node_id_
-                for node_id_, s in run.node_states.items()
-                if s.status is NodeStatus.Ready
-            ],
-        }
+        return _collect_output(events)
+
+    async def _run_subgraph(
+        self,
+        session_id: str,
+        parent_run: GraphRun,
+        node: Any,
+        parent_state: Any,
+        instruction: str | None,
+    ) -> Any:
+        child_graph = self._service.get_model(node.graph or "")
+        if child_graph is None:
+            raise GraphRunError(f"子图 {node.graph} 不存在")
+        child_run = GraphRun(child_graph)
+        entry_input = _map_input(node, parent_state.input)
+        await self._drive(child_run, session_id, entry_input, instruction)
+        end_input = _aggregate_end(child_run)
+        return _map_output(node, end_input)
+
+    async def _drive(
+        self,
+        run: GraphRun,
+        session_id: str,
+        entry_input: dict[str, Any],
+        instruction: str | None,
+    ) -> None:
+        enter_id = run.graph.entry_points[0]
+        run.activate(enter_id)
+        run.complete(enter_id, entry_input)
+        guard = 0
+        while not run.is_complete() and guard < 1000:
+            guard += 1
+            actionable = [
+                node_id
+                for node_id in run.graph.node_order
+                if run.node_states[node_id].status is NodeStatus.Ready
+            ]
+            if not actionable:
+                break
+            for node_id in actionable:
+                if run.node_states[node_id].status is not NodeStatus.Ready:
+                    continue
+                await self._execute_node_inline(run, session_id, node_id, instruction)
 
     def _build_child_request(
         self, session_id: str, node: Any, state: Any, user_text: str
     ) -> CanonicalRequest:
-        instance = state.attempt
-        conversation_id = f"{session_id}/node/{node.id}/{instance}"
+        token = uuid4().hex[:8]
+        conversation_id = f"{session_id}/node/{node.id}/{state.attempt}-{token}"
         blocks = [SystemBlock(name="node_step", text=node.step, order=40, source=PLUGIN_ID)]
         skill_body = self._load_skill(session_id, node.skill)
         if skill_body:
@@ -413,8 +486,8 @@ class GraphController:
         if workspace:
             metadata["workspace"] = workspace
         return CanonicalRequest(
-            id=f"{session_id}:{node.id}:{instance}",
-            trace_id=f"{session_id}:{node.id}:{instance}",
+            id=f"{session_id}:{node.id}:{token}",
+            trace_id=f"{session_id}:{node.id}:{token}",
             conversation_id=conversation_id,
             model=node.model or self._session_model.get(session_id, ""),
             items=[
@@ -442,6 +515,15 @@ class GraphController:
         except Exception:  # noqa: BLE001 - 技能缺失不应中断派发
             return ""
         return f"# 技能 {skill.name}\n\n{skill.body}"
+
+    def _emit(self, name: str, payload: dict[str, Any]) -> None:
+        events = getattr(self._runtime, "events", None)
+        if events is None:
+            return
+        try:
+            events.publish_nowait(name, payload)
+        except Exception:  # noqa: BLE001 - 事件失败不影响主流程
+            pass
 
     def _run(self, session_id: str) -> GraphRun:
         run = self._active.get(session_id)
@@ -479,7 +561,11 @@ def _review_prompt(run: GraphRun, instruction: str | None) -> str:
     for node_id in run.graph.node_order:
         state = run.node_states[node_id]
         status = state.status.value
-        detail = json.dumps(state.output, ensure_ascii=False)[:400] if state.output is not None else ""
+        detail = (
+            json.dumps(state.output, ensure_ascii=False)[:400]
+            if state.output is not None
+            else ""
+        )
         error = f" error={state.error}" if state.error else ""
         lines.append(f"- {node_id} [{status}]{error} {detail}")
     if instruction:
@@ -501,6 +587,41 @@ def _collect_output(events: list[StreamEvent]) -> Any:
         return json.loads(stripped)
     except json.JSONDecodeError:
         return {"text": text}
+
+
+def _map_input(node: Any, parent_input: dict[str, Any]) -> dict[str, Any]:
+    mapping = node.input_mapping or {}
+    if not mapping:
+        return dict(parent_input)
+    mapped: dict[str, Any] = {}
+    for parent_port, value in parent_input.items():
+        target = mapping.get(parent_port)
+        if target and "." in target:
+            mapped[target.rpartition(".")[2]] = value
+        else:
+            mapped[parent_port] = value
+    return mapped
+
+
+def _aggregate_end(run: GraphRun) -> dict[str, Any]:
+    end_id = next(
+        node_id for node_id, node in run.graph.nodes.items() if node.type is NodeType.end
+    )
+    return dict(run.node_states[end_id].input or {})
+
+
+def _map_output(node: Any, end_input: dict[str, Any]) -> Any:
+    mapping = node.output_mapping or {}
+    if not mapping:
+        if set(end_input.keys()) == {"in"}:
+            return end_input["in"]
+        return end_input
+    result: dict[str, Any] = {}
+    for parent_port, target in mapping.items():
+        child_port = target.rpartition(".")[2]
+        if child_port in end_input:
+            result[parent_port] = end_input[child_port]
+    return result
 
 
 def _tool_to_def(spec: ToolSpec) -> ToolDef:

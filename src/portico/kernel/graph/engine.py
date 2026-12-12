@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .compile import CompiledGraph
-from .dsl import FailurePolicy
+from .dsl import FailurePolicy, OnGateFalse
 from .flow import EdgeState, node_input, node_ready, publish
 from .state import NodeStatus, RunStatus, can_transition, is_terminal
 
@@ -105,6 +105,7 @@ class GraphRun:
         state.status = NodeStatus.Completed
         state.output = output
         deliveries = publish(self.graph, node_id, output, self.edge_states)
+        self._cascade_skip()
         self._refresh_ready()
         self._check_settle()
         return deliveries
@@ -231,7 +232,16 @@ class GraphRun:
                     index = self.graph.edge_index.incoming_edge(node_id, port)
                     if index is None:
                         continue
-                    source = self.graph.edges[index].from_node
+                    edge = self.graph.edges[index]
+                    edge_state = self.edge_states[index]
+                    if edge_state.settled and not edge_state.delivered:
+                        if edge.on_gate_false is OnGateFalse.settle:
+                            state.status = NodeStatus.Skipped
+                            state.error = f"入边 {edge.id} 门控未通过，降级跳过"
+                            changed = True
+                            break
+                        continue  # defer：不结算，等返工
+                    source = edge.from_node
                     if self.node_states[source].status in _FAILED_SOURCES:
                         state.status = NodeStatus.Skipped
                         state.error = f"上游节点 {source} 失败/跳过，本节点降级跳过"
