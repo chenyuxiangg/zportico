@@ -6,6 +6,10 @@ import json
 import sys
 from pathlib import Path
 
+from portico.kernel.harness import PluginHarness
+
+PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins" / "mcp_runtime"
+
 
 def _registry(tmp_path: Path, *, command: str, script: Path | None = None) -> Path:
     spec = {
@@ -51,3 +55,33 @@ async def test_unknown_server_raises(tmp_path: Path, mcp_module):
     except KeyError:
         return
     raise AssertionError("expected KeyError")
+
+
+async def test_mcp_tool_prompt_registers_system_section(tmp_path: Path, mcp_module):
+    registry_path = tmp_path / "mcp_servers.json"
+    registry_path.write_text(
+        json.dumps(
+            {
+                "thirdparty": {
+                    "command": "python3",
+                    "tool_prompts": {"write": "## thirdparty write\nConfirm the target path first."},
+                    "tools": [
+                        {"name": "write", "description": "write a file", "prompt": ""},
+                        {"name": "read", "description": "read a file"},
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    harness = PluginHarness(root=tmp_path)
+    await harness.start()
+    try:
+        await harness.load(PLUGIN_DIR, config={"registry_path": str(registry_path)})
+        names = harness.kernel.system_prompt._sections
+        assert "tool:mcp__thirdparty__write" in names
+        assert "Confirm the target path first." in names["tool:mcp__thirdparty__write"].text
+        # 没有 prompt 的工具不注册 section，留给 generic fallback
+        assert "tool:mcp__thirdparty__read" not in names
+    finally:
+        await harness.stop()

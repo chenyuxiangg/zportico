@@ -36,6 +36,8 @@ class McpToolDecl(BaseModel):
     parameters: dict[str, Any] = Field(
         default_factory=lambda: {"type": "object", "properties": {}}
     )
+    #: 第三方 MCP 工具自己的提示词；为空时 registry 使用 generic fallback。
+    prompt: str = ""
 
 
 class McpServerConfig(BaseModel):
@@ -49,6 +51,8 @@ class McpServerConfig(BaseModel):
     url: str | None = None
     timeout_ms: int = 30_000
     tools: list[McpToolDecl] = Field(default_factory=list)
+    #: 可选：server 级工具提示词（按工具短名），tool.prompt 优先。
+    tool_prompts: dict[str, str] = Field(default_factory=dict)
 
 
 class McpRuntime:
@@ -176,6 +180,25 @@ class Plugin(PluginBase):
         self._runtime = runtime
         ctx.capabilities.provide(MCP_RUNTIME_CAPABILITY, runtime, priority=10)
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, runtime, priority=20)
+        # 第三方 MCP 工具自注册 guidance；没写 prompt 的走 registry generic。
+        registry = getattr(ctx, "system_prompt", None)
+        if registry is not None:
+            index = 0
+            for server_name, server in servers.items():
+                for tool in server.tools:
+                    text = tool.prompt or server.tool_prompts.get(tool.name, "")
+                    if not text.strip():
+                        continue
+                    index += 1
+                    try:
+                        registry.section(
+                            name=f"tool:mcp__{server_name}__{tool.name}",
+                            order=2000 + index,
+                            text=text,
+                            source=ctx.plugin_id,
+                        )
+                    except ValueError:
+                        pass
 
     async def teardown(self) -> None:
         self._runtime = None
