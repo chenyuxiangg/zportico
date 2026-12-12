@@ -312,3 +312,9 @@
 - 新增审批工具 `git_sync`：宿主机 fetch，把远端默认分支合并进当前 worktree，不使用 force。
 - 工作区必须干净；冲突自动 abort；同步后 agent 可继续读取新基线。
 - 与项目同步按钮分工：`git_sync` 更新当前会话 worktree；项目按钮更新项目主仓供新会话使用。
+
+
+### 自开发闭环计划（2026-12-12）
+
+详见 `docs/self-dev-plan.md`。已开始 Stage 0：bwrap 遮蔽 `/data`、`/app/config`、`~/.ssh`；
+`self_dev` 开启时强制质量门。

@@ -121,3 +121,25 @@ def test_argv_can_skip_proc_mount_for_containers(ws: Path) -> None:
     )
     assert "--proc" not in argv
     assert "--dev" in argv
+
+
+def test_argv_masks_secret_paths(ws: Path, tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    config = tmp_path / "config"
+    ssh = tmp_path / "ssh"
+    for path in (data, config, ssh):
+        path.mkdir()
+    missing = tmp_path / "missing"
+    argv = build_bwrap_argv(
+        bwrap="bwrap",
+        workspace=ws,
+        command="true",
+        env={},
+        mask_paths=[str(data), str(config), str(ssh), str(missing)],
+    )
+    for path in (data, config, ssh):
+        index = argv.index(str(path))
+        assert argv[index - 1] == "--tmpfs"
+    assert str(missing) not in argv
+    # 遮蔽必须在只读根之后、工作区 bind 之前
+    assert argv.index("--ro-bind") < argv.index(str(data)) < argv.index("--bind")

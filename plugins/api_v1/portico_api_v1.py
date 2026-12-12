@@ -1054,6 +1054,8 @@ class Plugin(PluginBase):
         """跑质量门并缓存结果（按 HEAD sha）。命令为空时直接通过。"""
         agent = self._ctx.runtime.config.agent
         commands = list(getattr(agent, "quality_gate_commands", []) or [])
+        if getattr(agent, "self_dev", False) and not commands:
+            raise InvalidRequest("self_dev 模式必须配置 quality_gate_commands")
         result = await asyncio.to_thread(
             self.worktrees.run_quality_gate,
             worktree=worktree,

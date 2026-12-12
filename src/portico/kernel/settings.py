@@ -307,6 +307,8 @@ class SettingsWriter:
             command = str(item.get("command") or "").strip()
             if not name or not command:
                 raise SettingsError(f"第 {index + 1} 条质量门命令的 name/command 不能为空")
+        if cleaned.get("self_dev") and not commands:
+            raise SettingsError("开启 self_dev 前必须配置至少一条 quality_gate_commands")
 
         raw = self._read_yaml(self._config_path)
         raw["agent"] = cleaned

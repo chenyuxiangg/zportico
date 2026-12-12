@@ -130,6 +130,12 @@ export function MessageList({
     if (message.item_type === 'function_call') return pending.has(callIdOf(message))
     return true
   })
+  // 流式中的 pending tool 同时存在于消息与 stream.tools；不要渲染两张审批卡
+  const visiblePendingCallIds = new Set(
+    visible
+      .filter((message) => message.item_type === 'function_call')
+      .map((message) => callIdOf(message)),
+  )
 
   return (
     <div
@@ -189,7 +195,7 @@ export function MessageList({
           {stream.reasoning ? <ReasoningBlock content={stream.reasoning} /> : null}
 
           {stream.tools
-            .filter((tool) => pending.has(tool.call_id))
+            .filter((tool) => pending.has(tool.call_id) && !visiblePendingCallIds.has(tool.call_id))
             .map((tool) => (
               <ToolCallCard
                 key={tool.call_id}

@@ -36,3 +36,7 @@ secrets.yaml
 config/
 data/
 workspaces/
+
+# Browser E2E artifacts
+web/test-results/
+web/playwright-report/

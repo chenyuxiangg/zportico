@@ -1,0 +1,86 @@
+# ZPortico 自开发闭环开发计划
+
+目标：让 ZPortico 能在隔离 worktree 里修改自己、跑完整质量门、在真实浏览器里验证、
+人工确认后合并并部署；任何阶段都不放宽现有审批与安全边界。
+
+## 当前状态
+
+已具备：
+
+- 项目/worktree 隔离、diff/合并/质量门框架
+- 文件工具 + bash 沙箱 + 审批
+- git_sync（宿主机 fetch + 合并当前 worktree）
+- git_push（宿主机推送）
+- 轨迹/用量/活动状态/停止
+
+关键缺口：
+
+| 优先级 | 缺口 | 现状 |
+| --- | --- | --- |
+| P0 | 沙箱密钥隔离 | bash 可读 `/data/secrets.yaml`、`/app/config`（已开始 mask） |
+| P0 | self_dev 约束 | 仅有配置字段，无目标仓库限制/强制门禁（已开始校验门禁） |
+| P0 | dev 工具链 | 容器无 pytest/node/npm；worktree 无 .venv/node_modules |
+| P0 | 真实质量门 | 线上 quality_gate_commands 为空 |
+| P0 | 浏览器 E2E | 只有 HTTP 级 tests/e2e；无 Playwright/Chromium |
+| P1 | agent self_check | agent 不能跑质量门/浏览器测试 |
+| P1 | 隔离预览 | 无临时实例/端口/浏览器预览 |
+| P1 | CI 测试 | workflow 只 build/push，无 pytest/vitest/e2e |
+| P2 | 自部署/回滚 | 人工 update.sh；无 canary/健康回滚 |
+| P2 | 日志/健康查询 | agent 无宿主机日志工具 |
+
+## 阶段
+
+### Stage 0：安全与约束（进行中）
+
+- [x] bwrap mask `/data`、`/app/config`、`~/.ssh`
+- [x] self_dev 开启时强制至少一条 quality_gate_commands
+- [ ] self_dev 目标仓库限制（只允许配置的 self repo）
+- [ ] 非 root / 进一步最小化沙箱可读范围
+- [x] 文档与验收（本文件）
+
+验收：沙箱内 `test -r /data/secrets.yaml` 为 blocked；self_dev 空门禁无法开启/合并。
+
+### Stage 1：dev 工具链与真实质量门
+
+- dev 镜像/工具链：pytest、ruff、node、npm、Playwright Chromium
+- worktree 可跑后端与前端测试（缓存依赖，避免每轮联网）
+- 配置真实质量门命令（pytest/ruff/tsc/vitest/build）
+- 合并前强制 gate；失败时 agent 继续修
+- CI 增加测试阶段
+
+验收：agent 在 worktree 跑完整门禁全绿后，才能请求合并。
+
+### Stage 2：浏览器 E2E 与隔离预览
+
+- [x] Playwright 脚手架 + 假 LLM + 临时 data/config
+- [x] 覆盖登录、发消息、审批卡出现（3 passed）
+- [ ] 审批后恢复（当前 E2E 单进程 SQLite 竞争，标记 fixme）
+- [ ] 刷新滚动、轨迹、项目同步、设置移动端
+- [ ] `npm run e2e` 进 CI
+- [ ] 隔离预览实例（临时端口/data）
+
+验收：UI 改动在合并前能真实浏览器跑通；截图/失败 trace 可查。
+
+### Stage 3：agent self_check
+
+- 审批工具 `self_check`：宿主机跑 pytest/ruff/tsc/vitest/Playwright
+- 返回结构化结果；失败摘要回灌 agent
+- 预览实例启停与端口管理
+
+验收：agent 自己触发检查、根据失败继续修，人工只做最终合并。
+
+### Stage 4：自部署与恢复
+
+- 审批门控 deploy（宿主机 update.sh / 镜像 tag）
+- 健康检查失败自动回滚
+- 日志/健康查询工具
+- canary/版本记录
+
+验收：自开发变更可安全上线并回滚。
+
+## 顺序原则
+
+1. 先安全，再自动化；不为了自开发放宽网络/文件边界。
+2. 每一次合并都必须有可重复的质量门；门禁为空视为不通过。
+3. 浏览器 E2E 与 API 测试同等重要；UI-only bug 必须能在 CI 复现。
+4. 自部署默认人工确认，不做无人值守上线。
