@@ -81,3 +81,16 @@ PORTICO_GIT_TOKEN=github_pat_xxx
 - **已有会话的 worktree 不会自动更新**（避免覆盖会话中的改动）；同步后新建会话会使用新 HEAD
 
 这样不需要给容器外网，也不需要把 `.git` 改成可写。
+
+
+### 让 agent 同步当前会话
+
+项目会话里 agent 可以调用审批工具 `git_sync`：
+
+1. 宿主机执行 `git fetch --prune origin`
+2. 找到远端默认分支（如 `origin/main`）
+3. 合并进当前 worktree 分支（`ade/<session>`），不使用 force
+4. 工作区有未提交改动时拒绝；冲突时自动 `git merge --abort` 并返回错误
+
+这同步的是**当前会话的 worktree**，不需要新建会话；工具需要人工确认。
+项目主仓的更新（供新会话使用）仍然是侧栏项目行的刷新按钮。

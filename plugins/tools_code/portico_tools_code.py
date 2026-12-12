@@ -537,6 +537,97 @@ async def _git_push(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
     )
 
 
+async def _git_sync(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
+    """由宿主机 fetch，并把远端基线合并进当前 worktree（不 force、不丢本地改动）。"""
+    root = fs.root
+    if not (root / ".git").exists():
+        raise ToolError("not_a_repo", "当前工作区不是 git 仓库，无法同步。")
+    remote = str(arguments.get("remote") or "origin").strip()
+    if not _REMOTE_RE.fullmatch(remote):
+        raise ToolError("invalid_args", "remote 名称非法")
+    base = str(arguments.get("base") or "").strip()
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "/bin/false",
+    }
+
+    async def git(*args: str, timeout: float = 120.0) -> tuple[int, bytes, bytes]:
+        return await _run_host_git(root, list(args), env=env, timeout_s=timeout)
+
+    code, out, err = await git("status", "--porcelain")
+    if code != 0:
+        raise ToolError("git_sync_failed", f"无法检查工作区：{err.decode(errors='replace')[-300:]}")
+    if out.strip():
+        raise ToolError(
+            "dirty_worktree",
+            "工作区有未提交改动；请先 commit 或暂存，再同步，避免覆盖现有修改。",
+        )
+
+    code, out, err = await git("rev-parse", "--abbrev-ref", "HEAD")
+    if code != 0:
+        raise ToolError("git_sync_failed", f"无法读取当前分支：{err.decode(errors='replace')[-300:]}")
+    branch = out.decode(errors="replace").strip()
+    if branch in ("", "HEAD"):
+        raise ToolError("git_sync_failed", "当前是 detached HEAD，无法同步。")
+
+    code, _, err = await git("fetch", "--prune", remote, timeout=180.0)
+    if code != 0:
+        raise ToolError(
+            "git_sync_failed",
+            f"git fetch {remote} 失败：{err.decode(errors='replace')[-500:]}",
+        )
+
+    if not base:
+        code, out, _ = await git("rev-parse", "--abbrev-ref", f"{remote}/HEAD")
+        if code == 0 and out.decode(errors="replace").strip():
+            base = out.decode(errors="replace").strip()
+        else:
+            for candidate in (f"{remote}/main", f"{remote}/master"):
+                code, _, _ = await git("rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}")
+                if code == 0:
+                    base = candidate
+                    break
+    if not base:
+        raise ToolError("git_sync_failed", f"找不到 {remote} 的默认分支（main/master）")
+    if ".." in base or not _BRANCH_RE.fullmatch(base):
+        raise ToolError("invalid_args", f"基线分支非法：{base}")
+
+    code, _, err = await git("rev-parse", "--verify", "--quiet", f"{base}^{{commit}}")
+    if code != 0:
+        raise ToolError("git_sync_failed", f"基线 {base} 不存在：{err.decode(errors='replace')[-300:]}")
+
+    code, _, _ = await git("merge-base", "--is-ancestor", base, "HEAD")
+    if code == 0:
+        return ToolResult(
+            value=f"已是最新：{branch} 已包含 {base}。",
+            meta={"branch": branch, "base": base, "up_to_date": True},
+        )
+
+    code, out, err = await git("merge", "--no-edit", base, timeout=180.0)
+    if code != 0:
+        with contextlib.suppress(Exception):
+            await git("merge", "--abort", timeout=30.0)
+        raise ToolError(
+            "git_sync_conflict",
+            f"合并 {base} 失败（已中止合并，工作区保持同步前状态）："
+            f"{err.decode(errors='replace')[-800:]}",
+        )
+    code, head_out, err = await git("rev-parse", "HEAD")
+    if code != 0:
+        raise ToolError("git_sync_failed", f"合并后读取 HEAD 失败：{err.decode(errors='replace')[-300:]}")
+    head = head_out.decode(errors="replace").strip()
+    detail = out.decode("utf-8", errors="replace").strip()
+    return ToolResult(
+        value=(
+            f"已同步：{remote}/{base} 已合并进 {branch}\n"
+            f"HEAD {head}\n"
+            f"{detail[-2000:]}"
+        ),
+        meta={"branch": branch, "base": base, "head": head, "up_to_date": False},
+    )
+
+
 # ---------- 规格 ----------
 
 
@@ -665,6 +756,19 @@ def _specs(cfg: Config, *, allow_bash: bool) -> list[ToolSpec]:
             "requires_approval": True,
             "timeout_s": 210.0,
         },
+        "git_sync": {
+            "description": "由宿主机 fetch 远端，并把基线分支合并进当前 worktree。需要人工确认；工作区必须干净，冲突时自动中止合并。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "remote": {"type": "string", "description": "远端名，缺省 origin"},
+                    "base": {"type": "string", "description": "基线 ref，缺省远端默认分支（如 origin/main）"},
+                },
+                "additionalProperties": False,
+            },
+            "requires_approval": True,
+            "timeout_s": 240.0,
+        },
     }
     names = [name for name in cfg.enabled_tools if name in defs and (allow_bash or name != "bash")]
     return [ToolSpec(name=name, provider=PLUGIN_ID, **defs[name]) for name in names]
@@ -679,7 +783,7 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled_tools: list[str] = Field(
-        default_factory=lambda: ["read", "glob", "grep", "write", "edit", "bash", "git_push"]
+        default_factory=lambda: ["read", "glob", "grep", "write", "edit", "bash", "git_push", "git_sync"]
     )
     #: 与内核 agent.allow_bash_sandbox 取与：任一层关掉都不注册 bash（fail-closed）。
     allow_bash: bool = True
@@ -754,6 +858,8 @@ class CodeTools:
                 return await _bash(arguments, fs, self._cfg)
             if name == "git_push":
                 return await _git_push(arguments, fs)
+            if name == "git_sync":
+                return await _git_sync(arguments, fs)
         except ToolError as exc:
             raise ValueError(f"[{exc.code}] {exc.message}") from exc
         except GatewayError as exc:
