@@ -34,7 +34,16 @@ PASSWORD = os.environ.get("PORTICO_AUTH_PASSWORD", "e2e-password")
 class E2EFakeLLM(FakeLLMProvider):
     async def stream(self, req):  # type: ignore[override]
         self.requests.append(req)
-        prompt = "\n".join(item.text() for item in req.items if item.role == "user")
+        # 只看真正的用户输入，忽略 runtime context / instructions 注入消息
+        prompt = ""
+        for item in reversed(req.items):
+            if item.role != "user":
+                continue
+            text = item.text()
+            if text.startswith("Current runtime context") or text.startswith("<system-reminder>"):
+                continue
+            prompt = text
+            break
         has_tool_result = any(
             item.type == "function_call_output" or item.role == "tool" for item in req.items
         )
