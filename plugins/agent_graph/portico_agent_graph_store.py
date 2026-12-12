@@ -101,6 +101,13 @@ class GraphStore:
                 (status, utcnow(), session_id),
             )
 
+    def set_usage(self, session_id: str, usage_json: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE session_graphs SET usage_json = ?, updated_at = ? WHERE session_id = ?",
+                (usage_json, utcnow(), session_id),
+            )
+
     def unbind_session(self, session_id: str) -> None:
         with self._conn:
             self._conn.execute("DELETE FROM session_graphs WHERE session_id = ?", (session_id,))

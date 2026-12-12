@@ -26,6 +26,7 @@ from portico.kernel.graph import (
     graph_hash_of,
     validate,
 )
+from portico.kernel.types import Usage
 
 
 class GraphService:
@@ -131,6 +132,9 @@ class GraphService:
         self._store.save_node_states(session_id, run.node_states)
         self._store.save_edge_states(session_id, run.graph, run.edge_states)
         self._store.set_status(session_id, run.status.value)
+        self._store.set_usage(
+            session_id, json.dumps(run.usage.model_dump(mode="json"), ensure_ascii=False)
+        )
 
     def _recover(self, compiled: CompiledGraph, binding: dict[str, Any]) -> GraphRun:
         session_id = binding["session_id"]
@@ -161,5 +165,8 @@ class GraphService:
             state.data = json.loads(row["data_json"]) if row["data_json"] else None
             state.delivered = bool(row["delivered"])
             state.verdict = json.loads(row["verdict_json"]) if row["verdict_json"] else None
+        usage_json = binding.get("usage_json")
+        if usage_json:
+            run.usage = Usage.model_validate(json.loads(usage_json))
         run.status = RunStatus(binding["status"])
         return run

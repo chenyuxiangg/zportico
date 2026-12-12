@@ -113,6 +113,8 @@ class CompiledGraph:
     edge_index: EdgeIndex
     failure_policy: FailurePolicy = FailurePolicy.fail
     review_node: str | None = None
+    max_tokens: int | None = None
+    max_cost: float | None = None
 
     def node_count(self) -> int:
         """节点数。"""
@@ -145,6 +147,8 @@ def compile_graph(
         edge_index=edge_index,
         failure_policy=definition.failure_policy,
         review_node=review_node,
+        max_tokens=definition.max_tokens,
+        max_cost=definition.max_cost,
     )
 
 

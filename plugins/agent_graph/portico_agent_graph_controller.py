@@ -25,6 +25,7 @@ from portico.kernel.types import (
     StreamEvent,
     SystemBlock,
     ToolDef,
+    Usage,
 )
 
 PLUGIN_ID = "agent.graph"
@@ -37,8 +38,26 @@ class NodeTimeout(Exception):
     """子 Agent 执行超过节点 `timeout_ms`。"""
 
 
+class BudgetExceeded(Exception):
+    """图级预算（max_tokens / max_cost）超限。"""
+
+
 async def _drain(agen: Any) -> list[StreamEvent]:
     return [event async for event in agen]
+
+
+def _sum_usage(events: list[StreamEvent]) -> Usage:
+    total = Usage()
+    for event in events:
+        if event.type != "usage" or event.usage is None:
+            continue
+        total = Usage(
+            input_tokens=total.input_tokens + event.usage.input_tokens,
+            output_tokens=total.output_tokens + event.usage.output_tokens,
+            reasoning_tokens=total.reasoning_tokens + event.usage.reasoning_tokens,
+            cost_usd=(total.cost_usd or 0.0) + (event.usage.cost_usd or 0.0),
+        )
+    return total
 
 
 def _def(
@@ -104,6 +123,11 @@ _TOOLS: list[ToolSpec] = [
         "graph_advance",
         "自动派发所有当前就绪的 step/subgraph 节点（严格推进的便捷原语）。",
         {"type": "object", "properties": {}, "additionalProperties": False},
+    ),
+    _def(
+        "graph_rework",
+        "返工：重置节点及其下游，重新执行（修正上游后让 defer 的下游重跑）。",
+        _NODE_PARAMS,
     ),
     _def(
         "graph_fail",
@@ -262,6 +286,12 @@ def _handle_ask_user(run: GraphRun, arguments: dict[str, Any]) -> Any:
     return {"question": _require_str(arguments, "question"), "status": "asking"}
 
 
+def _handle_rework(run: GraphRun, arguments: dict[str, Any]) -> Any:
+    node_id = _require_str(arguments, "node_id")
+    state = run.rework(node_id)
+    return {"node_id": node_id, "status": state.status.value, "run_status": run.status.value}
+
+
 _HANDLERS = {
     "graph_snapshot": _handle_snapshot,
     "graph_read_node_input": _handle_read_node_input,
@@ -269,6 +299,7 @@ _HANDLERS = {
     "graph_complete": _handle_complete,
     "graph_fail": _handle_fail,
     "graph_skip": _handle_skip,
+    "graph_rework": _handle_rework,
     "graph_write_edge": _handle_write_edge,
     "graph_human": _handle_human,
     "graph_ask_user": _handle_ask_user,
@@ -444,6 +475,13 @@ class GraphController:
                 {"session_id": session_id, "node_id": node_id, "status": "TimedOut"},
             )
             return None
+        except BudgetExceeded as exc:
+            run.abort_budget(node_id, str(exc))
+            self._emit(
+                "graph.budget_exceeded",
+                {"session_id": session_id, "node_id": node_id, "detail": str(exc)},
+            )
+            return None
         run.complete(node_id, output)
         self._emit(
             "graph.node.completed",
@@ -490,6 +528,12 @@ class GraphController:
             )
         except TimeoutError:
             raise NodeTimeout(node.id) from None
+        run.add_usage(_sum_usage(events))
+        if run.budget_exceeded():
+            raise BudgetExceeded(
+                f"tokens={run.usage.input_tokens + run.usage.output_tokens} "
+                f"cost={run.usage.cost_usd or 0.0}"
+            )
         return _collect_output(events)
 
     async def _run_subgraph(

@@ -182,6 +182,9 @@ class GraphDefinition(BaseModel):
     review: ReviewConfig = Field(default_factory=ReviewConfig)
     nodes: list[GraphNode]
     edges: list[GraphEdge] = Field(default_factory=list)
+    #: 预算（P1）：累计 token / cost 超限则整图失败（BUDGET_EXCEEDED）。
+    max_tokens: int | None = None
+    max_cost: float | None = None
 
     def node_map(self) -> dict[str, GraphNode]:
         """节点 id → 节点。"""
