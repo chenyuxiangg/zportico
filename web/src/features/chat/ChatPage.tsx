@@ -6,6 +6,7 @@ import type { ApprovalDecision, Project, RequestOverrides } from '../../api/type
 import { draftKey, useUiStore } from '../../lib/uiStore'
 import { useMediaQuery, MOBILE_QUERY } from '../../lib/useMediaQuery'
 import { Composer } from './Composer'
+import { GraphPanel } from './GraphPanel'
 import { TrajectoryView } from './TrajectoryView'
 import { MessageList } from './MessageList'
 import { ModelMenu } from './ModelMenu'
@@ -69,6 +70,7 @@ export function ChatPage() {
   const [activeOverride, setActiveOverride] = useState<RequestOverrides | null>(null)
   const isMobile = useMediaQuery(MOBILE_QUERY)
   const [panelOpen, setPanelOpen] = useState(false)
+  const [graphModelId, setGraphModelId] = useState('')
 
   // 手机上会话列表是抽屉：进入窄屏时先收起（桌面偏好可能把它持久化成 true）
   useEffect(() => {
@@ -91,6 +93,11 @@ export function ChatPage() {
   const modelsQuery = useQuery({
     queryKey: ['models'],
     queryFn: api.models,
+    staleTime: 60_000,
+  })
+  const graphModelsQuery = useQuery({
+    queryKey: ['graph-models'],
+    queryFn: api.listGraphModels,
     staleTime: 60_000,
   })
   const catalogQuery = useQuery({
@@ -262,14 +269,17 @@ export function ChatPage() {
     setRestError(null)
     setSettingsOpen(false)
     try {
-      const session = await api.createSession(selectedModel ? { model: selectedModel } : {})
+      const session = await api.createSession({
+        ...(selectedModel ? { model: selectedModel } : {}),
+        ...(graphModelId ? { graph_model_id: graphModelId } : {}),
+      })
       setActiveSessionId(session.id)
       setPendingUser(null)
       reset()
     } catch (err) {
       setRestError(err instanceof Error ? err.message : '新建会话失败')
     }
-  }, [selectedModel, setActiveSessionId, reset])
+  }, [selectedModel, graphModelId, setActiveSessionId, reset])
 
   const handleCreateInProject = useCallback(
     async (projectId: string) => {
@@ -280,6 +290,7 @@ export function ChatPage() {
         const session = await api.createSession({
           project_id: projectId,
           ...(selectedModel ? { model: selectedModel } : {}),
+          ...(graphModelId ? { graph_model_id: graphModelId } : {}),
         })
         setActiveSessionId(session.id)
         setPendingUser(null)
@@ -290,7 +301,7 @@ export function ChatPage() {
         setRestError(err instanceof Error ? err.message : '新建项目对话失败')
       }
     },
-    [selectedModel, setActiveSessionId, reset, queryClient],
+    [selectedModel, graphModelId, setActiveSessionId, reset, queryClient],
   )
 
   const handleProjectCreated = useCallback(
@@ -534,6 +545,9 @@ export function ChatPage() {
                 toggleSidebar()
               }}
               workspaceLabel={workspaceLabel}
+              graphModels={graphModelsQuery.data?.models ?? []}
+              graphModelId={graphModelId}
+              onGraphModelChange={setGraphModelId}
             />
           </div>
         </div>
@@ -552,6 +566,9 @@ export function ChatPage() {
           onSyncProject={handleSyncProject}
           onOpenSettings={() => setSettingsOpen(true)}
           workspaceLabel={workspaceLabel}
+          graphModels={graphModelsQuery.data?.models ?? []}
+          graphModelId={graphModelId}
+          onGraphModelChange={setGraphModelId}
         />
       ) : null}
 
@@ -597,6 +614,8 @@ export function ChatPage() {
             {healthHint ? (
               <p className="border-b border-line bg-surface px-4 py-1 text-[11px] text-warn">{healthHint}</p>
             ) : null}
+
+            <GraphPanel sessionId={activeSessionId} />
 
             {overrideOpen ? (
               <SessionOverridePanel

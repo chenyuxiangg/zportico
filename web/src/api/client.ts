@@ -28,6 +28,8 @@ import type {
   MergeResponse,
   FileListResponse,
   FileContentResponse,
+  GraphModelSummary,
+  GraphSnapshot,
   UsageTurnsResponse,
   QualityGateResponse,
   SettingsRaw,
@@ -131,8 +133,27 @@ export const api = {
   listSessions: (opts: { cursor?: string; limit?: number } = {}) =>
     request<Page<Session>>(`/sessions${query({ cursor: opts.cursor, limit: opts.limit })}`),
 
-  createSession: (body: { title?: string; model?: string; project_id?: string } = {}) =>
+  createSession: (body: {
+    title?: string
+    model?: string
+    project_id?: string
+    graph_model_id?: string
+  } = {}) =>
     request<Session>('/sessions', { method: 'POST', body: JSON.stringify(body) }),
+
+  // ---------- 图模型（zportico_with_graph） ----------
+
+  listGraphModels: () => request<{ models: GraphModelSummary[] }>('/graph-models'),
+
+  /** 会话图运行态快照；未绑定图（404）返回 null。 */
+  getSessionGraph: async (id: string): Promise<GraphSnapshot | null> => {
+    try {
+      return await request<GraphSnapshot>(`/sessions/${encodeURIComponent(id)}/graph`)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null
+      throw err
+    }
+  },
 
   listProjects: () => request<ProjectsResponse>('/projects'),
 

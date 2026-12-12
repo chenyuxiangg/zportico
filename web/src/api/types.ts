@@ -586,3 +586,41 @@ export type StreamEvent =
   | { type: 'done'; data: DoneEvent }
   | { type: 'memory.updated'; data: MemoryUpdatedEvent }
   | { type: 'unknown'; data: { event: string; raw: unknown } }
+
+// ---------- 图模型（zportico_with_graph） ----------
+
+export interface GraphModelSummary {
+  id: string
+  name: string
+  graph_hash: string
+  node_count: number
+  edge_count: number
+  review_injected: boolean
+  source?: string
+}
+
+export interface GraphNodeSnapshot {
+  status: string
+  attempt: number
+  output?: unknown
+  error?: string | null
+}
+
+export interface GraphEdgeSnapshot {
+  delivered: boolean
+  verdict?: unknown
+  data?: unknown
+}
+
+export interface GraphSnapshot {
+  graph_id: string
+  graph_hash: string
+  run_status: string
+  usage?: {
+    input_tokens: number
+    output_tokens: number
+    cost_usd?: number | null
+  }
+  nodes: Record<string, GraphNodeSnapshot>
+  edges: Record<string, GraphEdgeSnapshot>
+}

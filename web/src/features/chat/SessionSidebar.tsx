@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Pencil, RefreshCw, Settings } from 'lucide-react'
 
-import type { Project, Session } from '../../api/types'
+import type { GraphModelSummary, Project, Session } from '../../api/types'
 import { ChevronIcon, PlusIcon, TrashIcon } from '../../components/icons'
 import { formatTime } from '../../lib/format'
 import { APP_VERSION } from '../../lib/version'
@@ -20,6 +20,9 @@ interface SessionSidebarProps {
   onRename: (id: string, title: string) => void
   onOpenSettings: () => void
   workspaceLabel?: string | null
+  graphModels?: GraphModelSummary[]
+  graphModelId?: string
+  onGraphModelChange?: (id: string) => void
 }
 
 function SessionRow({
@@ -146,6 +149,9 @@ export function SessionSidebar({
   onRename,
   onOpenSettings,
   workspaceLabel,
+  graphModels = [],
+  graphModelId = '',
+  onGraphModelChange,
 }: SessionSidebarProps) {
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -230,6 +236,28 @@ export function SessionSidebar({
           <PlusIcon className="h-3.5 w-3.5" />
         </button>
       </div>
+
+      {graphModels.length > 0 && onGraphModelChange ? (
+        <div className="px-3 pb-2">
+          <label className="mb-1 block text-[10.5px] text-ink-3" htmlFor="graph-model-select">
+            新会话图模型
+          </label>
+          <select
+            id="graph-model-select"
+            value={graphModelId}
+            onChange={(event) => onGraphModelChange(event.target.value)}
+            className="h-[30px] w-full rounded-[var(--radius-control)] border border-line-strong bg-surface px-2 text-12 text-ink-2"
+            aria-label="新会话图模型"
+          >
+            <option value="">无图（普通对话）</option>
+            {graphModels.map((model) => (
+              <option key={model.id} value={model.id}>
+                {model.name || model.id}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : null}
 
       <div className="px-3 pb-2">
         <input
