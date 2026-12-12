@@ -101,7 +101,8 @@ def build_behavior_block() -> SystemBlock:
             "needed, read each result, and do not repeat an identical failing call. Ask the user "
             "when a required fact is missing or a choice is genuinely ambiguous. Run the relevant "
             "tests/build (or self_check) before claiming completion; report evidence and remaining "
-            "risk. Keep replies concise, cite exact paths, and never invent file contents. If no "
+            "risk. Use present for final reports/documents the user should open. Keep replies concise, "
+            "cite exact paths, and never invent file contents. If no "
             "graph state block is present, do not use graph_* tools."
         ),
     )

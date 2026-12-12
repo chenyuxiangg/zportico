@@ -6,6 +6,7 @@ import type { ToolCallState } from './streamReducer'
 
 interface ToolCallCardProps {
   tool: ToolCallState
+  sessionId?: string | null
   /** 挂起时给不给按钮（历史里的旧卡片不该再出现按钮）。 */
   onDecide?: (callId: string, decision: ApprovalDecision) => void
   /** 正在提交决定，按钮置灰。 */
@@ -61,12 +62,16 @@ function diffLines(diff: string): { kind: 'add' | 'del' | 'hunk' | 'ctx'; text: 
 }
 
 /** 工具卡（v2）：默认单行，点开看参数、diff 与输出；待确认时内嵌审批行。 */
-export function ToolCallCard({ tool, onDecide, deciding }: ToolCallCardProps) {
+export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCardProps) {
   const [open, setOpen] = useState(false)
   const awaiting = Boolean(tool.awaitingApproval && onDecide)
   const summary = useMemo(() => argSummary(tool), [tool.arguments])
   const meta = tool.meta ?? {}
   const diff = typeof meta.diff === 'string' ? meta.diff : ''
+  const present =
+    meta.present && typeof meta.present === 'object'
+      ? (meta.present as { path?: string; title?: string; description?: string; size?: number })
+      : null
   const added = typeof meta.added === 'number' ? meta.added : null
   const removed = typeof meta.removed === 'number' ? meta.removed : null
   const durationMs = typeof meta.duration_ms === 'number' ? meta.duration_ms : null
@@ -106,6 +111,27 @@ export function ToolCallCard({ tool, onDecide, deciding }: ToolCallCardProps) {
         <span className={`shrink-0 text-[11px] ${statusTone(tool)}`}>{statusText(tool)}</span>
         <ChevronIcon className={`h-3.5 w-3.5 shrink-0 text-ink-3 transition-transform duration-150 ${open ? 'rotate-180' : ''}`} />
       </button>
+
+      {present?.path ? (
+        <div className="flex items-start gap-2 border-t border-line bg-surface-2 px-3 py-2">
+          <span className="mt-0.5 shrink-0 rounded-[5px] bg-accent-soft px-1.5 py-0.5 text-[10px] text-accent">
+            交付
+          </span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-13 font-medium text-ink">{present.title || present.path}</p>
+            <p className="truncate font-mono text-[11px] text-ink-3">{present.path}</p>
+            {present.description ? <p className="text-[11.5px] text-ink-2">{present.description}</p> : null}
+          </div>
+          {sessionId ? (
+            <a
+              href={`/api/v1/sessions/${encodeURIComponent(sessionId)}/download?path=${encodeURIComponent(present.path)}`}
+              className="shrink-0 rounded-[6px] border border-line-strong px-2 py-1 text-[11.5px] text-ink-2 hover:bg-surface"
+            >
+              打开/下载
+            </a>
+          ) : null}
+        </div>
+      ) : null}
 
       {open ? (
         <div className="border-t border-line">

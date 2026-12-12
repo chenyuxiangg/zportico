@@ -195,6 +195,7 @@ export function MessageList({
                 message.item_type === 'function_call' ? outputs.get(callIdOf(message)) : undefined
               }
               pendingCallIds={pendingCallIds}
+              sessionId={sessionId}
               onDecideTool={onDecideTool}
               decidingTool={decidingTool}
             />
@@ -214,6 +215,7 @@ export function MessageList({
             status: '待确认',
             reason: '等待人工确认',
           }}
+          sessionId={sessionId}
           onDecide={onDecideTool}
           deciding={decidingTool}
         />
@@ -237,6 +239,7 @@ export function MessageList({
               <ToolCallCard
                 key={tool.call_id}
                 tool={tool}
+                sessionId={sessionId}
                 onDecide={onDecideTool}
                 deciding={decidingTool}
               />

@@ -28,6 +28,7 @@ interface MessageBubbleProps {
   pendingCallIds?: Set<string>
   onDecideTool?: (callId: string, decision: ApprovalDecision) => void
   decidingTool?: boolean
+  sessionId?: string | null
 }
 
 /** 历史消息：用户消息右对齐，助手消息左对齐并渲染推理、工具与计量。 */
@@ -38,6 +39,7 @@ export function MessageBubble({
   pendingCallIds,
   onDecideTool,
   decidingTool,
+  sessionId,
 }: MessageBubbleProps) {
   if (message.role === 'user') {
     return (
@@ -74,6 +76,7 @@ export function MessageBubble({
             status: result ? String(vendor?.status ?? 'ok') : awaiting ? '待确认' : undefined,
             meta: vendorMeta,
           }}
+          sessionId={sessionId}
           onDecide={onDecideTool}
           deciding={decidingTool}
         />

@@ -260,3 +260,14 @@ async def test_manual_compact_persists_cutoff_and_summary(client, tmp_path: Path
     assert any("<compacted-summary>" in text for text in texts)
     # 旧历史不再作为普通消息重发
     assert not any(text == "hi" for text in texts[:1])
+
+
+async def test_download_deliverable_file(client, tmp_path: Path):
+    http, _harness = client
+    workspace = tmp_path / "code" / "deliverable"
+    workspace.mkdir()
+    (workspace / "report.md").write_text("# delivered\n", encoding="utf-8")
+    session = (await http.post("/api/v1/sessions", json={"workspace": str(workspace)})).json()
+    resp = await http.get(f"/api/v1/sessions/{session['id']}/download?path=report.md")
+    assert resp.status_code == 200
+    assert "delivered" in resp.text

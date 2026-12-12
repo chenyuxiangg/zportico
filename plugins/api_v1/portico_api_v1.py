@@ -27,7 +27,7 @@ from typing import Any, Literal, NamedTuple
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from portico_api_v1_graph import register_graph_routes
 from portico_api_v1_store import SessionStore, new_id
@@ -1615,6 +1615,31 @@ class Plugin(PluginBase):
                 size=len(data),
                 truncated=truncated,
             )
+
+        @router.get(
+            "/sessions/{session_id}/download",
+            summary="下载工作区文件（present 交付卡片）",
+            responses=ERROR_RESPONSES,
+        )
+        async def download_file(
+            request: Request,
+            session_id: str,
+            path: str = Query(..., description="相对工作区的文件路径"),
+        ) -> FileResponse:
+            del request
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise NotFound(f"未知会话：{session_id}")
+            workspace = session.get("workspace")
+            if not workspace:
+                raise InvalidRequest("会话未绑定工作区，没有文件可下载。")
+            if is_sensitive_path(path):
+                raise PermissionDenied("不能下载敏感文件。")
+            fs = WorkspaceFS(workspace)
+            target = fs.resolve(path)
+            if not target.is_file():
+                raise InvalidRequest(f"目标不是文件：{path}")
+            return FileResponse(path=target, filename=target.name)
 
         @router.get(
             "/sessions/{session_id}/worktree",
