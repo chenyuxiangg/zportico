@@ -40,7 +40,7 @@
 
 验收：沙箱内 `test -r /data/secrets.yaml` 为 blocked；self_dev 空门禁无法开启/合并。
 
-### Stage 1：dev 工具链与真实质量门
+### Stage 1：dev 工具链与真实质量门（已完成，2026-12-12）
 
 - dev 镜像/工具链：pytest、ruff、node、npm、Playwright Chromium
 - worktree 可跑后端与前端测试（缓存依赖，避免每轮联网）

@@ -39,8 +39,9 @@ journalctl -u actions-runner-zportico.service -n 50 --no-pager
 
 1. `git init` + `git fetch --depth 1 origin "$GITHUB_REF"`（带 `GITHUB_TOKEN`）
 2. `docker login` 到 VPC ACR（Secrets：`ALIYUN_ACR_USERNAME` / `ALIYUN_ACR_PASSWORD`）
-3. `docker build --provenance=false`（镜像 tag = Git tag，另推 `latest`）
-4. `docker push` + `docker manifest inspect` 回读
+3. 构建 `dev` 镜像并跑 pytest/tsc/vitest；失败则整条 CI 失败
+4. `docker build --provenance=false` 构建 runtime（tag = Git tag + `latest`）
+5. 推送 `:dev`、`:TAG`、`:latest`，并 `docker manifest inspect` 回读
 
 镜像 tag 规则：
 
@@ -53,7 +54,8 @@ journalctl -u actions-runner-zportico.service -n 50 --no-pager
 - 公网等价地址（给 VPC 外使用）：
   `crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico`
 - Dockerfile 把依赖层（只依赖 `pyproject.toml`）和源码层分开；改业务代码只重建小层
-- 构建缓存使用 runner 本机 `/opt/actions-runner/.buildx-cache`，不走 GHA 跨境缓存
+- 构建缓存使用 runner 本机本地 Docker 缓存，不走 GHA 跨境缓存
+- `dev` 镜像较大（约 1.4GB），只用于自开发/质量门；线上自开发部署使用 `:dev`
 
 ## 发布
 
