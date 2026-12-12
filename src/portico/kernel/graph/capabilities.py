@@ -6,3 +6,5 @@ from __future__ import annotations
 GRAPH_ENGINE_CAPABILITY = "graph_engine"
 #: 图控制器能力：主 Agent 监督者（M2 提供）。
 GRAPH_CONTROLLER_CAPABILITY = "graph_controller"
+#: MCP 运行时能力：server 注册表 + 工具发现/执行（P1 提供）。
+MCP_RUNTIME_CAPABILITY = "mcp_runtime"

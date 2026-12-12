@@ -14,7 +14,13 @@ from uuid import uuid4
 
 from portico_agent_graph_service import GraphService
 
-from portico.kernel.graph import GraphRun, GraphRunError, NodeStatus, NodeType
+from portico.kernel.graph import (
+    MCP_RUNTIME_CAPABILITY,
+    GraphRun,
+    GraphRunError,
+    NodeStatus,
+    NodeType,
+)
 from portico.kernel.tooling import SKILLS_CAPABILITY, ToolResult, ToolSpec
 from portico.kernel.types import (
     CanonicalRequest,
@@ -608,6 +614,7 @@ class GraphController:
             ],
             system_blocks=blocks,
             params=params,
+            tools=self._mcp_tools(node),
             metadata=metadata,
         )
 
@@ -624,6 +631,20 @@ class GraphController:
         except Exception:  # noqa: BLE001 - 技能缺失不应中断派发
             return ""
         return f"# 技能 {skill.name}\n\n{skill.body}"
+
+    def _mcp_tools(self, node: Any) -> list[ToolDef]:
+        """按节点 `mcp: {servers, allow}` 解析 MCP 工具，挂到子 Agent 工具集。"""
+        if node.mcp is None:
+            return []
+        caps = getattr(self._runtime, "capabilities", None)
+        runtime = caps.get(MCP_RUNTIME_CAPABILITY) if caps is not None else None
+        if runtime is None:
+            return []
+        try:
+            specs = runtime.resolve(node.mcp.servers, node.mcp.allow)
+        except Exception:  # noqa: BLE001 - MCP 不可用不应中断派发
+            return []
+        return [_tool_to_def(spec) for spec in specs]
 
     def _emit(self, name: str, payload: dict[str, Any]) -> None:
         events = getattr(self._runtime, "events", None)
