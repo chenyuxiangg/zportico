@@ -104,6 +104,8 @@ async def test_dispatch_step_node(service, graph_controller_cls):
     assert request.conversation_id.startswith("s1/node/a/")
     assert "node_step" in {block.name for block in request.system_blocks}
     assert request.model == "fake"
+    # 计量按节点记账：node_id 透传到子请求元数据（meter 读它写 usage.node_id）
+    assert request.metadata["node_id"] == "a"
 
 
 async def test_dispatch_uses_node_model_and_effort(service, graph_controller_cls):

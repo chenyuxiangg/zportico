@@ -81,6 +81,13 @@ export function GraphEditor({ value, onChange }: GraphEditorProps) {
   const canvasRef = useRef<HTMLDivElement | null>(null)
 
   if (!doc) {
+    if (value.trim() === '') {
+      return (
+        <div className="flex flex-1 items-center justify-center p-6 text-center text-[12px] text-ink-3">
+          从左侧选择一个图模型，或点「+ 新建」创建。
+        </div>
+      )
+    }
     return (
       <div className="flex-1 overflow-auto p-3">
         <p className="text-[12px] text-bad">JSON 无效，无法可视化；请先切到 JSON 修正。</p>

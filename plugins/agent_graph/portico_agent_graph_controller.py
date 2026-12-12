@@ -657,7 +657,7 @@ class GraphController:
                 SystemBlock(name="node_skill", text=skill_body, order=41, source=PLUGIN_ID)
             )
         params = SamplingParams(reasoning_effort=node.reasoning_effort)
-        metadata: dict[str, Any] = {}
+        metadata: dict[str, Any] = {"node_id": node.id}
         if workspace:
             metadata["workspace"] = workspace
         items = [
