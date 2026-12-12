@@ -300,3 +300,9 @@
 
 - 补前端 SSE 解码：`tool.start` 之前落到 unknown，导致活动行仍显示“正在思考…”；
   v0.1.21 修复解码并补测试。
+
+### 项目服务端同步（2026-12-12）
+
+- 新增 `POST /projects/{id}/sync`：宿主机 `git fetch --all --prune` + `git pull --ff-only`。
+- 侧栏项目行增加同步按钮（spinner），成功后提示新 HEAD；已有 worktree 不变，新会话使用新基线。
+- 解决沙箱无外网 + `.git` 只读导致的“同步不了”；不放宽沙箱网络/写权限。

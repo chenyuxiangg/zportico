@@ -9,6 +9,7 @@ import type {
   AgentSettingsResponse,
   AuthStatus,
   Project,
+  ProjectSyncResponse,
   ProjectsResponse,
   ApiErrorBody,
   ApprovalDecision,
@@ -137,6 +138,9 @@ export const api = {
 
   createProject: (body: { name?: string; workspace: string; repo_url: string }) =>
     request<Project>('/projects', { method: 'POST', body: JSON.stringify(body) }),
+
+  syncProject: (id: string) =>
+    request<ProjectSyncResponse>(`/projects/${encodeURIComponent(id)}/sync`, { method: 'POST' }),
 
   workspaces: () => request<WorkspacesResponse>('/workspaces'),
 

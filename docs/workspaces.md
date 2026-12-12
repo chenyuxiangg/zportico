@@ -66,3 +66,18 @@ PORTICO_GIT_TOKEN=github_pat_xxx
    只允许发往 `github.com` 的 HTTPS remote。
 
 工具失败时会返回 git stderr，便于判断是权限、分支还是网络问题。
+
+
+## 同步项目代码（服务端）
+
+沙箱内的 bash 默认**没有外网**，且 `/workspaces/.git` 是只读挂载（worktree 工作目录才可写），
+因此 agent 在沙箱里执行 `git fetch`/`git pull` 会失败。这是安全边界，不建议放开。
+
+同步由宿主机侧完成：
+
+- 侧栏项目行右侧的刷新按钮（`POST /api/v1/projects/{id}/sync`）
+- 服务端在项目主仓执行 `git fetch --all --prune` + `git pull --ff-only`
+- 主仓有未提交改动或没有 upstream 时返回 git 错误
+- **已有会话的 worktree 不会自动更新**（避免覆盖会话中的改动）；同步后新建会话会使用新 HEAD
+
+这样不需要给容器外网，也不需要把 `.git` 改成可写。

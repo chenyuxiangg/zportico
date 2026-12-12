@@ -233,3 +233,45 @@ async def test_project_creates_nested_workspace_parents(client, code_root: Path,
     )
     assert resp.status_code == 201, resp.text
     assert (workspace / ".git").exists()
+
+
+async def test_sync_project_fetches_new_commits(client, code_root: Path, demo_repo: Path):
+    """项目同步由服务端 fetch/pull；新会话会拿到新 HEAD。"""
+    http, _ = client
+    workspace = code_root / "proj-sync"
+    project = (
+        await http.post(
+            "/api/v1/projects",
+            json={"name": "Sync 项目", "workspace": str(workspace), "repo_url": str(demo_repo)},
+        )
+    ).json()
+    (demo_repo / "new.txt").write_text("new\n")
+    subprocess.run(["git", "-C", str(demo_repo), "add", "new.txt"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(demo_repo),
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "new",
+        ],
+        check=True,
+    )
+    new_head = subprocess.run(
+        ["git", "-C", str(demo_repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    resp = await http.post(f"/api/v1/projects/{project['id']}/sync")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["head"] == new_head
+    assert body["project"]["updated_at"] >= project["updated_at"]
+    assert (workspace / "new.txt").exists()
