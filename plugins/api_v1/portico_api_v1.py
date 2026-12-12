@@ -2435,6 +2435,30 @@ class Plugin(PluginBase):
                 default_blocks = sorted(
                     [*default_blocks, *runtime_blocks], key=lambda b: (b.order, b.name)
                 )
+            state = self._ctx.capabilities.get("agent_state")
+            if state is not None:
+                todo_text = state.render_todos(session_id)
+                if todo_text:
+                    default_blocks.append(
+                        SystemBlock(
+                            name="todo:state",
+                            order=9100,
+                            text=todo_text,
+                            source="agent.state",
+                        )
+                    )
+                    default_blocks.sort(key=lambda b: (b.order, b.name))
+                goal_text = state.render_goal(session_id)
+                if goal_text:
+                    default_blocks.append(
+                        SystemBlock(
+                            name="goal:state",
+                            order=9200,
+                            text=goal_text,
+                            source="agent.state",
+                        )
+                    )
+                    default_blocks.sort(key=lambda b: (b.order, b.name))
             else:
                 context_items = prompt_plan.context_items
         if context_items:
