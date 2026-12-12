@@ -88,3 +88,21 @@ cd /opt/zportico
 脚本会记录发布前镜像 ID、`docker compose pull/up`，等待健康检查；失败时把旧镜像重新
 tag 为 compose 使用的镜像并重建容器。自部署仍要求人工执行/确认，agent 不持有 Docker
 socket，避免自开发代码直接上线。
+
+## CI 增量构建（2026-12-12）
+
+- `Dockerfile` 新增稳定 `toolchain` 阶段：apt/pip 依赖与源码、dist、版本层分离。
+  换 tag 或改源码不会让 Chromium/Node/node_modules 大层失效。
+- runner `ali_hy` 上维护 `/opt/zportico-ci-mirror.git`，systemd timer 每 30s fetch。
+- workflow checkout 优先从本地 mirror 浅取 tag（最多等 45s），miss 才回退 GitHub。
+- 测试阶段 pytest 与 tsc/vitest/E2E 并行；仍保留全量质量门。
+
+实测：
+
+| 版本 | CI 总耗时 | checkout | dev 构建+测试 |
+| --- | --- | --- | --- |
+| v0.1.38 | 14m00s | 1m49s | 11m48s |
+| v0.1.39 | 6m13s | 1m44s | 4m02s |
+| v0.1.40 | 3m40s | 1s | 3m13s |
+
+注意：`docker system prune` 会清掉 layer cache；mirror timer 未同步的新 tag 会回退一次慢 checkout。
