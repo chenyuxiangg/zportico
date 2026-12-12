@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
+import { GraphEditor } from './GraphEditor'
 import { GraphPreview } from './GraphPreview'
 
 interface GraphModelsDialogProps {
@@ -9,9 +10,25 @@ interface GraphModelsDialogProps {
   onClose: () => void
 }
 
+const NEW_GRAPH_TEMPLATE = JSON.stringify(
+  {
+    id: 'new_graph',
+    version: '1.0',
+    name: '',
+    review: { enabled: true },
+    nodes: [
+      { id: 'enter', type: 'enter' },
+      { id: 'end', type: 'end', inputs: [{ port: 'in' }] },
+    ],
+    edges: [{ from: 'enter', to: 'end' }],
+  },
+  null,
+  2,
+)
+
 /**
- * 图模型编辑器 v1：列出图资产，支持选中编辑 JSON（可视化编辑器后续再上）。
- * 保存走 POST/PUT /graph-models；422 校验错误原样展示。
+ * 图模型编辑器：左侧图资产列表；右侧「可视化」（拖拽/连线/属性）与「JSON」两种模式，
+ * 二者共享同一份文本，保存走 POST/PUT /graph-models。
  */
 export function GraphModelsDialog({ open, onClose }: GraphModelsDialogProps) {
   const queryClient = useQueryClient()
@@ -24,6 +41,8 @@ export function GraphModelsDialog({ open, onClose }: GraphModelsDialogProps) {
   const [text, setText] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [mode, setMode] = useState<'visual' | 'json'>('visual')
+  const [editorKey, setEditorKey] = useState(0)
 
   const models = modelsQuery.data?.models ?? []
 
@@ -32,6 +51,7 @@ export function GraphModelsDialog({ open, onClose }: GraphModelsDialogProps) {
     setSelected(null)
     setText('')
     setError(null)
+    setEditorKey((key) => key + 1)
   }, [open])
 
   const load = async (id: string) => {
@@ -40,6 +60,7 @@ export function GraphModelsDialog({ open, onClose }: GraphModelsDialogProps) {
     try {
       const detail = await api.getGraphModel(id)
       setText(JSON.stringify(JSON.parse(detail.dsl_json), null, 2))
+      setEditorKey((key) => key + 1)
     } catch (err) {
       setError(err instanceof Error ? err.message : '加载失败')
     }
@@ -100,8 +121,9 @@ export function GraphModelsDialog({ open, onClose }: GraphModelsDialogProps) {
               type="button"
               onClick={() => {
                 setSelected(null)
-                setText('')
+                setText(NEW_GRAPH_TEMPLATE)
                 setError(null)
+                setEditorKey((key) => key + 1)
               }}
               className="mb-2 w-full rounded border border-line bg-surface px-2 py-1 text-left text-12 text-ink-2 hover:bg-surface-2"
             >
@@ -150,14 +172,43 @@ export function GraphModelsDialog({ open, onClose }: GraphModelsDialogProps) {
           {error ? (
             <div className="border-b border-line bg-surface-2 px-3 py-1.5 text-12 text-bad">{error}</div>
           ) : null}
-          <textarea
-            value={text}
-            onChange={(event) => setText(event.target.value)}
-            placeholder='粘贴图模型 JSON（{"id": "...", "nodes": [...], "edges": [...]}）'
-            spellCheck={false}
-            className="min-h-0 flex-1 resize-none bg-surface p-3 font-mono text-[12px] text-ink outline-none"
-          />
-          <GraphPreview text={text} />
+          <div className="flex items-center gap-1 border-b border-line px-2 py-1 text-[11.5px]">
+            <button
+              type="button"
+              onClick={() => {
+                setMode('visual')
+                setEditorKey((key) => key + 1)
+              }}
+              className={`rounded px-2 py-1 ${
+                mode === 'visual' ? 'bg-accent/10 text-accent' : 'text-ink-3 hover:text-ink'
+              }`}
+            >
+              可视化
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('json')}
+              className={`rounded px-2 py-1 ${
+                mode === 'json' ? 'bg-accent/10 text-accent' : 'text-ink-3 hover:text-ink'
+              }`}
+            >
+              JSON
+            </button>
+          </div>
+          {mode === 'visual' ? (
+            <GraphEditor key={editorKey} value={text} onChange={setText} />
+          ) : (
+            <>
+              <textarea
+                value={text}
+                onChange={(event) => setText(event.target.value)}
+                placeholder='粘贴图模型 JSON（{"id": "...", "nodes": [...], "edges": [...]}）'
+                spellCheck={false}
+                className="min-h-0 flex-1 resize-none bg-surface p-3 font-mono text-[12px] text-ink outline-none"
+              />
+              <GraphPreview text={text} />
+            </>
+          )}
         </div>
       </div>
     </div>
