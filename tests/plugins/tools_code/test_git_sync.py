@@ -19,7 +19,7 @@ def _git(path: Path, *args: str) -> str:
 @pytest.fixture
 def repo(tmp_path: Path) -> tuple[Path, Path]:
     remote = tmp_path / "remote.git"
-    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+    subprocess.run(["git", "init", "--bare", "-q", "-b", "main", str(remote)], check=True)
 
     seed = tmp_path / "seed"
     subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
