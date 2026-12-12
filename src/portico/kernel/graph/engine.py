@@ -162,6 +162,12 @@ class GraphRun:
         self._check_settle()
         return state
 
+    def wait_human(self, node_id: str) -> NodeState:
+        """Pending/Ready → WaitingHuman（等人工决策）。"""
+        state = self._require(node_id, NodeStatus.Pending, NodeStatus.Ready)
+        state.status = NodeStatus.WaitingHuman
+        return state
+
     def write_edge(self, edge_id: str, data: Any) -> None:
         """显式向一条边写数据（人工节点 / 外部注入）。"""
         edge = next((edge for edge in self.graph.edges if edge.id == edge_id), None)

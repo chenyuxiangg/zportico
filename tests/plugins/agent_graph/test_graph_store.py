@@ -3,16 +3,9 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from pathlib import Path
 
-import pytest
-
 from portico.kernel.graph import GraphDefinition, NodeStatus
-from portico.kernel.storage import migrate
-
-PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins" / "agent_graph"
-MIGRATIONS = PLUGIN_DIR / "migrations"
 
 
 def graph_dict(*, side_effect: str | None = None, review: bool = False) -> dict:
@@ -36,25 +29,6 @@ def graph_dict(*, side_effect: str | None = None, review: bool = False) -> dict:
             {"id": "e3", "from": "b", "to": "end"},
         ],
     }
-
-
-@pytest.fixture
-def conn():
-    connection = sqlite3.connect(":memory:")
-    connection.row_factory = sqlite3.Row
-    migrate(connection, "agent.graph", MIGRATIONS)
-    yield connection
-    connection.close()
-
-
-@pytest.fixture
-def store(conn, graph_store_cls):
-    return graph_store_cls(conn)
-
-
-@pytest.fixture
-def service(store, graph_service_cls):
-    return graph_service_cls(store)
 
 
 def test_register_and_list(service):

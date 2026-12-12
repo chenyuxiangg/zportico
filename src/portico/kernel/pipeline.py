@@ -17,6 +17,7 @@ from typing import Any
 
 from .compaction import COMPACTOR_CAPABILITY, CompactionResult, CompactionTrigger
 from .errors import CapabilityNotFound, Conflict, GatewayError, NoCandidate, UpstreamError
+from .graph.capabilities import GRAPH_CONTROLLER_CAPABILITY
 from .hooks import DROP
 from .tooling import TOOL_RUNTIME_CAPABILITY, ToolCall, denied_item, pending_calls, tool_result_item
 from .types import (
@@ -844,6 +845,13 @@ class ChatPipeline:
                 provider = self._provider_for(deployment)
                 bound = bound.for_deployment(deployment)
                 runtime = kernel.capabilities.get(TOOL_RUNTIME_CAPABILITY)
+                # 图模式：会话已绑定图时，注入 graph 系统块 + 图控制工具；
+                # 未绑定时逐字节走原有循环（退化保证）。
+                controller = kernel.capabilities.get(GRAPH_CONTROLLER_CAPABILITY)
+                if controller is not None:
+                    graph_run = controller.bind(req)
+                    if graph_run is not None:
+                        bound = controller.prepare(bound, graph_run)
                 rounds = self._run_rounds(
                     bound=bound,
                     provider=provider,
@@ -943,6 +951,12 @@ class ChatPipeline:
                 deployment = await self._route(bound)
                 provider = self._provider_for(deployment)
                 bound = bound.for_deployment(deployment)
+                # 图模式（非流式）：至少把 graph 块注入，让模型看到图态。
+                controller = kernel.capabilities.get(GRAPH_CONTROLLER_CAPABILITY)
+                if controller is not None:
+                    graph_run = controller.bind(req)
+                    if graph_run is not None:
+                        bound = controller.prepare(bound, graph_run)
                 # 上下文压缩：压力触发（预估快满了就压）。压缩结果留痕，不进模型。
                 compaction = await self._compact(bound, deployment, trigger="pressure")
                 if compaction is not None and compaction.compacted:

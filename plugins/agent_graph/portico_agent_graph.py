@@ -9,12 +9,14 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from portico_agent_graph_controller import GraphController
 from portico_agent_graph_service import GraphService
 from portico_agent_graph_store import GraphStore
 from pydantic import BaseModel, ConfigDict
 
-from portico.kernel.graph import GRAPH_ENGINE_CAPABILITY
+from portico.kernel.graph import GRAPH_CONTROLLER_CAPABILITY, GRAPH_ENGINE_CAPABILITY
 from portico.kernel.storage import migrate
+from portico.kernel.tooling import TOOL_PROVIDER_CAPABILITY
 from portico.sdk import PluginBase
 
 LOGGER = logging.getLogger("portico.plugin.agent.graph")
@@ -37,6 +39,7 @@ class Plugin(PluginBase):
 
     def __init__(self) -> None:
         self._service: GraphService | None = None
+        self._controller: GraphController | None = None
         self._conn: Any = None
 
     async def setup(self, ctx: Any) -> None:
@@ -48,6 +51,7 @@ class Plugin(PluginBase):
             raise
         self._conn = conn
         service = GraphService(GraphStore(conn))
+        controller = GraphController(service)
         agent = getattr(ctx.runtime.config, "agent", None)
         paths = list(getattr(agent, "graph_paths", []) or [])
         try:
@@ -55,10 +59,14 @@ class Plugin(PluginBase):
         except Exception as exc:  # noqa: BLE001 - 图资产问题不拖垮插件启动
             LOGGER.warning("图资产加载失败：%s", exc)
         self._service = service
+        self._controller = controller
         ctx.capabilities.provide(GRAPH_ENGINE_CAPABILITY, service, priority=10)
+        ctx.capabilities.provide(GRAPH_CONTROLLER_CAPABILITY, controller, priority=10)
+        ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, controller, priority=30)
 
     async def teardown(self) -> None:
         self._service = None
+        self._controller = None
         if self._conn is not None:
             try:
                 self._conn.close()
