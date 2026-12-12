@@ -150,6 +150,7 @@ class GraphNode(BaseModel):
     trigger: Trigger = Trigger.all
     dispatch: Dispatch = Dispatch.subagent
     max_attempts: int = Field(default=1, ge=1)
+    timeout_ms: int = Field(default=900_000, ge=1)
     side_effect: SideEffect = SideEffect.none
     input_mapping: dict[str, str] = Field(default_factory=dict)
     output_mapping: dict[str, str] = Field(default_factory=dict)
@@ -181,6 +182,9 @@ class GraphDefinition(BaseModel):
     review: ReviewConfig = Field(default_factory=ReviewConfig)
     nodes: list[GraphNode]
     edges: list[GraphEdge] = Field(default_factory=list)
+    #: 预算（P1）：累计 token / cost 超限则整图失败（BUDGET_EXCEEDED）。
+    max_tokens: int | None = None
+    max_cost: float | None = None
 
     def node_map(self) -> dict[str, GraphNode]:
         """节点 id → 节点。"""

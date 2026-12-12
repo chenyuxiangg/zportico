@@ -200,6 +200,7 @@ export function SettingsPage({
     maxRounds: string
     allowBash: boolean
     bashSandbox: 'auto' | 'bwrap' | 'none'
+    selfDev: boolean
     skillsText: string
     gateText: string
   }>(null)
@@ -222,6 +223,7 @@ export function SettingsPage({
       maxRounds: String(agent.max_rounds),
       allowBash: agent.allow_bash_sandbox,
       bashSandbox: agent.bash_sandbox ?? 'auto',
+      selfDev: agent.self_dev,
       skillsText: agent.skills_dirs.join('\n'),
       gateText: agent.quality_gate_commands.map((item) => `${item.name}: ${item.command}`).join('\n'),
     })
@@ -704,6 +706,7 @@ export function SettingsPage({
                           max_rounds: rounds,
                           allow_bash_sandbox: agentDraft.allowBash,
                           bash_sandbox: agentDraft.bashSandbox,
+                          self_dev: agentDraft.selfDev,
                           skills_dirs: lines(agentDraft.skillsText),
                           quality_gate_commands: gate,
                         })
@@ -762,6 +765,16 @@ export function SettingsPage({
                           }
                         />
                         启用 bash
+                      </label>
+                      <label className="flex h-8 items-center gap-2 text-13 text-ink-2" title="自开发模式：必须有质量门；合并前必须全绿">
+                        <input
+                          type="checkbox"
+                          checked={agentDraft.selfDev}
+                          onChange={(event) =>
+                            setAgentDraft({ ...agentDraft, selfDev: event.target.checked })
+                          }
+                        />
+                        自开发模式
                       </label>
                       <label className="flex flex-col gap-1 text-[11px] text-ink-3">
                         Linux 沙箱

@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .dsl import (
     Dispatch,
@@ -52,6 +52,10 @@ class CompiledNode:
     side_effect: SideEffect
     synthetic: bool = False
     fan_in: bool = False
+    timeout_ms: int = 900_000
+    #: 仅 subgraph 节点：父端口 → 子图 enter 端口 / 子图 end 端口 → 父端口。
+    input_mapping: dict[str, str] = field(default_factory=dict)
+    output_mapping: dict[str, str] = field(default_factory=dict)
 
 
 #: 编译后的边（数组下标即边索引）。
@@ -109,6 +113,8 @@ class CompiledGraph:
     edge_index: EdgeIndex
     failure_policy: FailurePolicy = FailurePolicy.fail
     review_node: str | None = None
+    max_tokens: int | None = None
+    max_cost: float | None = None
 
     def node_count(self) -> int:
         """节点数。"""
@@ -141,6 +147,8 @@ def compile_graph(
         edge_index=edge_index,
         failure_policy=definition.failure_policy,
         review_node=review_node,
+        max_tokens=definition.max_tokens,
+        max_cost=definition.max_cost,
     )
 
 
@@ -179,6 +187,9 @@ def _compile_node(node: GraphNode) -> CompiledNode:
         dispatch=node.dispatch,
         max_attempts=node.max_attempts,
         side_effect=node.side_effect,
+        timeout_ms=node.timeout_ms,
+        input_mapping=dict(node.input_mapping),
+        output_mapping=dict(node.output_mapping),
     )
 
 

@@ -16,9 +16,13 @@ from __future__ import annotations
 
 import os
 import shutil
+from collections.abc import Iterable
 from pathlib import Path
 
 LINUX_SANDBOX_MODES = ("auto", "bwrap", "none")
+
+#: 沙箱里必须遮蔽的宿主机敏感路径（存在时覆盖为空 tmpfs）。
+DEFAULT_SECRET_MASKS = ("/data", "/app/config", "~/.ssh")
 
 
 def find_bwrap(preferred: str = "") -> str | None:
@@ -50,8 +54,13 @@ def build_bwrap_argv(
     env: dict[str, str],
     bash: str = "/bin/bash",
     mount_proc: bool = True,
+    mask_paths: Iterable[str] | None = None,
 ) -> list[str]:
-    """拼出 bwrap 命令行（参数顺序有讲究，见下方注释）。"""
+    """拼出 bwrap 命令行（参数顺序有讲究，见下方注释）。
+
+    `/data`、`/app/config`、`~/.ssh` 默认以空 tmpfs 遮蔽：工作区可写不代表
+    可以读密钥文件。路径不存在时跳过，避免 bwrap 因 mount point 缺失启动失败。
+    """
     root = str(workspace)
     argv = [
         bwrap,
@@ -64,6 +73,12 @@ def build_bwrap_argv(
         "--ro-bind",
         "/",
         "/",
+    ]
+    for raw in mask_paths if mask_paths is not None else DEFAULT_SECRET_MASKS:
+        target = Path(raw).expanduser()
+        if target.exists():
+            argv += ["--tmpfs", str(target)]
+    argv += [
         "--bind",
         root,
         root,

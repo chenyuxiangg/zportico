@@ -6,6 +6,11 @@
 
 from __future__ import annotations
 
+from .capabilities import (
+    GRAPH_CONTROLLER_CAPABILITY,
+    GRAPH_ENGINE_CAPABILITY,
+    MCP_RUNTIME_CAPABILITY,
+)
 from .compile import (
     REVIEW_NODE_ID,
     CompiledEdge,
@@ -68,6 +73,9 @@ __all__ = [
     "CODE_RESERVED_ID",
     "DEFAULT_REVIEW_STEP",
     "DSL_SCHEMA_VERSION",
+    "GRAPH_CONTROLLER_CAPABILITY",
+    "GRAPH_ENGINE_CAPABILITY",
+    "MCP_RUNTIME_CAPABILITY",
     "REVIEW_NODE_ID",
     "CompiledEdge",
     "CompiledGraph",

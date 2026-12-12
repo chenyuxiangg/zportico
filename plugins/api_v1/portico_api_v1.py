@@ -29,6 +29,7 @@ from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
+from portico_api_v1_graph import register_graph_routes
 from portico_api_v1_store import SessionStore, new_id
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from starlette.exceptions import HTTPException
@@ -52,6 +53,7 @@ from portico.kernel.errors import (
     RateLimited,
 )
 from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS, is_sensitive_path
+from portico.kernel.graph import GRAPH_ENGINE_CAPABILITY
 from portico.kernel.plugins import affected_plugin_ids
 from portico.kernel.prompt import build_system_blocks
 from portico.kernel.settings import SettingsError
@@ -451,6 +453,8 @@ class SessionCreate(BaseModel):
     base_ref: str | None = None
     #: 归属项目；指定后工作区/仓库由项目决定。
     project_id: str | None = None
+    #: 创建时绑定的图模型资产 id（设计 §8：会话创建时绑图，对话中禁止改绑）。
+    graph_model_id: str | None = None
 
 
 class ProjectCreate(BaseModel):
@@ -1050,6 +1054,8 @@ class Plugin(PluginBase):
         """跑质量门并缓存结果（按 HEAD sha）。命令为空时直接通过。"""
         agent = self._ctx.runtime.config.agent
         commands = list(getattr(agent, "quality_gate_commands", []) or [])
+        if getattr(agent, "self_dev", False) and not commands:
+            raise InvalidRequest("self_dev 模式必须配置 quality_gate_commands")
         result = await asyncio.to_thread(
             self.worktrees.run_quality_gate,
             worktree=worktree,
@@ -1449,6 +1455,10 @@ class Plugin(PluginBase):
                         raise InvalidRequest(f"无法创建会话工作区：{exc}") from exc
                     workspace = str(session_dir)
                 # 没有配置默认工作区时保持 workspace=None（测试/最小配置可用）。
+            if body.graph_model_id:
+                engine = runtime.capabilities.get(GRAPH_ENGINE_CAPABILITY)
+                if engine is None or engine.get_model(body.graph_model_id) is None:
+                    raise InvalidRequest(f"未知图模型：{body.graph_model_id}")
             session = self.store.create_session(
                 session_id=session_id,
                 title=body.title,
@@ -1463,6 +1473,13 @@ class Plugin(PluginBase):
                 session = await self._setup_worktree(
                     session["id"], repo=Path(repo), base_ref=body.base_ref
                 )
+            if body.graph_model_id:
+                engine = runtime.capabilities.get(GRAPH_ENGINE_CAPABILITY)
+                if engine is not None:
+                    try:
+                        engine.bind(session["id"], body.graph_model_id)
+                    except Exception as exc:  # noqa: BLE001 - 绑定失败要明确报错
+                        raise InvalidRequest(f"绑定图模型失败：{exc}") from exc
             return SessionOut(**session)
 
         @router.get(
@@ -2046,6 +2063,7 @@ class Plugin(PluginBase):
             summary = await self._usage_summary(since=since, until=until, group_by=group_by)
             return UsageOut(items=summary.get("items") or [], totals=summary.get("totals") or {})
 
+        register_graph_routes(router, runtime=runtime)
         return router
 
     # ---------- 对话流 ----------

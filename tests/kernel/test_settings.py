@@ -445,3 +445,14 @@ def test_write_agent_rejects_unknown_bash_sandbox(writer: SettingsWriter, tmp_pa
 
     with pytest.raises(SettingsError):
         writer.write_agent(_agent_payload(tmp_path) | {"bash_sandbox": "nsjail"})
+
+
+def test_self_dev_requires_quality_gate(writer: SettingsWriter, tmp_path: Path) -> None:
+    payload = _agent_payload(tmp_path)
+    payload["self_dev"] = True
+    payload["quality_gate_commands"] = []
+    with pytest.raises(SettingsError, match="self_dev"):
+        writer.write_agent(payload)
+    payload["quality_gate_commands"] = [{"name": "pytest", "command": "pytest -q"}]
+    writer.write_agent(payload)
+    assert writer._load_config().agent.self_dev is True

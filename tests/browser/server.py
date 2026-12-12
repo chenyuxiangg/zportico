@@ -1,0 +1,109 @@
+"""Playwright E2E 测试服务：真实 FastAPI/插件 + 假 LLM + 临时数据。
+
+不碰生产数据库/密钥；认证开启；静态产物来自 web/dist。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+
+# LiteLLM 默认会从 GitHub 拉远端成本表；E2E 必须完全离线启动。
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+import tempfile
+from pathlib import Path
+
+import uvicorn
+
+from portico.kernel.app import create_app
+from portico.kernel.harness import FakeLLMProvider, PluginHarness
+from portico.kernel.types import StreamEvent, Usage
+
+REPO = Path(__file__).resolve().parents[2]
+API_DIR = REPO / "plugins" / "api_v1"
+SSE_DIR = REPO / "plugins" / "stream_sse"
+TOOL_DIR = REPO / "plugins" / "tool_runtime"
+CODE_DIR = REPO / "plugins" / "tools_code"
+WEB_DIR = REPO / "plugins" / "web_static"
+
+PORT = int(os.environ.get("E2E_PORT", "8798"))
+PASSWORD = os.environ.get("PORTICO_AUTH_PASSWORD", "e2e-password")
+
+
+class E2EFakeLLM(FakeLLMProvider):
+    async def stream(self, req):  # type: ignore[override]
+        self.requests.append(req)
+        prompt = "\n".join(item.text() for item in req.items if item.role == "user")
+        has_tool_result = any(item.role == "tool" for item in req.items)
+        yield StreamEvent(type="start", model="fake-model", provider="fake")
+        if "approval" in prompt and not has_tool_result:
+            yield StreamEvent(
+                type="tool_call.done",
+                call_id="call_e2e_approval",
+                name="write",
+                arguments={"path": "e2e.txt", "content": "approved\n"},
+                raw={"requires_approval": True},
+            )
+            yield StreamEvent(type="end", finish_reason="tool_calls")
+            return
+        yield StreamEvent(type="text.delta", index=0, text="E2E_OK")
+        yield StreamEvent(type="usage", usage=Usage(input_tokens=3, output_tokens=2))
+        yield StreamEvent(type="end", finish_reason="stop")
+
+
+async def prepare() -> tuple[PluginHarness, object]:
+    root = Path(tempfile.mkdtemp(prefix="zportico-e2e-"))
+    code = root / "code"
+    code.mkdir()
+    models = root / "models.yaml"
+    models.write_text(
+        "models:\n  smart:\n    - {provider: fake, model: fake-model, priority: 1}\n"
+        "routing:\n  default: smart\n",
+        encoding="utf-8",
+    )
+    config = root / "portico.yaml"
+    config.write_text(
+        "root: {root}\n"
+        "data_dir: {root}/data\n"
+        "web:\n  dist: {dist}\n"
+        "models_file: {models}\n"
+        "agent:\n"
+        "  allowed_roots:\n    - {code}\n"
+        "  default_workspace: {code}\n"
+        "  max_rounds: 0\n"
+        "  self_dev: false\n".format(root=root, dist=REPO / "web" / "dist", models=models, code=code),
+        encoding="utf-8",
+    )
+    os.environ["PORTICO_AUTH_PASSWORD"] = PASSWORD
+    harness = PluginHarness(root=root)
+    harness.fake_llm = E2EFakeLLM()
+    harness.kernel.config.models_file = models
+    harness.kernel.config_path = config
+    harness.kernel.config.web.dist = str(REPO / "web" / "dist")
+    harness.kernel.config.agent.allowed_roots = [str(code)]
+    harness.kernel.config.agent.default_workspace = str(code)
+    harness.register_fakes()
+    print("e2e: create app", flush=True)
+    app = create_app(kernel=harness.kernel)
+    print("e2e: startup", flush=True)
+    await harness.kernel.startup(app)
+    for name, directory in (
+        ("api", API_DIR), ("sse", SSE_DIR), ("tools", TOOL_DIR),
+        ("code", CODE_DIR), ("web", WEB_DIR),
+    ):
+        print(f"e2e: load {name}", flush=True)
+        await harness.load(directory)
+    return harness, app
+
+
+def main() -> None:
+    harness, app = asyncio.run(prepare())
+    print(f"E2E server http://127.0.0.1:{PORT} password={PASSWORD}", flush=True)
+    try:
+        uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
+    finally:
+        asyncio.run(harness.stop())
+
+
+if __name__ == "__main__":
+    main()

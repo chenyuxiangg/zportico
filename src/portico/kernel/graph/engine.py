@@ -12,8 +12,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..types import Usage
 from .compile import CompiledGraph
-from .dsl import FailurePolicy
+from .dsl import FailurePolicy, OnGateFalse
 from .flow import EdgeState, node_input, node_ready, publish
 from .state import NodeStatus, RunStatus, can_transition, is_terminal
 
@@ -54,6 +55,7 @@ class GraphRun:
         self.edge_states: dict[int, EdgeState] = {
             index: EdgeState(index) for index in range(len(graph.edges))
         }
+        self.usage: Usage = Usage()
         self._refresh_ready()
 
     # ---- 只读视图 ----
@@ -68,6 +70,7 @@ class GraphRun:
             "graph_id": self.graph.graph_id,
             "graph_hash": self.graph.graph_hash,
             "run_status": self.status.value,
+            "usage": self.usage.model_dump(mode="json"),
             "nodes": {
                 node_id: {
                     "status": state.status.value,
@@ -105,6 +108,7 @@ class GraphRun:
         state.status = NodeStatus.Completed
         state.output = output
         deliveries = publish(self.graph, node_id, output, self.edge_states)
+        self._cascade_skip()
         self._refresh_ready()
         self._check_settle()
         return deliveries
@@ -157,10 +161,104 @@ class GraphRun:
         """Running 节点超时。"""
         state = self._require(node_id, NodeStatus.Running)
         state.status = NodeStatus.TimedOut
+        if self.graph.failure_policy is FailurePolicy.fail:
+            self.status = RunStatus.Failed
+            return state
         self._cascade_skip()
         self._refresh_ready()
         self._check_settle()
         return state
+
+    def wait_human(self, node_id: str) -> NodeState:
+        """Pending/Ready → WaitingHuman（等人工决策）。"""
+        state = self._require(node_id, NodeStatus.Pending, NodeStatus.Ready)
+        state.status = NodeStatus.WaitingHuman
+        return state
+
+    def decide_human(self, node_id: str, *, approved: bool) -> NodeState:
+        """人工决策：批准 → Completed（发布输入作为产出）；驳回 → Cancelled。"""
+        state = self._require(node_id, NodeStatus.WaitingHuman)
+        if approved:
+            state.status = NodeStatus.Completed
+            state.output = state.input
+            publish(self.graph, node_id, state.input, self.edge_states)
+        else:
+            state.status = NodeStatus.Cancelled
+        self._cascade_skip()
+        self._refresh_ready()
+        self._check_settle()
+        return state
+
+    def rework(self, node_id: str) -> NodeState:
+        """返工：把节点重置为 Ready（重新执行），并把下游重置为 Pending、清空其入边。"""
+        if node_id not in self.node_states:
+            raise GraphRunError(f"节点 {node_id} 不存在")
+        state = self.node_states[node_id]
+        if state.status is not NodeStatus.Completed and state.status not in _FAILED_SOURCES:
+            raise GraphRunError(f"节点 {node_id} 状态 {state.status.value} 不能返工")
+        state.status = NodeStatus.Ready
+        state.output = None
+        state.error = None
+        state.attempt += 1
+        for downstream in self._downstream(node_id):
+            target = self.node_states[downstream]
+            target.status = NodeStatus.Pending
+            target.input = {}
+            target.output = None
+            target.error = None
+            for index in self.graph.edge_index.incoming_edges(downstream):
+                edge_state = self.edge_states[index]
+                edge_state.delivered = False
+                edge_state.settled = False
+                edge_state.data = None
+                edge_state.verdict = None
+        self._refresh_ready()
+        self._check_settle()
+        return state
+
+    def add_usage(self, usage: Usage) -> None:
+        """累加子 Agent 用量（主 Agent 用量由管线另行记账）。"""
+        self.usage = Usage(
+            input_tokens=self.usage.input_tokens + usage.input_tokens,
+            output_tokens=self.usage.output_tokens + usage.output_tokens,
+            reasoning_tokens=self.usage.reasoning_tokens + usage.reasoning_tokens,
+            cost_usd=(self.usage.cost_usd or 0.0) + (usage.cost_usd or 0.0),
+        )
+
+    def budget_exceeded(self) -> bool:
+        """是否超过图级 max_tokens / max_cost（P1 预算）。"""
+        if self.graph.max_tokens is not None:
+            total = self.usage.input_tokens + self.usage.output_tokens
+            if total > self.graph.max_tokens:
+                return True
+        if self.graph.max_cost is not None:
+            cost = self.usage.cost_usd or 0.0
+            if cost > self.graph.max_cost:
+                return True
+        return False
+
+    def abort_budget(self, node_id: str, message: str) -> None:
+        """预算超限：当前节点按 Crashed 收口、整图 Failed（不可续）。"""
+        state = self.node_states.get(node_id)
+        if state is not None and state.status is NodeStatus.Running:
+            state.status = NodeStatus.Crashed
+            state.error = f"BUDGET_EXCEEDED: {message}"
+        self.status = RunStatus.Failed
+
+    def _downstream(self, node_id: str) -> list[str]:
+        seen: set[str] = set()
+        queue = [node_id]
+        order: list[str] = []
+        while queue:
+            current = queue.pop()
+            for index in self.graph.edge_index.outgoing_edges(current):
+                target = self.graph.edges[index].to_node
+                if target in seen:
+                    continue
+                seen.add(target)
+                order.append(target)
+                queue.append(target)
+        return order
 
     def write_edge(self, edge_id: str, data: Any) -> None:
         """显式向一条边写数据（人工节点 / 外部注入）。"""
@@ -225,7 +323,16 @@ class GraphRun:
                     index = self.graph.edge_index.incoming_edge(node_id, port)
                     if index is None:
                         continue
-                    source = self.graph.edges[index].from_node
+                    edge = self.graph.edges[index]
+                    edge_state = self.edge_states[index]
+                    if edge_state.settled and not edge_state.delivered:
+                        if edge.on_gate_false is OnGateFalse.settle:
+                            state.status = NodeStatus.Skipped
+                            state.error = f"入边 {edge.id} 门控未通过，降级跳过"
+                            changed = True
+                            break
+                        continue  # defer：不结算，等返工
+                    source = edge.from_node
                     if self.node_states[source].status in _FAILED_SOURCES:
                         state.status = NodeStatus.Skipped
                         state.error = f"上游节点 {source} 失败/跳过，本节点降级跳过"
@@ -236,7 +343,8 @@ class GraphRun:
         if self.status is not RunStatus.Running or not self.is_complete():
             return
         crashed = any(
-            state.status is NodeStatus.Crashed for state in self.node_states.values()
+            state.status in (NodeStatus.Crashed, NodeStatus.TimedOut)
+            for state in self.node_states.values()
         )
         self.status = RunStatus.Failed if crashed else RunStatus.Completed
 

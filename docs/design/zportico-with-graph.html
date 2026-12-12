@@ -945,14 +945,19 @@ _TRANSITIONS = { (Pending,WaitingHuman), (Pending,Ready), (Pending,Cancelled), (
       <section class="sec" id="s12">
         <div class="sec-h"><span class="sec-no">12</span><h2>分阶段落地</h2></div>
         <div class="tw"><table>
-          <tr><th>阶段</th><th>内容</th><th>验收</th><th>估</th></tr>
-          <tr><td><b>M0 图基建</b></td><td><code>kernel/graph/</code> dsl/loader/compile/state/gate/flow/engine + 单测（照抄 zgraph gate/状态机/唯一性/逃逸等边界用例，≥30 条）</td><td><code>pytest tests/kernel_graph</code> 全绿；非法 JSON/非法迁移/环/引用缺失/门控边界全部拒绝</td><td>3–4 人日</td></tr>
-          <tr><td><b>M1 引擎+存储</b></td><td><code>engine.py</code> + 四张表 + 图资产发现（<code>graph_paths</code>）+ 会话绑定 + 快照/持久化</td><td>文件图扫描、会话绑定/解绑、挂起重启恢复</td><td>2–3 人日</td></tr>
-          <tr><td><b>M2 主 Agent 监督者</b></td><td><code>run_graph_mode</code> + 图控制工具 + 管线分支 + 退化回归</td><td>有图走图模式、无图逐字节等价（跑现有全量回归）；单线性图端到端推进</td><td>3–4 人日</td></tr>
-          <tr><td><b>M3 子 Agent + skill + 复盘</b></td><td><code>subagent.py</code> + <code>graph_dispatch</code> + 节点 skill 装载 + 复盘注入</td><td>子会话隔离（不死锁）、skill 按节点注入、<code>__review__</code> 注入、计量 <code>node_id</code> 正确</td><td>2–3 人日</td></tr>
-          <tr><td><b>M4 子图 + 门控 + 可观测</b></td><td>子图递归执行 + <code>input/output_mapping</code> + <code>on_gate_false</code> 全语义 + <code>graph_human</code> + <code>failure_policy</code> 两档 + 事件/SSE/前端</td><td>子图端到端、gate 分支、settle/defer、fail/recover、人工决策、轨迹页节点状态</td><td>3–4 人日</td></tr>
-          <tr><td><b>P1 MCP + 预算 + 环/返工</b></td><td><code>mcp_runtime</code> + <code>max_tokens/max_cost</code> + 环与 defer 返工语义</td><td>节点 MCP 工具装载、超预算 <code>BUDGET_EXCEEDED</code>、带环图返工</td><td>待定</td></tr>
+          <tr><th>阶段</th><th>内容</th><th>验收</th><th>估</th><th>状态</th></tr>
+          <tr><td><b>M0 图基建</b></td><td><code>kernel/graph/</code> dsl/loader/compile/state/gate/flow/engine + 单测（照抄 zgraph gate/状态机/唯一性/逃逸等边界用例，≥30 条）</td><td><code>pytest tests/kernel_graph</code> 全绿；非法 JSON/非法迁移/环/引用缺失/门控边界全部拒绝</td><td>3–4 人日</td><td class="yes">✅ 已实现</td></tr>
+          <tr><td><b>M1 引擎+存储</b></td><td><code>engine.py</code> + 四张表 + 图资产发现（<code>graph_paths</code>）+ 会话绑定 + 快照/持久化</td><td>文件图扫描、会话绑定/解绑、挂起重启恢复</td><td>2–3 人日</td><td class="yes">✅ 已实现</td></tr>
+          <tr><td><b>M2 主 Agent 监督者</b></td><td><code>run_graph_mode</code> + 图控制工具 + 管线分支 + 退化回归</td><td>有图走图模式、无图逐字节等价（跑现有全量回归）；单线性图端到端推进</td><td>3–4 人日</td><td class="yes">✅ 已实现</td></tr>
+          <tr><td><b>M3 子 Agent + skill + 复盘</b></td><td><code>subagent.py</code> + <code>graph_dispatch</code> + 节点 skill 装载 + 复盘注入</td><td>子会话隔离（不死锁）、skill 按节点注入、<code>__review__</code> 注入、计量 <code>node_id</code> 正确</td><td>2–3 人日</td><td class="yes">✅ 已实现</td></tr>
+          <tr><td><b>M4 子图 + 门控 + 可观测</b></td><td>子图递归执行 + <code>input/output_mapping</code> + <code>on_gate_false</code> 全语义 + <code>graph_human</code> + <code>failure_policy</code> 两档 + 事件/SSE/前端</td><td>子图端到端、gate 分支、settle/defer、fail/recover、人工决策、轨迹页节点状态</td><td>3–4 人日</td><td class="yes">✅ 已实现（SSE/前端待接）</td></tr>
+          <tr><td><b>P1 MCP + 预算 + 环/返工</b></td><td><code>mcp_runtime</code> + <code>max_tokens/max_cost</code> + 环与 defer 返工语义</td><td>节点 MCP 工具装载、超预算 <code>BUDGET_EXCEEDED</code>、带环图返工</td><td>待定</td><td class="mid">⏳ 部分（并发/超时 ✅；返工/预算/MCP 待做）</td></tr>
         </table></div>
+        <div class="callout decide">
+          <div class="label">实现状态（2026-12-12）</div>
+          <p>后端核心 M0–M4 已实现并提交在 <code>feat/zportico-with-graph</code>：M0 <code>0202327</code>、M1 <code>67c717f</code>、M2 <code>b16d815</code>、M3 <code>7480215</code>、M4 <code>e55f1c6</code>；API 接线（图模型 CRUD / 会话创建绑图 / 人工决策）<code>f1f7cab</code>、<code>932acd6</code>；pipeline 级 e2e <code>434d7ff</code>；并发 + 超时 <code>c5edad8</code>。全量 pytest 692 passed / 1 skipped。</p>
+          <p>仍待：<b>返工（defer 闭环）、预算、MCP 装载</b>；<b>图事件落库 / SSE 编码 / 前端</b>（前端与另一会话的 web 改动重叠，待其完成后接入）。</p>
+        </div>
         <p class="tnote">MVP（M0–M4）约 <b>13–18 人日</b>，与 zgraph-integration.md 的 L1（~10 人日）同量级，但拿到的是「图模型驱动的主 Agent + 子图组合」，不是「只接工具」。</p>
         <h3>12.1 端到端验收清单（MVP 出口）</h3>
         <ul>

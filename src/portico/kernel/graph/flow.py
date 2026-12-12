@@ -26,6 +26,8 @@ class EdgeState:
     edge_index: int
     data: Any = None
     delivered: bool = False
+    #: 该边是否已结算（无论是否投递）；供门控失败策略判断。
+    settled: bool = False
     verdict: Any = None
     delivered_at: str | None = None
 
@@ -55,6 +57,7 @@ def publish(
         evaluation = evaluate_gate(edge.gate, output, index)
         state = edge_states[index]
         state.verdict = evaluation.verdict
+        state.settled = True
         if not evaluation.passed:
             continue
         state.data = output

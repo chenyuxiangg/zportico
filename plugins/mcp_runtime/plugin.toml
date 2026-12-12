@@ -1,0 +1,12 @@
+[plugin]
+id = "mcp.runtime"
+name = "MCP Runtime"
+version = "0.1.0"
+api = "1"
+entry = "portico_mcp_runtime:Plugin"
+provides = ["mcp_runtime", "tool_provider"]
+requires = []
+depends = []
+optional = []
+isolation = "inproc"
+permissions = []

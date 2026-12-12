@@ -1,0 +1,12 @@
+[plugin]
+id = "agent.graph"
+name = "Agent Graph"
+version = "0.1.0"
+api = "1"
+entry = "portico_agent_graph:Plugin"
+provides = ["graph_engine", "graph_controller", "tool_provider"]
+requires = []
+depends = []
+optional = []
+isolation = "inproc"
+permissions = ["storage:sqlite"]
