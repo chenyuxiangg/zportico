@@ -1,3 +1,5 @@
+import { useEffect, useRef } from 'react'
+
 import type { ApprovalDecision, Message } from '../../api/types'
 import { formatTime } from '../../lib/format'
 import { Markdown } from '../../components/Markdown'
@@ -10,6 +12,7 @@ import { UsageBadge } from './UsageBadge'
 import type { StreamState } from './streamReducer'
 
 interface MessageListProps {
+  sessionId: string | null
   messages: Message[]
   /** 刚发出去、还没落库的用户消息。 */
   pendingUser: string | null
@@ -37,6 +40,7 @@ function turnNumber(messages: Message[], turnId: string | null | undefined): num
 
 /** 中间的消息流。 */
 export function MessageList({
+  sessionId,
   messages,
   pendingUser,
   stream,
@@ -45,6 +49,26 @@ export function MessageList({
   decidingTool,
   pendingCallIds,
 }: MessageListProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const stickRef = useRef(true)
+
+  const scrollToBottom = () => {
+    const el = scrollRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }
+
+  // 刷新/切换会话：直接落到最新消息，而不是历史开头
+  useEffect(() => {
+    stickRef.current = true
+    scrollToBottom()
+  }, [sessionId])
+
+  // 新消息或流式增量：只有用户本来就在底部时才跟随，避免打断阅读历史
+  useEffect(() => {
+    if (pendingUser) stickRef.current = true
+    if (stickRef.current) scrollToBottom()
+  }, [pendingUser, messages.length, stream.text, stream.reasoning, stream.status])
+
   const empty = messages.length === 0 && !pendingUser && stream.status === 'idle'
   // 调用与结果在库里是两条记录：结果并进调用卡片，单独的结果条目不再重复渲染
   const { outputs, merged } = pairToolResults(messages)
@@ -58,7 +82,15 @@ export function MessageList({
   })
 
   return (
-    <div className="mx-auto flex w-full min-w-0 max-w-3xl flex-1 flex-col gap-5 overflow-y-auto px-3 py-4 md:px-5 md:py-6">
+    <div
+      ref={scrollRef}
+      data-chat-scroll
+      onScroll={(event) => {
+        const el = event.currentTarget
+        stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+      }}
+      className="mx-auto flex w-full min-w-0 max-w-3xl flex-1 flex-col gap-5 overflow-y-auto px-3 py-4 md:px-5 md:py-6"
+    >
       {empty ? (
         <div className="mx-auto mt-16 max-w-md text-center">
           <p className="text-15 font-medium text-ink">开始一段对话</p>

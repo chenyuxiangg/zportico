@@ -556,6 +556,7 @@ export function ChatPage() {
 
             {view === 'chat' ? (
               <MessageList
+                sessionId={activeSessionId}
                 messages={messages}
                 pendingUser={pendingUser}
                 stream={state}
