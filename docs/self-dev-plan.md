@@ -61,7 +61,7 @@
 - [x] 刷新滚动、轨迹、重命名、设置移动端（6 条 E2E，CI success）
 - [ ] 项目同步 E2E
 - [x] `npm run e2e` 进 CI（dev 镜像 Chromium + 6 条 E2E，v0.1.30 实测 success）
-- [ ] 隔离预览实例（临时端口/data）
+- [x] 隔离 E2E 预览（临时 data + 假 LLM + 真实浏览器，验证 worktree src）
 
 验收：UI 改动在合并前能真实浏览器跑通；截图/失败 trace 可查。
 
@@ -99,6 +99,7 @@
   - `ln -sfn /app/web/node_modules web/node_modules && cd web && npx tsc --noEmit`
   - `cd web && npx vitest run`
   - `cd web && npm run build`
+  - `cd web && PLAYWRIGHT_CHROMIUM=/usr/bin/chromium npx playwright test`（隔离 E2E 预览，使用 worktree src）
 
 ### Stage 4 起步：发布回滚
 

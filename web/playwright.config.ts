@@ -24,7 +24,7 @@ export default defineConfig({
     screenshot: 'only-on-failure',
   },
   webServer: {
-    command: `PORTICO_AUTH_PASSWORD=e2e-password ${python} ../tests/browser/server.py`,
+    command: `PORTICO_AUTH_PASSWORD=e2e-password PYTHONPATH=../src ${python} ../tests/browser/server.py`,
     url: 'http://127.0.0.1:8798/api/v1/health',
     reuseExistingServer: false,
     timeout: 120_000,
