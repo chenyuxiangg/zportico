@@ -104,6 +104,11 @@ class Config(BaseModel):
     summarize: bool = True
     #: 摘要输出上限（token）；0 表示用适配器默认。
     summary_max_tokens: int = 4096
+    #: 压缩触发后，先把超长 tool result 削成 head/marker/tail（不调模型）。
+    prune_tool_results: bool = True
+    tool_result_threshold_chars: int = 8192
+    tool_result_head_chars: int = 4096
+    tool_result_tail_chars: int = 1024
 
 
 class ContextCompactor:
@@ -150,6 +155,55 @@ class ContextCompactor:
                 if model.model_id == deployment.model and model.context_window:
                     return int(model.context_window)
         return None
+
+    # ---------- tool-result pruner ----------
+
+    def _prune_tool_results(
+        self,
+        items: list[Item],
+    ) -> tuple[list[Item], list[dict[str, Any]]]:
+        """DSH compaction-tool-result-pruner：只削文本，保持调用/结果配对。"""
+        marker = "\n\n[... tool result middle pruned ...]\n\n"
+        result = list(items)
+        records: list[dict[str, Any]] = []
+        for index, item in enumerate(items):
+            if item.type != "function_call_output":
+                continue
+            texts = [part for part in item.content if part.type == "text" and part.text]
+            total = sum(len(part.text or "") for part in texts)
+            if total <= self._cfg.tool_result_threshold_chars:
+                continue
+            # 按每条 text part 削；保留图像/文件块位置。
+            remaining_head = max(0, self._cfg.tool_result_head_chars)
+            remaining_tail = max(0, self._cfg.tool_result_tail_chars)
+            new_parts = []
+            for part in item.content:
+                if part.type != "text" or not part.text:
+                    new_parts.append(part)
+                    continue
+                raw = part.text
+                head = raw[:remaining_head] if remaining_head > 0 else ""
+                tail = raw[-remaining_tail:] if remaining_tail > 0 else ""
+                remaining_head = max(0, remaining_head - len(head))
+                remaining_tail = max(0, remaining_tail - len(tail))
+                text = head + marker + tail if head or tail else marker
+                new_parts.append(part.model_copy(update={"text": text}))
+            replacement = item.model_copy(update={"content": new_parts})
+            result[index] = replacement
+            records.append(
+                {
+                    "action": "prune_tool_result",
+                    "index": index,
+                    "type": item.type,
+                    "role": item.role,
+                    "name": item.name,
+                    "call_id": item.call_id,
+                    "chars_before": total,
+                    "chars_after": len(marker)
+                    + min(total, self._cfg.tool_result_head_chars + self._cfg.tool_result_tail_chars),
+                }
+            )
+        return result, records
 
     # ---------- 摘要 checkpoint ----------
 
@@ -220,6 +274,15 @@ class ContextCompactor:
             return None
         return text
 
+    async def summarize_items(
+        self,
+        req: CanonicalRequest,
+        items: list[Item],
+        deployment: Deployment | None,
+    ) -> str | None:
+        """手动 /compact：只生成摘要，不修改请求；调用方负责存 cutoff。"""
+        return await self._summarize(req, items, deployment)
+
     # ---------- 压缩 ----------
 
     async def compact(
@@ -255,6 +318,12 @@ class ContextCompactor:
                 trigger=trigger,
             )
 
+        items = req.items
+        pruned_items, pruned = self._prune_tool_results(items) if self._cfg.prune_tool_results else (items, [])
+        if pruned:
+            req = req.model_copy(update={"items": pruned_items})
+            items = pruned_items
+            before = estimate_request_tokens(req)
         # 溢出触发：上游已经明说装不下了，这时候要压得比正常阈值更狠。
         # 预算取两者的较小值：
         # - 按窗口算的预算（窗口可能本来就填错了，但通常是上界）；
@@ -286,7 +355,7 @@ class ContextCompactor:
             min_kept_items=min_kept,
         )
         kept_items = items[start:] if start > 0 else list(items)
-        dropped = dropped_records(items, start) if start > 0 else []
+        dropped = [*pruned, *(dropped_records(items, start) if start > 0 else [])]
 
         # 任务锚点：压缩从最旧开始裁，而用户的任务描述通常就是最旧的一条。
         # 丢掉它会让后续工具循环失去目标（线上第二轮曾因此只看到工具记录）。

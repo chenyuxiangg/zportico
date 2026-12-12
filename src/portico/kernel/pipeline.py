@@ -300,6 +300,10 @@ class ChatPipeline:
             return True  # 未声明能力时不过滤；能力探测在后续里程碑补齐
         return all(deployment.caps.supports(cap) is not False for cap in required)
 
+    async def route(self, req: CanonicalRequest) -> Deployment:
+        """公开路由：手动压缩等旁路需要与正常请求一致的部署选择。"""
+        return await self._route(req)
+
     async def _route(self, req: CanonicalRequest) -> Deployment:
         override = req.deployment_override
         if override is not None:

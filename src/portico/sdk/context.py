@@ -35,3 +35,4 @@ class PluginContext(Protocol):
     logger: logging.Logger
     data_dir: Path
     runtime: Any  # 内核服务句柄：请求管线、插件管理、端点挂载
+    system_prompt: Any  # SystemPromptRegistry：插件可注册自己的提示词 section

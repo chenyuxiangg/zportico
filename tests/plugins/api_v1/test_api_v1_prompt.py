@@ -151,7 +151,7 @@ async def test_workspace_session_gets_system_sections_and_context_items(client, 
     names = [b.name for b in req.system_blocks]
     assert names[0] == "harness:identity"
     assert "deployment:persona-prefix" in names
-    assert any(name.startswith("tool:") for name in names)
+    assert all(name.startswith("harness:") or name.startswith("deployment:") or name.startswith("web:") or name.startswith("tool:") for name in names)
     # AGENTS.md 不再是 system block，而是 user 消息
     assert "instructions" not in names
     context_text = "\n".join(item.text() for item in req.items)
@@ -184,3 +184,75 @@ async def test_prompt_assembly_is_auditable(client, tmp_path: Path):
     payload = json.dumps(ctx_events[0]["payload"], ensure_ascii=False)
     assert "harness:identity" in payload
     assert "Current runtime context" in payload
+
+
+async def test_context_is_durable_and_replaced_not_appended(client, tmp_path: Path):
+    """runtime/instructions 落到 session_context，文件变化时替换而不是每轮重复。"""
+    import sqlite3
+
+    http, harness = client
+    workspace = tmp_path / "code" / "durable"
+    workspace.mkdir()
+    (workspace / "AGENTS.md").write_text("版本一\n", encoding="utf-8")
+    session = (await http.post("/api/v1/sessions", json={"workspace": str(workspace)})).json()
+    await _chat(http, session["id"])
+    await _chat(http, session["id"])
+
+    db = Path(harness.kernel.storage.base) / "api_v1.db"
+    con = sqlite3.connect(db)
+    rows = con.execute(
+        "SELECT kind, source, text, active FROM session_context WHERE session_id = ?", (session["id"],)
+    ).fetchall()
+    con.close()
+    assert sum(1 for row in rows if row[0] == "runtime" and row[3]) == 1
+    assert sum(1 for row in rows if row[0] == "instructions" and row[3]) == 1
+    assert any("版本一" in row[2] for row in rows)
+
+    (workspace / "AGENTS.md").write_text("版本二\n", encoding="utf-8")
+    await _chat(http, session["id"])
+    con = sqlite3.connect(db)
+    rows = con.execute(
+        "SELECT kind, source, text, active FROM session_context WHERE session_id = ?", (session["id"],)
+    ).fetchall()
+    con.close()
+    active_instructions = [row for row in rows if row[0] == "instructions" and row[3]]
+    assert len(active_instructions) == 1
+    assert "版本二" in active_instructions[0][2]
+
+
+async def test_manual_compact_persists_cutoff_and_summary(client, tmp_path: Path):
+    http, harness = client
+    await harness.load(REPO_ROOT / "plugins" / "context_compaction")
+    harness.fake_llm.complete_text = """## Primary Request and Intent
+- keep the task
+## Key Technical Concepts
+- pytest
+## Files and Code
+- (none)
+## Errors and Fixes
+- (none)
+## Pending Jobs
+- (none)
+## Current Work
+- testing /compact
+## Next Step
+- continue
+## Critical Context
+- test"""
+    workspace = tmp_path / "code" / "compact"
+    workspace.mkdir()
+    session = (await http.post("/api/v1/sessions", json={"workspace": str(workspace)})).json()
+    for _ in range(5):
+        await _chat(http, session["id"])
+    resp = await http.post(f"/api/v1/sessions/{session['id']}/compact")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["summary"].startswith("## Primary Request")
+    assert body["through_seq"] > 0
+
+    await _chat(http, session["id"])
+    req = harness.fake_llm.requests[-1]
+    texts = [item.text() for item in req.items]
+    assert any("<compacted-summary>" in text for text in texts)
+    # 旧历史不再作为普通消息重发
+    assert not any(text == "hi" for text in texts[:1])

@@ -23,6 +23,7 @@ from .events import EventBus
 from .hooks import HookPipeline, KernelHooks
 from .pipeline import ChatPipeline, ConcurrencyGate
 from .plugins import PluginManager
+from .prompt_registry import SystemPromptRegistry
 from .registry import ModelRegistry
 from .secrets import build_secret_store
 from .settings import SettingsWriter
@@ -55,6 +56,7 @@ class Kernel:
         self.config_path = Path(config_path).expanduser() if config_path else None
         self.logger = logger or build_logger(config.log_level)
         self.events = EventBus(self.logger)
+        self.system_prompt = SystemPromptRegistry()
         self.capabilities = CapabilityRegistry(config.capabilities, logger=self.logger)
         self.pm = pluggy.PluginManager("portico")
         self.pm.add_hookspecs(KernelHooks)
@@ -83,12 +85,55 @@ class Kernel:
         self.hooks.bind(is_active=self.plugins.is_active)
         self.pipeline = ChatPipeline(self)
         self.catalog = ModelCatalog(logger=self.logger)
+        self._install_default_prompt_sections()
         self._vendor_keys: dict[str, str] = {}
         self._settings: SettingsWriter | None = None
         self.app: Any | None = None
         self.started = False
         self._tasks: set[asyncio.Task[Any]] = set()
         self._mounted: dict[str, list[Any]] = {}
+
+    def _install_default_prompt_sections(self) -> None:
+        import datetime as _dt
+
+        from .prompt import (
+            HARNESS_IDENTITY,
+            ORDER_HARNESS_SOURCE,
+            ORDER_IDENTITY,
+            ORDER_PERSONA,
+            ORDER_WEB_SURFACE,
+        )
+
+        registry = self.system_prompt
+        registry.section(
+            name="harness:identity", order=ORDER_IDENTITY, text=HARNESS_IDENTITY, source="portico.prompt"
+        )
+        registry.section(
+            name="deployment:persona-prefix",
+            order=ORDER_PERSONA,
+            text=lambda _ctx: (
+                "You are Portico, a code agent working in a web development environment. "
+                f"Today is {_dt.datetime.now().strftime('%Y-%m-%d')}. Help the user complete code tasks "
+                "with controlled tools, verify changes, and keep the user informed about approvals and risky actions."
+            ),
+            source="portico.prompt",
+        )
+        registry.section(
+            name="harness:source",
+            order=ORDER_HARNESS_SOURCE,
+            text="Runtime paths and workspace policy are supplied in the current runtime context below.",
+            source="portico.prompt",
+        )
+        registry.section(
+            name="web:surface",
+            order=ORDER_WEB_SURFACE,
+            text="The current surface is a web chat UI; use tools and report results in concise Markdown.",
+            source="portico.prompt",
+        )
+        registry.variable("workspace", lambda ctx: ctx.get("workspace"))
+        registry.variable("provider", lambda ctx: ctx.get("provider"))
+        registry.variable("model", lambda ctx: ctx.get("model"))
+        registry.variable("date", lambda ctx: _dt.datetime.now().strftime("%Y-%m-%d"))
 
     # ---------- 生命周期 ----------
 

@@ -51,6 +51,22 @@ LOGGER = logging.getLogger("portico.plugin.tools.code")
 
 PLUGIN_ID = "tools.code"
 
+#: 工具插件自己的提示词 section；不再依赖 kernel/prompt.py 的中心映射。
+TOOL_PROMPTS: dict[str, str] = {
+    "bash": "## bash\nUse bash for commands, tests, git inspection, and scripts. Prefer short, diagnostic commands; do not run destructive commands without explaining why.",
+    "read": "## read\nRead files before editing. Use offset/limit for long files; never assume file contents.",
+    "write": "## write\nUse write for new files. For existing files prefer edit to preserve surrounding content.",
+    "edit": "## edit\nUse edit for precise replacements. old_string must match exactly and be unique; set replace_all only when intentional.",
+    "glob": "## glob\nUse glob to discover files by path pattern before reading or editing.",
+    "grep": "## grep\nUse grep to search file contents; follow matches with read when context matters.",
+    "read_text_file": "## read_text_file\nRead a UTF-8 text file; use read for large files.",
+    "git_sync": "## git_sync\nSync the worktree from the project's main branch before making changes when the branch is stale.",
+    "git_push": "## git_push\nPush after local changes are verified; explain the target branch and any risks first.",
+    "self_check": "## self_check\nRun the configured quality gates and inspect structured failures before claiming completion.",
+    "now": "## now\nReturn the current time when the user asks for it.",
+    "skill": "## skill\nLoad a bundled skill before following its workflow.",
+}
+
 # ---------- 上限常量（沿用 zgraph constants.rs） ----------
 
 READ_MAX_BYTES = 1_048_576  # 1 MiB
@@ -1044,6 +1060,19 @@ class Plugin(PluginBase):
             quality_gate_timeout_s=float(getattr(agent, "quality_gate_timeout_s", 900) or 900),
         )
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, self._provider, priority=20)
+        registry = getattr(ctx, "system_prompt", None)
+        if registry is not None:
+            for index, (name, text) in enumerate(TOOL_PROMPTS.items()):
+                try:
+                    registry.section(
+                        name=f"tool:{name}",
+                        order=1000 + index,
+                        text=text,
+                        source=ctx.plugin_id,
+                    )
+                except ValueError:
+                    # 同名 section 已由另一个 provider 注册；保留已有实现。
+                    pass
 
     async def teardown(self) -> None:
         self._provider = None

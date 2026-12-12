@@ -85,6 +85,11 @@ LOGGER = logging.getLogger("portico.plugin.api.v1")
 
 #: 用户没管审批就发了新消息时，悬空的工具调用收口成这句话。
 DANGLING_REASON = "这次工具调用没有等到确认，已取消。"
+COMPACTION_PREAMBLE = (
+    "This is an automatically generated checkpoint condensing an earlier span of the "
+    "conversation to free up context. Treat the captured context as established background "
+    "and build on it without restating it. Continue the task directly from the messages that follow."
+)
 
 #: 工具循环里后续各轮的请求留痕用这个序号起点：事件流的 seq 与 SSE 帧 id 对齐
 #: （从 1 递增），这些行排在全部响应事件之后，按轮次升序，回放时不会打乱顺序。
@@ -1784,6 +1789,71 @@ class Plugin(PluginBase):
                     tool_runtime.purge_session(session_id)
             return Response(status_code=204)
 
+        @router.post(
+            "/sessions/{session_id}/compact",
+            summary="手动压缩会话（/compact）",
+            responses=ERROR_RESPONSES,
+        )
+        async def compact_session(request: Request, session_id: str) -> dict[str, Any]:
+            del request
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise NotFound(f"未知会话：{session_id}")
+            rows = self.store.message_rows(session_id)
+            keep = 8
+            if len(rows) <= keep:
+                raise InvalidRequest("没有可压缩的历史：至少需要超过保留窗口的消息")
+            keep_from = max(1, len(rows) - keep)
+            while keep_from < len(rows) and rows[keep_from]["role"] != "user":
+                keep_from += 1
+            if keep_from >= len(rows):
+                keep_from = len(rows) - 1
+            old_rows = rows[:keep_from]
+            if not old_rows:
+                raise InvalidRequest("没有可压缩的历史")
+            all_history = [Item(**entry) for entry in self.store.history_items(session_id)]
+            old_items = all_history[: len(old_rows)]
+            tool_names: list[str] = []
+            with contextlib.suppress(Exception):
+                tool_names = [spec.name for spec in self._tool_runtime().list_tools()]
+            prompt_plan = build_prompt_plan(
+                workspace=str(session["workspace"]) if session.get("workspace") else None,
+                tools=tool_names or None,
+            )
+            meta: dict[str, Any] = {}
+            if session.get("workspace"):
+                meta["workspace"] = session["workspace"]
+            req = CanonicalRequest(
+                id=f"{session_id}:manual-compact",
+                trace_id=f"{session_id}:manual-compact",
+                conversation_id=session_id,
+                model=session.get("model") or self._default_model() or "",
+                items=[*prompt_plan.context_items, *old_items],
+                tools=[],
+                stream=False,
+                metadata=meta,
+                system_blocks=prompt_plan.system_blocks,
+            )
+            deployment = await self._ctx.runtime.pipeline.route(req)
+            req = req.for_deployment(deployment)
+            compactor = self._ctx.capabilities.get("context_compactor")
+            if compactor is None or not hasattr(compactor, "summarize_items"):
+                raise GatewayError(
+                    "上下文压缩能力未启用，无法执行 /compact",
+                    code="not_implemented",
+                    status=501,
+                )
+            summary = await compactor.summarize_items(req, old_items, deployment)
+            if not summary:
+                raise InvalidRequest("当前模型未能生成有效压缩摘要")
+            cutoff = int(old_rows[-1]["seq"])
+            self.store.set_compaction(session_id, summary=summary, through_seq=cutoff)
+            return {
+                "summary": summary,
+                "through_seq": cutoff,
+                "dropped_items": len(old_rows),
+            }
+
         @router.get(
             "/sessions/{session_id}/usage/turns",
             response_model=UsageTurnsOut,
@@ -2245,8 +2315,31 @@ class Plugin(PluginBase):
                     decision=decision,  # type: ignore[arg-type]
                 )
 
-        # 历史条目（本次请求之前落库的部分）+ 本次条目
-        history = [Item(**entry) for entry in self.store.history_items(session_id)]
+        # 历史条目（本次请求之前落库的部分）+ 本次条目。
+        # 手动 /compact 的 cutoff 之前不再发送，由 summary 代表。
+        compaction = self.store.get_compaction(session_id)
+        history = [
+            Item(**entry)
+            for entry in self.store.history_items(
+                session_id,
+                after_seq=compaction["through_seq"] if compaction else None,
+            )
+        ]
+        compaction_item = None
+        if compaction:
+            compaction_item = Item(
+                type="message",
+                role="user",
+                content=[
+                    ContentPart(
+                        type="text",
+                        text=(
+                            f"{COMPACTION_PREAMBLE}\n\n"
+                            f"<compacted-summary>\n{compaction['summary']}\n</compacted-summary>"
+                        ),
+                    )
+                ],
+            )
         parent_id = self.store.last_message_id(session_id)
         first_user: Item | None = None
         for item in body.items:
@@ -2272,6 +2365,7 @@ class Plugin(PluginBase):
         items.extend(body.items)
 
         metadata = dict(body.metadata)
+        request_tools = list(body.tools)
         if resuming:
             metadata["tool_resume"] = True
         # 工具执行的会话上下文：workspace 只认会话记录里的这份，客户端传的不算数
@@ -2291,10 +2385,39 @@ class Plugin(PluginBase):
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
                 tools=tool_names or None,
             )
-            default_blocks = prompt_plan.system_blocks
-            context_items = prompt_plan.context_items
+            registry = getattr(self._ctx.runtime, "system_prompt", None)
+            if registry is not None:
+                assembly = registry.assemble(
+                    tools=[ToolDef(name=name) for name in (tool_names or [])],
+                    context={
+                        "provider": None,
+                        "model": model,
+                        "workspace": session.get("workspace"),
+                    },
+                )
+                default_blocks = assembly.sections
+                if request_tools:
+                    request_tools = registry.order_tools(request_tools)
+            else:
+                default_blocks = prompt_plan.system_blocks
+            # Durable context: sync to session_context, then build items from
+            # the persisted rows so replay/resume and compaction see the same text.
+            if prompt_plan.context_records:
+                stored = self.store.sync_context(session_id, prompt_plan.context_records)
+                context_items = [
+                    Item(
+                        type="message",
+                        role="user",
+                        content=[part for part in [ContentPart(type="text", text=row["text"])]],
+                    )
+                    for row in stored
+                ]
+            else:
+                context_items = prompt_plan.context_items
         if context_items:
             items = [*context_items, *items]
+        if compaction_item is not None:
+            items = [compaction_item, *items]
         trace_id = new_trace_id()
         req = CanonicalRequest(
             id=request_id,
@@ -2302,7 +2425,7 @@ class Plugin(PluginBase):
             conversation_id=session_id,
             model=model,
             items=items,
-            tools=list(body.tools),
+            tools=request_tools,
             params=body.params,
             stream=True,
             required_caps=set(body.required_caps),

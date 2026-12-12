@@ -63,6 +63,8 @@ class PromptPlan:
     system_blocks: list[SystemBlock] = field(default_factory=list)
     #: 作为 user 消息注入的 runtime context / workspace instructions。
     context_items: list[Item] = field(default_factory=list)
+    #: 可持久化到 session_context 的贡献（kind/source/text/order）。
+    context_records: list[dict[str, object]] = field(default_factory=list)
 
 
 def _section(name: str, order: int, text: str) -> SystemBlock:
@@ -220,10 +222,21 @@ def build_prompt_plan(
     runtime = build_runtime_context(workspace, tools)
     if runtime is not None:
         plan.context_items.append(runtime)
+        plan.context_records.append(
+            {"kind": "runtime", "source": "runtime", "text": runtime.text(), "order": 100}
+        )
     if workspace:
         instructions = build_instruction_context(workspace)
         if instructions is not None:
             plan.context_items.append(instructions)
+            plan.context_records.append(
+                {
+                    "kind": "instructions",
+                    "source": "workspace",
+                    "text": instructions.text(),
+                    "order": 200,
+                }
+            )
     return plan
 
 

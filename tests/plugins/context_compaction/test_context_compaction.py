@@ -422,6 +422,34 @@ async def test_compaction_uses_dsh_style_summary_checkpoint(tmp_path):
         await harness.stop()
 
 
+async def test_prunes_oversized_tool_result_before_summary(tmp_path):
+    """DSH pruner：超长 tool result 先削 head/tail，仍保留调用配对。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [
+            _msg("user", "执行一个会返回大量输出的命令"),
+            Item(type="function_call", call_id="c1", name="bash", arguments={"command": "x"}),
+            Item(
+                type="function_call_output",
+                call_id="c1",
+                content=[ContentPart(type="text", text="A" * 4000 + "B" * 12000)],
+            ),
+        ]
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        # 小窗口先触发压缩，再由 pruner 削工具输出
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted
+        output = next(i for i in result.request.items if i.type == "function_call_output")
+        assert "[... tool result middle pruned ...]" in output.text()
+        assert len(output.text()) < 4000 + 12000
+        assert any(record["action"] == "prune_tool_result" for record in result.dropped)
+    finally:
+        await harness.stop()
+
+
 async def test_plugin_falls_back_when_window_unknown(tmp_path):
     """窗口查不到时用兜底值，不会崩。"""
     harness, compactor = await _boot(tmp_path, fallback_context_window=64000)

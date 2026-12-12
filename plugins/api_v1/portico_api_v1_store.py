@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -275,6 +276,7 @@ class SessionStore:
             cursor = self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             self._conn.execute("DELETE FROM session_events WHERE session_id = ?", (session_id,))
+            self._conn.execute("DELETE FROM session_context WHERE session_id = ?", (session_id,))
         return cursor.rowcount > 0
 
     def touch_session(self, session_id: str) -> None:
@@ -434,16 +436,52 @@ class SessionStore:
         ).fetchone()
         return row["id"] if row is not None else None
 
-    def history_items(self, session_id: str) -> list[dict[str, Any]]:
+    def history_items(
+        self, session_id: str, *, after_seq: int | None = None
+    ) -> list[dict[str, Any]]:
         """会话历史条目，按序号升序；用于拼装下一次请求的 items。
 
-        工具调用与结果也在里面：它们必须成对地回到模型面前，否则厂商直接 400。
+        ``after_seq`` 是手动 compaction 的 cutoff：只取 cutoff 之后的新消息，
+        之前的旧消息由 compacted_summary 代表。
         """
+        sql = "SELECT * FROM messages WHERE session_id = ?"
+        params: list[Any] = [session_id]
+        if after_seq is not None:
+            sql += " AND seq > ?"
+            params.append(after_seq)
+        sql += " ORDER BY seq ASC, id ASC"
+        rows = self._conn.execute(sql, params).fetchall()
+        return [_item_dict(row) for row in rows]
+
+    def message_rows(self, session_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT * FROM messages WHERE session_id = ? ORDER BY seq ASC, id ASC",
+            "SELECT seq, id, item_type, role FROM messages WHERE session_id = ? ORDER BY seq ASC, id ASC",
             (session_id,),
         ).fetchall()
-        return [_item_dict(row) for row in rows]
+        return [
+            {"seq": int(row["seq"]), "id": row["id"], "item_type": row["item_type"], "role": row["role"]}
+            for row in rows
+        ]
+
+    def get_compaction(self, session_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT compacted_through_seq, compacted_summary FROM sessions WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None or row["compacted_through_seq"] is None or not row["compacted_summary"]:
+            return None
+        return {
+            "through_seq": int(row["compacted_through_seq"]),
+            "summary": row["compacted_summary"],
+        }
+
+    def set_compaction(self, session_id: str, *, summary: str, through_seq: int) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE sessions SET compacted_through_seq = ?, compacted_summary = ?, updated_at = ?"
+                " WHERE id = ?",
+                (through_seq, summary, utcnow_iso(), session_id),
+            )
 
     # ---------- 质量门缓存 ----------
 
@@ -477,6 +515,88 @@ class SessionStore:
                     utcnow_iso(),
                 ),
             )
+
+    # ---------- durable prompt context ----------
+
+    def sync_context(
+        self,
+        session_id: str,
+        entries: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Upsert active runtime/instruction contexts and deactivate stale ones.
+
+        Context is keyed by (kind, source), so a changed file/dir replaces the
+        previous baseline instead of appending duplicates on every request.
+        """
+        now = utcnow_iso()
+        desired = {(entry["kind"], entry["source"]) for entry in entries}
+        existing = {
+            (row["kind"], row["source"]): row
+            for row in self._conn.execute(
+                "SELECT * FROM session_context WHERE session_id = ?", (session_id,)
+            ).fetchall()
+        }
+        with self._conn:
+            for entry in entries:
+                kind = str(entry["kind"])
+                source = str(entry["source"])
+                text = str(entry["text"])
+                digest = hashlib.sha1(text.encode("utf-8")).hexdigest()
+                order_no = int(entry.get("order", 100))
+                row = existing.get((kind, source))
+                if row is None:
+                    self._conn.execute(
+                        "INSERT INTO session_context"
+                        " (id, session_id, kind, source, digest, text, order_no, active, created_at, updated_at)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                        (
+                            new_id("ctx"),
+                            session_id,
+                            kind,
+                            source,
+                            digest,
+                            text,
+                            order_no,
+                            now,
+                            now,
+                        ),
+                    )
+                elif row["digest"] != digest or not row["active"] or row["order_no"] != order_no:
+                    self._conn.execute(
+                        "UPDATE session_context"
+                        " SET digest = ?, text = ?, order_no = ?, active = 1, updated_at = ?"
+                        " WHERE id = ?",
+                        (digest, text, order_no, now, row["id"]),
+                    )
+            for key, row in existing.items():
+                if key not in desired and row["active"]:
+                    self._conn.execute(
+                        "UPDATE session_context SET active = 0, updated_at = ? WHERE id = ?",
+                        (now, row["id"]),
+                    )
+        return self.list_context(session_id)
+
+    def list_context(self, session_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM session_context"
+            " WHERE session_id = ? AND active = 1"
+            " ORDER BY order_no ASC, source ASC",
+            (session_id,),
+        ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "session_id": row["session_id"],
+                "kind": row["kind"],
+                "source": row["source"],
+                "digest": row["digest"],
+                "text": row["text"],
+                "order": row["order_no"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ]
 
     def usage_by_turn(self, session_id: str) -> list[dict[str, Any]]:
         """按 turn 聚合用量（M4-c）：一条助手消息带的是这一轮的总用量。"""

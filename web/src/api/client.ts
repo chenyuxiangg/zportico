@@ -209,6 +209,12 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  compactSession: (sessionId: string) =>
+    request<{ summary: string; through_seq: number; dropped_items: number }>(
+      `/sessions/${encodeURIComponent(sessionId)}/compact`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+
   deleteSession: (id: string, opts: { confirm?: boolean } = {}) =>
     request<void>(
       `/sessions/${encodeURIComponent(id)}${opts.confirm ? '?confirm=true' : ''}`,

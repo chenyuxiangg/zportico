@@ -49,6 +49,7 @@ export function ChatPage() {
   const setDraft = useUiStore((state) => state.setDraft)
 
   const [restError, setRestError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const [syncNotice, setSyncNotice] = useState<string | null>(null)
   const [pendingUser, setPendingUser] = useState<string | null>(null)
   const [view, setView] = useState<MainView>(() => {
@@ -389,6 +390,23 @@ export function ChatPage() {
   const handleSend = useCallback(async () => {
     const text = draft.trim()
     if (!text || isStreaming) return
+    setNotice(null)
+    if (text === '/compact') {
+      setDraft(activeSessionId, '')
+      if (!activeSessionId) {
+        setRestError('先选择一个会话再压缩')
+        return
+      }
+      try {
+        const result = await api.compactSession(activeSessionId)
+        setNotice(`已压缩 ${result.dropped_items} 条历史，生成摘要 checkpoint`)
+        await queryClient.invalidateQueries({ queryKey: ['messages'] })
+        await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '压缩失败')
+      }
+      return
+    }
     setDraft(activeSessionId, '')
     setPendingUser(text)
     await send({
@@ -407,6 +425,7 @@ export function ChatPage() {
     activeOverride,
     setDraft,
     send,
+    queryClient,
   ])
 
   const handleRetry = useCallback(() => {
@@ -611,6 +630,11 @@ export function ChatPage() {
             {restError ? (
               <div role="alert" className="border-b border-line bg-surface-2 px-4 py-1.5 text-13 text-bad">
                 {restError}
+              </div>
+            ) : null}
+            {notice ? (
+              <div role="status" className="border-b border-line bg-surface-2 px-4 py-1.5 text-13 text-ok">
+                {notice}
               </div>
             ) : null}
             {allPending.length > 0 ? (

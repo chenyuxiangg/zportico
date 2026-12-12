@@ -21,6 +21,7 @@ from portico.kernel.graph import (
     NodeStatus,
     NodeType,
 )
+from portico.kernel.prompt import build_prompt_plan
 from portico.kernel.tooling import SKILLS_CAPABILITY, ToolResult, ToolSpec
 from portico.kernel.types import (
     CanonicalRequest,
@@ -613,7 +614,28 @@ class GraphController:
     ) -> CanonicalRequest:
         token = uuid4().hex[:8]
         conversation_id = f"{session_id}/node/{node.id}/{state.attempt}-{token}"
-        blocks = [SystemBlock(name="node_step", text=node.step, order=40, source=PLUGIN_ID)]
+        workspace = self._session_workspace.get(session_id)
+        node_tools = self._mcp_tools(node)
+        # 子 Agent 也走同一套 DSH 式 prompt：identity/persona/tool guidance +
+        # runtime/instructions user context，然后叠加节点步骤与技能。
+        plan = build_prompt_plan(
+            workspace=workspace,
+            tools=[tool.name for tool in node_tools] or None,
+        )
+        registry = getattr(self._runtime, "system_prompt", None)
+        if registry is not None:
+            assembly = registry.assemble(
+                tools=node_tools,
+                context={"workspace": workspace, "model": node.model},
+            )
+            base_blocks = assembly.sections
+            node_tools = assembly.tools
+        else:
+            base_blocks = plan.system_blocks
+        blocks = [
+            *base_blocks,
+            SystemBlock(name="node_step", text=node.step, order=40, source=PLUGIN_ID),
+        ]
         skill_body = self._load_skill(session_id, node.skill)
         if skill_body:
             blocks.append(
@@ -621,24 +643,25 @@ class GraphController:
             )
         params = SamplingParams(reasoning_effort=node.reasoning_effort)
         metadata: dict[str, Any] = {}
-        workspace = self._session_workspace.get(session_id)
         if workspace:
             metadata["workspace"] = workspace
+        items = [
+            *plan.context_items,
+            Item(
+                type="message",
+                role="user",
+                content=[ContentPart(type="text", text=user_text)],
+            ),
+        ]
         return CanonicalRequest(
             id=f"{session_id}:{node.id}:{token}",
             trace_id=f"{session_id}:{node.id}:{token}",
             conversation_id=conversation_id,
             model=node.model or self._session_model.get(session_id, ""),
-            items=[
-                Item(
-                    type="message",
-                    role="user",
-                    content=[ContentPart(type="text", text=user_text)],
-                )
-            ],
+            items=items,
             system_blocks=blocks,
             params=params,
-            tools=self._mcp_tools(node),
+            tools=node_tools,
             metadata=metadata,
         )
 

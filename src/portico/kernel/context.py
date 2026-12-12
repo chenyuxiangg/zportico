@@ -73,6 +73,7 @@ class PluginContext:
     logger: logging.Logger
     data_dir: Path
     runtime: Any  # Kernel：内核服务句柄（请求管线、插件管理、端点挂载）
+    system_prompt: Any = None  # SystemPromptRegistry（插件可注册 section）
 
 
 __all__ = ["PluginContext", "ScopedCapabilities", "ScopedEvents"]
