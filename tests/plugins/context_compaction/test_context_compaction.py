@@ -363,6 +363,65 @@ async def test_plugin_uses_configured_context_window_override(tmp_path):
         await harness.stop()
 
 
+async def test_compaction_keeps_original_and_latest_user_task(tmp_path):
+    """压缩不能把用户任务裁掉：首条原始任务和最新指令都必须保留。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [_msg("user", "原始任务：给对话界面加轮次跳转")] + [
+            _msg("assistant", "中间工具输出" * 80) for _ in range(20)
+        ] + [_msg("user", "最新指令：先看 DSH 的实现")]
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted
+        texts = [item.text() for item in result.request.items]
+        assert "原始任务：给对话界面加轮次跳转" in texts
+        assert "最新指令：先看 DSH 的实现" in texts
+    finally:
+        await harness.stop()
+
+
+async def test_compaction_uses_dsh_style_summary_checkpoint(tmp_path):
+    """参考 DSH：旧跨度替换成模型生成的结构化 checkpoint，而不是直接丢掉任务。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = """## Primary Request and Intent
+- Add turn jump navigation to the chat UI, following DSH.
+## Key Technical Concepts
+- React, MessageList, DSH turn outline.
+## Files and Code
+- web/src/features/chat/MessageList.tsx
+## Errors and Fixes
+- (none)
+## Pending Jobs
+- Implement the turn outline.
+## Current Work
+- Read the existing chat UI and DSH behavior.
+## Next Step
+- Add the turn navigation component.
+## Critical Context
+- User asked to reference DSH."""
+        items = [_msg("user", "给对话界面加轮次跳转，参考 DSH")] + [
+            _msg("assistant", "中间工具输出" * 80) for _ in range(20)
+        ]
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.summary_text
+        assert result.request.items[0].text().startswith("This is an automatically generated checkpoint")
+        assert "<compacted-summary>" in result.request.items[0].text()
+        assert result.estimated_tokens_after < result.estimated_tokens_before
+        # 摘要请求确实包含了被裁剪的原始任务
+        summary_req = harness.fake_llm.requests[-1]
+        assert "给对话界面加轮次跳转，参考 DSH" in summary_req.items[0].text()
+    finally:
+        await harness.stop()
+
+
 async def test_plugin_falls_back_when_window_unknown(tmp_path):
     """窗口查不到时用兜底值，不会崩。"""
     harness, compactor = await _boot(tmp_path, fallback_context_window=64000)

@@ -2509,6 +2509,8 @@ class Plugin(PluginBase):
                 "estimated_tokens_before": payload.get("estimated_tokens_before"),
                 "estimated_tokens_after": payload.get("estimated_tokens_after"),
                 "context_window": payload.get("context_window"),
+                "summarized": bool(payload.get("summarized")),
+                "summary_chars": int(payload.get("summary_chars") or 0),
                 "dropped": payload.get("dropped") or [],
             }
         )

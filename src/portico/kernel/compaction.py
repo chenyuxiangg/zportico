@@ -68,6 +68,8 @@ class CompactionResult:
     estimated_tokens_after: int = 0
     context_window: int = 0
     trigger: CompactionTrigger = "pressure"
+    #: 模型生成的摘要 checkpoint；为空表示走裁剪或未压缩。
+    summary_text: str | None = None
 
     @property
     def compacted(self) -> bool:
@@ -82,6 +84,8 @@ class CompactionResult:
             "estimated_tokens_before": self.estimated_tokens_before,
             "estimated_tokens_after": self.estimated_tokens_after,
             "context_window": self.context_window,
+            "summarized": bool(self.summary_text),
+            "summary_chars": len(self.summary_text or ""),
             "dropped": self.dropped,
         }
 
@@ -264,6 +268,7 @@ def truncate_oversized_items(
     *,
     budget: int,
     keep_tail_items: int,
+    protected_indexes: set[int] | None = None,
 ) -> tuple[list[Item], list[dict[str, Any]]]:
     """保底内容本身就超预算时，截断最长消息的正文。
 
@@ -282,7 +287,12 @@ def truncate_oversized_items(
 
     # 所有超长的消息都可能是候选——包括最近的几条：
     # 保护区不是绝对的，里面某条自己就比窗口还大时，照样得截。
-    candidates = [(index, costs[index]) for index in range(len(items)) if costs[index] > 0]
+    protected = protected_indexes or set()
+    candidates = [
+        (index, costs[index])
+        for index in range(len(items))
+        if costs[index] > 0 and index not in protected
+    ]
     if not candidates:
         return items, []
 

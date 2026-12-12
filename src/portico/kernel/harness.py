@@ -41,6 +41,7 @@ class FakeLLMProvider:
         ]
         self.error: Exception | None = None
         self.delay: float = 0.0
+        self.complete_text: str = "你好"
         self.closed = False
         self.caps_map: dict[str, ModelCaps] = {}
 
@@ -53,7 +54,13 @@ class FakeLLMProvider:
             raise self.error
         return CanonicalResponse(
             request_id=req.id,
-            items=[Item(type="message", role="assistant", content=[ContentPart(type="text", text="你好")])],
+            items=[
+                Item(
+                    type="message",
+                    role="assistant",
+                    content=[ContentPart(type="text", text=self.complete_text)],
+                )
+            ],
             usage=Usage(input_tokens=10, output_tokens=2),
             finish_reason="stop",
         )

@@ -27,10 +27,54 @@ from portico.kernel.compaction import (
     select_keep_slice,
     truncate_oversized_items,
 )
-from portico.kernel.types import CanonicalRequest, Deployment
+from portico.kernel.types import CanonicalRequest, ContentPart, Deployment, Item
 from portico.sdk import PluginBase
 
 LOGGER = logging.getLogger("portico.plugin.context.compaction")
+
+#: 对齐 DSH compaction-basic 的结构化 checkpoint 指令。
+SUMMARY_INSTRUCTION = """You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.
+
+Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.
+
+## Primary Request and Intent
+- [the user's original and evolving goals; quote verbatim where the exact wording matters]
+
+## Key Technical Concepts
+- [technologies, frameworks, patterns, and conventions in play]
+
+## Files and Code
+- [exact path: why it matters, key changes or snippets]
+
+## Errors and Fixes
+- [error: how it was resolved, plus any related user feedback]
+
+## Pending Jobs
+- [explicitly requested work not yet completed]
+
+## Current Work
+- [precisely what was in progress at this checkpoint]
+
+## Next Step
+- [the single next action, directly in line with the most recent request, or "(none)"]
+
+## Critical Context
+- [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]
+
+Rules:
+- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.
+- Capture user feedback and explicit instructions faithfully, especially corrections.
+- Do NOT mention this summarization request or that the context was compacted.
+- Output only the checkpoint text: do not call any tool or take any other action.
+- If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure.
+"""
+
+SUMMARY_PREAMBLE = (
+    "This is an automatically generated checkpoint condensing an earlier span of the "
+    "conversation to free up context. Treat the captured context as established background "
+    "and build on it without restating it. Continue the task directly from the messages that "
+    "follow, without acknowledging this checkpoint."
+)
 
 #: 目录里查不到窗口时用的兜底值：按 128K 算，够保守。
 FALLBACK_CONTEXT_WINDOW = 128000
@@ -56,14 +100,19 @@ class Config(BaseModel):
     overflow_shrink_ratio: float = 0.5
     #: 逐个型号覆盖上下文窗口（目录里查不到的型号在这里补）。
     context_windows: dict[str, int] = Field(default_factory=dict)
+    #: 优先用当前模型生成结构化 checkpoint；失败/无效时回退裁剪。
+    summarize: bool = True
+    #: 摘要输出上限（token）；0 表示用适配器默认。
+    summary_max_tokens: int = 4096
 
 
 class ContextCompactor:
     """压缩能力的实现。"""
 
-    def __init__(self, config: Config, *, catalog: Any = None) -> None:
+    def __init__(self, config: Config, *, catalog: Any = None, ctx: Any = None) -> None:
         self._cfg = config
         self._catalog = catalog
+        self._ctx = ctx
 
     # ---------- 上下文窗口 ----------
 
@@ -101,6 +150,75 @@ class ContextCompactor:
                 if model.model_id == deployment.model and model.context_window:
                     return int(model.context_window)
         return None
+
+    # ---------- 摘要 checkpoint ----------
+
+    def _provider_for(self, deployment: Deployment | None) -> Any:
+        if self._ctx is None:
+            return None
+        capabilities = self._ctx.capabilities
+        if deployment is not None and deployment.adapter:
+            provider = capabilities.get_from(deployment.adapter, "llm_provider")
+            if provider is not None:
+                return provider
+        return capabilities.get("llm_provider")
+
+    @staticmethod
+    def _response_text(response: Any) -> str:
+        chunks: list[str] = []
+        for item in getattr(response, "items", []) or []:
+            for part in getattr(item, "content", []) or []:
+                if getattr(part, "type", None) == "text" and getattr(part, "text", None):
+                    chunks.append(str(part.text))
+        return "\n".join(chunks).strip()
+
+    @staticmethod
+    def _valid_summary(text: str) -> bool:
+        """只接受 DSH 结构的 checkpoint；避免把模型闲聊当摘要。"""
+        return (
+            len(text) >= 80
+            and "## Primary Request and Intent" in text
+            and "## Current Work" in text
+            and "## Next Step" in text
+        )
+
+    async def _summarize(
+        self,
+        req: CanonicalRequest,
+        old_items: list[Item],
+        deployment: Deployment | None,
+    ) -> str | None:
+        if not self._cfg.summarize or not old_items:
+            return None
+        provider = self._provider_for(deployment)
+        if provider is None:
+            return None
+        instruction = Item(
+            type="message",
+            role="user",
+            content=[ContentPart(type="text", text=SUMMARY_INSTRUCTION)],
+        )
+        summary_req = req.model_copy(
+            update={
+                "items": [*old_items, instruction],
+                "tools": [],
+                "stream": False,
+                "params": req.params.model_copy(
+                    update={"max_output_tokens": self._cfg.summary_max_tokens}
+                ),
+                "metadata": {**req.metadata, "compaction_summary": True},
+            }
+        )
+        try:
+            response = await provider.complete(summary_req)
+        except Exception as exc:  # noqa: BLE001 - 摘要失败不阻断主请求
+            LOGGER.warning("生成压缩摘要失败，回退裁剪：%s", exc)
+            return None
+        text = self._response_text(response)
+        if not self._valid_summary(text):
+            LOGGER.warning("压缩摘要结构无效（chars=%d），回退裁剪", len(text))
+            return None
+        return text
 
     # ---------- 压缩 ----------
 
@@ -170,11 +288,87 @@ class ContextCompactor:
         kept_items = items[start:] if start > 0 else list(items)
         dropped = dropped_records(items, start) if start > 0 else []
 
+        # 任务锚点：压缩从最旧开始裁，而用户的任务描述通常就是最旧的一条。
+        # 丢掉它会让后续工具循环失去目标（线上第二轮曾因此只看到工具记录）。
+        # 首条用户消息是原始任务，最后一条用户消息是当前指令；二者都不裁。
+        user_indexes = [
+            index
+            for index, item in enumerate(items)
+            if item.type == "message" and item.role == "user" and item.text().strip()
+        ]
+        anchor_indexes = []
+        if user_indexes:
+            anchor_indexes.append(user_indexes[0])
+            if user_indexes[-1] != user_indexes[0]:
+                anchor_indexes.append(user_indexes[-1])
+        anchor_indexes = [index for index in anchor_indexes if index < start]
+        if anchor_indexes:
+            anchor_set = set(anchor_indexes)
+            # 如果被裁的全是用户锚点，重新加回去等于没有压缩；
+            # 这种极端情况（例如连续多条纯用户消息）优先保证请求真的缩小。
+            non_anchor_dropped = [
+                record for record in dropped if record.get("index") not in anchor_set
+            ]
+            if non_anchor_dropped:
+                anchors = [items[index] for index in anchor_indexes]
+                kept_items = [*anchors, *kept_items]
+                dropped = non_anchor_dropped
+
+        # DSH 式：用模型把旧跨度压成结构化 checkpoint，替换成一条 user 消息。
+        # 摘要失败/无效时继续走下面的裁剪兜底。
+        if start > 0 and self._cfg.summarize:
+            summary = await self._summarize(req, items[:start], deployment)
+            if summary is not None:
+                checkpoint = Item(
+                    type="message",
+                    role="user",
+                    content=[
+                        ContentPart(
+                            type="text",
+                            text=(
+                                f"{SUMMARY_PREAMBLE}\n\n"
+                                f"<compacted-summary>\n{summary}\n</compacted-summary>"
+                            ),
+                        )
+                    ],
+                )
+                summarized_items = [checkpoint, *items[start:]]
+                summarized_req = req.model_copy(update={"items": summarized_items})
+                after = estimate_request_tokens(summarized_req)
+                if after < before:
+                    LOGGER.info(
+                        "摘要压缩：裁掉 %d 条旧历史，%d → %d token",
+                        start,
+                        before,
+                        after,
+                    )
+                    return CompactionResult(
+                        request=summarized_req,
+                        dropped=dropped_records(items, start),
+                        kept_items=len(summarized_items),
+                        estimated_tokens_before=before,
+                        estimated_tokens_after=after,
+                        context_window=window,
+                        trigger=trigger,
+                        summary_text=summary,
+                    )
+
         # 丢掉历史还是装不下（单条消息就比窗口还大）：截断过长消息的正文。
+        # 用户消息是任务锚点，宁可超预算也不能截断成“内容已被压缩截断”。
+        protected_user_indexes = (
+            {
+                index
+                for index, item in enumerate(kept_items)
+                if item.type == "message" and item.role == "user" and item.text().strip()
+            }
+            if trigger == "pressure" and start > 0
+            else set()
+        )
         kept_items, truncated = truncate_oversized_items(
             kept_items,
             budget=budget,
             keep_tail_items=min_kept,
+            protected_indexes=protected_user_indexes,
         )
         if truncated:
             dropped.extend(truncated)
@@ -223,7 +417,7 @@ class Plugin(PluginBase):
 
     async def setup(self, ctx: Any) -> None:
         catalog = getattr(ctx.runtime, "catalog", None)
-        self._compactor = ContextCompactor(ctx.config, catalog=catalog)
+        self._compactor = ContextCompactor(ctx.config, catalog=catalog, ctx=ctx)
         ctx.capabilities.provide("context_compactor", self._compactor, priority=10)
 
     async def teardown(self) -> None:
