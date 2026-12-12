@@ -58,13 +58,13 @@
 - [x] Playwright 脚手架 + 假 LLM + 临时 data/config
 - [x] 覆盖登录、发消息、审批卡出现、批准后继续（3 passed）
 - [x] 审批后恢复（假 LLM 用 function_call_output 识别工具结果，本地 3 passed）
-- [ ] 刷新滚动、轨迹、项目同步、设置移动端
-- [ ] `npm run e2e` 进 CI（容器内 Chromium/Playwright 仍不稳定，未合并进 workflow）
+- [ ] 刷新滚动、轨迹、项目同步、设置移动端（下一批）
+- [x] `npm run e2e` 进 CI（dev 镜像 Chromium + 3 条 E2E，v0.1.28 实测 success）
 - [ ] 隔离预览实例（临时端口/data）
 
 验收：UI 改动在合并前能真实浏览器跑通；截图/失败 trace 可查。
 
-### Stage 3：agent self_check
+### Stage 3：agent self_check（工具已完成，预览待做）
 
 - [x] 审批工具 `self_check`：宿主机跑 quality_gate_commands
 - [x] 返回结构化结果；失败摘要回灌 agent
