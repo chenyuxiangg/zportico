@@ -109,6 +109,14 @@ class AgentState:
     def get_goal(self, session_id: str) -> Goal | None:
         return self._store.get_goal(session_id)
 
+    def bump_goal_round(self, session_id: str) -> Goal | None:
+        goal = self._store.get_goal(session_id)
+        if goal is None or goal.phase != "active":
+            return goal
+        goal = goal.model_copy(update={"rounds_started": goal.rounds_started + 1})
+        self._store.save_goal(session_id, goal)
+        return goal
+
     def render_todos(self, session_id: str) -> str:
         todos = self.list_todos(session_id)
         if not todos:

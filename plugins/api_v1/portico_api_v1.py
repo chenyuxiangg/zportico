@@ -1883,6 +1883,19 @@ class Plugin(PluginBase):
             }
 
         @router.get(
+            "/sessions/{session_id}/goal",
+            summary="当前会话 goal（续轮状态）",
+            responses=ERROR_RESPONSES,
+        )
+        async def get_goal(request: Request, session_id: str) -> dict[str, Any]:
+            del request
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            state = self._ctx.capabilities.get("agent_state")
+            goal = state.get_goal(session_id) if state is not None else None
+            return {"goal": goal.model_dump() if goal is not None else None}
+
+        @router.get(
             "/sessions/{session_id}/usage/turns",
             response_model=UsageTurnsOut,
             summary="按轮用量（ADE M4-c：每 turn 的 token 与费用）",
@@ -2404,6 +2417,11 @@ class Plugin(PluginBase):
         metadata.pop("workspace", None)
         if session.get("workspace"):
             metadata["workspace"] = session["workspace"]
+
+        # goal 续轮计数：每轮用户/继续请求推进一次；达到 max 后前端不再提供继续。
+        state_for_goal = self._ctx.capabilities.get("agent_state")
+        if state_for_goal is not None and not resuming and not body.resume:
+            state_for_goal.bump_goal_round(session_id)
 
         # DSH 式 prompt：system sections + runtime/instructions user context。
         default_blocks: list[SystemBlock] = []

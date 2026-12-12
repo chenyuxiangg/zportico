@@ -88,6 +88,13 @@ export function ChatPage() {
     queryKey: ['projects'],
     queryFn: api.listProjects,
   })
+  const goalQuery = useQuery({
+    queryKey: ['goal', activeSessionId],
+    queryFn: () => api.getGoal(activeSessionId ?? ''),
+    enabled: Boolean(activeSessionId),
+    refetchInterval: 5_000,
+    retry: false,
+  })
   const workspacesQuery = useQuery({
     queryKey: ['workspaces'],
     queryFn: api.workspaces,
@@ -158,6 +165,7 @@ export function ChatPage() {
       void queryClient.invalidateQueries({ queryKey: ['sessions'] })
       void queryClient.invalidateQueries({ queryKey: ['tool-approvals'] })
       void queryClient.invalidateQueries({ queryKey: ['worktree'] })
+      void queryClient.invalidateQueries({ queryKey: ['goal'] })
     },
   })
 
@@ -408,6 +416,19 @@ export function ChatPage() {
     [activeSessionId, setActiveSessionId, queryClient, reset],
   )
 
+  const handleContinueGoal = useCallback(() => {
+    if (!activeSessionId || isStreaming) return
+    setNotice(null)
+    setPendingUser('继续推进当前目标…')
+    void send({
+      text: '继续推进当前目标。先核对 goal 状态和已有证据，再执行下一步；不要重复已完成的工作。',
+      sessionId: activeSessionId,
+      model: selectedModel,
+      tools: activeTools,
+      overrides: activeOverride,
+    })
+  }, [activeSessionId, isStreaming, selectedModel, activeTools, activeOverride, send])
+
   const handleSend = useCallback(async () => {
     const text = draft.trim()
     if (!text || isStreaming) return
@@ -656,6 +677,22 @@ export function ChatPage() {
             {notice ? (
               <div role="status" className="border-b border-line bg-surface-2 px-4 py-1.5 text-13 text-ok">
                 {notice}
+              </div>
+            ) : null}
+            {goalQuery.data?.goal?.phase === 'active' ? (
+              <div role="status" className="flex items-center gap-2 border-b border-line bg-surface-2 px-4 py-1.5 text-11.5 text-ink-3">
+                <span className="min-w-0 flex-1 truncate">
+                  Goal：{goalQuery.data.goal.objective} · 第 {goalQuery.data.goal.rounds_started}
+                  {goalQuery.data.goal.max_rounds ? `/${goalQuery.data.goal.max_rounds}` : ''} 轮
+                </span>
+                <button
+                  type="button"
+                  onClick={handleContinueGoal}
+                  disabled={isStreaming || Boolean(goalQuery.data.goal.max_rounds && goalQuery.data.goal.rounds_started >= goalQuery.data.goal.max_rounds)}
+                  className="shrink-0 rounded-[6px] border border-line-strong px-2 py-0.5 text-[11px] text-ink-2 hover:bg-surface disabled:opacity-40"
+                >
+                  继续目标
+                </button>
               </div>
             ) : null}
             {allPending.length > 0 ? (

@@ -198,6 +198,15 @@ export interface FileContentResponse {
   truncated: boolean
 }
 
+/** 会话 goal（GET /sessions/{id}/goal）。 */
+export interface Goal {
+  objective: string
+  phase: 'active' | 'paused' | 'complete' | 'blocked'
+  rounds_started: number
+  max_rounds: number | null
+  blocked_reason: string | null
+}
+
 /** 游标分页的一页。 */
 export interface Page<T> {
   items: T[]

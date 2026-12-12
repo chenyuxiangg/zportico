@@ -92,3 +92,19 @@ async def test_goal_crud_and_prompt_render(tmp_path: Path):
         assert "complete" in state.render_goal("s1")
     finally:
         await harness.stop()
+
+
+async def test_goal_round_bump_stops_after_complete(tmp_path: Path):
+    harness = PluginHarness(root=tmp_path)
+    await harness.start()
+    try:
+        await harness.load(TOOL_RUNTIME_DIR)
+        await harness.load(STATE_DIR)
+        state = harness.kernel.capabilities.require("agent_state")
+        state._store.save_goal("s1", __import__("portico_agent_state").Goal(objective="x", max_rounds=2))
+        assert state.bump_goal_round("s1").rounds_started == 1
+        assert state.bump_goal_round("s1").rounds_started == 2
+        state._store.save_goal("s1", state.get_goal("s1").model_copy(update={"phase": "complete"}))
+        assert state.bump_goal_round("s1").rounds_started == 2
+    finally:
+        await harness.stop()

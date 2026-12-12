@@ -255,6 +255,11 @@ export const api = {
     }),
 
   /** 每轮用量（M4-c）：token / 费用 / step 数 + 会话总计。 */
+  getGoal: (id: string) =>
+    request<{ goal: import('./types').Goal | null }>(
+      `/sessions/${encodeURIComponent(id)}/goal`,
+    ),
+
   usageTurns: (id: string) =>
     request<UsageTurnsResponse>(`/sessions/${encodeURIComponent(id)}/usage/turns`),
 
