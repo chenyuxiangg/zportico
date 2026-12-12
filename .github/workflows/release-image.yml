@@ -54,6 +54,17 @@ jobs:
           password=$(printf '%s' "$ACR_PASSWORD" | tr -d '\r\n')
           printf '%s' "$password" | docker login --username "$username" --password-stdin "$REGISTRY"
 
+      - name: Build and test dev image
+        run: |
+          set -eu
+          cd "$GITHUB_WORKSPACE"
+          docker build --provenance=false --target dev \
+            --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+            --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+            --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+            -t "${IMAGE}:dev" .
+          docker run --rm "${IMAGE}:dev" sh -c 'cd /app && PYTHONPATH=src python -m pytest tests -q && cd web && npx tsc --noEmit && npx vitest run'
+
       - name: Build image
         run: |
           set -eu
@@ -69,6 +80,7 @@ jobs:
       - name: Push image to ACR
         run: |
           set -eu
+          docker push "${IMAGE}:dev"
           docker push "${IMAGE}:${TAG}"
           docker push "${IMAGE}:latest"
           docker manifest inspect "${IMAGE}:${TAG}" | sed -n '1,12p'

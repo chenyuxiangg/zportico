@@ -628,6 +628,77 @@ async def _git_sync(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
     )
 
 
+async def _self_check(
+    fs: WorkspaceFS,
+    commands: list[dict[str, Any]],
+    *,
+    timeout_s: float,
+) -> ToolResult:
+    """在宿主机侧按配置顺序跑质量门，返回逐项结果供 agent 自己修。"""
+    if not commands:
+        raise ToolError("no_quality_gate", "未配置 quality_gate_commands，无法运行质量门。")
+    root = fs.root
+    checks: list[dict[str, Any]] = []
+    all_passed = True
+    for index, item in enumerate(commands):
+        name = str(item.get("name") or f"check-{index + 1}").strip()
+        command = str(item.get("command") or "").strip()
+        if not command:
+            continue
+        limit = float(item.get("timeout_s") or timeout_s)
+        started = time.monotonic()
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            "HOME": str(root),
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+            "TMPDIR": "/tmp",
+            "PYTHONPATH": "src",
+            "CI": "1",
+        }
+        proc = await asyncio.create_subprocess_shell(
+            command,
+            cwd=str(root),
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        timed_out = False
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=limit)
+        except TimeoutError:
+            timed_out = True
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            stdout, stderr = await proc.communicate()
+        code = proc.returncode if proc.returncode is not None else -1
+        passed = code == 0 and not timed_out
+        all_passed = all_passed and passed
+        checks.append(
+            {
+                "name": name,
+                "command": command,
+                "passed": passed,
+                "exit_code": code,
+                "timed_out": timed_out,
+                "duration_ms": int((time.monotonic() - started) * 1000),
+                "output": _head_tail(stdout + stderr).decode("utf-8", errors="replace"),
+            }
+        )
+        if not passed:
+            break
+    lines: list[str] = []
+    for check in checks:
+        mark = "PASS" if check["passed"] else "FAIL"
+        lines.append(f"[{mark}] {check['name']} ({check['duration_ms']}ms)")
+        if not check["passed"]:
+            lines.append(check["output"][-4000:])
+    lines.append(f"[self_check: {'PASS' if all_passed else 'FAIL'}]")
+    return ToolResult(value="\n".join(lines), meta={"passed": all_passed, "checks": checks})
+
+
 # ---------- 规格 ----------
 
 
@@ -769,6 +840,12 @@ def _specs(cfg: Config, *, allow_bash: bool) -> list[ToolSpec]:
             "requires_approval": True,
             "timeout_s": 240.0,
         },
+        "self_check": {
+            "description": "在宿主机侧按 quality_gate_commands 跑 pytest/ruff/tsc/vitest/build 等质量门，返回逐项结果。需要人工确认；由部署方配置命令。",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+            "requires_approval": True,
+            "timeout_s": 900.0,
+        },
     }
     names = [name for name in cfg.enabled_tools if name in defs and (allow_bash or name != "bash")]
     return [ToolSpec(name=name, provider=PLUGIN_ID, **defs[name]) for name in names]
@@ -783,7 +860,7 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled_tools: list[str] = Field(
-        default_factory=lambda: ["read", "glob", "grep", "write", "edit", "bash", "git_push", "git_sync"]
+        default_factory=lambda: ["read", "glob", "grep", "write", "edit", "bash", "git_push", "git_sync", "self_check"]
     )
     #: 与内核 agent.allow_bash_sandbox 取与：任一层关掉都不注册 bash（fail-closed）。
     allow_bash: bool = True
@@ -820,10 +897,14 @@ class CodeTools:
         allow_bash: bool,
         logger: logging.Logger | None = None,
         backend: ZgraphBackend | None = None,
+        quality_gate_commands: list[dict[str, Any]] | None = None,
+        quality_gate_timeout_s: float = 900.0,
     ) -> None:
         self._cfg = cfg
         self._logger = logger
         self._backend = backend
+        self._quality_gate_commands = list(quality_gate_commands or [])
+        self._quality_gate_timeout_s = quality_gate_timeout_s
         self._specs = _specs(cfg, allow_bash=allow_bash)
         self._timeouts = {spec.name: spec.timeout_s for spec in self._specs}
 
@@ -860,6 +941,12 @@ class CodeTools:
                 return await _git_push(arguments, fs)
             if name == "git_sync":
                 return await _git_sync(arguments, fs)
+            if name == "self_check":
+                return await _self_check(
+                    fs,
+                    self._quality_gate_commands,
+                    timeout_s=self._quality_gate_timeout_s,
+                )
         except ToolError as exc:
             raise ValueError(f"[{exc.code}] {exc.message}") from exc
         except GatewayError as exc:
@@ -949,7 +1036,12 @@ class Plugin(PluginBase):
                 except ToolError as exc:
                     ctx.logger.warning("zgraph-tool-exec 探测失败（%s），回退 Python 执行器。", exc)
         self._provider = CodeTools(
-            effective_cfg, allow_bash=allow_bash, logger=ctx.logger, backend=backend
+            effective_cfg,
+            allow_bash=allow_bash,
+            logger=ctx.logger,
+            backend=backend,
+            quality_gate_commands=list(getattr(agent, "quality_gate_commands", []) or []),
+            quality_gate_timeout_s=float(getattr(agent, "quality_gate_timeout_s", 900) or 900),
         )
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, self._provider, priority=20)
 

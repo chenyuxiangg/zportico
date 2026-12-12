@@ -454,5 +454,8 @@ def test_self_dev_requires_quality_gate(writer: SettingsWriter, tmp_path: Path) 
     with pytest.raises(SettingsError, match="self_dev"):
         writer.write_agent(payload)
     payload["quality_gate_commands"] = [{"name": "pytest", "command": "pytest -q"}]
+    with pytest.raises(SettingsError, match="self_dev_repo"):
+        writer.write_agent(payload)
+    payload["self_dev_repo"] = "git@github.com:chenyuxiangg/zportico.git"
     writer.write_agent(payload)
     assert writer._load_config().agent.self_dev is True

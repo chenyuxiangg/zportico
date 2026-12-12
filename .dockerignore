@@ -9,7 +9,6 @@ __pycache__
 .mypy_cache
 data
 docs
-tests
 web/node_modules
 web/dist
 plugins/tools_code/bin
