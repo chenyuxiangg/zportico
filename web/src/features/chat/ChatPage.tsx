@@ -29,6 +29,7 @@ import { TopBar, type MainView } from './TopBar'
 import { UsageView } from './UsageView'
 import { useChatStream } from './useChatStream'
 import { SettingsPage } from '../settings/SettingsPage'
+import { GraphModelsDialog } from '../graph/GraphModelsDialog'
 
 /**
  * ADE 主界面（v2）：左会话 / 中对话·轨迹·用量 / 右文件·Worktree。
@@ -71,6 +72,7 @@ export function ChatPage() {
   const isMobile = useMediaQuery(MOBILE_QUERY)
   const [panelOpen, setPanelOpen] = useState(false)
   const [graphModelId, setGraphModelId] = useState('')
+  const [graphModelsOpen, setGraphModelsOpen] = useState(false)
 
   // 手机上会话列表是抽屉：进入窄屏时先收起（桌面偏好可能把它持久化成 true）
   useEffect(() => {
@@ -562,6 +564,7 @@ export function ChatPage() {
               graphModels={graphModelsQuery.data?.models ?? []}
               graphModelId={graphModelId}
               onGraphModelChange={setGraphModelId}
+              onOpenGraphModels={() => setGraphModelsOpen(true)}
             />
           </div>
         </div>
@@ -583,6 +586,7 @@ export function ChatPage() {
           graphModels={graphModelsQuery.data?.models ?? []}
           graphModelId={graphModelId}
           onGraphModelChange={setGraphModelId}
+          onOpenGraphModels={() => setGraphModelsOpen(true)}
         />
       ) : null}
 
@@ -695,6 +699,8 @@ export function ChatPage() {
           onCreated={(project) => void handleProjectCreated(project)}
         />
       ) : null}
+
+      <GraphModelsDialog open={graphModelsOpen} onClose={() => setGraphModelsOpen(false)} />
 
       {!settingsOpen && !isMobile ? <RightPanel session={activeSession} /> : null}
       {!settingsOpen && isMobile && panelOpen ? (

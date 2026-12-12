@@ -28,6 +28,7 @@ import type {
   MergeResponse,
   FileListResponse,
   FileContentResponse,
+  GraphModelDetail,
   GraphModelSummary,
   GraphSnapshot,
   UsageTurnsResponse,
@@ -144,6 +145,26 @@ export const api = {
   // ---------- 图模型（zportico_with_graph） ----------
 
   listGraphModels: () => request<{ models: GraphModelSummary[] }>('/graph-models'),
+
+  getGraphModel: (id: string) =>
+    request<GraphModelDetail>(`/graph-models/${encodeURIComponent(id)}`),
+
+  createGraphModel: (body: unknown) =>
+    request<GraphModelSummary>('/graph-models', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateGraphModel: (id: string, body: unknown) =>
+    request<GraphModelSummary>(`/graph-models/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
+  deleteGraphModel: (id: string) =>
+    request<{ deleted: string }>(`/graph-models/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 
   /** 会话图运行态快照；未绑定图（404）返回 null。 */
   getSessionGraph: async (id: string): Promise<GraphSnapshot | null> => {

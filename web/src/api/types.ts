@@ -624,3 +624,10 @@ export interface GraphSnapshot {
   nodes: Record<string, GraphNodeSnapshot>
   edges: Record<string, GraphEdgeSnapshot>
 }
+
+export interface GraphModelDetail extends GraphModelSummary {
+  dsl_json: string
+  review_node: string | null
+  nodes: string[]
+  edges: Array<{ id: string; from: string; to: string; to_port: string }>
+}

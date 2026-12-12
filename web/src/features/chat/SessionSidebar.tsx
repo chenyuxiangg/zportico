@@ -23,6 +23,7 @@ interface SessionSidebarProps {
   graphModels?: GraphModelSummary[]
   graphModelId?: string
   onGraphModelChange?: (id: string) => void
+  onOpenGraphModels?: () => void
 }
 
 function SessionRow({
@@ -152,6 +153,7 @@ export function SessionSidebar({
   graphModels = [],
   graphModelId = '',
   onGraphModelChange,
+  onOpenGraphModels,
 }: SessionSidebarProps) {
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -384,6 +386,17 @@ export function SessionSidebar({
         >
           <Settings className="h-[20px] w-[20px]" strokeWidth={1.6} aria-hidden="true" />
         </button>
+        {onOpenGraphModels ? (
+          <button
+            type="button"
+            onClick={onOpenGraphModels}
+            aria-label="图模型"
+            title="图模型"
+            className="flex h-9 items-center justify-center rounded-[8px] px-2 text-[11.5px] text-ink-2 hover:bg-surface hover:text-ink"
+          >
+            图模型
+          </button>
+        ) : null}
         <span
           className="ml-auto max-w-[110px] truncate text-[11px] text-ink-3"
           title={workspaceLabel ?? ''}
