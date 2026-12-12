@@ -1,0 +1,30 @@
+{
+  "id": "software_sop",
+  "version": "1.0",
+  "name": "软件工程 SOP",
+  "description": "示例：需求澄清 → 技术方案 → 自动复盘",
+  "failure_policy": "fail",
+  "review": { "enabled": true },
+  "nodes": [
+    { "id": "enter", "type": "enter", "name": "入口" },
+    {
+      "id": "clarify",
+      "type": "step",
+      "name": "需求澄清",
+      "step": "与用户澄清需求与验收标准，输出 JSON 需求清单。"
+    },
+    {
+      "id": "design",
+      "type": "step",
+      "name": "技术方案",
+      "step": "基于需求清单输出技术方案（JSON）。",
+      "inputs": [{ "port": "in", "required": true }]
+    },
+    { "id": "end", "type": "end", "name": "终点", "inputs": [{ "port": "in" }] }
+  ],
+  "edges": [
+    { "id": "e1", "from": "enter", "to": "clarify" },
+    { "id": "e2", "from": "clarify", "to": "design" },
+    { "id": "e3", "from": "design", "to": "end" }
+  ]
+}

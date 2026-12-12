@@ -301,7 +301,7 @@ plugins/mcp_runtime/           <span class="syn-c">← 新增：MCP 管理插件
         <div class="code">
           <div class="code-h"><span>graph.json · 示例（enter/end + step + subgraph）</span><button type="button" data-copy>复制</button></div>
           <pre><code>{
-  <span class="syn-k">"id"</span>: <span class="syn">"software-sop"</span>,                    <span class="syn-c">// 全局唯一引用键（子图引用它；文件图缺省=文件名去扩展名）</span>
+  <span class="syn-k">"id"</span>: <span class="syn">"software_sop"</span>,                    <span class="syn-c">// 全局唯一引用键（子图引用它；文件图缺省=文件名去扩展名）</span>
   <span class="syn-k">"version"</span>: <span class="syn">"1.0"</span>,
   <span class="syn-k">"name"</span>: <span class="syn">"软件工程 SOP"</span>,
   <span class="syn-k">"failure_policy"</span>: <span class="syn">"fail"</span>,                  <span class="syn-c">// "fail"（缺省）| "recover"</span>
@@ -615,14 +615,14 @@ _TRANSITIONS = { (Pending,WaitingHuman), (Pending,Ready), (Pending,Cancelled), (
         <div class="code">
           <div class="code-h"><span>examples · 关键端点请求/响应</span><button type="button" data-copy>复制</button></div>
           <pre><code><span class="syn-c">// POST /api/v1/graph-models（body = GraphDefinition §5 全文）→ 201</span>
-{ <span class="syn-k">"id"</span>: <span class="syn">"software-sop"</span>, <span class="syn-k">"graph_hash"</span>: <span class="syn">"3f9a..."</span>,
+{ <span class="syn-k">"id"</span>: <span class="syn">"software_sop"</span>, <span class="syn-k">"graph_hash"</span>: <span class="syn">"3f9a..."</span>,
   <span class="syn-k">"node_count"</span>: 4, <span class="syn-k">"edge_count"</span>: 3, <span class="syn-k">"review_injected"</span>: <span class="syn-b">true</span> }
 
 <span class="syn-c">// POST /api/v1/sessions/{id}/graph   → 200</span>
-{ <span class="syn-k">"session_id"</span>: <span class="syn">"..."</span>, <span class="syn-k">"graph_model_id"</span>: <span class="syn">"software-sop"</span>, <span class="syn-k">"status"</span>: <span class="syn">"Running"</span> }
+{ <span class="syn-k">"session_id"</span>: <span class="syn">"..."</span>, <span class="syn-k">"graph_model_id"</span>: <span class="syn">"software_sop"</span>, <span class="syn-k">"status"</span>: <span class="syn">"Running"</span> }
 
 <span class="syn-c">// GET /api/v1/sessions/{id}/graph    → 200</span>
-{ <span class="syn-k">"graph_model_id"</span>: <span class="syn">"software-sop"</span>, <span class="syn-k">"run_status"</span>: <span class="syn">"Running"</span>,
+{ <span class="syn-k">"graph_model_id"</span>: <span class="syn">"software_sop"</span>, <span class="syn-k">"run_status"</span>: <span class="syn">"Running"</span>,
   <span class="syn-k">"nodes"</span>: { <span class="syn">"clarify"</span>: { <span class="syn-k">"status"</span>: <span class="syn">"Completed"</span>, <span class="syn-k">"attempt"</span>: 1 } },
   <span class="syn-k">"edges"</span>: { <span class="syn">"e2"</span>: { <span class="syn-k">"delivered"</span>: <span class="syn-b">true</span>, <span class="syn-k">"verdict"</span>: <span class="syn-b">null</span> } } }</code></pre>
         </div>
