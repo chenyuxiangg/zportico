@@ -47,7 +47,7 @@
 - 配置真实质量门命令（pytest/ruff/tsc/vitest/build）
 - 合并前强制 gate；失败时 agent 继续修
 - [x] CI 增加 dev 镜像测试（pytest/tsc/vitest）并推送 `:dev`
-- [ ] 质量门按项目配置（否则全局命令会误伤其他项目）
+- [x] 质量门按 self_dev_repo 作用域隔离
 
 验收：agent 在 worktree 跑完整门禁全绿后，才能请求合并。
 

@@ -1069,18 +1069,24 @@ class Plugin(PluginBase):
         """跑质量门并缓存结果（按 HEAD sha）。命令为空时直接通过。"""
         agent = self._ctx.runtime.config.agent
         commands = list(getattr(agent, "quality_gate_commands", []) or [])
+        target = str(getattr(agent, "self_dev_repo", "") or "").strip()
+        project_id = session.get("project_id")
+        project = self.store.get_project(project_id) if project_id else None
+        target_session = bool(
+            target and project is not None and _same_repo(str(project.get("repo_url") or ""), target)
+        )
         if getattr(agent, "self_dev", False):
-            target = str(getattr(agent, "self_dev_repo", "") or "").strip()
             if not commands:
                 raise InvalidRequest("self_dev 模式必须配置 quality_gate_commands")
             if not target:
                 raise InvalidRequest("self_dev 模式必须配置 self_dev_repo")
-            project_id = session.get("project_id")
-            project = self.store.get_project(project_id) if project_id else None
-            if project is None or not _same_repo(str(project.get("repo_url") or ""), target):
+            if not target_session:
                 raise InvalidRequest(
                     "self_dev 模式只允许在配置的目标仓库上合并；当前会话不属于该仓库。"
                 )
+        elif target and not target_session:
+            # 配置了 self_dev_repo 时，这套门禁只作用于该仓库，避免其他项目被误伤
+            commands = []
         result = await asyncio.to_thread(
             self.worktrees.run_quality_gate,
             worktree=worktree,
