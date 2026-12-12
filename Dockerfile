@@ -62,3 +62,32 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
 
 ENTRYPOINT ["/app/deploy/docker-entrypoint.sh"]
 CMD ["portico", "-c", "/app/config/portico.yaml", "serve"]
+
+
+# 自开发/质量门镜像：带 pytest、ruff、Node/npm 和前端依赖。
+# 生产仍用 runtime target；自开发部署可用 target=dev。
+FROM runtime AS dev
+
+ARG PIP_INDEX_URL=""
+
+RUN if [ -n "$PIP_INDEX_URL" ]; then \
+      pip config set global.index-url "$PIP_INDEX_URL"; \
+    fi \
+    && pip install pytest pytest-asyncio ruff
+
+# 复用 web 构建阶段的 Node 22（Debian bookworm 的 nodejs 版本太旧）
+COPY --from=web /usr/local/bin/node /usr/local/bin/node
+COPY --from=web /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+
+# 前端测试依赖与源码（worktree 通过符号链接复用 node_modules）
+COPY --from=web /build/web/node_modules /app/web/node_modules
+COPY web/package.json web/package-lock.json web/tsconfig.json web/vite.config.ts web/index.html /app/web/
+COPY web/src /app/web/src
+
+# 后端测试
+COPY tests ./tests
+
+# 默认构建目标仍是精简 runtime（dev 仅供自开发/质量门使用）
+FROM runtime AS release

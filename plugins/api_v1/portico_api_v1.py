@@ -285,6 +285,20 @@ async def _run_git(args: list[str], *, timeout_s: float = 300.0) -> None:
         raise InvalidRequest(f"git 操作失败：{' '.join(args[:2])}：{' / '.join(detail)}")
 
 
+def _normalize_repo_url(repo_url: str) -> str:
+    """比较 Git remote 用：SSH/HTTPS、大小写、.git 后缀都不应影响判定。"""
+    value = repo_url.strip().rstrip("/").lower()
+    if value.endswith(".git"):
+        value = value[:-4]
+    value = re.sub(r"^git@([^:]+):", r"https://\1/", value)
+    value = re.sub(r"^ssh://git@", "https://", value)
+    return value
+
+
+def _same_repo(left: str, right: str) -> bool:
+    return bool(left and right) and _normalize_repo_url(left) == _normalize_repo_url(right)
+
+
 def _github_https_url(repo_url: str) -> str | None:
     """把 GitHub 的 SSH 地址转成 HTTPS；非 GitHub 返回 None。"""
     match = re.match(r"^git@github\.com:([^/]+/[^/]+?)(?:\.git)?$", repo_url.strip())
@@ -691,6 +705,7 @@ class AgentSettingsOut(BaseModel):
     quality_gate_commands: list[dict[str, Any]] = Field(default_factory=list)
     quality_gate_timeout_s: int = 900
     self_dev: bool = False
+    self_dev_repo: str = ""
 
 
 class PluginCounts(BaseModel):
@@ -1054,8 +1069,18 @@ class Plugin(PluginBase):
         """跑质量门并缓存结果（按 HEAD sha）。命令为空时直接通过。"""
         agent = self._ctx.runtime.config.agent
         commands = list(getattr(agent, "quality_gate_commands", []) or [])
-        if getattr(agent, "self_dev", False) and not commands:
-            raise InvalidRequest("self_dev 模式必须配置 quality_gate_commands")
+        if getattr(agent, "self_dev", False):
+            target = str(getattr(agent, "self_dev_repo", "") or "").strip()
+            if not commands:
+                raise InvalidRequest("self_dev 模式必须配置 quality_gate_commands")
+            if not target:
+                raise InvalidRequest("self_dev 模式必须配置 self_dev_repo")
+            project_id = session.get("project_id")
+            project = self.store.get_project(project_id) if project_id else None
+            if project is None or not _same_repo(str(project.get("repo_url") or ""), target):
+                raise InvalidRequest(
+                    "self_dev 模式只允许在配置的目标仓库上合并；当前会话不属于该仓库。"
+                )
         result = await asyncio.to_thread(
             self.worktrees.run_quality_gate,
             worktree=worktree,
@@ -1926,6 +1951,7 @@ class Plugin(PluginBase):
                 quality_gate_commands=[dict(item) for item in agent.quality_gate_commands],
                 quality_gate_timeout_s=agent.quality_gate_timeout_s,
                 self_dev=agent.self_dev,
+                self_dev_repo=agent.self_dev_repo,
             )
 
         @router.put(

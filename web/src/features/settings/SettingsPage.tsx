@@ -201,6 +201,7 @@ export function SettingsPage({
     allowBash: boolean
     bashSandbox: 'auto' | 'bwrap' | 'none'
     selfDev: boolean
+    selfDevRepo: string
     skillsText: string
     gateText: string
   }>(null)
@@ -224,6 +225,7 @@ export function SettingsPage({
       allowBash: agent.allow_bash_sandbox,
       bashSandbox: agent.bash_sandbox ?? 'auto',
       selfDev: agent.self_dev,
+      selfDevRepo: agent.self_dev_repo,
       skillsText: agent.skills_dirs.join('\n'),
       gateText: agent.quality_gate_commands.map((item) => `${item.name}: ${item.command}`).join('\n'),
     })
@@ -707,6 +709,7 @@ export function SettingsPage({
                           allow_bash_sandbox: agentDraft.allowBash,
                           bash_sandbox: agentDraft.bashSandbox,
                           self_dev: agentDraft.selfDev,
+                          self_dev_repo: agentDraft.selfDevRepo.trim(),
                           skills_dirs: lines(agentDraft.skillsText),
                           quality_gate_commands: gate,
                         })
@@ -766,7 +769,7 @@ export function SettingsPage({
                         />
                         启用 bash
                       </label>
-                      <label className="flex h-8 items-center gap-2 text-13 text-ink-2" title="自开发模式：必须有质量门；合并前必须全绿">
+                      <label className="flex h-8 items-center gap-2 text-13 text-ink-2" title="自开发模式：必须有质量门和目标仓库；合并前必须全绿">
                         <input
                           type="checkbox"
                           checked={agentDraft.selfDev}
@@ -776,6 +779,14 @@ export function SettingsPage({
                         />
                         自开发模式
                       </label>
+                      {agentDraft.selfDev ? (
+                        <Field
+                          label="自开发目标仓库"
+                          value={agentDraft.selfDevRepo}
+                          onChange={(value) => setAgentDraft({ ...agentDraft, selfDevRepo: value })}
+                          placeholder="git@github.com:you/zportico.git"
+                        />
+                      ) : null}
                       <label className="flex flex-col gap-1 text-[11px] text-ink-3">
                         Linux 沙箱
                         <select

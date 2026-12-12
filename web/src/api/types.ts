@@ -279,6 +279,7 @@ export interface AgentSettingsResponse {
   quality_gate_commands: { name: string; command: string }[]
   quality_gate_timeout_s: number
   self_dev: boolean
+  self_dev_repo: string
 }
 
 /** GET /api/v1/settings/raw 的响应：配置文件原文（已脱敏）。 */

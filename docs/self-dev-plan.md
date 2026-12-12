@@ -34,7 +34,7 @@
 
 - [x] bwrap mask `/data`、`/app/config`、`~/.ssh`
 - [x] self_dev 开启时强制至少一条 quality_gate_commands
-- [ ] self_dev 目标仓库限制（只允许配置的 self repo）
+- [x] self_dev 目标仓库限制（只允许配置的 self repo）
 - [ ] 非 root / 进一步最小化沙箱可读范围
 - [x] 文档与验收（本文件）
 
@@ -46,7 +46,8 @@
 - worktree 可跑后端与前端测试（缓存依赖，避免每轮联网）
 - 配置真实质量门命令（pytest/ruff/tsc/vitest/build）
 - 合并前强制 gate；失败时 agent 继续修
-- CI 增加测试阶段
+- [x] CI 增加 dev 镜像测试（pytest/tsc/vitest）并推送 `:dev`
+- [ ] 质量门按项目配置（否则全局命令会误伤其他项目）
 
 验收：agent 在 worktree 跑完整门禁全绿后，才能请求合并。
 
@@ -84,3 +85,14 @@
 2. 每一次合并都必须有可重复的质量门；门禁为空视为不通过。
 3. 浏览器 E2E 与 API 测试同等重要；UI-only bug 必须能在 CI 复现。
 4. 自部署默认人工确认，不做无人值守上线。
+
+### Stage 1 工具链落地
+
+- Docker `dev` target：pytest、pytest-asyncio、ruff、Node 22/npm、前端 node_modules、`tests/`。
+- 生产默认目标保持 `release`（runtime），不把测试工具打进线上镜像。
+- 正确质量门命令（在 worktree 中）：
+  - `PYTHONPATH=src python -m pytest tests -q`
+  - `python -m ruff check src plugins tests`
+  - `ln -sfn /app/web/node_modules web/node_modules && cd web && npx tsc --noEmit`
+  - `cd web && npx vitest run`
+  - `cd web && npm run build`

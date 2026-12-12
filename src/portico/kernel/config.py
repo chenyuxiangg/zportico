@@ -91,6 +91,8 @@ class AgentConfig(BaseModel):
     #: 图模型资产加载路径（目录 / glob）；扫描到的 `.json` 图按 id 进入图资产目录。
     graph_paths: list[str] = Field(default_factory=list)
     self_dev: bool = False
+    #: self_dev 模式允许合并的目标仓库 URL（启用 self_dev 时必填）。
+    self_dev_repo: str = ""
     #: 合并前的质量门（在 worktree 里按顺序跑；任一失败则拒绝合并）。
     #: 每项形如 {name, command, timeout_s?}；留空表示不设门禁。
     quality_gate_commands: list[dict[str, Any]] = Field(default_factory=list)
