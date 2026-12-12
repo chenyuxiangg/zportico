@@ -306,3 +306,9 @@
 - 新增 `POST /projects/{id}/sync`：宿主机 `git fetch --all --prune` + `git pull --ff-only`。
 - 侧栏项目行增加同步按钮（spinner），成功后提示新 HEAD；已有 worktree 不变，新会话使用新基线。
 - 解决沙箱无外网 + `.git` 只读导致的“同步不了”；不放宽沙箱网络/写权限。
+
+### agent 同步 worktree（2026-12-12）
+
+- 新增审批工具 `git_sync`：宿主机 fetch，把远端默认分支合并进当前 worktree，不使用 force。
+- 工作区必须干净；冲突自动 abort；同步后 agent 可继续读取新基线。
+- 与项目同步按钮分工：`git_sync` 更新当前会话 worktree；项目按钮更新项目主仓供新会话使用。
