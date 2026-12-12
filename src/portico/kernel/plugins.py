@@ -400,6 +400,7 @@ class PluginManager:
             logger=logging.getLogger(f"portico.plugin.{manifest.id}"),
             data_dir=self._config.base_dir,
             runtime=self._runtime,
+            system_prompt=getattr(self._runtime, "system_prompt", None),
         )
 
     def _missing_dependencies(self, record: PluginRecord) -> list[str]:
