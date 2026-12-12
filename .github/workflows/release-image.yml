@@ -30,17 +30,37 @@ jobs:
       - name: Checkout tag (shell, no actions)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIRROR: /opt/zportico-ci-mirror.git
         run: |
           set -eu
+          tag="${GITHUB_REF_NAME}"
+          ref="refs/tags/${tag}"
+          use_mirror=0
+          # 本机 mirror 每 30s 同步一次；新 tag 最多等 45s，避免每次都走慢的 GitHub
+          if [ -d "$MIRROR" ]; then
+            for _ in $(seq 1 45); do
+              if git --git-dir="$MIRROR" rev-parse -q --verify "${ref}^{commit}" >/dev/null; then
+                use_mirror=1
+                break
+              fi
+              sleep 1
+            done
+          fi
           cd "$RUNNER_TEMP"
           rm -rf "$GITHUB_WORKSPACE"
           mkdir -p "$GITHUB_WORKSPACE"
           cd "$GITHUB_WORKSPACE"
           git init -q .
-          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git fetch --depth 1 origin "${GITHUB_REF}"
+          if [ "$use_mirror" = 1 ]; then
+            git fetch --depth 1 "$MIRROR" "$ref"
+            echo "checkout source: local mirror"
+          else
+            git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            git fetch --depth 1 origin "${GITHUB_REF}"
+            git remote remove origin
+            echo "checkout source: github (mirror miss)"
+          fi
           git checkout -q FETCH_HEAD
-          git remote remove origin
           git clean -ffdx
           echo "checked out $(git rev-parse --short HEAD) (${GITHUB_REF_NAME})"
 
@@ -67,7 +87,23 @@ jobs:
             --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
             --build-arg APP_VERSION="${APP_VERSION}" \
             -t "${IMAGE}:dev" .
-          docker run --rm -e CI=1 "${IMAGE}:dev" sh -c 'cd /app && PYTHONPATH=src python -m pytest tests -q && cd web && npx tsc --noEmit && npx vitest run && PLAYWRIGHT_CHROMIUM=/usr/bin/chromium npx playwright test'
+          # pytest 与前端 tsc/vitest/E2E 互不依赖，并行跑缩短墙钟时间
+          docker run --rm -e CI=1 "${IMAGE}:dev" sh -c '
+            set -u
+            cd /app
+            PYTHONPATH=src python -m pytest tests -q > /tmp/pytest.log 2>&1 & p1=$!
+            (
+              cd web
+              npx tsc --noEmit &&
+              npx vitest run &&
+              PLAYWRIGHT_CHROMIUM=/usr/bin/chromium npx playwright test
+            ) > /tmp/front.log 2>&1 & p2=$!
+            wait "$p1"; r1=$?
+            wait "$p2"; r2=$?
+            echo "===== pytest ====="; cat /tmp/pytest.log
+            echo "===== frontend ====="; cat /tmp/front.log
+            [ "$r1" -eq 0 ] && [ "$r2" -eq 0 ]
+          '
 
       - name: Build image
         run: |
