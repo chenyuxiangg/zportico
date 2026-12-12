@@ -228,6 +228,24 @@ export function applyEvent(state: StreamState, event: StreamEvent): StreamState 
         }),
       }
 
+    case 'tool.start':
+      return {
+        ...state,
+        status: 'streaming',
+        tools: upsertTool(state.tools, {
+          call_id: event.data.call_id,
+          name: event.data.name ?? state.tools.find((t) => t.call_id === event.data.call_id)?.name ?? '',
+          arguments:
+            event.data.arguments === undefined
+              ? (state.tools.find((t) => t.call_id === event.data.call_id)?.arguments ?? '')
+              : toText(event.data.arguments),
+          requires_approval:
+            state.tools.find((t) => t.call_id === event.data.call_id)?.requires_approval ?? false,
+          awaitingApproval: false,
+          status: 'running',
+        }),
+      }
+
     case 'tool_result':
       return {
         ...state,

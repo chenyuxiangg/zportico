@@ -74,6 +74,14 @@ def client_frame(ev: StreamEvent, context: dict[str, Any]) -> tuple[str, dict[st
             "arguments": ev.arguments or {},
             "requires_approval": bool((ev.raw or {}).get("requires_approval")),
         }
+    if ev.type == "tool.start":
+        return ev.type, {
+            **base,
+            "call_id": ev.call_id,
+            "name": ev.name,
+            "arguments": ev.arguments or {},
+            "status": ev.status or "running",
+        }
     if ev.type == "tool.approval_required":
         return ev.type, {
             **base,

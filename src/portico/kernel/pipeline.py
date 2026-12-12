@@ -595,6 +595,17 @@ class ChatPipeline:
         for call, decision in decisions:
             if decision.action == "passthrough":
                 continue  # 上面已经整批返回了，这里只是防御
+            # 执行前先发一条 SSE：前端可显示“正在执行工具 + 已耗时”，
+            # 否则长时间工具期间界面只有静态的“正在思考…”。
+            yield StreamEvent(
+                type="tool.start",
+                seq=next(seq),
+                request_id=req.id,
+                call_id=call.call_id,
+                name=call.name,
+                arguments=call.arguments,
+                status="running",
+            )
             outcome = await runtime.execute(
                 call, session_id=session_id, request_id=req.id, context=context
             )
