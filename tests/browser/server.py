@@ -34,7 +34,9 @@ class E2EFakeLLM(FakeLLMProvider):
     async def stream(self, req):  # type: ignore[override]
         self.requests.append(req)
         prompt = "\n".join(item.text() for item in req.items if item.role == "user")
-        has_tool_result = any(item.role == "tool" for item in req.items)
+        has_tool_result = any(
+            item.type == "function_call_output" or item.role == "tool" for item in req.items
+        )
         yield StreamEvent(type="start", model="fake-model", provider="fake")
         if "approval" in prompt and not has_tool_result:
             yield StreamEvent(

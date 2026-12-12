@@ -56,8 +56,8 @@
 ### Stage 2：浏览器 E2E 与隔离预览
 
 - [x] Playwright 脚手架 + 假 LLM + 临时 data/config
-- [x] 覆盖登录、发消息、审批卡出现（3 passed）
-- [ ] 审批后恢复（当前 E2E 单进程 SQLite 竞争，标记 fixme）
+- [x] 覆盖登录、发消息、审批卡出现、批准后继续（3 passed）
+- [x] 审批后恢复（假 LLM 用 function_call_output 识别工具结果，本地 3 passed）
 - [ ] 刷新滚动、轨迹、项目同步、设置移动端
 - [ ] `npm run e2e` 进 CI（容器内 Chromium/Playwright 仍不稳定，未合并进 workflow）
 - [ ] 隔离预览实例（临时端口/data）
