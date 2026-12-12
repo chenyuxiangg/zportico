@@ -96,3 +96,14 @@ describe('decodeFrame', () => {
     expect(event?.type).toBe('memory.updated')
   })
 })
+
+describe('decodeFrame tool.start', () => {
+  it('把工具开始事件解码为 running', () => {
+    const event = decodeFrame({
+      event: 'tool.start',
+      data: '{"call_id":"c1","name":"bash","arguments":{"command":"sleep 20"},"status":"running"}',
+    })
+    expect(event?.type).toBe('tool.start')
+    expect(event && 'data' in event ? event.data : null).toMatchObject({ call_id: 'c1', status: 'running' })
+  })
+})
