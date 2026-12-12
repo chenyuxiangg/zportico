@@ -1,0 +1,118 @@
+"""内核图模型基建（`kernel/graph/`）。
+
+纯 Python、确定性、可审计：图定义 / 校验 / 编译 / 状态机 / 门控 / 边数据流 / 运行态。
+语义基准与复用说明见 `docs/design/zportico-with-graph.html` §5–§6。
+"""
+
+from __future__ import annotations
+
+from .compile import (
+    REVIEW_NODE_ID,
+    CompiledEdge,
+    CompiledGraph,
+    CompiledNode,
+    EdgeIndex,
+    compile_graph,
+)
+from .dsl import (
+    DEFAULT_REVIEW_STEP,
+    DSL_SCHEMA_VERSION,
+    Dispatch,
+    FailurePolicy,
+    GateDefinition,
+    GateFunction,
+    GraphDefinition,
+    GraphEdge,
+    GraphNode,
+    InputPort,
+    McpNodeConfig,
+    NodeType,
+    OnGateFalse,
+    OutputPort,
+    PortType,
+    ReviewConfig,
+    SideEffect,
+    Trigger,
+)
+from .engine import GraphEngine, GraphRun, GraphRunError, NodeState
+from .flow import Delivery, EdgeState, node_input, node_ready, publish
+from .gate import GateEvaluation, evaluate_gate, resolve_path
+from .loader import (
+    CODE_DEPTH_EXCEEDED,
+    CODE_ID_CONFLICT,
+    CODE_NOT_FOUND,
+    CODE_REFERENCE_CYCLE,
+    CODE_RESERVED_ID,
+    GraphLoadError,
+    canonical_json,
+    discover_graph_paths,
+    graph_hash_of,
+    load_graph,
+    resolve_subgraph_depth,
+    validate,
+)
+from .state import (
+    NodeStatus,
+    RunStatus,
+    can_transition,
+    is_active,
+    is_run_terminal,
+    is_terminal,
+)
+
+__all__ = [
+    "CODE_DEPTH_EXCEEDED",
+    "CODE_ID_CONFLICT",
+    "CODE_NOT_FOUND",
+    "CODE_REFERENCE_CYCLE",
+    "CODE_RESERVED_ID",
+    "DEFAULT_REVIEW_STEP",
+    "DSL_SCHEMA_VERSION",
+    "REVIEW_NODE_ID",
+    "CompiledEdge",
+    "CompiledGraph",
+    "CompiledNode",
+    "Delivery",
+    "Dispatch",
+    "EdgeIndex",
+    "EdgeState",
+    "FailurePolicy",
+    "GateDefinition",
+    "GateEvaluation",
+    "GateFunction",
+    "GraphDefinition",
+    "GraphEdge",
+    "GraphEngine",
+    "GraphLoadError",
+    "GraphNode",
+    "GraphRun",
+    "GraphRunError",
+    "InputPort",
+    "McpNodeConfig",
+    "NodeState",
+    "NodeStatus",
+    "NodeType",
+    "OnGateFalse",
+    "OutputPort",
+    "PortType",
+    "ReviewConfig",
+    "RunStatus",
+    "SideEffect",
+    "Trigger",
+    "can_transition",
+    "canonical_json",
+    "compile_graph",
+    "discover_graph_paths",
+    "evaluate_gate",
+    "graph_hash_of",
+    "is_active",
+    "is_run_terminal",
+    "is_terminal",
+    "load_graph",
+    "node_input",
+    "node_ready",
+    "publish",
+    "resolve_path",
+    "resolve_subgraph_depth",
+    "validate",
+]
