@@ -166,6 +166,21 @@ export const api = {
       method: 'DELETE',
     }),
 
+  /** 人工决策：批准/驳回等待节点；answer 用于 graph_ask_user 回填答案。 */
+  decideGraphNode: (
+    sessionId: string,
+    nodeId: string,
+    decision: 'approved' | 'rejected',
+    answer?: string,
+  ) =>
+    request<{ node_id: string; status: string; run_status: string; output?: unknown }>(
+      `/sessions/${encodeURIComponent(sessionId)}/graph/nodes/${encodeURIComponent(nodeId)}/decision`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ decision, ...(answer !== undefined ? { answer } : {}) }),
+      },
+    ),
+
   /** 会话图运行态快照；未绑定图（404）返回 null。 */
   getSessionGraph: async (id: string): Promise<GraphSnapshot | null> => {
     try {

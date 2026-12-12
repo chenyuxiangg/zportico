@@ -604,6 +604,7 @@ export interface GraphNodeSnapshot {
   attempt: number
   output?: unknown
   error?: string | null
+  question?: string | null
 }
 
 export interface GraphEdgeSnapshot {

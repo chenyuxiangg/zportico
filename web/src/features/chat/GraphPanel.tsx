@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
 
@@ -23,11 +23,14 @@ function renderValue(value: unknown): string {
 
 /**
  * 会话图运行态条：轮询 `/sessions/{id}/graph`，按节点状态着色；
- * 点击节点展开该节点的状态/尝试/错误/产出，并展示各边投递情况。
+ * 点击节点展开状态/尝试/错误/产出；有 WaitingHuman 节点时提供批准/驳回 + 答案输入。
  * 未绑定图（快照为 null）时不渲染。
  */
 export function GraphPanel({ sessionId }: { sessionId: string | null }) {
+  const queryClient = useQueryClient()
   const [selected, setSelected] = useState<string | null>(null)
+  const [answer, setAnswer] = useState('')
+  const [busy, setBusy] = useState(false)
   const { data } = useQuery({
     queryKey: ['session-graph', sessionId],
     queryFn: () => (sessionId ? api.getSessionGraph(sessionId) : Promise.resolve(null)),
@@ -38,6 +41,20 @@ export function GraphPanel({ sessionId }: { sessionId: string | null }) {
   const nodes = Object.entries(data.nodes)
   const edges = Object.entries(data.edges)
   const detail = selected ? data.nodes[selected] : null
+  const waiting = nodes.find(([, node]) => node.status === 'WaitingHuman')
+
+  const decide = async (decision: 'approved' | 'rejected') => {
+    if (!sessionId || !waiting) return
+    setBusy(true)
+    try {
+      await api.decideGraphNode(sessionId, waiting[0], decision, answer || undefined)
+      setAnswer('')
+      await queryClient.invalidateQueries({ queryKey: ['session-graph', sessionId] })
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <section className="border-b border-line bg-surface px-4 py-2" aria-label="图模型进度">
       <div className="mb-1 flex flex-wrap items-center gap-2 text-[11.5px] text-ink-3">
@@ -78,6 +95,34 @@ export function GraphPanel({ sessionId }: { sessionId: string | null }) {
           <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all text-[11px] text-ink-2">
             {renderValue(detail.output)}
           </pre>
+        </div>
+      ) : null}
+      {waiting ? (
+        <div className="mt-2 flex flex-wrap items-center gap-2 rounded-md border border-warn/40 bg-warn-soft/40 p-2 text-[11.5px] text-ink-2">
+          <span className="font-medium text-ink">{waiting[0]}</span>
+          <span className="text-ink-3">{waiting[1].question ?? '等待人工决策'}</span>
+          <input
+            value={answer}
+            onChange={(event) => setAnswer(event.target.value)}
+            placeholder="回答（可选）"
+            className="min-w-0 flex-1 rounded border border-line bg-surface px-2 py-1 text-[11.5px] text-ink outline-none"
+          />
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void decide('approved')}
+            className="rounded bg-[#16181d] px-2 py-1 text-[11.5px] text-white disabled:opacity-50"
+          >
+            批准
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void decide('rejected')}
+            className="rounded border border-line px-2 py-1 text-[11.5px] text-bad disabled:opacity-50"
+          >
+            驳回
+          </button>
         </div>
       ) : null}
       {edges.length > 0 ? (

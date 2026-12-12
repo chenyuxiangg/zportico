@@ -178,11 +178,14 @@ _TOOLS: list[ToolSpec] = [
     _def("graph_human", "挂起节点等待人工决策（Pending→WaitingHuman）。", _NODE_PARAMS, requires_approval=True),
     _def(
         "graph_ask_user",
-        "向用户提出澄清问题（clarify 回环）；把问题原样返回给主 Agent 转述。",
+        "向用户提出澄清问题并挂起节点（WaitingHuman）；用户回答经决策端点回填为该节点产出。",
         {
             "type": "object",
-            "properties": {"question": {"type": "string"}},
-            "required": ["question"],
+            "properties": {
+                "node_id": {"type": "string"},
+                "question": {"type": "string"},
+            },
+            "required": ["node_id", "question"],
             "additionalProperties": False,
         },
     ),
@@ -288,8 +291,11 @@ def _handle_human(run: GraphRun, arguments: dict[str, Any]) -> Any:
 
 
 def _handle_ask_user(run: GraphRun, arguments: dict[str, Any]) -> Any:
-    del run
-    return {"question": _require_str(arguments, "question"), "status": "asking"}
+    node_id = _require_str(arguments, "node_id")
+    question = _require_str(arguments, "question")
+    state = run.wait_human(node_id)
+    state.question = question
+    return {"node_id": node_id, "question": question, "status": state.status.value}
 
 
 def _handle_rework(run: GraphRun, arguments: dict[str, Any]) -> Any:
@@ -360,10 +366,17 @@ class GraphController:
         self._session_model.pop(session_id, None)
         self._session_workspace.pop(session_id, None)
 
-    def decide_human(self, session_id: str, node_id: str, *, approved: bool) -> dict[str, Any]:
-        """人工决策端点：WaitingHuman → Completed / Cancelled 并落库。"""
+    def decide_human(
+        self,
+        session_id: str,
+        node_id: str,
+        *,
+        approved: bool,
+        answer: str | None = None,
+    ) -> dict[str, Any]:
+        """人工决策端点：WaitingHuman → Completed / Cancelled 并落库（可回填答案）。"""
         run = self._run(session_id)
-        state = run.decide_human(node_id, approved=approved)
+        state = run.decide_human(node_id, approved=approved, answer=answer)
         self._service.save_run(session_id, run)
         self._emit(
             "graph.node.human_decided",
@@ -373,6 +386,7 @@ class GraphController:
             "node_id": node_id,
             "status": state.status.value,
             "run_status": run.status.value,
+            "output": state.output,
         }
 
     # ---- tool_provider ----
