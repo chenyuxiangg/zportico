@@ -90,6 +90,10 @@ class AgentConfig(BaseModel):
     skills_dirs: list[str] = Field(default_factory=list)
     #: 图模型资产加载路径（目录 / glob）；扫描到的 `.json` 图按 id 进入图资产目录。
     graph_paths: list[str] = Field(default_factory=list)
+    #: 子 Agent 工具审批的全局放行模式（设计 manual/auto/partition）。
+    approval_mode: Literal["manual", "auto", "partition", "always"] = "manual"
+    #: partition 模式白名单：命中的工具直接放行，其余一律问；支持 `mcp__*` 通配。
+    auto_approve: list[str] = Field(default_factory=list)
     self_dev: bool = False
     #: self_dev 模式允许合并的目标仓库 URL（启用 self_dev 时必填）。
     self_dev_repo: str = ""

@@ -23,6 +23,9 @@ interface ComposerProps {
   /** 请求级覆盖入口。 */
   overrideActive?: boolean
   onToggleOverride?: () => void
+  /** 工具审批模式（manual/auto/partition/always）；不传则不显示控制。 */
+  approvalMode?: 'manual' | 'auto' | 'partition' | 'always'
+  onChangeApprovalMode?: (mode: 'manual' | 'auto' | 'partition' | 'always') => void
 }
 
 /**
@@ -43,6 +46,8 @@ export function Composer({
   contextRatio,
   overrideActive,
   onToggleOverride,
+  approvalMode,
+  onChangeApprovalMode,
 }: ComposerProps) {
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (!isSendKey(event.nativeEvent)) return
@@ -121,6 +126,24 @@ export function Composer({
             ) : (
               <span className="ml-auto" />
             )}
+            {approvalMode && onChangeApprovalMode ? (
+              <select
+                value={approvalMode}
+                onChange={(event) =>
+                  onChangeApprovalMode(
+                    event.target.value as 'manual' | 'auto' | 'partition' | 'always',
+                  )
+                }
+                aria-label="工具审批模式"
+                title="工具审批模式（manual 逐次 / auto 全放行 / partition 白名单 / always 全问）"
+                className="h-9 shrink-0 rounded-[var(--radius-control)] border border-line-strong bg-surface px-1.5 text-[11px] text-ink-2 focus:outline-none md:h-8"
+              >
+                <option value="manual">审批 逐次</option>
+                <option value="auto">审批 全放行</option>
+                <option value="partition">审批 白名单</option>
+                <option value="always">审批 全问</option>
+              </select>
+            ) : null}
             {streaming ? (
               <button
                 type="button"

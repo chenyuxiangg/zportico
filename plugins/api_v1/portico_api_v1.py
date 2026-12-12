@@ -707,6 +707,9 @@ class AgentSettingsOut(BaseModel):
     bash_sandbox: Literal["auto", "bwrap", "none"] = "auto"
     zgraph_tool_bin: str = ""
     skills_dirs: list[str] = Field(default_factory=list)
+    graph_paths: list[str] = Field(default_factory=list)
+    approval_mode: Literal["manual", "auto", "partition", "always"] = "manual"
+    auto_approve: list[str] = Field(default_factory=list)
     quality_gate_commands: list[dict[str, Any]] = Field(default_factory=list)
     quality_gate_timeout_s: int = 900
     self_dev: bool = False
@@ -2036,6 +2039,9 @@ class Plugin(PluginBase):
                 bash_sandbox=agent.bash_sandbox,
                 zgraph_tool_bin=agent.zgraph_tool_bin,
                 skills_dirs=list(agent.skills_dirs),
+                graph_paths=list(agent.graph_paths),
+                approval_mode=agent.approval_mode,
+                auto_approve=list(agent.auto_approve),
                 quality_gate_commands=[dict(item) for item in agent.quality_gate_commands],
                 quality_gate_timeout_s=agent.quality_gate_timeout_s,
                 self_dev=agent.self_dev,

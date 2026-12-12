@@ -65,11 +65,19 @@ def _text_events(text: str) -> list[StreamEvent]:
     ]
 
 
-async def _boot(tmp_path: Path, *, config: dict[str, Any] | None = None) -> tuple[PluginHarness, Any]:
+async def _boot(
+    tmp_path: Path,
+    *,
+    config: dict[str, Any] | None = None,
+    agent: dict[str, Any] | None = None,
+) -> tuple[PluginHarness, Any]:
     models_path = tmp_path / "models.yaml"
     models_path.write_text(MODELS_YAML, encoding="utf-8")
     harness = PluginHarness(root=tmp_path)
     harness.kernel.config.models_file = models_path
+    if agent:
+        for key, value in agent.items():
+            setattr(harness.kernel.config.agent, key, value)
     harness.fake_llm = ScriptedLLM()
     await harness.start()
     record = await harness.load(PLUGIN_DIR, config=config or None)
@@ -147,7 +155,7 @@ async def test_requested_approval_forces_the_gate(runtime):
 
 
 async def test_approval_mode_never_skips_the_gate(tmp_path):
-    harness, rt = await _boot(tmp_path, config={"approval_mode": "never"})
+    harness, rt = await _boot(tmp_path, agent={"approval_mode": "never"})
     try:
         decision = await rt.decide(ToolCall(call_id="c1", name="read_text_file"), session_id="s1")
         assert decision.action == "execute"
@@ -156,7 +164,7 @@ async def test_approval_mode_never_skips_the_gate(tmp_path):
 
 
 async def test_approval_mode_always_gates_everything(tmp_path):
-    harness, rt = await _boot(tmp_path, config={"approval_mode": "always"})
+    harness, rt = await _boot(tmp_path, agent={"approval_mode": "always"})
     try:
         decision = await rt.decide(ToolCall(call_id="c1", name="echo"), session_id="s1")
         assert decision.action == "suspend"
@@ -167,7 +175,7 @@ async def test_approval_mode_always_gates_everything(tmp_path):
 async def test_approval_mode_partition_only_allows_listed(tmp_path):
     """partition：白名单内直接放行，白名单外一律问。"""
     harness, rt = await _boot(
-        tmp_path, config={"approval_mode": "partition", "auto_approve": ["echo"]}
+        tmp_path, agent={"approval_mode": "partition", "auto_approve": ["echo"]}
     )
     try:
         allowed = await rt.decide(ToolCall(call_id="c1", name="echo"), session_id="s1")
@@ -180,7 +188,7 @@ async def test_approval_mode_partition_only_allows_listed(tmp_path):
 
 async def test_approval_mode_partition_supports_glob(tmp_path):
     harness, rt = await _boot(
-        tmp_path, config={"approval_mode": "partition", "auto_approve": ["read_*"]}
+        tmp_path, agent={"approval_mode": "partition", "auto_approve": ["read_*"]}
     )
     try:
         allowed = await rt.decide(ToolCall(call_id="c1", name="read_text_file"), session_id="s1")
@@ -192,7 +200,7 @@ async def test_approval_mode_partition_supports_glob(tmp_path):
 
 
 async def test_approval_mode_manual_is_default_alias(tmp_path):
-    harness, rt = await _boot(tmp_path, config={"approval_mode": "manual"})
+    harness, rt = await _boot(tmp_path, agent={"approval_mode": "manual"})
     try:
         assert (await rt.decide(ToolCall(call_id="c1", name="echo"), session_id="s1")).action == "execute"
         assert (

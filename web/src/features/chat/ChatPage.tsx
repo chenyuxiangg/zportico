@@ -103,6 +103,11 @@ export function ChatPage() {
     queryFn: api.listGraphModels,
     staleTime: 60_000,
   })
+  const agentSettingsQuery = useQuery({
+    queryKey: ['settings-agent'],
+    queryFn: api.agentSettings,
+    retry: false,
+  })
   const catalogQuery = useQuery({
     queryKey: ['catalog'],
     queryFn: api.catalog,
@@ -319,6 +324,20 @@ export function ChatPage() {
       }
     },
     [selectedModel, graphModelId, setActiveSessionId, reset, queryClient],
+  )
+
+  const changeApprovalMode = useCallback(
+    async (mode: 'manual' | 'auto' | 'partition' | 'always') => {
+      const base = agentSettingsQuery.data
+      if (!base) return
+      try {
+        await api.putAgent({ ...base, approval_mode: mode })
+        await queryClient.invalidateQueries({ queryKey: ['settings-agent'] })
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '切换审批模式失败')
+      }
+    },
+    [agentSettingsQuery.data, queryClient],
   )
 
   const handleProjectCreated = useCallback(
@@ -712,6 +731,8 @@ export function ChatPage() {
               onToggleTools={() => setToolsOn((on) => !on)}
               overrideActive={activeOverride !== null || overrideOpen}
                 onToggleOverride={() => setOverrideOpen((open) => !open)}
+              approvalMode={agentSettingsQuery.data?.approval_mode ?? 'manual'}
+              onChangeApprovalMode={(mode) => void changeApprovalMode(mode)}
               />
             </div>
           </>

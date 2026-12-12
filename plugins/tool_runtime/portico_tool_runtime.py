@@ -555,8 +555,21 @@ class Plugin(PluginBase):
         )
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, self._builtin, priority=10)
 
+        agent = getattr(getattr(ctx, "runtime", None), "config", None)
+        agent = getattr(agent, "agent", None)
+        effective = ctx.config
+        if agent is not None:
+            updates: dict[str, Any] = {}
+            mode = getattr(agent, "approval_mode", None)
+            if mode:
+                updates["approval_mode"] = mode
+            allow = getattr(agent, "auto_approve", None)
+            if allow is not None:
+                updates["auto_approve"] = list(allow)
+            if updates:
+                effective = ctx.config.model_copy(update=updates)
         self._runtime = ToolRuntime(
-            config=ctx.config,
+            config=effective,
             capabilities=ctx.capabilities,
             store=ApprovalStore(conn),
         )

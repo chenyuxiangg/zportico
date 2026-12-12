@@ -203,6 +203,9 @@ export function SettingsPage({
     selfDev: boolean
     selfDevRepo: string
     skillsText: string
+    graphPathsText: string
+    approvalMode: 'manual' | 'auto' | 'partition' | 'always'
+    autoApproveText: string
     gateText: string
   }>(null)
 
@@ -227,6 +230,9 @@ export function SettingsPage({
       selfDev: agent.self_dev,
       selfDevRepo: agent.self_dev_repo,
       skillsText: agent.skills_dirs.join('\n'),
+      graphPathsText: agent.graph_paths.join('\n'),
+      approvalMode: agent.approval_mode ?? 'manual',
+      autoApproveText: agent.auto_approve.join('\n'),
       gateText: agent.quality_gate_commands.map((item) => `${item.name}: ${item.command}`).join('\n'),
     })
   }, [agentQuery.data, agentDraft])
@@ -711,6 +717,9 @@ export function SettingsPage({
                           self_dev: agentDraft.selfDev,
                           self_dev_repo: agentDraft.selfDevRepo.trim(),
                           skills_dirs: lines(agentDraft.skillsText),
+                          graph_paths: lines(agentDraft.graphPathsText),
+                          approval_mode: agentDraft.approvalMode,
+                          auto_approve: lines(agentDraft.autoApproveText),
                           quality_gate_commands: gate,
                         })
                         await agentQuery.refetch()
@@ -824,6 +833,54 @@ export function SettingsPage({
                         className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:outline-none"
                       />
                     </label>
+                    <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                      图模型资产路径（目录或 glob，一行一个）
+                      <textarea
+                        rows={2}
+                        value={agentDraft.graphPathsText}
+                        placeholder="examples/graphs"
+                        onChange={(event) =>
+                          setAgentDraft({ ...agentDraft, graphPathsText: event.target.value })
+                        }
+                        className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:outline-none"
+                      />
+                    </label>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                        工具审批模式
+                        <select
+                          value={agentDraft.approvalMode}
+                          onChange={(event) =>
+                            setAgentDraft({
+                              ...agentDraft,
+                              approvalMode: event.target.value as
+                                | 'manual'
+                                | 'auto'
+                                | 'partition'
+                                | 'always',
+                            })
+                          }
+                          className="h-8 rounded-md border border-line-strong bg-surface px-2 text-13 text-ink focus:outline-none"
+                        >
+                          <option value="manual">manual（逐次审批）</option>
+                          <option value="auto">auto（全放行）</option>
+                          <option value="partition">partition（白名单放行）</option>
+                          <option value="always">always（全问）</option>
+                        </select>
+                      </label>
+                      <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                        partition 白名单（工具名，支持 mcp__* 通配）
+                        <textarea
+                          rows={3}
+                          value={agentDraft.autoApproveText}
+                          placeholder={'read_text_file\nmcp__jira__*'}
+                          onChange={(event) =>
+                            setAgentDraft({ ...agentDraft, autoApproveText: event.target.value })
+                          }
+                          className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:outline-none"
+                        />
+                      </label>
+                    </div>
                   </div>
                 ) : (
                   <p className="text-13 text-ink-3">读取中…</p>

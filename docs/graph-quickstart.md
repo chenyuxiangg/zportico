@@ -55,17 +55,15 @@ uv run portico serve             # 默认 127.0.0.1:8787
 
 ## 6. 审批模式（子 Agent 工具）
 
-`~/.portico/portico.yaml` 的 `plugins.tool.runtime.config`：
+`~/.portico/portico.yaml` 的 `agent` 段（也可在设置页「沙箱与 agent」或输入框右下角切换）：
 
 ```yaml
-plugins:
-  tool.runtime:
-    config:
-      approval_mode: manual      # manual | auto | partition | always
-      auto_approve:              # 仅 partition 生效：命中的工具直接放行
-        - read_text_file
-        - grep
-        - mcp__jira__*
+agent:
+  approval_mode: partition     # manual | auto | partition | always
+  auto_approve:                # 仅 partition 生效：命中的工具直接放行
+    - read_text_file
+    - grep
+    - mcp__jira__*
 ```
 
 - `manual`（默认）：按工具自己的 `requires_approval` 问；

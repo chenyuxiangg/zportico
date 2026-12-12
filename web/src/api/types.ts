@@ -276,6 +276,9 @@ export interface AgentSettingsResponse {
   bash_sandbox: 'auto' | 'bwrap' | 'none'
   zgraph_tool_bin: string
   skills_dirs: string[]
+  graph_paths: string[]
+  approval_mode: 'manual' | 'auto' | 'partition' | 'always'
+  auto_approve: string[]
   quality_gate_commands: { name: string; command: string }[]
   quality_gate_timeout_s: number
   self_dev: boolean
