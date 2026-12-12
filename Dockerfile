@@ -73,7 +73,11 @@ ARG PIP_INDEX_URL=""
 RUN if [ -n "$PIP_INDEX_URL" ]; then \
       pip config set global.index-url "$PIP_INDEX_URL"; \
     fi \
-    && pip install pytest pytest-asyncio ruff
+    && pip install pytest pytest-asyncio ruff \
+    && apt-get -o Acquire::ForceIPv4=true update \
+    && apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
+       chromium fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
 
 # 复用 web 构建阶段的 Node 22（Debian bookworm 的 nodejs 版本太旧）
 COPY --from=web /usr/local/bin/node /usr/local/bin/node
@@ -83,8 +87,10 @@ RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 
 # 前端测试依赖与源码（worktree 通过符号链接复用 node_modules）
 COPY --from=web /build/web/node_modules /app/web/node_modules
-COPY web/package.json web/package-lock.json web/tsconfig.json web/vite.config.ts web/index.html /app/web/
+COPY --from=web /build/web/dist /app/web/dist
+COPY web/package.json web/package-lock.json web/tsconfig.json web/vite.config.ts web/index.html web/playwright.config.ts /app/web/
 COPY web/src /app/web/src
+COPY web/e2e /app/web/e2e
 
 # 后端测试
 COPY tests ./tests
