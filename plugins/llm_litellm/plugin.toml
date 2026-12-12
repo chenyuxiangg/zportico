@@ -21,6 +21,8 @@ secrets = [
   "ZAI_API_KEY",
   "MOONSHOT_API_KEY",
   "MINIMAX_API_KEY",
+  "VOLCENGINE_API_KEY",
+  "PROVIDER_API_KEY",
   "OLLAMA_API_KEY",
   "AZURE_API_KEY",
   "LITELLM_MASTER_KEY",
@@ -39,6 +41,7 @@ egress = [
   "api.minimax.cn",
   "api.minimaxi.com",
   "api.minimax.io",
+  "ark.cn-beijing.volces.com",
   "localhost",
   "127.0.0.1",
 ]
