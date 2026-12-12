@@ -188,6 +188,17 @@ export function ChatPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  // active session 始终同步到 URL：刷新后不会被旧的 ?session 拉回别的会话
+  useEffect(() => {
+    const url = new URL(window.location.href)
+    if (activeSessionId) url.searchParams.set('session', activeSessionId)
+    else url.searchParams.delete('session')
+    const next = `${url.pathname}${url.search}${url.hash}`
+    if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== next) {
+      window.history.replaceState(null, '', next)
+    }
+  }, [activeSessionId])
+
   // 服务端建了新会话就切过去
   useEffect(() => {
     const sessionId = state.sessionId
