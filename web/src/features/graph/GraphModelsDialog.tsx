@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
+import { GraphPreview } from './GraphPreview'
 
 interface GraphModelsDialogProps {
   open: boolean
@@ -156,6 +157,7 @@ export function GraphModelsDialog({ open, onClose }: GraphModelsDialogProps) {
             spellCheck={false}
             className="min-h-0 flex-1 resize-none bg-surface p-3 font-mono text-[12px] text-ink outline-none"
           />
+          <GraphPreview text={text} />
         </div>
       </div>
     </div>
