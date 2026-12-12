@@ -211,6 +211,8 @@ class _Turn:
     suspended: bool = False
     #: 已经跑了几轮模型回合。
     rounds: int = 0
+    #: 是否因为工具轮次达到上限而停止（最后一轮调用未执行）。
+    limit_reached: bool = False
     #: 最后一轮真正发给模型的请求（压缩之后）。
     bound: CanonicalRequest | None = None
 
@@ -725,6 +727,7 @@ class ChatPipeline:
             if turn.rounds >= max_rounds:
                 # 跑满轮次：最后一轮的调用必须收口，否则历史里留下悬空的 tool_calls，
                 # 下一次请求厂商会直接 400。
+                turn.limit_reached = True
                 turn.items.extend(round_items)
                 turn.items.extend(denied_item(call, _EXHAUSTED_REASON) for call in calls)
                 await self._k.events.publish(
@@ -859,6 +862,7 @@ class ChatPipeline:
                 duration_ms=int((time.monotonic() - started) * 1000),
                 rounds=turn.rounds,
                 suspended=turn.suspended,
+                limit_reached=turn.limit_reached,
                 usage=turn.usage.model_dump(),
                 finish_reason=finish_reason,
             )

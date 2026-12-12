@@ -256,3 +256,26 @@ async def test_usage_by_turn_aggregates_messages_and_steps(client):
     assert data["totals"]["output_tokens"] == 30
     assert data["totals"]["turns"] == 2
     assert data["totals"]["cost_usd"] == pytest.approx(0.03)
+
+
+async def test_tool_loop_exhausted_writes_visible_notice(client):
+    """跑满工具轮次时，除隐藏的 tool result 外还要落一条用户可见提示。"""
+    http, harness = client
+    harness.kernel.config.agent.max_rounds = 1
+    harness.fake_llm.scripts = [tool_call_script("call_1", "echo", {"text": "hi"})]
+    result = await _run(http, harness)
+
+    turn_end = next(e for e in result["events"] if e["type"] == "turn.end")
+    assert turn_end["payload"]["limit_reached"] is True
+    assert turn_end["payload"]["rounds"] == 1
+
+    messages = (
+        await http.get(f"/api/v1/sessions/{result['session_id']}/messages?limit=50")
+    ).json()["items"]
+    texts = [
+        part.get("text", "")
+        for message in messages
+        for part in message.get("content", [])
+        if isinstance(part, dict)
+    ]
+    assert any("工具调用达到上限" in text and "最大工具轮次" in text for text in texts)
