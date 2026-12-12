@@ -59,7 +59,7 @@
 - [x] 覆盖登录、发消息、审批卡出现（3 passed）
 - [ ] 审批后恢复（当前 E2E 单进程 SQLite 竞争，标记 fixme）
 - [ ] 刷新滚动、轨迹、项目同步、设置移动端
-- [ ] `npm run e2e` 进 CI
+- [ ] `npm run e2e` 进 CI（容器内 Chromium/Playwright 仍不稳定，未合并进 workflow）
 - [ ] 隔离预览实例（临时端口/data）
 
 验收：UI 改动在合并前能真实浏览器跑通；截图/失败 trace 可查。
