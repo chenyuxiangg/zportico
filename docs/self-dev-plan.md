@@ -65,20 +65,20 @@
 
 验收：UI 改动在合并前能真实浏览器跑通；截图/失败 trace 可查。
 
-### Stage 3：agent self_check（工具已完成，预览待做）
+### Stage 3：agent self_check + 隔离预览（已完成）
 
 - [x] 审批工具 `self_check`：宿主机跑 quality_gate_commands
 - [x] 返回结构化结果；失败摘要回灌 agent
-- [ ] 预览实例启停与端口管理
+- [x] 隔离 E2E 预览：临时 data/假 LLM/真实 Chromium，验证 worktree src；self_check 线上 PASS
+- [x] 预览通过质量门命令 e2e 启停，不接生产数据/端口
 
 验收：agent 自己触发检查、根据失败继续修，人工只做最终合并。
 
-### Stage 4：自部署与恢复
+### Stage 4：自部署与恢复（脚本/回滚已验证）
 
-- 审批门控 deploy（宿主机 update.sh / 镜像 tag）
-- 健康检查失败自动回滚
-- 日志/健康查询工具
-- canary/版本记录
+- [x] 宿主机 `scripts/update-rollback.sh`（人工确认）
+- [x] 健康检查失败自动回滚（隔离 compose 实测）
+- [ ] 日志/健康查询工具、canary（后续增强）
 
 验收：自开发变更可安全上线并回滚。
 
