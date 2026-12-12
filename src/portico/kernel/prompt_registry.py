@@ -118,26 +118,9 @@ class SystemPromptRegistry:
                         source=section.source,
                     )
                 )
-        # 插件没有为某个工具注册 section 时，仍给一个最小 generic section；
-        # 工具自己的 section 由工具插件通过 ctx.system_prompt.section 注册。
+        # 工具 guidance 以 ToolDef.description 为准；只有第三方（如 MCP）
+        # 显式注册 tool:* section 时才额外注入，避免同一工具信息说两遍。
         if not complete:
-            known = {block.name for block in blocks}
-            for index, tool in enumerate(ordered_tools):
-                name = f"tool:{tool.name}"
-                if name in known:
-                    continue
-                blocks.append(
-                    SystemBlock(
-                        name=name,
-                        order=1000 + index,
-                        text=(
-                            f"## {tool.name}\n"
-                            "Use this tool only when it is the most direct way to make verified progress; "
-                            "inspect its result before repeating the call."
-                        ),
-                        source="portico.prompt.generic",
-                    )
-                )
             blocks.sort(key=lambda block: (block.order, block.name))
         assembly = PromptAssembly(sections=blocks, tools=ordered_tools)
         for fn in self._transforms:

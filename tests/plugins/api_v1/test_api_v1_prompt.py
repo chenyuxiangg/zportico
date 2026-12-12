@@ -151,11 +151,13 @@ async def test_workspace_session_gets_system_sections_and_context_items(client, 
     names = [b.name for b in req.system_blocks]
     assert names[0] == "harness:identity"
     assert "deployment:persona-prefix" in names
-    assert all(name.startswith("harness:") or name.startswith("deployment:") or name.startswith("web:") or name.startswith("tool:") for name in names)
+    assert "agent:behavior" in names
+    assert "runtime:context" in names
     # AGENTS.md 不再是 system block，而是 user 消息
     assert "instructions" not in names
+    runtime_text = "\n".join(b.text for b in req.system_blocks if b.name == "runtime:context")
+    assert "Current runtime context" in runtime_text
     context_text = "\n".join(item.text() for item in req.items)
-    assert "Current runtime context" in context_text
     assert "提交信息用中文" in context_text
     assert "<system-reminder>" in context_text
     assert all(b.source == "portico.prompt" for b in req.system_blocks)
@@ -168,7 +170,9 @@ async def test_plain_session_still_gets_identity_and_context(client):
     await _chat(http, session["id"])
     req = harness.fake_llm.requests[0]  # type: ignore[attr-defined]
     assert req.system_blocks[0].name == "harness:identity"
-    assert "Current runtime context" in "\n".join(item.text() for item in req.items)
+    assert "Current runtime context" in "\n".join(
+        b.text for b in req.system_blocks if b.name == "runtime:context"
+    )
 
 
 async def test_prompt_assembly_is_auditable(client, tmp_path: Path):

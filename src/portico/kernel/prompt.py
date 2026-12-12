@@ -28,6 +28,8 @@ INSTRUCTION_MAX_BYTES = 65536
 
 ORDER_IDENTITY = -1000
 ORDER_PERSONA = 0
+ORDER_BEHAVIOR = 500
+ORDER_RUNTIME_CONTEXT = 9000
 ORDER_TOOL_BASE = 1000
 ORDER_HARNESS_SOURCE = 10000
 ORDER_WEB_SURFACE = 10100
@@ -88,6 +90,22 @@ def build_persona_block(*, now: _dt.datetime | None = None) -> SystemBlock:
     )
 
 
+def build_behavior_block() -> SystemBlock:
+    return _section(
+        "agent:behavior",
+        ORDER_BEHAVIOR,
+        (
+            "Work like a careful senior engineer. Inspect the relevant files before editing; "
+            "for multi-step work, state a short plan and keep it current. Use the fewest tools "
+            "needed, read each result, and do not repeat an identical failing call. Ask the user "
+            "when a required fact is missing or a choice is genuinely ambiguous. Run the relevant "
+            "tests/build (or self_check) before claiming completion; report evidence and remaining "
+            "risk. Keep replies concise, cite exact paths, and never invent file contents. If no "
+            "graph state block is present, do not use graph_* tools."
+        ),
+    )
+
+
 def build_tool_blocks(tools: list[str] | None = None) -> list[SystemBlock]:
     """每个工具一个 section，模拟 DSH 的 per-tool prompt guidance。"""
     names = [name for name in (tools or []) if name]
@@ -114,7 +132,12 @@ def build_system_blocks(
 ) -> list[SystemBlock]:
     """纯 system 段；workspace/instructions 不再塞进 system prompt。"""
     del workspace  # 兼容旧调用签名；workspace 现在进 runtime context user 消息
-    blocks = [build_identity_block(), build_persona_block(now=now), *build_tool_blocks(tools)]
+    blocks = [
+        build_identity_block(),
+        build_persona_block(now=now),
+        build_behavior_block(),
+        *build_tool_blocks(tools),
+    ]
     blocks.append(
         _section(
             "harness:source",
@@ -193,7 +216,6 @@ def build_runtime_context(
     if not workspace:
         return None
     root = str(Path(workspace).expanduser().resolve())
-    tool_line = "、".join(tools or []) or "（无）"
     text = (
         "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n"
         f"## Working directory\n- {root}\n\n"
@@ -201,14 +223,24 @@ def build_runtime_context(
         "- File reads/writes are rooted at the working directory; paths outside it are rejected.\n"
         "- bash runs in a sandbox without network access; use local tools only.\n\n"
         "## Approval policy\n"
-        "- write, edit, bash, git_sync, git_push, and self_check require explicit user approval.\n\n"
-        f"## Available tools\n- {tool_line}"
+        "- write, edit, bash, git_sync, git_push, and self_check require explicit user approval."
     )
     return Item(
         type="message",
         role="user",
         content=[ContentPart(type="text", text=text)],
     )
+
+
+def build_runtime_context_block(
+    workspace: str | Path | None,
+    tools: list[str] | None = None,
+) -> SystemBlock | None:
+    """DSH 式运行事实放 system 段；不把工作区信息作为 user 消息。"""
+    item = build_runtime_context(workspace, tools)
+    if item is None:
+        return None
+    return _section("runtime:context", ORDER_RUNTIME_CONTEXT, item.text())
 
 
 def build_prompt_plan(
@@ -245,11 +277,13 @@ __all__ = [
     "INSTRUCTION_FILES",
     "INSTRUCTION_MAX_BYTES",
     "PromptPlan",
+    "build_behavior_block",
     "build_identity_block",
     "build_instruction_context",
     "build_persona_block",
     "build_prompt_plan",
     "build_runtime_context",
+    "build_runtime_context_block",
     "build_system_blocks",
     "build_tool_blocks",
     "load_instruction_text",

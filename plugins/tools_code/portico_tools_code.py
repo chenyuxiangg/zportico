@@ -1060,19 +1060,7 @@ class Plugin(PluginBase):
             quality_gate_timeout_s=float(getattr(agent, "quality_gate_timeout_s", 900) or 900),
         )
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, self._provider, priority=20)
-        registry = getattr(ctx, "system_prompt", None)
-        if registry is not None:
-            for index, (name, text) in enumerate(TOOL_PROMPTS.items()):
-                try:
-                    registry.section(
-                        name=f"tool:{name}",
-                        order=1000 + index,
-                        text=text,
-                        source=ctx.plugin_id,
-                    )
-                except ValueError:
-                    # 同名 section 已由另一个 provider 注册；保留已有实现。
-                    pass
+
 
     async def teardown(self) -> None:
         self._provider = None

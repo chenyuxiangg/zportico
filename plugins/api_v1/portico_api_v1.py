@@ -55,7 +55,7 @@ from portico.kernel.errors import (
 from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS, is_sensitive_path
 from portico.kernel.graph import GRAPH_ENGINE_CAPABILITY
 from portico.kernel.plugins import affected_plugin_ids
-from portico.kernel.prompt import build_prompt_plan
+from portico.kernel.prompt import ORDER_RUNTIME_CONTEXT, build_prompt_plan
 from portico.kernel.settings import SettingsError
 from portico.kernel.storage import migrate
 from portico.kernel.tooling import (
@@ -2410,14 +2410,31 @@ class Plugin(PluginBase):
             # the persisted rows so replay/resume and compaction see the same text.
             if prompt_plan.context_records:
                 stored = self.store.sync_context(session_id, prompt_plan.context_records)
-                context_items = [
-                    Item(
-                        type="message",
-                        role="user",
-                        content=[part for part in [ContentPart(type="text", text=row["text"])]],
-                    )
-                    for row in stored
-                ]
+                # runtime facts 放 system 段（DSH 式），只有 instructions 继续作为
+                # <system-reminder> user 消息；两者都来自 durable session_context。
+                runtime_blocks = []
+                context_items = []
+                for row in stored:
+                    if row["kind"] == "runtime":
+                        runtime_blocks.append(
+                            SystemBlock(
+                                name="runtime:context",
+                                order=ORDER_RUNTIME_CONTEXT,
+                                text=row["text"],
+                                source="portico.prompt",
+                            )
+                        )
+                    else:
+                        context_items.append(
+                            Item(
+                                type="message",
+                                role="user",
+                                content=[ContentPart(type="text", text=row["text"])],
+                            )
+                        )
+                default_blocks = sorted(
+                    [*default_blocks, *runtime_blocks], key=lambda b: (b.order, b.name)
+                )
             else:
                 context_items = prompt_plan.context_items
         if context_items:

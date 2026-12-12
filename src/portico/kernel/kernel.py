@@ -98,10 +98,12 @@ class Kernel:
 
         from .prompt import (
             HARNESS_IDENTITY,
+            ORDER_BEHAVIOR,
             ORDER_HARNESS_SOURCE,
             ORDER_IDENTITY,
             ORDER_PERSONA,
             ORDER_WEB_SURFACE,
+            build_behavior_block,
         )
 
         registry = self.system_prompt
@@ -116,6 +118,12 @@ class Kernel:
                 f"Today is {_dt.datetime.now().strftime('%Y-%m-%d')}. Help the user complete code tasks "
                 "with controlled tools, verify changes, and keep the user informed about approvals and risky actions."
             ),
+            source="portico.prompt",
+        )
+        registry.section(
+            name="agent:behavior",
+            order=ORDER_BEHAVIOR,
+            text=build_behavior_block().text,
             source="portico.prompt",
         )
         registry.section(

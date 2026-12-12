@@ -21,7 +21,7 @@ from portico.kernel.graph import (
     NodeStatus,
     NodeType,
 )
-from portico.kernel.prompt import build_prompt_plan
+from portico.kernel.prompt import build_prompt_plan, build_runtime_context_block
 from portico.kernel.tooling import SKILLS_CAPABILITY, ToolResult, ToolSpec
 from portico.kernel.types import (
     CanonicalRequest,
@@ -647,6 +647,11 @@ class GraphController:
             node_tools = assembly.tools
         else:
             base_blocks = plan.system_blocks
+        runtime_block = build_runtime_context_block(
+            workspace, [tool.name for tool in node_tools] or None
+        )
+        if runtime_block is not None:
+            base_blocks = [*base_blocks, runtime_block]
         blocks = [
             *base_blocks,
             SystemBlock(name="node_step", text=node.step, order=40, source=PLUGIN_ID),
@@ -660,8 +665,13 @@ class GraphController:
         metadata: dict[str, Any] = {"node_id": node.id}
         if workspace:
             metadata["workspace"] = workspace
+        instruction_items = [
+            item
+            for item in plan.context_items
+            if not item.text().startswith("Current runtime context")
+        ]
         items = [
-            *plan.context_items,
+            *instruction_items,
             Item(
                 type="message",
                 role="user",
