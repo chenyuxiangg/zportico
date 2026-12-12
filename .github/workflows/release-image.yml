@@ -63,7 +63,7 @@ jobs:
             --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
             --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
             -t "${IMAGE}:dev" .
-          docker run --rm "${IMAGE}:dev" sh -c 'cd /app && PYTHONPATH=src python -m pytest tests -q && cd web && npx tsc --noEmit && npx vitest run'
+          docker run --rm "${IMAGE}:dev" sh -c 'cd /app && PYTHONPATH=src python -m pytest tests -q && cd web && npx tsc --noEmit && npx vitest run && PLAYWRIGHT_CHROMIUM=/usr/bin/chromium npx playwright test'
 
       - name: Build image
         run: |
