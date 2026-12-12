@@ -34,6 +34,12 @@ from .types import (
 # 单条消息在请求摘要里最多留多少字符；超了截断并标记。
 _MAX_ITEM_TEXT = 8000
 
+#: 子 Agent（delegated child）没有人工确认入口：需要审批的工具调用直接拒绝。
+DELEGATION_DENIED_REASON = (
+    "子 Agent 的权限范围在派发时固定，需要人工审批的操作已被自动拒绝。"
+    "不要重试这个操作；把限制写进最终回复，交给主 Agent 处理。"
+)
+
 
 def summarize_item(item: Item) -> dict[str, Any]:
     """一条消息的摘要：模型这一轮实际收到的内容。"""
@@ -566,6 +572,28 @@ class ChatPipeline:
             phase.passthrough = True
             return
 
+        # 子 Agent 没有人工确认入口：审批范围在派发时固定，需审批的调用直接拒绝。
+        delegated = bool(req.metadata.get("node_id"))
+        if delegated:
+            for call, decision in decisions:
+                if decision.action != "suspend":
+                    continue
+                deny = getattr(runtime, "decide_approval", None)
+                if deny is not None:
+                    deny(call.call_id, session_id=session_id, decision="deny")
+            decisions = [
+                (
+                    call,
+                    await runtime.decide(
+                        call,
+                        session_id=session_id,
+                        request_id=req.id,
+                        requested_approval=bool(requested.get(call.name)),
+                    ),
+                )
+                for call, _ in decisions
+            ]
+
         suspends = [(call, d) for call, d in decisions if d.action == "suspend"]
         if suspends:
             for call, decision in suspends:
@@ -614,6 +642,8 @@ class ChatPipeline:
             outcome = await runtime.execute(
                 call, session_id=session_id, request_id=req.id, context=context
             )
+            if delegated and outcome.status == "denied":
+                outcome.output = DELEGATION_DENIED_REASON
             item = tool_result_item(outcome)
             phase.outputs.append(item)
             await self._k.events.publish(

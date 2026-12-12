@@ -71,6 +71,8 @@ agent:
 - `partition`：白名单 `auto_approve` 内放行、其余一律问（支持 `mcp__*` 通配）；
 - `always`：一律问（保留的旧模式）。
 
+> 子 Agent 的工具集：派发时会带上工具运行时里**除图控制工具外的全部工具**（含 `read_text_file` / `write` / `edit` / `bash` / `grep` / `glob`），外加节点 `mcp` 允许的 MCP 工具。子 Agent 没有人工确认入口，需要审批的调用会被**自动拒绝**并回写「权限范围在派发时固定」的说明——要让子 Agent 用这些工具，请把 `approval_mode` 设为 `auto`，或用 `partition` + `auto_approve` 放行所需工具（如 `read_text_file`、`bash`）。
+
 ## 7. 已知限制
 
 - **澄清回环**：`graph_ask_user` 目前把问题返回给主 Agent 转述，用户下一条消息即回答（未走 `tool_resume` 的自由文本答案回填；需要时再改核心审批链路）。

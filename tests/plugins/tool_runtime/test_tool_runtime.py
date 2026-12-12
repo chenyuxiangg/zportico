@@ -415,6 +415,34 @@ async def test_pipeline_suspends_on_gated_tool_and_stops(tmp_path):
         await harness.stop()
 
 
+async def test_delegated_child_denies_gated_tool_without_suspending(tmp_path):
+    """子 Agent（请求带 node_id）没有人工确认入口：需审批的工具直接拒绝并继续。"""
+    harness, rt = await _boot(tmp_path)
+    try:
+        llm: ScriptedLLM = harness.fake_llm  # type: ignore[assignment]
+        llm.scripts = [
+            _tool_call_events("c1", "read_text_file", {"path": "a.md"}),
+            _text_events("权限不足，已说明"),
+        ]
+        events = await collect(
+            harness.kernel.stream_chat(
+                make_request(conversation_id="s1", metadata={"node_id": "n1"}), make_rc()
+            )
+        )
+        await harness.kernel.drain()
+
+        types = [ev.type for ev in events]
+        assert "tool.approval_required" not in types
+        result = next(ev for ev in events if ev.type == "tool_result" and ev.call_id == "c1")
+        assert result.status == "denied"
+        assert "子 Agent 的权限范围" in str(result.output)
+        # 审批记录收口为 denied，不残留 pending
+        assert rt.list_approvals(session_id="s1", status="pending") == []
+        assert llm.rounds == 2  # 拿到拒绝结果后继续调模型
+    finally:
+        await harness.stop()
+
+
 async def test_resume_runs_the_tool_without_calling_the_model_first(tmp_path):
     harness, rt = await _boot(tmp_path)
     try:

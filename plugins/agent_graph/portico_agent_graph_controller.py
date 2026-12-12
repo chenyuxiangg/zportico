@@ -22,7 +22,12 @@ from portico.kernel.graph import (
     NodeType,
 )
 from portico.kernel.prompt import build_prompt_plan, build_runtime_context_block
-from portico.kernel.tooling import SKILLS_CAPABILITY, ToolResult, ToolSpec
+from portico.kernel.tooling import (
+    SKILLS_CAPABILITY,
+    TOOL_RUNTIME_CAPABILITY,
+    ToolResult,
+    ToolSpec,
+)
 from portico.kernel.types import (
     CanonicalRequest,
     ContentPart,
@@ -36,6 +41,13 @@ from portico.kernel.types import (
 )
 
 PLUGIN_ID = "agent.graph"
+
+#: 子 Agent 的权限声明：范围在派发时固定，审批类操作一律自动拒绝。
+DELEGATION_SCOPE = (
+    "你是被派发的子 Agent：权限范围在派发时固定，无法在本会话内扩大；"
+    "需要人工审批的操作会被自动拒绝。遇到被拒绝的操作不要重试，"
+    "把限制写进最终回复，交给主 Agent 处理。"
+)
 
 GRAPH_TOOL_PROMPTS: dict[str, str] = {
     "graph_activate": "## graph_activate\nActivate a Ready graph node; never skip Ready/edge rules.",
@@ -630,7 +642,7 @@ class GraphController:
         token = uuid4().hex[:8]
         conversation_id = f"{session_id}/node/{node.id}/{state.attempt}-{token}"
         workspace = self._session_workspace.get(session_id)
-        node_tools = self._mcp_tools(node)
+        node_tools = [_tool_to_def(spec) for spec in self._child_tool_specs(node)]
         # 子 Agent 也走同一套 DSH 式 prompt：identity/persona/tool guidance +
         # runtime/instructions user context，然后叠加节点步骤与技能。
         plan = build_prompt_plan(
@@ -661,6 +673,9 @@ class GraphController:
             blocks.append(
                 SystemBlock(name="node_skill", text=skill_body, order=41, source=PLUGIN_ID)
             )
+        blocks.append(
+            SystemBlock(name="delegation_scope", text=DELEGATION_SCOPE, order=42, source=PLUGIN_ID)
+        )
         params = SamplingParams(reasoning_effort=node.reasoning_effort)
         metadata: dict[str, Any] = {"node_id": node.id}
         if workspace:
@@ -703,6 +718,32 @@ class GraphController:
         except Exception:  # noqa: BLE001 - 技能缺失不应中断派发
             return ""
         return f"# 技能 {skill.name}\n\n{skill.body}"
+
+    def _child_tool_specs(self, node: Any) -> list[ToolSpec]:
+        """子 Agent 工具集：工具运行时里除图控制工具外的全部工具 + 节点允许的 MCP 工具。"""
+        caps = getattr(self._runtime, "capabilities", None)
+        mcp_specs: list[ToolSpec] = []
+        mcp_runtime = caps.get(MCP_RUNTIME_CAPABILITY) if caps is not None else None
+        if mcp_runtime is not None and node.mcp is not None:
+            try:
+                mcp_specs = list(mcp_runtime.resolve(node.mcp.servers, node.mcp.allow))
+            except Exception:  # noqa: BLE001 - MCP 不可用不应中断派发
+                mcp_specs = []
+        allowed_mcp = {spec.name for spec in mcp_specs}
+        specs: list[ToolSpec] = []
+        tool_runtime = caps.get(TOOL_RUNTIME_CAPABILITY) if caps is not None else None
+        if tool_runtime is not None:
+            for spec in tool_runtime.list_tools():
+                if spec.provider == PLUGIN_ID:
+                    continue  # 图控制工具只给主 Agent
+                if spec.name.startswith("mcp__") and spec.name not in allowed_mcp:
+                    continue
+                specs.append(spec)
+        present = {spec.name for spec in specs}
+        for spec in mcp_specs:
+            if spec.name not in present:
+                specs.append(spec)
+        return specs
 
     def _mcp_tools(self, node: Any) -> list[ToolDef]:
         """按节点 `mcp: {servers, allow}` 解析 MCP 工具，挂到子 Agent 工具集。"""
