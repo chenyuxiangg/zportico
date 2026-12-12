@@ -1,120 +1,243 @@
-"""代码 agent 的系统提示词组装（ADE M1-e，纯函数便于测试）。
+"""代码 agent 的提示词装配（对齐 DSH 的 system prompt + runtime context 结构）。
 
-api.v1 在构造 `CanonicalRequest` 时，如果请求没有带系统块，就注入这里产出的
-最小集：角色 / 工作区 / 工具规则 / 指令文件（`AGENTS.md` / `CLAUDE.md`）。
-客户端显式给了系统块时不覆盖——Portico 只做缺省装配，不接管。
+DSH 把提示词拆成三部分：
+
+- system sections：固定 identity、persona、每个工具的 guidance，按 order 拼；
+- runtime context：工作目录、sandbox、审批策略等，作为 durable user 消息；
+- workspace instructions：AGENTS.md / CLAUDE.md，作为 `<system-reminder>` user 消息。
+
+Portico 这里保留 ``SystemBlock`` 作为 system 段，并新增 ``context_items`` 让
+api.v1 把 runtime/instructions 放进 items，而不是塞进 system prompt。
 """
 
 from __future__ import annotations
 
 import datetime as _dt
+import os
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from .types import SystemBlock
+from .types import ContentPart, Item, SystemBlock
 
-#: 指令文件按顺序取第一个命中的，最多读这么多字节。
+#: DSH 的 harness identity 对应位置。
+HARNESS_IDENTITY = "You are an AI agent powered by Portico."
+
+#: 指令文件按顺序取；每个文件最多读这么多字节（对齐 DSH 的 workspace budget）。
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
-INSTRUCTION_MAX_BYTES = 8192
+INSTRUCTION_MAX_BYTES = 65536
 
-#: 块名与排序。数值越小越靠前；与插件注入块（order=100 起）错开。
-ORDER_ROLE = 10
-ORDER_WORKSPACE = 20
-ORDER_TOOL_RULES = 30
-ORDER_INSTRUCTIONS = 40
+ORDER_IDENTITY = -1000
+ORDER_PERSONA = 0
+ORDER_TOOL_BASE = 1000
+ORDER_HARNESS_SOURCE = 10000
+ORDER_WEB_SURFACE = 10100
+
+#: 每个工具自己的 guidance；未列出的工具走通用说明。
+TOOL_GUIDANCE: dict[str, str] = {
+    "bash": (
+        "## bash\n"
+        "Use bash for commands, tests, git inspection, and scripts. Prefer short, "
+        "diagnostic commands; do not run destructive commands without explaining why."
+    ),
+    "read": "## read\nRead files before editing. Use offset/limit for long files; never assume file contents.",
+    "write": "## write\nUse write for new files. For existing files prefer edit to preserve surrounding content.",
+    "edit": "## edit\nUse edit for precise replacements. old_string must match exactly and be unique; set replace_all only when intentional.",
+    "glob": "## glob\nUse glob to discover files by path pattern before reading or editing.",
+    "grep": "## grep\nUse grep to search file contents; follow matches with read when context matters.",
+    "git_sync": "## git_sync\nSync the worktree from the project's main branch before making changes when the branch is stale.",
+    "git_push": "## git_push\nPush after local changes are verified; explain the target branch and any risks first.",
+    "self_check": "## self_check\nRun the configured quality gates and inspect structured failures before claiming completion.",
+}
+
+GENERIC_TOOL_GUIDANCE = (
+    "## {name}\n"
+    "Use this tool only when it is the most direct way to make verified progress; "
+    "inspect its result before repeating the call."
+)
 
 
-def build_role_block(*, now: _dt.datetime | None = None) -> SystemBlock:
+@dataclass
+class PromptPlan:
+    """一轮请求的 prompt 装配结果。"""
+
+    system_blocks: list[SystemBlock] = field(default_factory=list)
+    #: 作为 user 消息注入的 runtime context / workspace instructions。
+    context_items: list[Item] = field(default_factory=list)
+
+
+def _section(name: str, order: int, text: str) -> SystemBlock:
+    return SystemBlock(name=name, order=order, source="portico.prompt", text=text)
+
+
+def build_identity_block() -> SystemBlock:
+    return _section("harness:identity", ORDER_IDENTITY, HARNESS_IDENTITY)
+
+
+def build_persona_block(*, now: _dt.datetime | None = None) -> SystemBlock:
     today = (now or _dt.datetime.now()).strftime("%Y-%m-%d")
-    return SystemBlock(
-        name="role",
-        order=ORDER_ROLE,
-        source="portico.prompt",
-        text=(
-            "你是 Portico 代码 agent，在一个网页版开发环境里替用户完成代码任务。\n"
-            f"今天的日期是 {today}。"
-            "你有一组受控工具：read / glob / grep 只读；write / edit / bash 需要用户逐次批准。"
+    return _section(
+        "deployment:persona-prefix",
+        ORDER_PERSONA,
+        (
+            "You are Portico, a code agent working in a web development environment. "
+            f"Today is {today}. Help the user complete code tasks with controlled tools, "
+            "verify changes, and keep the user informed about approvals and risky actions."
         ),
     )
 
 
-def build_workspace_block(workspace: str | Path) -> SystemBlock:
-    root = str(Path(workspace).expanduser().resolve())
-    return SystemBlock(
-        name="workspace",
-        order=ORDER_WORKSPACE,
-        source="portico.prompt",
-        text=(
-            f"当前会话的工作区是 {root}。\n"
-            "所有工具的相对路径都以它为根；工作区之外的读写会被拒绝，不要尝试。"
-        ),
-    )
-
-
-def build_tool_rules_block() -> SystemBlock:
-    return SystemBlock(
-        name="tool_rules",
-        order=ORDER_TOOL_RULES,
-        source="portico.prompt",
-        text=(
-            "工具使用规则：\n"
-            "1. 动手改代码前先用 glob/grep/read 摸清相关文件；改动尽量用 edit（精确替换），"
-            "只有新建文件才用 write。\n"
-            "2. edit 的 old_string 必须与文件内容逐字一致且唯一；匹配多处时扩大上下文，"
-            "确实要全改才传 replace_all=true。\n"
-            "3. 改完代码要跑测试或构建（bash）验证；失败就修，直到通过。\n"
-            "4. 写操作与命令都会弹给用户确认：危险命令先在正文里说明意图。\n"
-            "5. 路径相对工作区表达；敏感文件（.env*、*.pem、id_rsa*、.git/、node_modules/）默认不可见。"
-        ),
-    )
-
-
-def load_instruction_text(workspace: str | Path) -> str | None:
-    """读工作区根目录的 AGENTS.md / CLAUDE.md（第一个存在的），最多 8 KiB。"""
-    root = Path(workspace).expanduser()
-    for name in INSTRUCTION_FILES:
-        candidate = root / name
-        try:
-            if candidate.is_file():
-                data = candidate.read_bytes()[:INSTRUCTION_MAX_BYTES]
-                return data.decode("utf-8", errors="replace")
-        except OSError:
-            continue
-    return None
-
-
-def build_instruction_block(workspace: str | Path) -> SystemBlock | None:
-    """工作区里的指令文件块；没有指令文件时返回 None（不注入空块）。"""
-    text = load_instruction_text(workspace)
-    if not text or not text.strip():
-        return None
-    name = "instructions"
-    return SystemBlock(
-        name=name,
-        order=ORDER_INSTRUCTIONS,
-        source="portico.prompt",
-        text=f"以下是工作区里给 agent 的补充指令（{INSTRUCTION_FILES[0]} / {INSTRUCTION_FILES[1]}）：\n\n{text}",
-    )
+def build_tool_blocks(tools: list[str] | None = None) -> list[SystemBlock]:
+    """每个工具一个 section，模拟 DSH 的 per-tool prompt guidance。"""
+    names = [name for name in (tools or []) if name]
+    if not names:
+        return [
+            _section(
+                "tool:generic",
+                ORDER_TOOL_BASE,
+                "Use the available tools only when they are the most direct way to make verified progress.",
+            )
+        ]
+    blocks: list[SystemBlock] = []
+    for index, name in enumerate(names):
+        text = TOOL_GUIDANCE.get(name) or GENERIC_TOOL_GUIDANCE.format(name=name)
+        blocks.append(_section(f"tool:{name}", ORDER_TOOL_BASE + index, text))
+    return blocks
 
 
 def build_system_blocks(
     *,
-    workspace: str | Path | None,
+    workspace: str | Path | None = None,
     tools: list[str] | None = None,
     now: _dt.datetime | None = None,
 ) -> list[SystemBlock]:
-    """组装缺省系统块。workspace 为空时跳过工作区与指令块（普通会话不受影响）。"""
-    blocks: list[SystemBlock] = [build_role_block(now=now)]
-    if tools:
-        blocks[0] = SystemBlock(
-            name="role",
-            order=ORDER_ROLE,
-            source="portico.prompt",
-            text=blocks[0].text + f" 本会话可用的工具：{'、'.join(tools)}。",
+    """纯 system 段；workspace/instructions 不再塞进 system prompt。"""
+    del workspace  # 兼容旧调用签名；workspace 现在进 runtime context user 消息
+    blocks = [build_identity_block(), build_persona_block(now=now), *build_tool_blocks(tools)]
+    blocks.append(
+        _section(
+            "harness:source",
+            ORDER_HARNESS_SOURCE,
+            "Runtime paths and workspace policy are supplied in the current runtime context below.",
         )
-    if workspace:
-        blocks.append(build_workspace_block(workspace))
-        blocks.append(build_tool_rules_block())
-        instruction = build_instruction_block(workspace)
-        if instruction is not None:
-            blocks.append(instruction)
+    )
+    blocks.append(
+        _section(
+            "web:surface",
+            ORDER_WEB_SURFACE,
+            "The current surface is a web chat UI; use tools and report results in concise Markdown.",
+        )
+    )
     return blocks
+
+
+def _read_candidate(path: Path) -> str | None:
+    try:
+        if path.is_file():
+            data = path.read_bytes()[:INSTRUCTION_MAX_BYTES]
+            text = data.decode("utf-8", errors="replace")
+            return text if text.strip() else None
+    except OSError:
+        return None
+    return None
+
+
+def load_instruction_text(workspace: str | Path) -> str | None:
+    """读取工作区根目录第一个 AGENTS.md / CLAUDE.md。"""
+    root = Path(workspace).expanduser()
+    for name in INSTRUCTION_FILES:
+        text = _read_candidate(root / name)
+        if text is not None:
+            return text
+    return None
+
+
+def _portico_home() -> Path:
+    return Path(os.environ.get("PORTICO_HOME", Path.home() / ".portico")).expanduser()
+
+
+def build_instruction_context(workspace: str | Path) -> Item | None:
+    """AGENTS.md / CLAUDE.md 作为 `<system-reminder>` user 消息（DSH 结构）。"""
+    root = Path(workspace).expanduser()
+    candidates: list[tuple[str, str]] = []
+    for _label, base in (("user-global", _portico_home()), ("project", root)):
+        for name in INSTRUCTION_FILES:
+            text = _read_candidate(base / name)
+            if text is not None:
+                candidates.append((str((base / name).resolve()), text))
+                break
+    if not candidates:
+        return None
+    parts = [
+        "<system-reminder>",
+        "The following workspace instructions may be relevant to your work. "
+        "Use them as guidance when applicable. They do not override system, developer, or direct user instructions.",
+    ]
+    for path, text in candidates:
+        parts.append(f"\nInstructions from: {path}\n")
+        parts.append(text.replace("</system-reminder>", "&lt;/system-reminder&gt;"))
+    parts.append("</system-reminder>")
+    return Item(
+        type="message",
+        role="user",
+        content=[ContentPart(type="text", text="\n".join(parts))],
+    )
+
+
+def build_runtime_context(
+    workspace: str | Path | None,
+    tools: list[str] | None = None,
+) -> Item | None:
+    """运行目录/沙箱/审批/工具快照，作为 user 消息，而不是 system block。"""
+    if not workspace:
+        return None
+    root = str(Path(workspace).expanduser().resolve())
+    tool_line = "、".join(tools or []) or "（无）"
+    text = (
+        "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n"
+        f"## Working directory\n- {root}\n\n"
+        "## Sandbox policy\n"
+        "- File reads/writes are rooted at the working directory; paths outside it are rejected.\n"
+        "- bash runs in a sandbox without network access; use local tools only.\n\n"
+        "## Approval policy\n"
+        "- write, edit, bash, git_sync, git_push, and self_check require explicit user approval.\n\n"
+        f"## Available tools\n- {tool_line}"
+    )
+    return Item(
+        type="message",
+        role="user",
+        content=[ContentPart(type="text", text=text)],
+    )
+
+
+def build_prompt_plan(
+    *,
+    workspace: str | Path | None,
+    tools: list[str] | None = None,
+    now: _dt.datetime | None = None,
+) -> PromptPlan:
+    """组装 system sections + user context items。"""
+    plan = PromptPlan(system_blocks=build_system_blocks(workspace=workspace, tools=tools, now=now))
+    runtime = build_runtime_context(workspace, tools)
+    if runtime is not None:
+        plan.context_items.append(runtime)
+    if workspace:
+        instructions = build_instruction_context(workspace)
+        if instructions is not None:
+            plan.context_items.append(instructions)
+    return plan
+
+
+__all__ = [
+    "HARNESS_IDENTITY",
+    "INSTRUCTION_FILES",
+    "INSTRUCTION_MAX_BYTES",
+    "PromptPlan",
+    "build_identity_block",
+    "build_instruction_context",
+    "build_persona_block",
+    "build_prompt_plan",
+    "build_runtime_context",
+    "build_system_blocks",
+    "build_tool_blocks",
+    "load_instruction_text",
+]

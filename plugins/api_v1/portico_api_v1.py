@@ -55,7 +55,7 @@ from portico.kernel.errors import (
 from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS, is_sensitive_path
 from portico.kernel.graph import GRAPH_ENGINE_CAPABILITY
 from portico.kernel.plugins import affected_plugin_ids
-from portico.kernel.prompt import build_system_blocks
+from portico.kernel.prompt import build_prompt_plan
 from portico.kernel.settings import SettingsError
 from portico.kernel.storage import migrate
 from portico.kernel.tooling import (
@@ -2280,16 +2280,21 @@ class Plugin(PluginBase):
         if session.get("workspace"):
             metadata["workspace"] = session["workspace"]
 
-        # 代码 agent 的缺省系统提示词：会话绑定了工作区且客户端没自带系统块时注入。
+        # DSH 式 prompt：system sections + runtime/instructions user context。
         default_blocks: list[SystemBlock] = []
-        if session.get("workspace") and not metadata.get("skip_default_prompt"):
+        context_items = []
+        if not metadata.get("skip_default_prompt"):
             tool_names: list[str] = []
             with contextlib.suppress(Exception):
                 tool_names = [spec.name for spec in self._tool_runtime().list_tools()]
-            default_blocks = build_system_blocks(
-                workspace=str(session["workspace"]),
+            prompt_plan = build_prompt_plan(
+                workspace=str(session["workspace"]) if session.get("workspace") else None,
                 tools=tool_names or None,
             )
+            default_blocks = prompt_plan.system_blocks
+            context_items = prompt_plan.context_items
+        if context_items:
+            items = [*context_items, *items]
         trace_id = new_trace_id()
         req = CanonicalRequest(
             id=request_id,

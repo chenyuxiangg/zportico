@@ -1,8 +1,4 @@
-"""契约测试：代码 agent 的系统提示词（ADE M1-e）。
-
-- `kernel/prompt.py` 纯函数：块名、稳定排序、指令文件读取与截断；
-- api.v1 装配：会话绑定工作区且请求未自带系统块时注入；无工作区会话不变。
-"""
+"""契约测试：DSH 式 system sections + runtime/instructions user context。"""
 
 from __future__ import annotations
 
@@ -16,6 +12,8 @@ import pytest
 from portico.kernel.app import create_app
 from portico.kernel.harness import FakeLLMProvider
 from portico.kernel.prompt import (
+    INSTRUCTION_MAX_BYTES,
+    build_prompt_plan,
     build_system_blocks,
     load_instruction_text,
 )
@@ -45,50 +43,65 @@ class RecordingLLM(FakeLLMProvider):
 # ---------- 纯函数 ----------
 
 
-def test_blocks_have_stable_order():
-    blocks = build_system_blocks(workspace="/tmp/demo")
-    assert [b.name for b in blocks] == ["role", "workspace", "tool_rules"]
-    orders = [(b.order, b.name) for b in blocks]
+def test_sections_have_dsh_style_order_and_names():
+    blocks = build_system_blocks(workspace="/tmp/demo", tools=["read", "edit"])
+    names = [block.name for block in blocks]
+    assert names[0] == "harness:identity"
+    assert names[1] == "deployment:persona-prefix"
+    assert "tool:read" in names and "tool:edit" in names
+    orders = [(block.order, block.name) for block in blocks]
     assert orders == sorted(orders)
 
 
-def test_workspace_block_contains_resolved_path(tmp_path: Path):
-    blocks = build_system_blocks(workspace=tmp_path / "demo")
-    ws_block = blocks[1]
-    assert str((tmp_path / "demo").resolve()) in ws_block.text
+def test_runtime_context_is_a_user_item_and_has_workspace(tmp_path: Path):
+    plan = build_prompt_plan(workspace=tmp_path / "demo", tools=["read"])
+    assert plan.context_items
+    runtime = plan.context_items[0]
+    assert runtime.role == "user"
+    assert "Current runtime context" in runtime.text()
+    assert str((tmp_path / "demo").resolve()) in runtime.text()
 
 
-def test_no_workspace_skips_ws_blocks():
-    assert [b.name for b in build_system_blocks(workspace=None)] == ["role"]
+def test_no_workspace_has_system_prompt_but_no_runtime_context():
+    plan = build_prompt_plan(workspace=None)
+    assert plan.system_blocks[0].name == "harness:identity"
+    assert plan.context_items == []
 
 
-def test_tools_listed_in_role_block():
-    blocks = build_system_blocks(workspace=None, tools=["read", "edit"])
-    assert "read、edit" in blocks[0].text
+def test_tools_get_their_own_guidance_section():
+    blocks = build_system_blocks(workspace=None, tools=["bash", "read"])
+    names = [b.name for b in blocks]
+    assert "tool:bash" in names and "tool:read" in names
+    bash = next(b for b in blocks if b.name == "tool:bash")
+    assert "bash" in bash.text.lower()
 
 
 def test_instruction_file_loaded_and_capped(tmp_path: Path):
     (tmp_path / "AGENTS.md").write_text("始终用中文回复\n", encoding="utf-8")
-    assert "始终用中文回复" in load_instruction_text(tmp_path)
-    big = "x" * 20000
-    (tmp_path / "AGENTS.md").write_text(big, encoding="utf-8")
-    assert len(load_instruction_text(tmp_path) or "") == 8192
+    assert "始终用中文回复" in (load_instruction_text(tmp_path) or "")
+    (tmp_path / "AGENTS.md").write_text("x" * (INSTRUCTION_MAX_BYTES + 100), encoding="utf-8")
+    assert len(load_instruction_text(tmp_path) or "") == INSTRUCTION_MAX_BYTES
 
 
-def test_instruction_block_appended(tmp_path: Path):
+def test_instruction_is_system_reminder_user_message(tmp_path: Path):
     (tmp_path / "CLAUDE.md").write_text("规则甲\n", encoding="utf-8")
-    blocks = build_system_blocks(workspace=tmp_path)
-    assert blocks[-1].name == "instructions"
-    assert "规则甲" in blocks[-1].text
+    plan = build_prompt_plan(workspace=tmp_path)
+    instructions = [item for item in plan.context_items if "规则甲" in item.text()]
+    assert len(instructions) == 1
+    assert instructions[0].role == "user"
+    assert "<system-reminder>" in instructions[0].text()
+    assert "Instructions from:" in instructions[0].text()
 
 
-def test_no_instruction_file_no_block(tmp_path: Path):
-    assert build_system_blocks(workspace=tmp_path)[-1].name == "tool_rules"
+def test_no_instruction_file_adds_no_instruction_item(tmp_path: Path):
+    plan = build_prompt_plan(workspace=tmp_path)
+    assert all("Instructions from:" not in item.text() for item in plan.context_items)
 
 
 def test_now_is_used():
     blocks = build_system_blocks(workspace=None, now=dt.datetime(2026, 12, 10))
-    assert "2026-12-10" in blocks[0].text
+    persona = next(b for b in blocks if b.name == "deployment:persona-prefix")
+    assert "2026-12-10" in persona.text
 
 
 # ---------- api.v1 装配 ----------
@@ -127,7 +140,7 @@ async def _chat(http: httpx.AsyncClient, session_id: str) -> None:
     resp.read()
 
 
-async def test_workspace_session_gets_default_blocks(client, tmp_path: Path):
+async def test_workspace_session_gets_system_sections_and_context_items(client, tmp_path: Path):
     http, harness = client
     workspace = tmp_path / "code" / "demo"
     workspace.mkdir()
@@ -136,26 +149,30 @@ async def test_workspace_session_gets_default_blocks(client, tmp_path: Path):
     await _chat(http, session["id"])
     req = harness.fake_llm.requests[0]  # type: ignore[attr-defined]
     names = [b.name for b in req.system_blocks]
-    assert names == ["role", "workspace", "tool_rules", "instructions"]
-    assert str(workspace.resolve()) in req.system_blocks[1].text
-    assert "提交信息用中文" in req.system_blocks[3].text
+    assert names[0] == "harness:identity"
+    assert "deployment:persona-prefix" in names
+    assert any(name.startswith("tool:") for name in names)
+    # AGENTS.md 不再是 system block，而是 user 消息
+    assert "instructions" not in names
+    context_text = "\n".join(item.text() for item in req.items)
+    assert "Current runtime context" in context_text
+    assert "提交信息用中文" in context_text
+    assert "<system-reminder>" in context_text
     assert all(b.source == "portico.prompt" for b in req.system_blocks)
 
 
-async def test_plain_session_gets_no_blocks(client):
-    """没绑定工作区的会话行为不变（不注入任何缺省块）。"""
+async def test_plain_session_still_gets_identity_and_context(client):
+    """没有显式 workspace 时仍有 identity；有默认 workspace 时带 runtime context。"""
     http, harness = client
     session = (await http.post("/api/v1/sessions", json={})).json()
-    assert session["workspace"]  # 默认工作区在 M1-a 就有了；这里显式验证注入不破坏请求
     await _chat(http, session["id"])
     req = harness.fake_llm.requests[0]  # type: ignore[attr-defined]
-    assert req.system_blocks  # 有默认工作区 ⇒ 也是代码会话，注入发生
-    names = [b.name for b in req.system_blocks]
-    assert "workspace" in names
+    assert req.system_blocks[0].name == "harness:identity"
+    assert "Current runtime context" in "\n".join(item.text() for item in req.items)
 
 
-async def test_injected_blocks_reach_event_stream(client, tmp_path: Path):
-    """请求侧留痕（第一轮并进 turn.context）里能看到系统块，注入可审计。"""
+async def test_prompt_assembly_is_auditable(client, tmp_path: Path):
+    """请求侧留痕里能看到 system section 与 user context。"""
     http, harness = client
     workspace = tmp_path / "code" / "demo2"
     workspace.mkdir()
@@ -163,6 +180,7 @@ async def test_injected_blocks_reach_event_stream(client, tmp_path: Path):
     await _chat(http, session["id"])
     events = (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()
     ctx_events = [e for e in events["items"] if e["type"] == "turn.context"]
-    assert ctx_events, [e["type"] for e in events["items"]]
+    assert ctx_events
     payload = json.dumps(ctx_events[0]["payload"], ensure_ascii=False)
-    assert "tool_rules" in payload
+    assert "harness:identity" in payload
+    assert "Current runtime context" in payload
