@@ -77,3 +77,14 @@ cd /opt/zportico && ./update.sh
 - 如果仓库是 **public**，self-hosted runner 有被不可信 PR 执行代码的风险；
   建议仓库私有，或至少只允许自己合并 PR。
 - 私有仓库的 checkout 依赖 `GITHUB_TOKEN` 的 `contents:read`；需要额外私有依赖时再配凭据。
+
+## 发布与回滚（宿主机）
+
+```bash
+cd /opt/zportico
+./scripts/update-rollback.sh
+```
+
+脚本会记录发布前镜像 ID、`docker compose pull/up`，等待健康检查；失败时把旧镜像重新
+tag 为 compose 使用的镜像并重建容器。自部署仍要求人工执行/确认，agent 不持有 Docker
+socket，避免自开发代码直接上线。

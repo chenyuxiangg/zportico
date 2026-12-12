@@ -99,3 +99,8 @@
   - `ln -sfn /app/web/node_modules web/node_modules && cd web && npx tsc --noEmit`
   - `cd web && npx vitest run`
   - `cd web && npm run build`
+
+### Stage 4 起步：发布回滚
+
+- 新增宿主机 `scripts/update-rollback.sh`：pull → up → 健康检查 → 失败回滚。
+- 自部署保持人工确认：agent 没有 Docker socket，不直接上线。
