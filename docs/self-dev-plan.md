@@ -58,9 +58,9 @@
 - [x] Playwright 脚手架 + 假 LLM + 临时 data/config
 - [x] 覆盖登录、发消息、审批卡出现、批准后继续（3 passed）
 - [x] 审批后恢复（假 LLM 用 function_call_output 识别工具结果，本地 3 passed）
-- [x] 刷新滚动、轨迹、重命名、设置移动端（6 条 E2E）
+- [x] 刷新滚动、轨迹、重命名、设置移动端（6 条 E2E，CI success）
 - [ ] 项目同步 E2E
-- [x] `npm run e2e` 进 CI（dev 镜像 Chromium + 3 条 E2E，v0.1.28 实测 success）
+- [x] `npm run e2e` 进 CI（dev 镜像 Chromium + 6 条 E2E，v0.1.30 实测 success）
 - [ ] 隔离预览实例（临时端口/data）
 
 验收：UI 改动在合并前能真实浏览器跑通；截图/失败 trace 可查。
