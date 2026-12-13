@@ -2,20 +2,15 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
-import { isHtmlPath } from '../../lib/fileKinds'
+import { fileBadge, isHtmlPath } from '../../lib/fileKinds'
 import { DiffView } from './DiffView'
 import { HtmlPreview } from './HtmlPreview'
-import { TextPreview } from './TextPreview'
+import { FileViewer } from './FileViewer'
 import type { TurnFile } from './turnFiles'
 
 interface TurnDeliverablesProps {
   sessionId: string | null
   files: TurnFile[]
-}
-
-function extensionOf(path: string): string {
-  const match = /\.([a-z0-9]+)$/i.exec(path)
-  return match ? match[1].toUpperCase().slice(0, 4) : 'FILE'
 }
 
 function downloadUrl(sessionId: string | null, path: string): string | null {
@@ -69,9 +64,9 @@ export function TurnDeliverables({ sessionId, files }: TurnDeliverablesProps) {
             >
               <span
                 aria-hidden="true"
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] border border-line bg-surface-2 font-mono text-[9px] text-accent"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] border border-line bg-surface-2 font-mono text-[10px] tracking-tight text-accent"
               >
-                {extensionOf(file.path)}
+                {fileBadge(file.path)}
               </span>
               <div className="min-w-0 flex-1">
                 <p className="truncate text-[12.5px] font-medium text-ink" title={file.path}>
@@ -125,7 +120,7 @@ export function TurnDeliverables({ sessionId, files }: TurnDeliverablesProps) {
             onClose={() => setPreview(null)}
           />
         ) : (
-          <TextPreview
+          <FileViewer
             open
             sessionId={sessionId}
             path={preview.path}

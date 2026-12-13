@@ -1,11 +1,14 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { ChevronRight, CornerLeftUp, FileText, Folder } from 'lucide-react'
 
 import { api } from '../../api/client'
 import type { Session } from '../../api/types'
-import { formatTokens } from '../../lib/format'
-import { isHtmlPath } from '../../lib/fileKinds'
+import { formatBytes, formatTokens } from '../../lib/format'
+import { fileBadge, isHtmlPath } from '../../lib/fileKinds'
+import { baseName, groupByDirectory } from '../../lib/fileTree'
 import { DiffView } from './DiffView'
+import { FileViewer } from './FileViewer'
 import { HtmlPreview } from './HtmlPreview'
 
 interface RightPanelProps {
@@ -34,7 +37,7 @@ function diffErrorOf(query: { isError: boolean; error: unknown }): string | null
 
 /**
  * 右栏（v2）：文件 / Worktree 两个 tab。
- * 文件 tab 是工作区目录树 + 文本预览；Worktree tab 是分支、变更文件、合并入口。
+ * 文件 tab 是工作区目录树 + 文件查看器；Worktree tab 是分支信息与按目录分层的变更文件。
  */
 export function RightPanel({ width, session }: RightPanelProps) {
   // ?panel=worktree 深链（验收截图/分享用），默认文件
@@ -84,11 +87,12 @@ export function RightPanel({ width, session }: RightPanelProps) {
   )
 }
 
-/** 文件树（按目录懒加载）+ 文本预览。 */
+/** 文件树（按目录懒加载）+ 选中文件的查看器入口。 */
 function FilesTab({ sessionId }: { sessionId: string | null }) {
   const [path, setPath] = useState('.')
   const [selected, setSelected] = useState<string | null>(null)
   const [diffPath, setDiffPath] = useState<string | null>(null)
+  const [viewerPath, setViewerPath] = useState<string | null>(null)
   const [previewPath, setPreviewPath] = useState<string | null>(null)
   const filesQuery = useQuery({
     queryKey: ['files', sessionId, path],
@@ -108,109 +112,152 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
     return <p className="px-4 py-4 text-13 text-ink-3">先选一个会话。</p>
   }
 
+  const entries = filesQuery.data?.entries ?? []
+  const crumbs = path === '.' ? [] : path.split('/')
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center gap-1.5 px-3 py-2 font-mono text-11 text-ink-3">
+      <div className="flex min-w-0 items-center gap-1 px-2.5 py-2 text-13 text-ink-3">
         <button
           type="button"
           onClick={() => {
             setPath('.')
             setSelected(null)
           }}
-          className="rounded px-1 hover:bg-surface hover:text-ink"
+          className="shrink-0 rounded px-1 text-ink-2 hover:bg-surface hover:text-ink"
         >
           根
         </button>
-        <span className="truncate">{path === '.' ? '' : `/${path}`}</span>
+        {crumbs.map((name, index) => {
+          const target = crumbs.slice(0, index + 1).join('/')
+          return (
+            <span key={target} className="flex min-w-0 items-center gap-1">
+              <ChevronRight className="h-3 w-3 shrink-0 text-ink-3" strokeWidth={1.5} aria-hidden="true" />
+              <button
+                type="button"
+                onClick={() => {
+                  setPath(target)
+                  setSelected(null)
+                }}
+                className="min-w-0 truncate rounded px-1 hover:bg-surface hover:text-ink"
+                title={target}
+              >
+                {name}
+              </button>
+            </span>
+          )
+        })}
         {path !== '.' ? (
           <button
             type="button"
+            aria-label="上一级目录"
             onClick={() => {
               const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '.'
               setPath(parent)
               setSelected(null)
             }}
-            className="ml-auto rounded px-1 text-accent hover:bg-surface"
+            className="ml-auto flex shrink-0 items-center gap-1 rounded px-1 text-accent hover:bg-surface"
           >
+            <CornerLeftUp className="h-3.5 w-3.5" strokeWidth={1.5} aria-hidden="true" />
             上一级
           </button>
         ) : null}
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 pb-2">
         {filesQuery.isError ? (
           <p className="px-2 py-2 text-13 text-bad">
             {filesQuery.error instanceof Error ? filesQuery.error.message : '读取目录失败'}
           </p>
         ) : null}
-        <ul className="font-mono text-[11.5px]">
-          {(filesQuery.data?.entries ?? []).map((entry) => (
-            <li key={entry.path}>
-              <button
-                type="button"
-                onClick={() => {
-                  if (entry.type === 'dir') {
-                    setPath(entry.path)
-                    setSelected(null)
-                  } else {
-                    setSelected(entry.path)
-                  }
-                }}
-                className={`flex w-full items-center gap-1.5 rounded px-1.5 py-1 text-left hover:bg-surface ${
-                  selected === entry.path ? 'bg-selected text-ink' : 'text-ink-2'
-                }`}
-              >
-                <span className="w-3 text-ink-3" aria-hidden="true">
-                  {entry.type === 'dir' ? '▸' : '·'}
-                </span>
-                <span className="truncate">{entry.name}</span>
-                {entry.size !== null ? (
-                  <span className="tnum ml-auto text-[10px] text-ink-3">{entry.size} B</span>
-                ) : null}
-              </button>
-            </li>
-          ))}
+        <ul className="flex flex-col gap-px">
+          {entries.map((entry) => {
+            const isDir = entry.type === 'dir'
+            return (
+              <li key={entry.path}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isDir) {
+                      setPath(entry.path)
+                      setSelected(null)
+                    } else {
+                      setSelected(entry.path)
+                    }
+                  }}
+                  title={entry.path}
+                  className={`flex w-full items-center gap-1.5 rounded-[6px] px-1.5 py-1 text-left text-13 hover:bg-surface ${
+                    selected === entry.path ? 'bg-selected text-ink' : 'text-ink-2'
+                  }`}
+                >
+                  {isDir ? (
+                    <Folder
+                      className="h-3.5 w-3.5 shrink-0 text-ink-3"
+                      strokeWidth={1.5}
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <FileText
+                      className="h-3.5 w-3.5 shrink-0 text-ink-3"
+                      strokeWidth={1.5}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span className="truncate">{entry.name}</span>
+                  {entry.size !== null ? (
+                    <span className="tnum ml-auto shrink-0 text-[11px] text-ink-3">
+                      {formatBytes(entry.size)}
+                    </span>
+                  ) : null}
+                </button>
+              </li>
+            )
+          })}
         </ul>
-        {filesQuery.data && filesQuery.data.entries.length === 0 ? (
+        {filesQuery.data && entries.length === 0 ? (
           <p className="px-2 py-2 text-13 text-ink-3">空目录</p>
         ) : null}
       </div>
+
       {selected ? (
-        <div className="flex min-h-0 flex-[1.2] flex-col border-t border-line">
-          <div className="flex items-center gap-2 px-3 py-1.5 text-11 text-ink-3">
-            <span className="truncate font-mono">{selected}</span>
-            {isHtmlPath(selected) ? (
+        <div className="border-t border-line px-2.5 py-2.5">
+          <div className="flex items-center gap-2 rounded-[var(--radius-card)] border border-line bg-surface px-2.5 py-2 shadow-card">
+            <span
+              aria-hidden="true"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-line bg-surface-2 font-mono text-[10px] tracking-tight text-accent"
+            >
+              {fileBadge(selected)}
+            </span>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-13 font-medium text-ink" title={selected}>
+                {baseName(selected)}
+              </p>
+              <p className="tnum truncate text-[11px] text-ink-3">
+                {fileQuery.data ? formatBytes(fileQuery.data.size) : '…'}
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
-                onClick={() => setPreviewPath(selected)}
+                onClick={() => {
+                  if (isHtmlPath(selected)) setPreviewPath(selected)
+                  else setViewerPath(selected)
+                }}
                 aria-label={`预览 ${selected}`}
-                className="ml-auto shrink-0 rounded-[6px] border border-line-strong px-1.5 py-0.5 text-[10.5px] text-ink-2 hover:bg-surface"
+                className="rounded-[6px] border border-line-strong px-2 py-1 text-[11.5px] text-ink-2 hover:bg-surface-2"
               >
-                预览 HTML
+                {isHtmlPath(selected) ? '预览 HTML' : '打开'}
               </button>
-            ) : null}
-            <button
-              type="button"
-              onClick={() => setDiffPath(selected)}
-              aria-label={`查看 ${selected} 的 diff`}
-              className={`shrink-0 rounded-[6px] border border-line-strong px-1.5 py-0.5 text-[10.5px] text-ink-2 hover:bg-surface ${
-                isHtmlPath(selected) ? '' : 'ml-auto'
-              }`}
-            >
-              Diff
-            </button>
-            {fileQuery.data ? (
-              <span className="tnum shrink-0">{fileQuery.data.size} B</span>
-            ) : null}
+              <button
+                type="button"
+                onClick={() => setDiffPath(selected)}
+                aria-label={`查看 ${selected} 的 diff`}
+                className="rounded-[6px] border border-line-strong px-2 py-1 text-[11.5px] text-ink-2 hover:bg-surface-2"
+              >
+                Diff
+              </button>
+            </div>
           </div>
-          {fileQuery.isError ? (
-            <p className="px-3 py-2 text-13 text-bad">
-              {fileQuery.error instanceof Error ? fileQuery.error.message : '读取文件失败'}
-            </p>
-          ) : (
-            <pre className="ade-diff min-h-0 flex-1 overflow-auto px-3 pb-3 text-ink-2">
-              {fileQuery.data?.content ?? '加载中…'}
-            </pre>
-          )}
         </div>
       ) : null}
 
@@ -228,6 +275,12 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
         error={diffErrorOf(diffQuery)}
         onClose={() => setDiffPath(null)}
       />
+      <FileViewer
+        open={viewerPath !== null}
+        sessionId={sessionId}
+        path={viewerPath ?? ''}
+        onClose={() => setViewerPath(null)}
+      />
       <HtmlPreview
         open={previewPath !== null}
         sessionId={sessionId}
@@ -238,7 +291,7 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
   )
 }
 
-/** Worktree tab：分支、基线、变更文件与单个文件的 diff。 */
+/** Worktree tab：分支、基线、按目录分层且可滚动的变更文件与单个文件的 diff。 */
 function WorktreeTab({ session }: { session: Session }) {
   const [diffPath, setDiffPath] = useState<string | null>(null)
   const statusQuery = useQuery({
@@ -249,7 +302,8 @@ function WorktreeTab({ session }: { session: Session }) {
     retry: false,
   })
   const status = statusQuery.data
-  const files = status?.files ?? []
+  const files = useMemo(() => status?.files ?? [], [status])
+  const groups = useMemo(() => groupByDirectory(files), [files])
   const diffQuery = useFileDiff(session.id, diffPath)
   const total = useMemo(
     () =>
@@ -261,7 +315,7 @@ function WorktreeTab({ session }: { session: Session }) {
   )
 
   return (
-    <div className="flex flex-col gap-3 overflow-y-auto px-3 py-3">
+    <div className="flex min-h-0 flex-1 flex-col gap-2.5 px-3 py-3">
       <div className="min-w-0">
         <p className="break-all text-13 text-ink-2">
           <span className="font-mono text-accent">{session.branch}</span>
@@ -276,41 +330,57 @@ function WorktreeTab({ session }: { session: Session }) {
       </div>
 
       {files.length > 0 ? (
-        <div className="overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface">
-          {files.map((file) => (
-            <button
-              key={file.path}
-              type="button"
-              onClick={() => setDiffPath(file.path)}
-              aria-label={`查看 ${file.path} 的 diff`}
-              title={`查看 ${file.path} 的 diff`}
-              className="flex w-full items-center gap-2 border-b border-line px-2.5 py-1.5 text-left last:border-b-0 hover:bg-surface-2"
-            >
-              <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-2">
-                {file.path}
-              </span>
-              <span className="tnum shrink-0 text-[11px] text-ok">+{file.added}</span>
-              <span className="tnum shrink-0 text-[11px] text-bad">−{file.removed}</span>
-              <span className="shrink-0 text-[10px] text-ink-3" aria-hidden="true">
-                diff
-              </span>
-            </button>
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain rounded-[var(--radius-card)] border border-line bg-surface">
+          {groups.map((group) => (
+            <section key={group.dir || '.'}>
+              <div className="sticky top-0 z-10 flex items-center gap-1.5 border-b border-line bg-surface-2 px-2.5 py-1">
+                <Folder className="h-3 w-3 shrink-0 text-ink-3" strokeWidth={1.5} aria-hidden="true" />
+                <span
+                  className="truncate font-mono text-[11px] text-ink-3"
+                  title={group.dir || '根目录'}
+                  style={{ paddingLeft: Math.max(0, group.depth - 1) * 8 }}
+                >
+                  {group.dir || '根目录'}
+                </span>
+                <span className="tnum ml-auto shrink-0 text-[10.5px] text-ink-3">
+                  {group.files.length}
+                </span>
+              </div>
+              {group.files.map((file) => (
+                <button
+                  key={file.path}
+                  type="button"
+                  onClick={() => setDiffPath(file.path)}
+                  aria-label={`查看 ${file.path} 的 diff`}
+                  title={`查看 ${file.path} 的 diff`}
+                  className="flex w-full items-center gap-2 border-b border-line px-2.5 py-1.5 text-left last:border-b-0 hover:bg-surface-2"
+                  style={{ paddingLeft: 10 + Math.max(0, group.depth) * 8 }}
+                >
+                  <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-2">
+                    {baseName(file.path)}
+                  </span>
+                  <span className="tnum shrink-0 text-[11px] text-ok">+{file.added}</span>
+                  <span className="tnum shrink-0 text-[11px] text-bad">−{file.removed}</span>
+                </button>
+              ))}
+            </section>
           ))}
-          <div className="flex items-center gap-2 bg-surface-2 px-2.5 py-1.5 text-[11px] text-ink-3">
-            <span>合计</span>
-            <span className="tnum ml-auto text-ok">+{formatTokens(total.added)}</span>
-            <span className="tnum text-bad">−{formatTokens(total.removed)}</span>
-          </div>
         </div>
       ) : (
         <p className="text-13 text-ink-3">还没有变更文件。</p>
       )}
 
-      <p className="text-[11px] leading-relaxed text-ink-3">
-        {session.worktree_status === 'merged'
-          ? '已合并到 main。'
-          : '合并与发布由 agent 的 ship 工具执行：合并 main → 推送 origin → 打 tag 并推送（需要审批）。发布前检查走项目根 AGENTS.md 的约定。'}
-      </p>
+      {files.length > 0 ? (
+        <div className="flex shrink-0 items-center gap-2 px-0.5 text-[11px] text-ink-3">
+          <span>合计 {files.length} 个文件</span>
+          <span className="tnum ml-auto text-ok">+{formatTokens(total.added)}</span>
+          <span className="tnum text-bad">−{formatTokens(total.removed)}</span>
+        </div>
+      ) : null}
+
+      {session.worktree_status === 'merged' ? (
+        <p className="shrink-0 text-[11px] leading-relaxed text-ink-3">已合并到 main。</p>
+      ) : null}
 
       <DiffView
         open={diffPath !== null}

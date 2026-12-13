@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { formatCost, formatUsage } from './format'
+import { formatBytes, formatCost, formatUsage } from './format'
 
 describe('成本显示', () => {
   it('默认按美元显示', () => {
@@ -28,5 +28,16 @@ describe('成本显示', () => {
         cost_currency: 'CNY',
       }),
     ).toContain('¥0.50')
+  })
+})
+
+describe('文件大小', () => {
+  it('B / KB / MB 三档，缺省显示占位', () => {
+    expect(formatBytes(0)).toBe('0 B')
+    expect(formatBytes(999)).toBe('999 B')
+    expect(formatBytes(2048)).toBe('2.0 KB')
+    expect(formatBytes(1536 * 1024)).toBe('1.5 MB')
+    expect(formatBytes(undefined)).toBe('—')
+    expect(formatBytes(null)).toBe('—')
   })
 })
