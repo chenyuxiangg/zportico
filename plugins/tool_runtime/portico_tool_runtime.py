@@ -22,6 +22,7 @@ import json
 import logging
 import sqlite3
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -271,10 +272,36 @@ class ApprovalStore:
 class ToolRuntime:
     """`tool_runtime` 能力的实现：注册表、判定、执行、审批面。"""
 
-    def __init__(self, *, config: Config, capabilities: Any, store: ApprovalStore) -> None:
+    def __init__(
+        self,
+        *,
+        config: Config,
+        capabilities: Any,
+        store: ApprovalStore,
+        agent_config: Callable[[], Any] | None = None,
+    ) -> None:
         self._cfg = config
         self._caps = capabilities
         self._store = store
+        #: 取「当前」agent 配置（设置页改完立即生效，不能只在 setup 时读一次）。
+        self._agent_config = agent_config
+
+    def _approval_policy(self) -> tuple[str, list[str]]:
+        """审批策略：agent 段的当前值优先于插件配置。"""
+        mode = self._cfg.approval_mode
+        allowed = list(self._cfg.auto_approve)
+        if self._agent_config is not None:
+            try:
+                agent = self._agent_config()
+            except Exception:  # noqa: BLE001 - 读配置失败就退回插件配置
+                agent = None
+            current = getattr(agent, "approval_mode", None)
+            if current:
+                mode = current
+            values = getattr(agent, "auto_approve", None)
+            if values is not None:
+                allowed = list(values)
+        return mode, allowed
 
     @property
     def max_rounds(self) -> int:
@@ -320,7 +347,7 @@ class ToolRuntime:
     # ----- 判定 -----
 
     def _needs_approval(self, spec: ToolSpec, session_id: str, requested: bool) -> bool:
-        mode = self._cfg.approval_mode
+        mode, auto_approve = self._approval_policy()
         if mode in ("auto", "never"):
             return False
         if self._store.has_grant(session_id, spec.name):
@@ -329,10 +356,7 @@ class ToolRuntime:
             return True
         if mode == "partition":
             # 部分放行：白名单内不问（支持 `mcp__*` 通配），其余一律问。
-            return not any(
-                fnmatch.fnmatch(spec.name, pattern)
-                for pattern in self._cfg.auto_approve
-            )
+            return not any(fnmatch.fnmatch(spec.name, pattern) for pattern in auto_approve)
         # manual / per_tool：按工具自己的 requires_approval。
         return bool(spec.requires_approval or requested)
 
@@ -579,6 +603,11 @@ class Plugin(PluginBase):
             config=effective,
             capabilities=ctx.capabilities,
             store=ApprovalStore(conn),
+            # 设置页/输入框切换审批模式只改 agent 段，不会重载本插件；
+            # 判定时现读，避免「选了全放行仍弹审批卡」。
+            agent_config=lambda: getattr(
+                getattr(getattr(ctx, "runtime", None), "config", None), "agent", None
+            ),
         )
         ctx.capabilities.provide(TOOL_RUNTIME_CAPABILITY, self._runtime, priority=10)
 
