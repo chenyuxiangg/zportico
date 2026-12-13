@@ -302,9 +302,6 @@ def _normalize_repo_url(repo_url: str) -> str:
     return value
 
 
-def _same_repo(left: str, right: str) -> bool:
-    return bool(left and right) and _normalize_repo_url(left) == _normalize_repo_url(right)
-
 
 def _github_https_url(repo_url: str) -> str | None:
     """把 GitHub 的 SSH 地址转成 HTTPS；非 GitHub 返回 None。"""
@@ -727,8 +724,6 @@ class AgentSettingsOut(BaseModel):
     graph_paths: list[str] = Field(default_factory=list)
     approval_mode: Literal["manual", "auto", "partition", "always"] = "manual"
     auto_approve: list[str] = Field(default_factory=list)
-    self_dev: bool = False
-    self_dev_repo: str = ""
 
 
 class PluginCounts(BaseModel):
@@ -1160,21 +1155,6 @@ class Plugin(PluginBase):
             )
         return session
 
-    def _require_ship_target(self, session: dict[str, Any]) -> None:
-        """self_dev 模式：只允许发布配置的目标仓库。"""
-        agent = self._ctx.runtime.config.agent
-        if not getattr(agent, "self_dev", False):
-            return
-        target = str(getattr(agent, "self_dev_repo", "") or "").strip()
-        if not target:
-            raise InvalidRequest("self_dev 模式必须配置 self_dev_repo")
-        project_id = session.get("project_id")
-        project = self.store.get_project(project_id) if project_id else None
-        if project is None or not _same_repo(str(project.get("repo_url") or ""), target):
-            raise InvalidRequest(
-                "self_dev 模式只允许发布配置的目标仓库；当前会话不属于该仓库。"
-            )
-
     async def _merge_and_reload(
         self, session: dict[str, Any], repo: Path
     ) -> tuple[dict[str, Any], list[ReloadItemOut], list[str]]:
@@ -1216,7 +1196,6 @@ class Plugin(PluginBase):
         pytest/tsc/vitest/build（或部署方在 AGENTS.md 里写清单）。
         """
         session = self._require_worktree_session(session_id)
-        self._require_ship_target(session)
         repo = Path(session["repo"])
         result, reloaded, warnings = await self._merge_and_reload(session, repo)
         target = str(result["target"])
@@ -2213,8 +2192,6 @@ class Plugin(PluginBase):
                 graph_paths=list(agent.graph_paths),
                 approval_mode=agent.approval_mode,
                 auto_approve=list(agent.auto_approve),
-                self_dev=agent.self_dev,
-                self_dev_repo=agent.self_dev_repo,
             )
 
         @router.put(

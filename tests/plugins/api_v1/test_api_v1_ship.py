@@ -2,7 +2,6 @@
 
 - POST /sessions/{id}/ship：--no-ff 合并 main → push origin → patch+1 tag 并推送；
 - push 失败如实返回（已合并但 push_error），不回滚已完成的本地合并；
-- self_dev 模式只允许发布配置的目标仓库；
 - agent 工具 ship（requires_approval）走同一条逻辑；
 - 合并后的插件重载识别（affected_plugin_ids）。
 """
@@ -109,16 +108,6 @@ async def test_ship_push_failure_is_reported(client):
     assert body["tag"] is None
     # 本地合并已经完成，错误只影响推送
     assert (repo / "feature.txt").read_text(encoding="utf-8") == "feat\n"
-
-
-async def test_ship_self_dev_rejects_other_repository(client):
-    http, code_root, harness = client
-    harness.kernel.config.agent.self_dev = True
-    harness.kernel.config.agent.self_dev_repo = "git@github.com:someone/else.git"
-    session, _, _ = await _session_with_commit(http, code_root, "ship-elsewhere")
-    resp = await http.post(f"/api/v1/sessions/{session['id']}/ship", json={})
-    assert resp.status_code == 400
-    assert "self_dev" in resp.json()["error"]["message"]
 
 
 async def test_ship_tool_is_registered_and_requires_approval(client):

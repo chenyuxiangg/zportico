@@ -288,8 +288,6 @@ export interface AgentSettingsResponse {
   graph_paths: string[]
   approval_mode: 'manual' | 'auto' | 'partition' | 'always'
   auto_approve: string[]
-  self_dev: boolean
-  self_dev_repo: string
 }
 
 /** GET /api/v1/settings/raw 的响应：配置文件原文（已脱敏）。 */

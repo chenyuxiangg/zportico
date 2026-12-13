@@ -300,8 +300,6 @@ class SettingsWriter:
         if turn_cost < 0:
             raise SettingsError("max_turn_cost 必须是 0（不限制）或正数")
 
-        if cleaned.get("self_dev") and not str(cleaned.get("self_dev_repo") or "").strip():
-            raise SettingsError("开启 self_dev 前必须配置 self_dev_repo（允许发布的仓库 URL）")
 
         raw = self._read_yaml(self._config_path)
         raw["agent"] = cleaned

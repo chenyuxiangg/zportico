@@ -205,8 +205,6 @@ export function SettingsPage({
     allowBash: boolean
     bashSandbox: 'auto' | 'bwrap' | 'none'
     sandboxNetwork: boolean
-    selfDev: boolean
-    selfDevRepo: string
     skillsText: string
     graphPathsText: string
     approvalMode: 'manual' | 'auto' | 'partition' | 'always'
@@ -233,8 +231,6 @@ export function SettingsPage({
       allowBash: agent.allow_bash_sandbox,
       bashSandbox: agent.bash_sandbox ?? 'auto',
       sandboxNetwork: agent.sandbox_network ?? true,
-      selfDev: agent.self_dev,
-      selfDevRepo: agent.self_dev_repo,
       skillsText: agent.skills_dirs.join('\n'),
       graphPathsText: agent.graph_paths.join('\n'),
       approvalMode: agent.approval_mode ?? 'manual',
@@ -714,8 +710,6 @@ export function SettingsPage({
                           allow_bash_sandbox: agentDraft.allowBash,
                           bash_sandbox: agentDraft.bashSandbox,
                           sandbox_network: agentDraft.sandboxNetwork,
-                          self_dev: agentDraft.selfDev,
-                          self_dev_repo: agentDraft.selfDevRepo.trim(),
                           skills_dirs: lines(agentDraft.skillsText),
                           graph_paths: lines(agentDraft.graphPathsText),
                           approval_mode: agentDraft.approvalMode,
@@ -799,24 +793,6 @@ export function SettingsPage({
                         />
                         沙箱允许出网
                       </label>
-                      <label className="flex h-8 items-center gap-2 text-13 text-ink-2" title="自开发模式：只允许向配置的目标仓库发布（ship）">
-                        <input
-                          type="checkbox"
-                          checked={agentDraft.selfDev}
-                          onChange={(event) =>
-                            setAgentDraft({ ...agentDraft, selfDev: event.target.checked })
-                          }
-                        />
-                        自开发模式
-                      </label>
-                      {agentDraft.selfDev ? (
-                        <Field
-                          label="自开发目标仓库"
-                          value={agentDraft.selfDevRepo}
-                          onChange={(value) => setAgentDraft({ ...agentDraft, selfDevRepo: value })}
-                          placeholder="git@github.com:you/zportico.git"
-                        />
-                      ) : null}
                       <label className="flex flex-col gap-1 text-[11px] text-ink-3">
                         Linux 沙箱
                         <select

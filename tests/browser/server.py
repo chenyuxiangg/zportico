@@ -155,7 +155,7 @@ async def prepare() -> tuple[PluginHarness, object]:
         "agent:\n"
         "  allowed_roots:\n    - {code}\n"
         "  default_workspace: {code}\n"
-        "  self_dev: false\n".format(root=root, dist=REPO / "web" / "dist", models=models, code=code),
+        "".format(root=root, dist=REPO / "web" / "dist", models=models, code=code),
         encoding="utf-8",
     )
     os.environ["PORTICO_AUTH_PASSWORD"] = PASSWORD
