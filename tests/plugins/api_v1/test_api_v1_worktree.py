@@ -88,6 +88,30 @@ def test_status_reports_changes(repo: Path):
     (worktree / "t.txt").write_text("wip\n", encoding="utf-8")
     status = svc.status(repo=repo, session_id="sess_d", branch=info.branch, base_ref=info.base_ref)
     assert status.dirty is True
+    # 新文件还没 commit 也要出现在变更列表里
+    assert "t.txt" in [f["path"] for f in status.files]
+
+
+def test_status_includes_uncommitted_and_untracked_changes(repo: Path):
+    """对话刚写出的文件（未 commit / 未 add）在右栏 Worktree 立即可见。"""
+    svc = WorktreeService()
+    info = svc.create(repo=repo, session_id="sess_w")
+    worktree = Path(info.worktree)
+    (worktree / "README.md").write_text("# demo\n\nmore\n", encoding="utf-8")
+    (worktree / "new.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+    (worktree / "notes").mkdir()
+    (worktree / "notes" / "todo.md").write_text("- one", encoding="utf-8")
+
+    status = svc.status(repo=repo, session_id="sess_w", branch=info.branch, base_ref=info.base_ref)
+    assert status.commits_ahead == 0
+    assert status.dirty is True
+    by_path = {f["path"]: f for f in status.files}
+    assert set(by_path) == {"README.md", "new.py", "notes/todo.md"}
+    assert by_path["README.md"]["added"] >= 1
+    assert by_path["new.py"] == {"path": "new.py", "added": 2, "removed": 0}
+    assert by_path["notes/todo.md"] == {"path": "notes/todo.md", "added": 1, "removed": 0}
+    # 文件列表稳定按路径排序，前端合计不抖动
+    assert [f["path"] for f in status.files] == sorted(by_path)
 
 
 def test_merge_no_ff_and_branch_retained(repo: Path):
@@ -181,6 +205,14 @@ async def test_session_lifecycle_with_worktree(client):
     assert status["branch"] == session["branch"]
     assert status["commits_ahead"] == 0
     assert status["dirty"] is False
+
+    # 还没 commit 的新文件也要出现在变更列表（对话刚写出的文件立刻可见）
+    (worktree / "draft.txt").write_text("draft\n", encoding="utf-8")
+    status = (await http.get(f"/api/v1/sessions/{session['id']}/worktree")).json()
+    assert [f["path"] for f in status["files"]] == ["draft.txt"]
+    assert status["files"][0]["added"] == 1
+    assert status["dirty"] is True
+    (worktree / "draft.txt").unlink()
 
     # 在 worktree 里提交一个改动
     (worktree / "feature.txt").write_text("feat\n", encoding="utf-8")
