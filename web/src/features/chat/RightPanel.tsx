@@ -302,6 +302,7 @@ function WorktreeTab({ session }: { session: Session }) {
     retry: false,
   })
   const status = statusQuery.data
+  const merged = status?.status === 'merged' || session.worktree_status === 'merged'
   const files = useMemo(() => status?.files ?? [], [status])
   const groups = useMemo(() => groupByDirectory(files), [files])
   const diffQuery = useFileDiff(session.id, diffPath)
@@ -378,8 +379,12 @@ function WorktreeTab({ session }: { session: Session }) {
         </div>
       ) : null}
 
-      {session.worktree_status === 'merged' ? (
-        <p className="shrink-0 text-[11px] leading-relaxed text-ink-3">已合并到 main。</p>
+      {merged ? (
+        <p className="shrink-0 text-[11px] leading-relaxed text-ink-3">
+          {files.length > 0
+            ? `已合并到 main；工作区还有 ${files.length} 个未提交改动。`
+            : '已合并到 main。'}
+        </p>
       ) : null}
 
       <DiffView

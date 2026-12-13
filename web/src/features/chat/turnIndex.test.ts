@@ -139,11 +139,24 @@ describe('buildTurnIndex', () => {
   it('直播轮已在消息里时不重复添加，只标 live', () => {
     const turns = buildTurnIndex([user('u1', 't1', '问题'), assistant('a1', 't1', '答完了')], {
       liveTurnId: 't1',
-      liveStatus: 'done',
+      liveStatus: 'streaming',
     })
     expect(turns).toHaveLength(1)
     expect(turns[0].live).toBe(true)
-    expect(turns[0].status).toBe('completed')
+    expect(turns[0].status).toBe('streaming')
+  })
+
+  it('done/error/stopped 之后 generationId 不再标 live（不再一直显示生成中）', () => {
+    for (const liveStatus of ['done', 'error', 'stopped']) {
+      const turns = buildTurnIndex([user('u1', 't1', '问题'), assistant('a1', 't1', '答完了')], {
+        liveTurnId: 't1',
+        liveStatus,
+      })
+      expect(turns).toHaveLength(1)
+      expect(turns[0].live).toBe(false)
+      // 状态来自已落库的助手消息（fixture 是 completed），不再被 liveStatus 覆盖
+      expect(turns[0].status).toBe('completed')
+    }
   })
 
   it('非法直播状态回退 streaming', () => {

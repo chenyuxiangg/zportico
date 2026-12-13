@@ -217,6 +217,9 @@ export function applyEvent(state: StreamState, event: StreamEvent): StreamState 
     case 'tool.approval_required':
       return {
         ...state,
+        // 挂起等审批时这一轮已经停了：状态回到 done，停止「生成中」并让审批按钮可点；
+        // 工具卡仍留在 state.tools 里等用户决定。
+        status: 'done',
         tools: upsertTool(state.tools, {
           call_id: event.data.call_id,
           name: event.data.name,
