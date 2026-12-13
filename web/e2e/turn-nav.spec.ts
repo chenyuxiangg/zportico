@@ -6,8 +6,12 @@ async function buildTurns(page: Page, count: number, title?: string): Promise<vo
   await login(page)
   await newChat(page, title)
   for (let i = 1; i <= count; i += 1) {
+    // 上一轮还在流式时按 Enter 会被 isStreaming 守卫吞掉；先等停止按钮消失。
+    await expect(page.getByRole('button', { name: /停止/ })).toHaveCount(0)
     await send(page, `message ${i}`)
-    await expect(page.getByText('E2E_OK').last()).toBeVisible()
+    // 等这一轮真正结束（停止按钮消失）且只留下一条落库消息，再发下一条。
+    await expect(page.getByRole('button', { name: /停止/ })).toHaveCount(0)
+    await expect(page.getByText('E2E_OK')).toHaveCount(i)
   }
 }
 
