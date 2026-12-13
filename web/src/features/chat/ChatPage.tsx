@@ -172,11 +172,23 @@ export function ChatPage() {
   const { state, send, decideTool, stop, reset, isStreaming } = useChatStream({
     onSettled: () => {
       autoGoalArmed.current = true
-      void queryClient.invalidateQueries({ queryKey: ['messages'] })
-      void queryClient.invalidateQueries({ queryKey: ['sessions'] })
-      void queryClient.invalidateQueries({ queryKey: ['tool-approvals'] })
-      void queryClient.invalidateQueries({ queryKey: ['worktree'] })
-      void queryClient.invalidateQueries({ queryKey: ['goal'] })
+      // 一轮结束后所有会被这一轮改动的服务端视图都要失效：
+      // 轨迹/用量按 turn 聚合，文件树与 Worktree 会被工具写入改掉。
+      // 只 invalidation 不等待，当前打开的视图会自己重新拉取。
+      for (const queryKey of [
+        ['messages'],
+        ['sessions'],
+        ['tool-approvals'],
+        ['all-tool-approvals'],
+        ['worktree'],
+        ['goal'],
+        ['trajectory'],
+        ['usage-turns'],
+        ['files'],
+        ['file'],
+      ]) {
+        void queryClient.invalidateQueries({ queryKey })
+      }
     },
   })
 
