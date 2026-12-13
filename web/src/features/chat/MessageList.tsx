@@ -131,12 +131,22 @@ export function MessageList({
   const empty = messages.length === 0 && !pendingUser && stream.status === 'idle'
   // 调用与结果在库里是两条记录：结果并进调用卡片，单独的结果条目不再重复渲染
   const { outputs, merged } = pairToolResults(messages)
-  // 工具调用默认不展示；只有等待确认的调用保留卡片（否则无法批准）
+  // 工具调用默认不展示；只有等待确认的调用保留卡片（否则无法批准）。
+  // present 交付物例外：完成后仍保留卡片，HTML 等文件才能继续在浏览器里渲染打开。
   const pending = pendingCallIds ?? new Set<string>()
+  const deliverables = new Set<string>()
+  for (const [callId, result] of outputs) {
+    const vendor = result.meta?.vendor as Record<string, unknown> | undefined
+    const meta = (vendor?.meta ?? {}) as Record<string, unknown>
+    if (meta.present && typeof meta.present === 'object') deliverables.add(callId)
+  }
   const visible = messages.filter((message) => {
     if (!isRenderable(message) || merged.has(message.id)) return false
     if (message.role === 'tool') return false
-    if (message.item_type === 'function_call') return pending.has(callIdOf(message))
+    if (message.item_type === 'function_call') {
+      const callId = callIdOf(message)
+      return pending.has(callId) || deliverables.has(callId)
+    }
     return true
   })
   // 流式中的 pending tool 同时存在于消息与 stream.tools；不要渲染两张审批卡
