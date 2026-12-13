@@ -12,7 +12,7 @@
 | 3 | UI：与效果图一致、light/dark 可切、深色开关由 ADE 自己实现 | 部分 | v2 token + 三栏壳 + 工具卡 + 审批 + 设置页截图验收；主题开关已实现（`web/src/lib/theme.ts`、设置页「外观」）；「ADE 改出深色开关」作为自闭环演示待真实模型跑 |
 | 4 | 轨迹：任意任务可按 turn/step 回放，工具耗时与 token 可查 | 通过 | 事件 `turn.start/step.start/step.end/tool.call/tool.result/turn.end`（`tests/plugins/api_v1/test_api_v1_trajectory.py` 7 例）；轨迹页截图 `docs/assets/ade-ui-trajectory.png` |
 | 5 | token：每 turn 与会话总量可核对 | 通过 | `GET /sessions/{id}/usage/turns`（按 turn 聚合 + step 数 + 总计）；用量页截图 `docs/assets/ade-ui-usage-turns.png` |
-| 6 | 设置：增删厂商/改别名/密钥，保存即生效、不回显 | 通过 | H-4 配置写入器与 `/settings` 系列端点；agent 段（允许目录/默认工作区/worktree 根/轮数/bash 开关/自开发目标仓库）可在界面编辑，走 `PUT /settings/agent` 与唯一写入器（语义校验 + `.bak` + 原子写 + 插件重读），密钥仍只写不回显；测试见 `test_api_v1_settings.py` / `test_settings.py` |
+| 6 | 设置：增删厂商/改别名/密钥，保存即生效、不回显 | 通过 | H-4 配置写入器与 `/settings` 系列端点；agent 段（允许目录/默认工作区/worktree 根/轮数/bash 开关）可在界面编辑，走 `PUT /settings/agent` 与唯一写入器（语义校验 + `.bak` + 原子写 + 插件重读），密钥仍只写不回显；测试见 `test_api_v1_settings.py` / `test_settings.py` |
 | 7 | worktree：每会话一分支，发布/删除可用，主分支可运行 | 通过 | `tests/plugins/api_v1/test_api_v1_worktree.py` 13 例；发布闭环 `POST /ship`（`test_api_v1_ship.py` 7 例） |
 | 8 | 手机：iPhone 15 Safari 完成提问→审批→看 diff→查轨迹/用量 | 部分 | 393×852 DPR2 mobile 仿真下无横向溢出、抽屉/右栏/审批可用（`docs/assets/ade-ui-mobile-*.png`）；真机 Safari 与键盘弹起未手测 |
 | 9 | 自闭环：用 ADE 在 zportico 仓库里新增小功能，改代码→测试→构建→合并→推送→打 tag→热重载 | 部分 | agent 工具 `ship`（`merge --no-ff` + push origin + patch tag）+ 插件热重载已接线；发布前检查由项目根 AGENTS.md 约定，真实模型驱动的一整轮待 API Key（演示脚本见 §2） |

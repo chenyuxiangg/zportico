@@ -70,6 +70,8 @@ _REMOVED_AGENT_FIELDS = {
     "max_rounds": "改用单轮预算与 goal 轮次上限",
     "quality_gate_commands": "质量门已移除，发布前检查改由 AGENTS.md 指导 agent 自己执行",
     "quality_gate_timeout_s": "质量门已移除",
+    "self_dev": "自开发模式已移除（发布只由 ship 工具执行）",
+    "self_dev_repo": "自开发模式已移除",
 }
 
 
@@ -113,9 +115,6 @@ class AgentConfig(BaseModel):
     approval_mode: Literal["manual", "auto", "partition", "always"] = "manual"
     #: partition 模式白名单：命中的工具直接放行，其余一律问；支持 `mcp__*` 通配。
     auto_approve: list[str] = Field(default_factory=list)
-    self_dev: bool = False
-    #: self_dev 模式只允许发布（ship）这个仓库；启用 self_dev 时必填。
-    self_dev_repo: str = ""
 
     @model_validator(mode="before")
     @classmethod

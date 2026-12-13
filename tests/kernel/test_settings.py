@@ -436,16 +436,6 @@ def test_write_agent_rejects_unknown_bash_sandbox(writer: SettingsWriter, tmp_pa
         writer.write_agent(_agent_payload(tmp_path) | {"bash_sandbox": "nsjail"})
 
 
-def test_self_dev_requires_target_repo(writer: SettingsWriter, tmp_path: Path) -> None:
-    payload = _agent_payload(tmp_path)
-    payload["self_dev"] = True
-    with pytest.raises(SettingsError, match="self_dev_repo"):
-        writer.write_agent(payload)
-    payload["self_dev_repo"] = "git@github.com:chenyuxiangg/zportico.git"
-    writer.write_agent(payload)
-    assert writer._load_config().agent.self_dev is True
-
-
 def test_agent_config_ignores_removed_max_rounds(tmp_path: Path) -> None:
     """max_rounds 已移除：旧配置里还留着它时不能报错（升级后线上起不来最糟）。"""
     from portico.kernel.config import AgentConfig
@@ -453,3 +443,20 @@ def test_agent_config_ignores_removed_max_rounds(tmp_path: Path) -> None:
     agent = AgentConfig.model_validate({"allowed_roots": [str(tmp_path)], "max_rounds": 60})
     assert not hasattr(agent, "max_rounds")
     assert not hasattr(agent, "continue_on_stop")
+
+
+def test_agent_config_ignores_removed_gate_and_self_dev(tmp_path: Path) -> None:
+    """质量门与 self_dev 已移除：线上旧配置里还留着这些键时不能报错。"""
+    from portico.kernel.config import AgentConfig
+
+    agent = AgentConfig.model_validate(
+        {
+            "allowed_roots": [str(tmp_path)],
+            "quality_gate_commands": [{"name": "pytest", "command": "pytest -q"}],
+            "quality_gate_timeout_s": 300,
+            "self_dev": False,
+            "self_dev_repo": "git@github.com:x/y.git",
+        }
+    )
+    for field in ("quality_gate_commands", "quality_gate_timeout_s", "self_dev", "self_dev_repo"):
+        assert not hasattr(agent, field)
