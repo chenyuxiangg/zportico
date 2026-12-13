@@ -2,7 +2,9 @@ import { useMemo, useState } from 'react'
 
 import type { ApprovalDecision } from '../../api/types'
 import { ChevronIcon } from '../../components/icons'
+import { isHtmlPath } from '../../lib/fileKinds'
 import { DiffView } from './DiffView'
+import { HtmlPreview } from './HtmlPreview'
 import type { ToolCallState } from './streamReducer'
 
 interface ToolCallCardProps {
@@ -66,6 +68,7 @@ function diffLines(diff: string): { kind: 'add' | 'del' | 'hunk' | 'ctx'; text: 
 export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCardProps) {
   const [open, setOpen] = useState(false)
   const [diffOpen, setDiffOpen] = useState(false)
+  const [htmlOpen, setHtmlOpen] = useState(false)
   const awaiting = Boolean(tool.awaitingApproval && onDecide)
   const summary = useMemo(() => argSummary(tool), [tool.arguments])
   const meta = tool.meta ?? {}
@@ -125,6 +128,15 @@ export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCa
             <p className="truncate font-mono text-[11px] text-ink-3">{present.path}</p>
             {present.description ? <p className="text-[11.5px] text-ink-2">{present.description}</p> : null}
           </div>
+          {isHtmlPath(present.path) && sessionId ? (
+            <button
+              type="button"
+              onClick={() => setHtmlOpen(true)}
+              className="shrink-0 rounded-[6px] bg-[#16181d] px-2 py-1 text-[11.5px] font-medium text-white hover:bg-[#26292e]"
+            >
+              浏览器渲染
+            </button>
+          ) : null}
           {sessionId ? (
             <a
               href={`/api/v1/sessions/${encodeURIComponent(sessionId)}/download?path=${encodeURIComponent(present.path)}`}
@@ -245,6 +257,12 @@ export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCa
         added={added ?? undefined}
         removed={removed ?? undefined}
         onClose={() => setDiffOpen(false)}
+      />
+      <HtmlPreview
+        open={htmlOpen}
+        sessionId={sessionId ?? null}
+        path={present?.path ?? ''}
+        onClose={() => setHtmlOpen(false)}
       />
     </div>
   )

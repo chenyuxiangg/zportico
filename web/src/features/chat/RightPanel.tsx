@@ -4,7 +4,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client'
 import type { MergeResponse, QualityGateResponse, Session } from '../../api/types'
 import { formatTokens } from '../../lib/format'
+import { isHtmlPath } from '../../lib/fileKinds'
 import { DiffView } from './DiffView'
+import { HtmlPreview } from './HtmlPreview'
 
 interface RightPanelProps {
   /** 桌面端宽度（px）；不传走默认宽度类，移动端抽屉用 w-full 覆盖。 */
@@ -87,6 +89,7 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
   const [path, setPath] = useState('.')
   const [selected, setSelected] = useState<string | null>(null)
   const [diffPath, setDiffPath] = useState<string | null>(null)
+  const [previewPath, setPreviewPath] = useState<string | null>(null)
   const filesQuery = useQuery({
     queryKey: ['files', sessionId, path],
     queryFn: () => api.listFiles(sessionId ?? '', path),
@@ -175,11 +178,23 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
         <div className="flex min-h-0 flex-[1.2] flex-col border-t border-line">
           <div className="flex items-center gap-2 px-3 py-1.5 text-11 text-ink-3">
             <span className="truncate font-mono">{selected}</span>
+            {isHtmlPath(selected) ? (
+              <button
+                type="button"
+                onClick={() => setPreviewPath(selected)}
+                aria-label={`预览 ${selected}`}
+                className="ml-auto shrink-0 rounded-[6px] border border-line-strong px-1.5 py-0.5 text-[10.5px] text-ink-2 hover:bg-surface"
+              >
+                预览 HTML
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => setDiffPath(selected)}
               aria-label={`查看 ${selected} 的 diff`}
-              className="ml-auto shrink-0 rounded-[6px] border border-line-strong px-1.5 py-0.5 text-[10.5px] text-ink-2 hover:bg-surface"
+              className={`shrink-0 rounded-[6px] border border-line-strong px-1.5 py-0.5 text-[10.5px] text-ink-2 hover:bg-surface ${
+                isHtmlPath(selected) ? '' : 'ml-auto'
+              }`}
             >
               Diff
             </button>
@@ -212,6 +227,12 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
         loading={diffQuery.isLoading}
         error={diffErrorOf(diffQuery)}
         onClose={() => setDiffPath(null)}
+      />
+      <HtmlPreview
+        open={previewPath !== null}
+        sessionId={sessionId}
+        path={previewPath ?? ''}
+        onClose={() => setPreviewPath(null)}
       />
     </div>
   )

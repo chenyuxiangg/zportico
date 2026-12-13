@@ -25,6 +25,7 @@ API_DIR = REPO / "plugins" / "api_v1"
 SSE_DIR = REPO / "plugins" / "stream_sse"
 TOOL_DIR = REPO / "plugins" / "tool_runtime"
 CODE_DIR = REPO / "plugins" / "tools_code"
+PRESENT_DIR = REPO / "plugins" / "tools_present"
 WEB_DIR = REPO / "plugins" / "web_static"
 
 PORT = int(os.environ.get("E2E_PORT", "8798"))
@@ -48,6 +49,52 @@ class E2EFakeLLM(FakeLLMProvider):
             item.type == "function_call_output" or item.role == "tool" for item in req.items
         )
         yield StreamEvent(type="start", model="fake-model", provider="fake")
+        called = {
+            item.name for item in req.items if item.type == "function_call" and item.name
+        }
+        if "htmlwrite" in prompt and not has_tool_result:
+            yield StreamEvent(
+                type="tool_call.done",
+                call_id="call_e2e_htmlwrite",
+                name="write",
+                arguments={
+                    "path": "preview.html",
+                    "content": (
+                        "<!doctype html><html><body><h1>Hello Preview</h1>"
+                        "<p id=\"ok\">rendered-in-iframe</p></body></html>"
+                    ),
+                },
+                raw={"requires_approval": True},
+            )
+            yield StreamEvent(type="end", finish_reason="tool_calls")
+            return
+        if "htmlpresent" in prompt:
+            if not has_tool_result:
+                yield StreamEvent(
+                    type="tool_call.done",
+                    call_id="call_e2e_htmlpresent_write",
+                    name="write",
+                    arguments={
+                        "path": "preview.html",
+                        "content": (
+                            "<!doctype html><html><body><h1>Hello Preview</h1>"
+                            "<p id=\"ok\">rendered-in-iframe</p></body></html>"
+                        ),
+                    },
+                    raw={"requires_approval": True},
+                )
+                yield StreamEvent(type="end", finish_reason="tool_calls")
+                return
+            if "present" not in called:
+                yield StreamEvent(
+                    type="tool_call.done",
+                    call_id="call_e2e_htmlpresent",
+                    name="present",
+                    arguments={"path": "preview.html", "title": "HTML 预览"},
+                    raw={"requires_approval": False},
+                )
+                yield StreamEvent(type="end", finish_reason="tool_calls")
+                return
         if "diffwrite" in prompt and not has_tool_result:
             yield StreamEvent(
                 type="tool_call.done",
@@ -129,7 +176,7 @@ async def prepare() -> tuple[PluginHarness, object]:
     await harness.kernel.startup(app)
     for name, directory in (
         ("api", API_DIR), ("sse", SSE_DIR), ("tools", TOOL_DIR),
-        ("code", CODE_DIR), ("web", WEB_DIR),
+        ("code", CODE_DIR), ("present", PRESENT_DIR), ("web", WEB_DIR),
     ):
         print(f"e2e: load {name}", flush=True)
         await harness.load(directory)
