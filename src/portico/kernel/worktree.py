@@ -52,7 +52,7 @@ class WorktreeStatus:
     status: str
     dirty: bool
     commits_ahead: int
-    files: list[dict[str, Any]]  # {"path", "added", "removed"} from --numstat
+    files: list[dict[str, Any]]  # {"path", "added", "removed"}：工作树相对 merge-base
 
 
 class WorktreeService:
@@ -158,26 +158,33 @@ class WorktreeService:
         ahead_out = self._run(
             "rev-list", "--count", f"{base_ref}..{branch}", cwd=worktree, check=False
         ).strip()
-        files: list[dict[str, Any]] = []
-        numstat = self._run(
-            "diff",
-            "--numstat",
-            self._merge_base(repo, base_ref, branch),
-            "HEAD",
-            cwd=worktree,
-            check=False,
-        )
+        # 与 merge-base 的工作树对比：既包含分支上的提交，也包含尚未提交、尚未
+        # 提交的新文件——agent 刚写出的改动要立刻在右栏可见，不能等 commit。
+        base = self._merge_base(repo, base_ref, branch)
+        numstat = self._run("diff", "--numstat", base, cwd=worktree, check=False)
+        files: dict[str, dict[str, Any]] = {}
         for line in numstat.strip().splitlines():
             parts = line.split("\t")
             if len(parts) == 3:
                 added, removed, file_path = parts
-                files.append(
-                    {
-                        "path": file_path,
-                        "added": int(added) if added.isdigit() else 0,
-                        "removed": int(removed) if removed.isdigit() else 0,
-                    }
-                )
+                files[file_path] = {
+                    "path": file_path,
+                    "added": int(added) if added.isdigit() else 0,
+                    "removed": int(removed) if removed.isdigit() else 0,
+                }
+        # `git diff` 不包含未跟踪文件，单独补上（gitignore 内的不算）。
+        untracked = self._run(
+            "ls-files", "--others", "--exclude-standard", cwd=worktree, check=False
+        )
+        for file_path in untracked.splitlines():
+            file_path = file_path.strip()
+            if not file_path or file_path in files:
+                continue
+            files[file_path] = {
+                "path": file_path,
+                "added": _count_lines(worktree / file_path),
+                "removed": 0,
+            }
         return WorktreeStatus(
             branch=branch,
             base_ref=base_ref,
@@ -185,7 +192,7 @@ class WorktreeService:
             status="active",
             dirty=dirty,
             commits_ahead=int(ahead_out) if ahead_out.isdigit() else 0,
-            files=files,
+            files=[files[path] for path in sorted(files)],
         )
 
     def head_sha(self, worktree: Path) -> str:
@@ -295,3 +302,19 @@ def _tail(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return "…[输出已截断]…\n" + text[-limit:]
+
+
+#: 统计新文件行数时最多读这么多字节；更大的文件只按已读部分计。
+_LINE_COUNT_LIMIT = 4 * 1024 * 1024
+
+
+def _count_lines(path: Path) -> int:
+    """新文件的行数：二进制文件按 0 计，避免把图片当成上万行改动。"""
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(_LINE_COUNT_LIMIT)
+    except OSError:
+        return 0
+    if not data or b"\x00" in data:
+        return 0
+    return data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
