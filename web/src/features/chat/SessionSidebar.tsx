@@ -7,6 +7,8 @@ import { formatTime } from '../../lib/format'
 import { APP_VERSION } from '../../lib/version'
 
 interface SessionSidebarProps {
+  /** 桌面端宽度（px）；不传走默认宽度类，移动端抽屉用 w-full 覆盖。 */
+  width?: number
   sessions: Session[]
   projects: Project[]
   activeId: string | null
@@ -137,6 +139,7 @@ function SessionRow({
  * 普通对话不归属项目；项目内可以继续新建对话。
  */
 export function SessionSidebar({
+  width,
   sessions,
   projects,
   activeId,
@@ -207,7 +210,11 @@ export function SessionSidebar({
   const empty = !loading && plain.length === 0 && visibleProjects.length === 0
 
   return (
-    <aside className="flex h-full w-[236px] shrink-0 flex-col border-r border-line bg-surface-2">
+    <aside
+      data-testid="session-sidebar"
+      style={width ? { width } : undefined}
+      className="flex h-full w-[236px] shrink-0 flex-col border-r border-line bg-surface-2"
+    >
       <div className="flex items-center gap-2.5 px-3.5 pb-2.5 pt-3.5">
         <span
           className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-accent font-brand text-[12px] font-semibold text-white"

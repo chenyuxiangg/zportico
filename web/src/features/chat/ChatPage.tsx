@@ -5,6 +5,19 @@ import { api } from '../../api/client'
 import type { ApprovalDecision, GraphSnapshot, Project, RequestOverrides } from '../../api/types'
 import { draftKey, useUiStore } from '../../lib/uiStore'
 import { useMediaQuery, MOBILE_QUERY } from '../../lib/useMediaQuery'
+import {
+  CENTER_MIN,
+  PANEL_DEFAULT,
+  PANEL_MAX,
+  PANEL_MIN,
+  RESIZER_TOTAL,
+  SIDEBAR_DEFAULT,
+  SIDEBAR_MAX,
+  SIDEBAR_MIN,
+  clampPanelWidth,
+  clampSidebarWidth,
+} from '../../lib/layout'
+import { useViewportWidth } from '../../lib/useViewportWidth'
 import { Composer } from './Composer'
 import { GraphPanel } from './GraphPanel'
 import { TrajectoryView } from './TrajectoryView'
@@ -12,6 +25,7 @@ import { MessageList } from './MessageList'
 import { ModelMenu } from './ModelMenu'
 import { messageText } from './MessageBubble'
 import { RightPanel } from './RightPanel'
+import { ResizeHandle } from './ResizeHandle'
 import { SessionOverridePanel } from './SessionOverridePanel'
 import {
   draftFromOverrides,
@@ -43,6 +57,11 @@ export function ChatPage() {
   const setSidebarOpen = useUiStore((state) => state.setSidebarOpen)
   const sidebarOpen = useUiStore((state) => state.sidebarOpen)
   const toggleSidebar = useUiStore((state) => state.toggleSidebar)
+  const storedSidebarWidth = useUiStore((state) => state.sidebarWidth)
+  const storedPanelWidth = useUiStore((state) => state.panelWidth)
+  const setSidebarWidth = useUiStore((state) => state.setSidebarWidth)
+  const setPanelWidth = useUiStore((state) => state.setPanelWidth)
+  const viewportWidth = useViewportWidth()
   const selectedModel = useUiStore((state) => state.selectedModel)
   const setSelectedModel = useUiStore((state) => state.setSelectedModel)
   const draft = useUiStore((state) => state.drafts[draftKey(activeSessionId)] ?? '')
@@ -636,6 +655,18 @@ export function ChatPage() {
       ? ''
       : '网关状态未知'
 
+  // 视口变窄时按「正文至少 CENTER_MIN」重新收窄，拖拽范围也用同一套约束。
+  const panelWidth = clampPanelWidth(storedPanelWidth, viewportWidth, storedSidebarWidth)
+  const sidebarWidth = clampSidebarWidth(storedSidebarWidth, viewportWidth, panelWidth)
+  const panelMax = Math.min(
+    PANEL_MAX,
+    Math.max(PANEL_MIN, viewportWidth - (sidebarOpen ? sidebarWidth : 0) - CENTER_MIN - RESIZER_TOTAL),
+  )
+  const sidebarMax = Math.min(
+    SIDEBAR_MAX,
+    Math.max(SIDEBAR_MIN, viewportWidth - panelWidth - CENTER_MIN - RESIZER_TOTAL),
+  )
+
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-bg text-ink">
       {sidebarOpen && isMobile ? (
@@ -684,25 +715,38 @@ export function ChatPage() {
           </div>
         </div>
       ) : sidebarOpen ? (
-        <SessionSidebar
-          sessions={sessions}
-          activeId={activeSessionId}
-          loading={sessionsQuery.isLoading}
-          projects={projects}
-          onSelect={handleSelect}
-          onCreate={handleCreate}
-          onCreateProject={() => setProjectDialogOpen(true)}
-          onCreateInProject={(projectId) => void handleCreateInProject(projectId)}
-          onDelete={handleDelete}
-          onRename={handleRename}
-          onSyncProject={handleSyncProject}
-          onOpenSettings={() => setSettingsOpen(true)}
-          workspaceLabel={workspaceLabel}
-          graphModels={graphModelsQuery.data?.models ?? []}
-          graphModelId={graphModelId}
-          onGraphModelChange={setGraphModelId}
-          onOpenGraphModels={() => setGraphModelsOpen(true)}
-        />
+        <>
+          <SessionSidebar
+            width={sidebarWidth}
+            sessions={sessions}
+            activeId={activeSessionId}
+            loading={sessionsQuery.isLoading}
+            projects={projects}
+            onSelect={handleSelect}
+            onCreate={handleCreate}
+            onCreateProject={() => setProjectDialogOpen(true)}
+            onCreateInProject={(projectId) => void handleCreateInProject(projectId)}
+            onDelete={handleDelete}
+            onRename={handleRename}
+            onSyncProject={handleSyncProject}
+            onOpenSettings={() => setSettingsOpen(true)}
+            workspaceLabel={workspaceLabel}
+            graphModels={graphModelsQuery.data?.models ?? []}
+            graphModelId={graphModelId}
+            onGraphModelChange={setGraphModelId}
+            onOpenGraphModels={() => setGraphModelsOpen(true)}
+          />
+          <ResizeHandle
+            label="会话栏"
+            side="left"
+            value={sidebarWidth}
+            min={SIDEBAR_MIN}
+            max={sidebarMax}
+            onChange={(next) => setSidebarWidth(clampSidebarWidth(next, viewportWidth, panelWidth))}
+            onReset={() => setSidebarWidth(SIDEBAR_DEFAULT)}
+            testId="sidebar-resizer"
+          />
+        </>
       ) : null}
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -853,7 +897,21 @@ export function ChatPage() {
 
       <GraphModelsDialog open={graphModelsOpen} onClose={() => setGraphModelsOpen(false)} />
 
-      {!settingsOpen && !isMobile ? <RightPanel session={activeSession} /> : null}
+      {!settingsOpen && !isMobile ? (
+        <>
+          <ResizeHandle
+            label="文件栏"
+            side="right"
+            value={panelWidth}
+            min={PANEL_MIN}
+            max={panelMax}
+            onChange={(next) => setPanelWidth(clampPanelWidth(next, viewportWidth, sidebarWidth))}
+            onReset={() => setPanelWidth(PANEL_DEFAULT)}
+            testId="panel-resizer"
+          />
+          <RightPanel width={panelWidth} session={activeSession} />
+        </>
+      ) : null}
       {!settingsOpen && isMobile && panelOpen ? (
         <div className="fixed inset-0 z-40">
           <button

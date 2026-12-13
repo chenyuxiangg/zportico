@@ -6,6 +6,8 @@ import type { MergeResponse, QualityGateResponse, Session } from '../../api/type
 import { formatTokens } from '../../lib/format'
 
 interface RightPanelProps {
+  /** 桌面端宽度（px）；不传走默认宽度类，移动端抽屉用 w-full 覆盖。 */
+  width?: number
   session: Session | undefined
 }
 
@@ -15,7 +17,7 @@ type Tab = 'files' | 'worktree'
  * 右栏（v2）：文件 / Worktree 两个 tab。
  * 文件 tab 是工作区目录树 + 文本预览；Worktree tab 是分支、变更文件、合并入口。
  */
-export function RightPanel({ session }: RightPanelProps) {
+export function RightPanel({ width, session }: RightPanelProps) {
   // ?panel=worktree 深链（验收截图/分享用），默认文件
   const [tab, setTab] = useState<Tab>(() =>
     typeof window !== 'undefined' &&
@@ -26,7 +28,11 @@ export function RightPanel({ session }: RightPanelProps) {
   const active = session?.worktree_status === 'active' || session?.worktree_status === 'merged'
 
   return (
-    <aside className="flex h-full w-[296px] shrink-0 flex-col overflow-hidden border-l border-line bg-surface-2">
+    <aside
+      data-testid="right-panel"
+      style={width ? { width } : undefined}
+      className="flex h-full w-[296px] shrink-0 flex-col overflow-hidden border-l border-line bg-surface-2"
+    >
       <div className="flex gap-0.5 border-b border-line px-2.5 pt-2" role="tablist" aria-label="右栏">
         {(
           [
