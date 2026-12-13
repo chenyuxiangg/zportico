@@ -91,7 +91,9 @@ async def test_ship_merges_pushes_and_tags(client, tmp_path: Path):
     assert body["push_error"] is None
     assert body["tag"] == "v0.0.1"
     # 远端 main 收到了合并提交，tag 也推上去了
-    assert "feature" in git("log", "--oneline", cwd=origin)
+    # 显式指定 main：CI 容器里 git init --bare 的默认分支可能还是 master，
+    # 裸仓库 HEAD 指向不存在的分支时 `git log` 会以 128 退出。
+    assert "feature" in git("log", "--oneline", "main", cwd=origin)
     assert git("tag", "--list", cwd=origin).split() == ["v0.0.1"]
     detail = (await http.get(f"/api/v1/sessions/{session['id']}")).json()
     assert detail["worktree_status"] == "merged"
