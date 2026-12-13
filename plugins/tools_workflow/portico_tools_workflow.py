@@ -48,6 +48,8 @@ class Config(BaseModel):
     max_steps: int = 12
     #: 没有 bwrap 时，必须显式接受风险才允许直接跑 Node。
     allow_unsandboxed_script: bool = False
+    #: auto 优先 bwrap；none 直接 Node（仍需 allow_unsandboxed_script=true）。
+    sandbox: str = "auto"
     node_bin: str = ""
 
 
@@ -192,7 +194,12 @@ class WorkflowProvider:
         runner = str(Path(__file__).with_name("runner.mjs"))
         argv = [node, runner]
         sandbox = "none"
-        if sys.platform.startswith("linux") and find_bwrap is not None and build_bwrap_argv is not None:
+        if (
+            self._cfg.sandbox != "none"
+            and sys.platform.startswith("linux")
+            and find_bwrap is not None
+            and build_bwrap_argv is not None
+        ):
             bwrap = find_bwrap("")
             if bwrap is not None:
                 env = {

@@ -66,7 +66,7 @@ async def test_workflow_js_agent_bridge(tmp_path: Path):
     try:
         await harness.load(TOOL_RUNTIME_DIR)
         await harness.load(TOOLS_CODE_DIR)
-        await harness.load(WORKFLOW_DIR, config={"allow_unsandboxed_script": True})
+        await harness.load(WORKFLOW_DIR, config={"allow_unsandboxed_script": True, "sandbox": "none"})
         runtime = harness.kernel.capabilities.require("tool_runtime")
         result = await runtime.execute(
             ToolCall(
