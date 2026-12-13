@@ -1,7 +1,7 @@
 """Linux bash 沙箱（bubblewrap）的接线测试。
 
 macOS 上跑不了真正的 bwrap，这里验证两件事：
-- 命令行拼装：只读根、工作区可写、tmpfs 先于工作区 bind、无网络、环境清空；
+- 命令行拼装：只读根、工作区可写、tmpfs 先于工作区 bind、网络跟随配置、环境清空；
 - 执行接线：用假 bwrap（记录参数后 exec）确认 Python 执行器把 bash 交给它，
   并验证 bwrap 缺失时 fail-closed、none 模式不套沙箱。
 """
@@ -37,7 +37,7 @@ def ws(tmp_path: Path) -> Path:
     return root
 
 
-def test_argv_is_readonly_root_workspace_rw_and_no_network(ws: Path) -> None:
+def test_argv_is_readonly_root_workspace_rw_and_shares_network_by_default(ws: Path) -> None:
     argv = build_bwrap_argv(
         bwrap="/usr/bin/bwrap",
         workspace=ws,
@@ -57,7 +57,21 @@ def test_argv_is_readonly_root_workspace_rw_and_no_network(ws: Path) -> None:
     assert argv[-6:] == ["--", "/bin/bash", "--noprofile", "--norc", "-c", "echo hi"]
     assert "echo hi" in argv
     assert "unshare-net" not in joined  # 由 --unshare-all 覆盖，不重复传
-    assert "network" not in joined
+    # 对齐 DSH：沙箱只管文件效果，网络默认与宿主共享。
+    assert "--share-net" in argv
+    assert argv.index("--unshare-all") < argv.index("--share-net")
+
+
+def test_argv_can_deny_network(ws: Path) -> None:
+    argv = build_bwrap_argv(
+        bwrap="/usr/bin/bwrap",
+        workspace=ws,
+        command="echo hi",
+        env={},
+        allow_network=False,
+    )
+    assert "--unshare-all" in argv
+    assert "--share-net" not in argv
 
 
 async def test_bash_runs_through_fake_bwrap(ws: Path, tmp_path: Path) -> None:

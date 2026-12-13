@@ -6,7 +6,8 @@ ZPortico 提供两种 Linux 运行方式：
 - **Docker**：镜像自带 bubblewrap，一条 `docker compose up -d --build`。
 
 macOS 继续走随包的 `zgraph-tool-exec`（Seatbelt），Linux 的 bash 由 bubblewrap 沙箱执行：
-只读根文件系统、只有工作区可写、独立 PID/IPC/网络命名空间、环境变量收敛。
+只读根文件系统、只有工作区可写、独立 PID/IPC 命名空间、环境变量收敛；网络由
+`agent.sandbox_network` 控制（默认放开，对齐 DSH：沙箱只管文件效果）。
 找不到 `bwrap` 时 **fail-closed**：不注册 bash 工具，而不是偷偷降级成无沙箱。
 
 ## 快速开始（Docker）
@@ -71,10 +72,11 @@ cap_add:
 ```
 
 这确实放宽了**容器自身**的隔离。真正保护宿主机的是两层叠加：容器只挂了
-`config/data/workspaces` 三个目录；容器内的 bash 又只能写工作区、且没有网络。
+`config/data/workspaces` 三个目录；容器内的 bash 又只能写工作区，网络由
+`agent.sandbox_network` 决定（默认放开，见下节）。
 容器里的沙箱有一处与宿主机原生不同：嵌套 user namespace 通常**不允许重新挂载 `/proc`**，
 所以检测到容器（`/.dockerenv`）时 bwrap 不再传 `--proc /proc`，`/proc` 是容器的视图；
-只读根、工作区可写、无网络这三点不变（已实测）。
+只读根、工作区可写这两点不变（已实测）。
 
 如果不想给容器 `SYS_ADMIN`：
 
@@ -83,6 +85,57 @@ cap_add:
 
 Docker Desktop（macOS/Windows）跑的是 Linux 虚拟机，嵌套 user namespace 常被禁；
 容器起不来 bash 时优先改用宿主机原生部署，或临时把沙箱设为 `none`。
+
+## 沙箱网络与开发工具安装
+
+DSH 的 `SandboxMode` 只描述文件效果（`read-only` / `workspace-write` /
+`danger-full-access`），网络不在沙箱策略里。ZPortico 从 0.1.x 起对齐这个边界：
+
+```yaml
+agent:
+  bash_sandbox: auto
+  sandbox_network: true   # 默认；false 时沙箱内 bash 没有外网
+```
+
+- 默认 `true`：agent 可以在会话工作区里跑 `pip install` / `npm install` / `cargo fetch`，
+  也可以自己 `curl` 文档；`git push` 仍然建议走宿主侧 `git_push`（PAT 不进沙箱）。
+- 设为 `false`：恢复旧的严格边界（只读根 + 工作区可写 + 无网络），适合只读审计、
+  或工作区里有不可信代码的部署。
+
+注意只读根没有变：`apt install`、`npm -g` 这类写系统目录的安装仍会失败；依赖要装在
+工作区里（`.venv`、`node_modules`、`pip install --target`、`cargo` 的 target 目录）。
+
+> 安全提示：沙箱放开网络后，prompt injection 可能把工作区内容编码进 URL 外发；
+> 同时沙箱能访问容器内的 `127.0.0.1:8787`，设置/密钥写入端点只校验回环 Host，
+> 无法区分「宿主」与「沙箱」。生产部署建议保持 `approval_mode: manual`（默认），
+> 并在暴露端口或存放敏感数据时开启 `PORTICO_AUTH_PASSWORD`（见 [auth.md](auth.md)）。
+
+macOS 的 Seatbelt 由 `zgraph-tool-exec` 执行；当前随包二进制仍把 `allow_network`
+固定为 false，需要重建 helper 才会跟随 `sandbox_network`。Linux/Docker 已生效。
+
+### 联网搜索与抓取
+
+Web 能力是**宿主侧工具**（`tools.web` 插件），不依赖沙箱里的 `curl`：
+
+- `web_fetch`：抓取一个 HTTP(S) 页面并转文本；默认拒绝 loopback/私网地址、二进制、
+  跨源重定向，响应有字节与字符上限。
+- `web_search`：按 `queries` 搜索并合并去重。后端 `auto` 依次选
+  SearXNG（配了 `searxng_url`）→ Tavily → Brave → Serper → DuckDuckGo HTML 兜底。
+
+密钥放 `data/secrets.yaml`（或环境变量），名字固定：
+`tavily_api_key` / `TAVILY_API_KEY`、`brave_api_key` / `BRAVE_API_KEY`、
+`serper_api_key` / `SERPER_API_KEY`。可选配置：
+
+```yaml
+plugins:
+  tools.web:
+    config:
+      search_provider: auto       # auto/duckduckgo/tavily/brave/serper/searxng
+      searxng_url: ""             # 例如 http://searxng:8080
+      max_results: 8
+      max_fetch_bytes: 2000000
+      allow_private_hosts: false  # 需要抓内网/本机时才打开
+```
 
 ## 从阿里云 ACR 拉取（含 VPC 端点）
 
@@ -162,8 +215,12 @@ docker compose exec zportico bwrap --ro-bind / / --unshare-all -- \
 docker compose exec zportico bwrap --ro-bind / / --bind /workspaces /workspaces \
   --unshare-all --chdir /workspaces -- bash -c 'touch probe && rm probe' && echo "RW OK"
 
-# 4) 无网络（应失败/超时）
-docker compose exec zportico bwrap --ro-bind / / --unshare-all -- \
+# 4) 网络跟随 agent.sandbox_network（默认 true：应成功）
+docker compose exec zportico bwrap --die-with-parent --new-session --unshare-all --share-net \
+  --tmpfs /tmp --ro-bind / / -- bash -c 'curl -m 5 -sS https://example.com >/dev/null' && echo "NET OK"
+
+# 5) 显式关闭网络时（sandbox_network: false，应失败/超时）
+docker compose exec zportico bwrap --unshare-all --ro-bind / / -- \
   bash -c 'curl -m 3 -sS https://example.com' || echo "NO NET OK"
 ```
 
@@ -178,7 +235,7 @@ async def main():
     tools = CodeTools(Config(bash_sandbox="bwrap"), allow_bash=True)
     result = await tools.execute(
         "bash",
-        {"command": "echo rw > ok.txt && (touch /etc/x || echo RO_OK) && (curl -m 2 -sS https://example.com || echo NO_NET)"},
+        {"command": "echo rw > ok.txt && (touch /etc/x || echo RO_OK) && (curl -m 5 -sS https://example.com >/dev/null && echo NET_OK || echo NO_NET)"},
         context={"workspace": "/workspaces"},
     )
     print(result.value)
@@ -187,14 +244,15 @@ asyncio.run(main())
 PY
 ```
 
-期望看到 `RO_OK`、`NO_NET`，并且 `/workspaces/ok.txt` 落盘。
+期望看到 `RO_OK`，网络默认 `NET_OK`；把 `sandbox_network` 设为 false 后应变成 `NO_NET`。
+两种情况下 `/workspaces/ok.txt` 都应落盘。
 
 ### 已验证（2026-12-10，ali_hy）
 
 - Ubuntu 22.04 / Docker 29.9.3 / 镜像内 bubblewrap 0.8.0；
 - 镜像 878 MB，容器启动后 10 个插件全部 active，`/api/v1/health` 200；
-- 宿主机与容器内均验证：工作区可写、`/etc` 只读、`1.1.1.1:80` 不可达；
-- 工具提供者实测 `meta.sandbox = "bwrap"`，命令输出 `RW_OK / RO_OK / NO_NET`；
+- 宿主机与容器内均验证：工作区可写、`/etc` 只读；沙箱无网时 `1.1.1.1:80` 不可达；
+- 工具提供者实测 `meta.sandbox = "bwrap"`，命令输出 `RW_OK / RO_OK`；
 - 移除容器内 `/usr/bin/bwrap` 后重启：插件日志「本次不提供 bash 工具」，
   直接调用返回 `sandbox_unavailable`（fail-closed 生效）；
 - 通过 `PUT /settings/agent` 写入成功，`config/portico.yaml.bak` 生成。

@@ -200,6 +200,7 @@ export function SettingsPage({
     maxRounds: string
     allowBash: boolean
     bashSandbox: 'auto' | 'bwrap' | 'none'
+    sandboxNetwork: boolean
     selfDev: boolean
     selfDevRepo: string
     skillsText: string
@@ -227,6 +228,7 @@ export function SettingsPage({
       maxRounds: String(agent.max_rounds),
       allowBash: agent.allow_bash_sandbox,
       bashSandbox: agent.bash_sandbox ?? 'auto',
+      sandboxNetwork: agent.sandbox_network ?? true,
       selfDev: agent.self_dev,
       selfDevRepo: agent.self_dev_repo,
       skillsText: agent.skills_dirs.join('\n'),
@@ -714,6 +716,7 @@ export function SettingsPage({
                           max_rounds: rounds,
                           allow_bash_sandbox: agentDraft.allowBash,
                           bash_sandbox: agentDraft.bashSandbox,
+                          sandbox_network: agentDraft.sandboxNetwork,
                           self_dev: agentDraft.selfDev,
                           self_dev_repo: agentDraft.selfDevRepo.trim(),
                           skills_dirs: lines(agentDraft.skillsText),
@@ -777,6 +780,19 @@ export function SettingsPage({
                           }
                         />
                         启用 bash
+                      </label>
+                      <label
+                        className="flex h-8 items-center gap-2 text-13 text-ink-2"
+                        title="对齐 DSH：沙箱只管文件效果。关闭后沙箱内 bash 无外网，将无法安装依赖或访问 Web。"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={agentDraft.sandboxNetwork}
+                          onChange={(event) =>
+                            setAgentDraft({ ...agentDraft, sandboxNetwork: event.target.checked })
+                          }
+                        />
+                        沙箱允许出网
                       </label>
                       <label className="flex h-8 items-center gap-2 text-13 text-ink-2" title="自开发模式：必须有质量门和目标仓库；合并前必须全绿">
                         <input

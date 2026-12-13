@@ -10,7 +10,11 @@ def host_allowed(host: str, patterns: list[str]) -> bool:
     host = host.lower()
     for pattern in patterns:
         pattern = pattern.lower()
-        if pattern == host or (pattern.startswith("*.") and host.endswith(pattern[1:])):
+        # `*` 表示该插件自己负责目标校验（例如 web_fetch 需要任意 URL，
+        # 由工具内部做 SSRF/协议/大小限制）。
+        if pattern == "*" or pattern == host:
+            return True
+        if pattern.startswith("*.") and host.endswith(pattern[1:]):
             return True
     return False
 

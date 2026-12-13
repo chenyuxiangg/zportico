@@ -20,3 +20,6 @@ agent:
   allow_bash_sandbox: true
   # auto：Linux 上自动使用 bubblewrap；镜像已装 bwrap。
   bash_sandbox: auto
+  # 对齐 DSH：沙箱只管文件效果，网络默认放开，agent 才能在工作区里装依赖。
+  # 需要严格无网时改为 false（bash 将无法访问外网）。
+  sandbox_network: true

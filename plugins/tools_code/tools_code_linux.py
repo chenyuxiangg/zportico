@@ -5,7 +5,7 @@
 - 根文件系统只读挂载（能读工具链，不能改系统文件）；
 - 只有会话工作区可写；
 - 独立 PID/IPC/UTS/Cgroup 命名空间，`--die-with-parent`；
-- 不共享网络（`--unshare-all` 里包含 net）；
+- 网络由 `allow_network` 控制（对齐 DSH：沙箱只管文件效果，网络默认共享）；
 - 环境变量清空后只注入 PATH/HOME/TMPDIR/LANG 等最小集合。
 
 bwrap 依赖内核 unprivileged user namespace；容器里通常还要放开 seccomp
@@ -54,6 +54,7 @@ def build_bwrap_argv(
     env: dict[str, str],
     bash: str = "/bin/bash",
     mount_proc: bool = True,
+    allow_network: bool = True,
     mask_paths: Iterable[str] | None = None,
 ) -> list[str]:
     """拼出 bwrap 命令行（参数顺序有讲究，见下方注释）。
@@ -67,6 +68,9 @@ def build_bwrap_argv(
         "--die-with-parent",
         "--new-session",
         "--unshare-all",
+        # bwrap 按参数顺序生效：--unshare-all 含 net，随后的 --share-net 把它还原。
+        # 网络在 DSH 里不属于沙箱策略（只有文件效果），这里对齐同一个边界。
+        *(["--share-net"] if allow_network else []),
         # 先把 /tmp 换成 tmpfs，再 bind 工作区：工作区若在 /tmp 下也不会被盖住
         "--tmpfs",
         "/tmp",

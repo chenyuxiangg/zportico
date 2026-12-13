@@ -298,6 +298,7 @@ async def test_agent_settings_are_readable_and_read_only(client):
     assert data["default_workspace"] == "/tmp/code"
     assert data["allow_bash_sandbox"] is False
     assert data["bash_sandbox"] == "bwrap"
+    assert data["sandbox_network"] is True
     assert data["worktrees_root"] == ".worktrees"
     assert data["max_rounds"] == 0
 
@@ -312,6 +313,7 @@ async def test_put_agent_writes_and_applies(client, tmp_path: Path):
         "max_rounds": 8,
         "allow_bash_sandbox": False,
         "bash_sandbox": "none",
+        "sandbox_network": False,
         "approval_mode": "auto",
         "quality_gate_commands": [{"name": "pytest", "command": "pytest -q"}],
         "quality_gate_timeout_s": 300,
@@ -329,6 +331,7 @@ async def test_put_agent_writes_and_applies(client, tmp_path: Path):
     assert data["max_rounds"] == 8
     assert data["allow_bash_sandbox"] is False
     assert data["bash_sandbox"] == "none"
+    assert data["sandbox_network"] is False
     assert data["approval_mode"] == "auto"
     assert data["quality_gate_commands"] == [{"name": "pytest", "command": "pytest -q"}]
 
