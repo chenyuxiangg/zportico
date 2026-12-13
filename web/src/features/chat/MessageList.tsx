@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import type { ApprovalDecision, Message, ToolApproval } from '../../api/types'
 import { formatTime } from '../../lib/format'
@@ -7,6 +7,8 @@ import { ErrorBar } from './ErrorBar'
 import { MessageBubble, isRenderable } from './MessageBubble'
 import { ReasoningBlock } from './ReasoningBlock'
 import { ToolCallCard } from './ToolCallCard'
+import { TurnDeliverables } from './TurnDeliverables'
+import { collectTurnFiles } from './turnFiles'
 import { callIdOf, pairToolResults } from './toolItems'
 import { UsageBadge } from './UsageBadge'
 import type { StreamState } from './streamReducer'
@@ -132,23 +134,20 @@ export function MessageList({
   // 调用与结果在库里是两条记录：结果并进调用卡片，单独的结果条目不再重复渲染
   const { outputs, merged } = pairToolResults(messages)
   // 工具调用默认不展示；只有等待确认的调用保留卡片（否则无法批准）。
-  // present 交付物例外：完成后仍保留卡片，HTML 等文件才能继续在浏览器里渲染打开。
+  // 产出文件改由本轮最后一轮消息后的 TurnDeliverables 统一展示。
   const pending = pendingCallIds ?? new Set<string>()
-  const deliverables = new Set<string>()
-  for (const [callId, result] of outputs) {
-    const vendor = result.meta?.vendor as Record<string, unknown> | undefined
-    const meta = (vendor?.meta ?? {}) as Record<string, unknown>
-    if (meta.present && typeof meta.present === 'object') deliverables.add(callId)
-  }
   const visible = messages.filter((message) => {
     if (!isRenderable(message) || merged.has(message.id)) return false
     if (message.role === 'tool') return false
-    if (message.item_type === 'function_call') {
-      const callId = callIdOf(message)
-      return pending.has(callId) || deliverables.has(callId)
-    }
+    if (message.item_type === 'function_call') return pending.has(callIdOf(message))
     return true
   })
+  // 每轮最后一条可见消息之后挂「本轮产出」卡片，路径来自成功的写工具结果。
+  const turnFiles = useMemo(() => collectTurnFiles(messages), [messages])
+  const lastVisibleByTurn = new Map<string, string>()
+  for (const message of visible) {
+    if (message.turn_id) lastVisibleByTurn.set(message.turn_id, message.id)
+  }
   // 流式中的 pending tool 同时存在于消息与 stream.tools；不要渲染两张审批卡
   const visiblePendingCallIds = new Set(
     visible
@@ -209,6 +208,14 @@ export function MessageList({
               onDecideTool={onDecideTool}
               decidingTool={decidingTool}
             />
+            {message.turn_id &&
+            lastVisibleByTurn.get(message.turn_id) === message.id &&
+            (turnFiles.get(message.turn_id)?.length ?? 0) > 0 ? (
+              <TurnDeliverables
+                sessionId={sessionId}
+                files={turnFiles.get(message.turn_id) ?? []}
+              />
+            ) : null}
           </div>
         )
       })}

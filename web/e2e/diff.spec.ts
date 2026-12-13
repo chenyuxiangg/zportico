@@ -22,7 +22,9 @@ test('文件修改后可在 Worktree 的 Diff 视图查看', async ({ page }) =>
   await expect(page.getByText('E2E_OK').last()).toBeVisible()
 
   await page.getByRole('tab', { name: 'Worktree' }).click()
-  const changed = page.getByRole('button', { name: '查看 demo.txt 的 diff' })
+  const changed = page
+    .getByTestId('right-panel')
+    .getByRole('button', { name: '查看 demo.txt 的 diff' })
   await expect(changed).toBeVisible({ timeout: 15_000 })
   await changed.click()
 
