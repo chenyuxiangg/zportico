@@ -210,6 +210,34 @@ async def test_approval_mode_manual_is_default_alias(tmp_path):
         await harness.stop()
 
 
+async def test_approval_mode_reads_agent_config_at_call_time(tmp_path):
+    """设置页切换审批模式后立即生效：判定时读当前 agent 段，不用重启/重载插件。"""
+    harness, rt = await _boot(tmp_path, agent={"approval_mode": "manual"})
+    try:
+        gated = await rt.decide(ToolCall(call_id="c1", name="read_text_file"), session_id="s1")
+        assert gated.action == "suspend"
+
+        # 模拟 PUT /settings/agent：apply_settings 会整体替换 kernel.config.agent
+        harness.kernel.config.agent = harness.kernel.config.agent.model_copy(
+            update={"approval_mode": "auto"}
+        )
+        allowed = await rt.decide(ToolCall(call_id="c2", name="read_text_file"), session_id="s1")
+        assert allowed.action == "execute"
+
+        # partition 的白名单同样现读
+        harness.kernel.config.agent = harness.kernel.config.agent.model_copy(
+            update={"approval_mode": "partition", "auto_approve": ["read_*"]}
+        )
+        assert (
+            await rt.decide(ToolCall(call_id="c3", name="read_text_file"), session_id="s1")
+        ).action == "execute"
+        assert (
+            await rt.decide(ToolCall(call_id="c4", name="echo"), session_id="s1")
+        ).action == "suspend"
+    finally:
+        await harness.stop()
+
+
 # ---------- 审批面 ----------
 
 

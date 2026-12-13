@@ -304,7 +304,7 @@ async def test_agent_settings_are_readable_and_read_only(client):
 
 async def test_put_agent_writes_and_applies(client, tmp_path: Path):
     """设置页保存 agent 段：走唯一写入器，文件落盘、接口回读一致。"""
-    http, _, config_path = client
+    http, harness, config_path = client
     payload = {
         "allowed_roots": [str(tmp_path)],
         "default_workspace": str(tmp_path),
@@ -312,6 +312,7 @@ async def test_put_agent_writes_and_applies(client, tmp_path: Path):
         "max_rounds": 8,
         "allow_bash_sandbox": False,
         "bash_sandbox": "none",
+        "approval_mode": "auto",
         "quality_gate_commands": [{"name": "pytest", "command": "pytest -q"}],
         "quality_gate_timeout_s": 300,
     }
@@ -320,12 +321,15 @@ async def test_put_agent_writes_and_applies(client, tmp_path: Path):
     body = resp.json()
     assert body["write"]["path"] == str(config_path)
     assert body["write"]["backup"]
+    # 生效：内核里的 agent 段同步换新，工具运行时按它判定审批
+    assert harness.kernel.config.agent.approval_mode == "auto"
 
     data = (await http.get("/api/v1/settings/agent")).json()
     assert data["allowed_roots"] == [str(tmp_path)]
     assert data["max_rounds"] == 8
     assert data["allow_bash_sandbox"] is False
     assert data["bash_sandbox"] == "none"
+    assert data["approval_mode"] == "auto"
     assert data["quality_gate_commands"] == [{"name": "pytest", "command": "pytest -q"}]
 
     text = config_path.read_text(encoding="utf-8")
