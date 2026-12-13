@@ -43,6 +43,8 @@ class Config(BaseModel):
     db_name: str = "jobs.db"
     bash_sandbox: str = "auto"
     bwrap_bin: str = ""
+    #: 仅在部署方明确接受风险时允许无 bwrap 的后台命令；默认 fail-closed。
+    allow_unsandboxed: bool = False
     max_runtime_s: float = 3600.0
     max_jobs_per_session: int = 20
 
@@ -217,10 +219,9 @@ class JobProvider:
         sandbox = "none"
         if self._cfg.bash_sandbox != "none" and sys.platform.startswith("linux"):
             if find_bwrap is None or build_bwrap_argv is None:
-                raise ValueError("jobs 沙箱不可用：需要 tools.code 的 bwrap 执行器")
-            bwrap = find_bwrap(self._cfg.bwrap_bin)
-            if bwrap is None:
-                raise ValueError("jobs 沙箱不可用：找不到 bubblewrap（bwrap）")
+                bwrap = None
+            else:
+                bwrap = find_bwrap(self._cfg.bwrap_bin)
             if bwrap is not None:
                 argv = build_bwrap_argv(
                     bwrap=bwrap,
@@ -231,6 +232,19 @@ class JobProvider:
                     mount_proc=not in_container(),
                 )
                 sandbox = "bwrap"
+            elif not self._cfg.allow_unsandboxed:
+                raise ValueError(
+                    "jobs 沙箱不可用（找不到 bwrap）；默认拒绝无沙箱后台命令。"
+                    "如部署方明确接受风险，设置 tools.jobs.allow_unsandboxed=true。"
+                )
+            else:
+                sandbox = "none-explicit"
+        elif self._cfg.bash_sandbox == "none":
+            if not self._cfg.allow_unsandboxed:
+                raise ValueError(
+                    "jobs bash_sandbox=none 是显式无沙箱模式；还需 allow_unsandboxed=true。"
+                )
+            sandbox = "none-explicit"
         out = stdout_path.open("wb")
         err = stderr_path.open("wb")
         try:
@@ -281,8 +295,9 @@ class JobProvider:
         task = asyncio.create_task(wait())
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        warning = "\n[警告] 本次 job 在无沙箱模式运行。" if sandbox == "none-explicit" else ""
         return ToolResult(
-            value=f"started {job_id} ({sandbox})",
+            value=f"started {job_id} ({sandbox}){warning}",
             meta={"job_id": job_id, "status": "running", "sandbox": sandbox},
         )
 

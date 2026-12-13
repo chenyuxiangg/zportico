@@ -6,5 +6,5 @@ test('发送消息并收到流式回复', async ({ page }) => {
   await login(page)
   await newChat(page)
   await send(page, 'hello')
-  await expect(page.getByText('E2E_OK')).toBeVisible()
+  await expect(page.getByText('E2E_OK').last()).toBeVisible()
 })

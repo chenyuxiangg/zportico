@@ -24,6 +24,7 @@ from portico.sdk import PluginBase
 
 PLUGIN_ID = "tools.subagent"
 READONLY_TOOLS = ("read", "glob", "grep")
+WRITE_TOOLS = ("write", "edit")
 
 
 class Config(BaseModel):
@@ -51,11 +52,13 @@ class SubagentProvider:
                     "properties": {
                         "prompt": {"type": "string"},
                         "model": {"type": "string"},
+                        "allow_write": {"type": "boolean"},
                     },
                     "required": ["prompt"],
                     "additionalProperties": False,
                 },
-                requires_approval=False,
+                # 一次人工审批换子 agent 的写权限（仅 write/edit，不含 bash）
+                requires_approval=True,
                 timeout_s=self._cfg.timeout_s,
                 provider=PLUGIN_ID,
             )
@@ -73,6 +76,8 @@ class SubagentProvider:
         # 只提供只读工具定义，避免子 agent 触发审批/写入/递归。
         tool_runtime = self._runtime.capabilities.require("tool_runtime")
         available = {spec.name: spec for spec in tool_runtime.list_tools()}
+        allow_write = bool(arguments.get("allow_write"))
+        selected = (*READONLY_TOOLS, *WRITE_TOOLS) if allow_write else READONLY_TOOLS
         tool_defs = [
             ToolDef(
                 name=spec.name,
@@ -81,7 +86,7 @@ class SubagentProvider:
                 requires_approval=False,
                 vendor={"provider": spec.provider},
             )
-            for name in READONLY_TOOLS
+            for name in selected
             if (spec := available.get(name)) is not None
         ]
         plan = build_prompt_plan(workspace=workspace, tools=[tool.name for tool in tool_defs])
@@ -109,6 +114,11 @@ class SubagentProvider:
             client="subagent",
             endpoint="subagent",
         )
+        if allow_write:
+            # 子请求审批归属很难回主 UI；这里用一次显式 subagent 审批换取
+            # 该 child session 的 write/edit grant（不含 bash）。
+            for tool_name in WRITE_TOOLS:
+                tool_runtime.grant(req.conversation_id, tool_name)
         chunks: list[str] = []
         try:
             async with asyncio.timeout(self._cfg.timeout_s):

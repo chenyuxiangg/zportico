@@ -46,3 +46,39 @@ async def test_subagent_returns_child_text(tmp_path: Path):
         assert all(tool.name != "subagent" for tool in harness.fake_llm.requests[-1].tools)
     finally:
         await harness.stop()
+
+
+async def test_subagent_write_approval_scope(tmp_path: Path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    models = tmp_path / "models.yaml"
+    models.write_text(
+        "models:\n  smart:\n    - {provider: fake, model: fake-model, priority: 1}\n"
+        "routing:\n  default: smart\n",
+        encoding="utf-8",
+    )
+    harness = PluginHarness(root=tmp_path)
+    harness.kernel.config.models_file = models
+    await harness.start()
+    try:
+        await harness.load(TOOL_RUNTIME_DIR)
+        await harness.load(TOOLS_CODE_DIR)
+        await harness.load(SUBAGENT_DIR)
+        runtime = harness.kernel.capabilities.require("tool_runtime")
+        result = await runtime.execute(
+            ToolCall(
+                call_id="c2",
+                name="subagent",
+                arguments={"prompt": "write a file", "allow_write": True},
+            ),
+            session_id="s1",
+            context={"session_id": "s1", "workspace": str(workspace)},
+        )
+        assert result.status == "ok"
+        child = harness.fake_llm.requests[-1]
+        child_tools = {tool.name for tool in child.tools}
+        assert {"read", "write", "edit"} <= child_tools
+        assert "bash" not in child_tools
+        assert child.conversation_id.startswith("s1/subagent/")
+    finally:
+        await harness.stop()

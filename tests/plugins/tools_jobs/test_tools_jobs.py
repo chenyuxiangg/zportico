@@ -20,7 +20,7 @@ async def _boot(tmp_path: Path):
     await harness.start()
     await harness.load(TOOL_RUNTIME_DIR)
     await harness.load(TOOLS_CODE_DIR)
-    await harness.load(JOBS_DIR, config={"bash_sandbox": "none"})
+    await harness.load(JOBS_DIR, config={"bash_sandbox": "none", "allow_unsandboxed": True})
     runtime = harness.kernel.capabilities.require("tool_runtime")
     return harness, runtime, workspace
 
@@ -58,5 +58,26 @@ async def test_job_kill(tmp_path: Path):
         await asyncio.sleep(0.2)
         output = await _run(runtime, "job_output", {"job_id": job_id}, workspace)
         assert "status:" in output.output
+    finally:
+        await harness.stop()
+
+
+async def test_unsandboxed_jobs_require_explicit_opt_in(tmp_path: Path):
+    harness = PluginHarness(root=tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    await harness.start()
+    try:
+        await harness.load(TOOL_RUNTIME_DIR)
+        await harness.load(TOOLS_CODE_DIR)
+        await harness.load(JOBS_DIR, config={"bash_sandbox": "none"})
+        runtime = harness.kernel.capabilities.require("tool_runtime")
+        result = await runtime.execute(
+            ToolCall(call_id="c1", name="job_start", arguments={"command": "echo no"}),
+            session_id="s1",
+            context={"session_id": "s1", "workspace": str(workspace)},
+        )
+        assert result.status == "error"
+        assert "allow_unsandboxed" in result.output
     finally:
         await harness.stop()

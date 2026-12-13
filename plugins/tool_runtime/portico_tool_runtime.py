@@ -375,6 +375,13 @@ class ToolRuntime:
             action="execute", reason=f"审批已处理：{approval.status}", approval=approval
         )
 
+    def grant(self, session_id: str, tool_name: str) -> None:
+        """为子 agent/子会话授予工具授权；用于一次性显式子任务审批。"""
+        self._store.grant(session_id, tool_name)
+
+    def has_grant(self, session_id: str, tool_name: str) -> bool:
+        return self._store.has_grant(session_id, tool_name)
+
     # ----- 执行 -----
 
     async def execute(
