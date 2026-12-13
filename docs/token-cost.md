@@ -94,7 +94,7 @@ plugins:
 
 ```yaml
 agent:
-  max_rounds: 60                 # 模型回合上限
+  # 没有轮次硬上限；用单轮预算兜底
   max_turn_input_tokens: 2000000 # 单轮输入 token 预算；0 = 不限制
   max_turn_cost: 2.0             # 单轮费用预算（币种见计量配置）；0 = 不限制
 ```
@@ -108,6 +108,23 @@ agent:
 - 选项：`继续`（新一轮重新计预算）、`先收尾`、`换模型 <别名>`、去设置里放宽上限。
 
 预算算不出费用（模型没配价目表）时只按 token 预算停，并在报告里说明原因。
+
+### 提前收工：用 goal round 续行（对齐 DSH）
+
+长任务里模型经常「叙述完下一步就 stop」。这类续行交给 goal，而不是靠猜 todo：
+
+- 会话里有一个 `phase=active` 且**已授权**（armed）的 goal 时，模型 stop 后管线会追加
+  一条 `user` 角色的 `<goal_round>` 指令（目标 + Round n/max），继续同一 turn；
+- 轮次上限来自 goal 的 `max_goal_rounds`（默认 256），用满后写 `round-limit` blocker；
+- 上游因输出长度截断（`finish_reason=length`）会停用续行，不硬续；
+- 模型自己报 blocked 需要同一理由连续 `blocked_after_rounds`（默认 3）轮，否则被拒绝；
+- 续行权限是**进程本地**的：插件重载/进程重启后全部 disarmed，必须由人重新
+  resume（网页上的「恢复续行」或 `POST /sessions/{id}/goal {"action":"resume"}`）；
+- 用户中断正在进行的 goal round 会把 goal 置为 paused。
+
+goal 通过 `create_goal` 创建（只允许在用户直接发起的轮次里），用
+`get_goal` / `update_goal(id, revision, action)` 维护；渲染进 system prompt 的
+`## Current goal` 会带 id、revision、phase、轮次与 armed 状态。
 
 ## 4. 定价与币种：让界面显示 ¥
 

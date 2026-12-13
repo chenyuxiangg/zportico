@@ -128,7 +128,9 @@ def build_behavior_block() -> SystemBlock:
             "graph state block is present, do not use graph_* tools. Treat context as a budget: "
             "every tool result is re-sent to the model on every later round, so prefer targeted "
             "reads (offset/limit, grep) over dumping whole files, and do not re-read what you "
-            "already have in context."
+            "already have in context. When the user asks for an objective that needs many rounds, "
+            "create a goal with create_goal, keep its id/revision for update_goal, and mark it "
+            "complete only with verified evidence."
         ),
     )
 

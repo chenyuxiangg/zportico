@@ -583,6 +583,14 @@ class StopRequest(BaseModel):
     session_id: str | None = None
 
 
+class GoalActionRequest(BaseModel):
+    """人工控制 goal：resume / pause / clear。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["resume", "pause", "clear"]
+
+
 class VendorsUpdate(BaseModel):
     """整体替换厂商表。字段合法性由内核写入器校验。"""
 
@@ -702,7 +710,6 @@ class AgentSettingsOut(BaseModel):
     allowed_roots: list[str] = Field(default_factory=list)
     default_workspace: str = ""
     worktrees_root: str = ".ade/worktrees"
-    max_rounds: int = 0  # 0 = 不限制（DSH 风格）
     #: 单轮输入 token 预算；0 = 不限制。超限暂停并把账单/进度讲清楚。
     max_turn_input_tokens: int = 0
     #: 单轮费用预算（币种由 meter 的 pricing.currency 决定）；0 = 不限制。
@@ -1949,7 +1956,38 @@ class Plugin(PluginBase):
                 raise NotFound(f"未知会话：{session_id}")
             state = self._ctx.capabilities.get("agent_state")
             goal = state.get_goal(session_id) if state is not None else None
-            return {"goal": goal.model_dump() if goal is not None else None}
+            return {
+                "goal": goal.model_dump() if goal is not None else None,
+                "armed": bool(state.is_armed(session_id)) if state is not None else False,
+            }
+
+        @router.post(
+            "/sessions/{session_id}/goal",
+            summary="人工控制 goal（resume / pause / clear）",
+            responses=ERROR_RESPONSES,
+        )
+        async def goal_action(request: Request, session_id: str, body: GoalActionRequest) -> dict[str, Any]:
+            _require_local_origin(request)
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            state = self._ctx.capabilities.get("agent_state")
+            if state is None:
+                raise GatewayError(
+                    "agent state 插件未启用，无法操作 goal",
+                    code="not_implemented",
+                    status=501,
+                )
+            if body.action == "resume":
+                goal = state.resume_for_human(session_id)
+            elif body.action == "pause":
+                goal = state.pause_for_human(session_id)
+            else:
+                state.clear_goal(session_id)
+                goal = None
+            return {
+                "goal": goal.model_dump() if goal is not None else None,
+                "armed": bool(state.is_armed(session_id)),
+            }
 
         @router.get(
             "/sessions/{session_id}/usage/turns",
@@ -2130,7 +2168,6 @@ class Plugin(PluginBase):
                 allowed_roots=list(agent.allowed_roots),
                 default_workspace=agent.default_workspace,
                 worktrees_root=agent.worktrees_root,
-                max_rounds=agent.max_rounds,
                 max_turn_input_tokens=agent.max_turn_input_tokens,
                 max_turn_cost=agent.max_turn_cost,
                 command_timeout_s=agent.command_timeout_s,
@@ -2473,6 +2510,8 @@ class Plugin(PluginBase):
         items.extend(body.items)
 
         metadata = dict(body.metadata)
+        # 用户直接发起的轮次：goal 工具据此放行 create/edit/pause/resume。
+        metadata["human"] = True
         request_tools = list(body.tools)
         if resuming:
             metadata["tool_resume"] = True
@@ -2481,11 +2520,6 @@ class Plugin(PluginBase):
         metadata.pop("workspace", None)
         if session.get("workspace"):
             metadata["workspace"] = session["workspace"]
-
-        # goal 续轮计数：每轮用户/继续请求推进一次；达到 max 后前端不再提供继续。
-        state_for_goal = self._ctx.capabilities.get("agent_state")
-        if state_for_goal is not None and not resuming and not body.resume:
-            state_for_goal.bump_goal_round(session_id)
 
         # DSH 式 prompt：system sections + runtime/instructions user context。
         default_blocks: list[SystemBlock] = []

@@ -65,8 +65,6 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     db_name: str = "tool_runtime.db"
-    #: 一次请求里最多几轮「模型调工具 → 回填 → 模型再想」。
-    max_rounds: int = 4
     #: 全局放行模式（设计 manual/auto/partition）：
     #: - manual：按工具自己的 requires_approval 问（旧名 per_tool 为别名）；
     #: - auto：一律不问（旧名 never 为别名）；
@@ -302,10 +300,6 @@ class ToolRuntime:
             if values is not None:
                 allowed = list(values)
         return mode, allowed
-
-    @property
-    def max_rounds(self) -> int:
-        return max(1, self._cfg.max_rounds)
 
     # ----- 注册表 -----
 

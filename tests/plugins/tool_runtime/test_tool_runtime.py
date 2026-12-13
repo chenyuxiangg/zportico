@@ -567,36 +567,6 @@ async def test_unregistered_tool_is_only_forwarded(tmp_path):
         await harness.stop()
 
 
-async def test_tool_loop_stops_at_max_rounds(tmp_path):
-    harness, _ = await _boot(tmp_path, config={"max_rounds": 2})
-    # 管线以 agent.max_rounds 为准（tool.runtime 的配置只是没配时的回退）
-    harness.kernel.config.agent.max_rounds = 2
-    try:
-        llm: ScriptedLLM = harness.fake_llm  # type: ignore[assignment]
-        llm.scripts = [_tool_call_events("c1", "echo", {"text": "hi"})]
-        exhausted: list[dict] = []
-        completed: list[dict] = []
-        harness.kernel.events.subscribe("tool.loop_exhausted", lambda name, payload: exhausted.append(payload))
-        harness.kernel.events.subscribe("llm.completed", lambda name, payload: completed.append(payload))
-
-        events = await collect(harness.kernel.stream_chat(make_request(conversation_id="s1"), make_rc()))
-        await harness.kernel.drain()
-
-        assert llm.rounds == 2
-        assert exhausted and exhausted[0]["rounds"] == 2
-        # 第二轮的调用没执行，但必须收口：历史里不能留下悬空的 tool_calls
-        assert [ev.type for ev in events].count("tool_result") == 1
-        produced = [i.type for i in _items_of(completed[0])]
-        assert produced == [
-            "function_call",
-            "function_call_output",
-            "function_call",
-            "function_call_output",
-        ]
-        assert _items_of(completed[0])[-1].vendor["status"] == "denied"
-    finally:
-        await harness.stop()
-
 
 async def test_mixed_registered_and_unregistered_calls_are_not_executed(tmp_path):
     """一轮里混着没注册的工具时，整轮都归客户端：网关一个都不执行。"""

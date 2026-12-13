@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
@@ -93,10 +93,6 @@ export function ChatPage() {
   const [panelOpen, setPanelOpen] = useState(false)
   const [graphModelId, setGraphModelId] = useState('')
   const [graphModelsOpen, setGraphModelsOpen] = useState(false)
-  const [autoGoal, setAutoGoal] = useState(true)
-  const autoGoalArmed = useRef(false)
-  const autoGoalPaused = useRef(false)
-  const lastAutoGoalRound = useRef(-1)
 
   // 手机上会话列表是抽屉：进入窄屏时先收起（桌面偏好可能把它持久化成 true）
   useEffect(() => {
@@ -190,7 +186,6 @@ export function ChatPage() {
 
   const { state, send, decideTool, stop, reset, isStreaming } = useChatStream({
     onSettled: () => {
-      autoGoalArmed.current = true
       // 一轮结束后所有会被这一轮改动的服务端视图都要失效：
       // 轨迹/用量按 turn 聚合，文件树与 Worktree 会被工具写入改掉。
       // 只 invalidation 不等待，当前打开的视图会自己重新拉取。
@@ -459,49 +454,58 @@ export function ChatPage() {
     [activeSessionId, setActiveSessionId, queryClient, reset],
   )
 
+  // 续行由服务端的 goal round driver 在同一个 turn 里推进（对齐 DSH）；
+  // 这里只保留人工入口：重新授权后续跑一轮。
   const handleContinueGoal = useCallback(() => {
     if (!activeSessionId || isStreaming) return
-    autoGoalPaused.current = false
     setNotice(null)
-    setPendingUser('继续推进当前目标…')
-    void send({
-      text: '继续推进当前目标。先核对 goal 状态和已有证据，再执行下一步；不要重复已完成的工作。',
-      sessionId: activeSessionId,
-      model: selectedModel,
-      tools: activeTools,
-      overrides: activeOverride,
-    })
-  }, [activeSessionId, isStreaming, selectedModel, activeTools, activeOverride, send])
+    void (async () => {
+      try {
+        const result = await api.goalAction(activeSessionId, 'resume')
+        await queryClient.invalidateQueries({ queryKey: ['goal', activeSessionId] })
+        if (!result.goal) {
+          setNotice('当前会话没有 goal')
+          return
+        }
+        setNotice(`续行已开启：第 ${result.goal.rounds_started + 1}/${result.goal.max_rounds} 轮`)
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '恢复 goal 失败')
+        return
+      }
+      setPendingUser('继续推进当前目标…')
+      await send({
+        text: '继续推进当前目标。先核对 goal 状态和已有证据，再执行下一步；不要重复已完成的工作。',
+        sessionId: activeSessionId,
+        model: selectedModel,
+        tools: activeTools,
+        overrides: activeOverride,
+      })
+    })()
+  }, [
+    activeSessionId,
+    isStreaming,
+    selectedModel,
+    activeTools,
+    activeOverride,
+    send,
+    queryClient,
+  ])
 
-  // 自动 goal 续轮：只由普通会话驱动；图会话由图控制器拥有 turn，避免双重推进。
-  useEffect(() => {
-    const goal = goalQuery.data?.goal
-    if (!goal || goal.phase !== 'active' || isStreaming || !autoGoal) return
-    if (!autoGoalArmed.current || autoGoalPaused.current) return
-    if (graphQuery.data) return
-    if (goal.rounds_started <= lastAutoGoalRound.current) return
-    const maxRounds = goal.max_rounds ?? 20
-    if (goal.rounds_started >= maxRounds) {
-      setNotice(`目标已达到 ${maxRounds} 轮上限，自动续轮停止`)
-      return
+  const handleToggleGoal = useCallback(async () => {
+    if (!activeSessionId || isStreaming) return
+    const armed = goalQuery.data?.armed ?? false
+    try {
+      await api.goalAction(activeSessionId, armed ? 'pause' : 'resume')
+      await queryClient.invalidateQueries({ queryKey: ['goal', activeSessionId] })
+    } catch (err) {
+      setRestError(err instanceof Error ? err.message : '切换 goal 续行失败')
     }
-    autoGoalArmed.current = false
-    lastAutoGoalRound.current = goal.rounds_started
-    setNotice(`自动续轮：第 ${goal.rounds_started + 1} 轮`)
-    void send({
-      text: '继续推进当前目标。先核对 goal 状态和已有证据，再执行下一步；不要重复已完成的工作。',
-      sessionId: activeSessionId ?? undefined,
-      model: selectedModel,
-      tools: activeTools,
-      overrides: activeOverride,
-    })
-  }, [activeSessionId, activeOverride, activeTools, autoGoal, goalQuery.data, graphQuery.data, isStreaming, selectedModel, send])
+  }, [activeSessionId, isStreaming, goalQuery.data?.armed, queryClient])
 
   const handleSend = useCallback(async () => {
     const text = draft.trim()
     if (!text || isStreaming) return
     setNotice(null)
-    autoGoalPaused.current = false
     if (text === '/compact') {
       setDraft(activeSessionId, '')
       if (!activeSessionId) {
@@ -540,7 +544,6 @@ export function ChatPage() {
   ])
 
   const handleStop = useCallback(() => {
-    autoGoalPaused.current = true
     stop()
   }, [stop])
 
@@ -781,26 +784,24 @@ export function ChatPage() {
             {goalQuery.data?.goal?.phase === 'active' ? (
               <div role="status" className="flex items-center gap-2 border-b border-line bg-surface-2 px-4 py-1.5 text-11.5 text-ink-3">
                 <span className="min-w-0 flex-1 truncate">
-                  Goal：{goalQuery.data.goal.objective} · 第 {goalQuery.data.goal.rounds_started}
-                  {goalQuery.data.goal.max_rounds ? `/${goalQuery.data.goal.max_rounds}` : ''} 轮
+                  Goal：{goalQuery.data.goal.objective} · 第 {goalQuery.data.goal.rounds_started}/
+                  {goalQuery.data.goal.max_rounds} 轮 · 续行 {goalQuery.data.armed ? '开' : '关'}
+                  {goalQuery.data.goal.blocked_reason ? ` · ${goalQuery.data.goal.blocked_reason}` : ''}
                 </span>
                 {graphQuery.data ? <span className="shrink-0 text-[10.5px]">图模式由 graph 驱动</span> : null}
                 {!graphQuery.data ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      setAutoGoal((value) => !value)
-                      autoGoalPaused.current = !autoGoal
-                    }}
+                    onClick={() => void handleToggleGoal()}
                     className="shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[10.5px] text-ink-3 hover:bg-surface"
                   >
-                    自动续轮 {autoGoal ? '开' : '关'}
+                    {goalQuery.data.armed ? '暂停续行' : '恢复续行'}
                   </button>
                 ) : null}
                 <button
                   type="button"
                   onClick={handleContinueGoal}
-                  disabled={isStreaming || Boolean(goalQuery.data.goal.max_rounds && goalQuery.data.goal.rounds_started >= goalQuery.data.goal.max_rounds)}
+                  disabled={isStreaming || goalQuery.data.goal.rounds_started >= goalQuery.data.goal.max_rounds}
                   className="shrink-0 rounded-[6px] border border-line-strong px-2 py-0.5 text-[11px] text-ink-2 hover:bg-surface disabled:opacity-40"
                 >
                   继续目标

@@ -42,10 +42,22 @@ export function MessageBubble({
   sessionId,
 }: MessageBubbleProps) {
   if (message.role === 'user') {
+    const text = messageText(message)
+    // 自动续行注入的 goal round 指令：历史里保留，但界面上收成一个小标记。
+    if (text.startsWith('<goal_round>')) {
+      const round = /Round:\s*(\d+)\/(\d+)/.exec(text)
+      return (
+        <div className="flex justify-center py-0.5">
+          <span className="rounded-full border border-line bg-surface-2 px-2.5 py-0.5 text-[10.5px] text-ink-3">
+            目标续行{round ? ` · 第 ${round[1]}/${round[2]} 轮` : ''}
+          </span>
+        </div>
+      )
+    }
     return (
       <div className="flex justify-end">
         <div className="max-w-[80%] whitespace-pre-wrap rounded-[14px] rounded-br-[4px] bg-accent px-3.5 py-2 text-14 leading-relaxed text-white">
-          {messageText(message)}
+          {text}
         </div>
       </div>
     )

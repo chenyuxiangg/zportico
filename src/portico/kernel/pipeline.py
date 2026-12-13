@@ -20,7 +20,7 @@ from .compaction import COMPACTOR_CAPABILITY, CompactionResult, CompactionTrigge
 from .errors import CapabilityNotFound, Conflict, GatewayError, NoCandidate, UpstreamError
 from .graph.capabilities import GRAPH_CONTROLLER_CAPABILITY
 from .hooks import DROP
-from .tooling import TOOL_RUNTIME_CAPABILITY, ToolCall, denied_item, pending_calls, tool_result_item
+from .tooling import TOOL_RUNTIME_CAPABILITY, ToolCall, pending_calls, tool_result_item
 from .types import (
     CanonicalRequest,
     CanonicalResponse,
@@ -219,8 +219,6 @@ class _Turn:
     suspended: bool = False
     #: 已经跑了几轮模型回合。
     rounds: int = 0
-    #: 是否因为工具轮次达到上限而停止（可选正数上限时才会发生）。
-    limit_reached: bool = False
     #: 是否因为单轮预算用完而暂停（等用户决定怎么继续）。
     budget_paused: bool = False
     #: 本 turn 里已经做过的压缩；后续轮次复用它，保持 prompt 前缀稳定。
@@ -241,9 +239,6 @@ class _ToolPhase:
     #: 这一轮网关完全不接管（存在没注册的工具）：调用只转发给客户端。
     passthrough: bool = False
 
-
-#: 工具循环跑满轮次后，最后一轮的调用要收口，否则历史里会留下悬空的 tool_calls。
-_EXHAUSTED_REASON = "工具调用轮次已达上限，本次未执行。"
 
 #: DSH 风格的重复工具调用提醒阈值（仅提醒，不阻断）。
 _REPEAT_REMINDER_THRESHOLDS = (3, 5, 8)
@@ -540,6 +535,36 @@ class ChatPipeline:
         }
         return report, payload
 
+    # ---------- goal round 续行（对齐 DSH 的 goal-round driver） ----------
+
+    def _goal_round(
+        self,
+        turn: _Turn,
+        req: CanonicalRequest,
+        state: _RunState,
+        *,
+        graph_bound: bool,
+    ) -> dict[str, Any] | None:
+        """这一轮没有任何工具调用、turn 要结束时，问 goal 服务要不要再开一轮。
+
+        策略全在 `agent_state` 能力里（active + armed + 轮次额度 + max-tokens 语义），
+        内核只负责把 `<goal_round>` 追加进请求并继续循环。
+        """
+        if graph_bound:
+            # 图会话由图控制器拥有 turn，不在这里插一轮。
+            return None
+        session_id = req.conversation_id or ""
+        agent_state = self._k.capabilities.get("agent_state")
+        next_round = getattr(agent_state, "next_goal_round", None)
+        if not session_id or not callable(next_round):
+            return None
+        try:
+            plan = next_round(session_id, finish_reason=state.finish_reason)
+        except Exception as exc:  # noqa: BLE001 - 续行判断失败不该打断主流程
+            self._k.logger.warning("goal round 决策失败：%s", exc)
+            return None
+        return plan if isinstance(plan, dict) else None
+
     async def _publish_compaction(
         self,
         req: CanonicalRequest,
@@ -727,7 +752,14 @@ class ChatPipeline:
         # 会话工作区：api.v1 把会话记录里的 workspace 放进请求元数据，
         # 这里只做透传——工具按它解析路径，模型与前端都不能另行指定。
         workspace = str(req.metadata.get("workspace") or "")
-        context = {"session_id": session_id, "workspace": workspace or None}
+        context = {
+            "session_id": session_id,
+            "workspace": workspace or None,
+            # goal 工具的权限判定：只有用户直接发起的轮次才能 create/edit/pause/resume；
+            # 自动续行的 goal round 允许 complete/blocked。
+            "human": bool(req.metadata.get("human")) and not bool(req.metadata.get("node_id")),
+            "goal_round": bool(req.metadata.get("goal_round")),
+        }
         requested = {tool.name: tool.requires_approval for tool in bound.tools}
         # 轨迹：先记「要调什么」，再判定与执行；结果由 tool.completed 留痕。
         for call in calls:
@@ -870,6 +902,7 @@ class ChatPipeline:
         started: float,
         turn: _Turn,
         resume: bool,
+        graph_bound: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         """跑完「模型回合 → 工具回合」的循环。
 
@@ -897,11 +930,6 @@ class ChatPipeline:
                 bound = _append_items(bound, phase.outputs)
                 turn.bound = bound
 
-        # 工具循环上限以 agent.max_rounds 为准（设置页可改，下一轮立即生效）；
-        # 0 = 不限制（DSH 风格）；正数才是可选硬上限。
-        agent_rounds = int(getattr(self._k.config.agent, "max_rounds", 0) or 0)
-        # 0 = 不限制（DSH 风格）；只有显式正数才启用硬上限。
-        max_rounds = max(1, min(agent_rounds, 100)) if agent_rounds > 0 else None
         while True:
             round_no = turn.rounds + 1
             round_started = time.monotonic()
@@ -1009,23 +1037,56 @@ class ChatPipeline:
 
             if runtime is None or not calls:
                 turn.items.extend(round_items)
-                return
-            if max_rounds is not None and turn.rounds >= max_rounds:
-                # 跑满轮次：最后一轮的调用必须收口，否则历史里留下悬空的 tool_calls，
-                # 下一次请求厂商会直接 400。
-                turn.limit_reached = True
-                turn.items.extend(round_items)
-                turn.items.extend(denied_item(call, _EXHAUSTED_REASON) for call in calls)
-                await self._k.events.publish(
-                    "tool.loop_exhausted",
-                    {
-                        "request_id": req.id,
-                        "trace_id": req.trace_id,
-                        "conversation_id": req.conversation_id,
-                        "rounds": turn.rounds,
-                        "calls": [c.name for c in calls],
-                    },
+                # 单轮预算已经用完：不要再开下一轮 goal round，交给循环顶部的闸门
+                # 输出账单并结束（否则会白消耗一个 goal 轮次）。
+                if (
+                    runtime is not None
+                    and self._budget_gate(turn, deployment, req, started) is not None
+                ):
+                    continue
+                # 没有工具运行时续行也没用（模型没法执行下一步），直接结束。
+                plan = (
+                    self._goal_round(turn, req, state, graph_bound=graph_bound)
+                    if runtime is not None
+                    else None
                 )
+                if plan is not None and plan.get("action") == "blocked":
+                    await self._k.events.publish(
+                        "goal.blocked",
+                        {
+                            "request_id": req.id,
+                            "trace_id": req.trace_id,
+                            "conversation_id": req.conversation_id,
+                            "code": plan.get("code"),
+                            "message": plan.get("message"),
+                        },
+                    )
+                    return
+                prompt = str((plan or {}).get("prompt") or "").strip()
+                if plan is not None and prompt:
+                    # 之后这一轮里的所有工具调用都属于 goal round（权限判定用）。
+                    req.metadata["goal_round"] = True
+                    goal_item = Item(
+                        type="message",
+                        role="user",
+                        content=[ContentPart(type="text", text=prompt)],
+                    )
+                    # 落进 turn.items：goal round 也是一条真实的对用户/历史可见的 user 消息
+                    # （对齐 DSH 把 `<goal_round>` 留在会话历史里的做法）。
+                    turn.items.append(goal_item)
+                    bound = _append_items(bound, [*round_items, goal_item])
+                    turn.bound = bound
+                    await self._k.events.publish(
+                        "goal.round",
+                        {
+                            "request_id": req.id,
+                            "trace_id": req.trace_id,
+                            "conversation_id": req.conversation_id,
+                            "round": plan.get("round"),
+                            "max_rounds": plan.get("max_rounds"),
+                        },
+                    )
+                    continue
                 return
 
             phase = _ToolPhase()
@@ -1097,6 +1158,7 @@ class ChatPipeline:
                 runtime = kernel.capabilities.get(TOOL_RUNTIME_CAPABILITY)
                 # 图模式：会话已绑定图时，注入 graph 系统块 + 图控制工具；
                 # 未绑定时逐字节走原有循环（退化保证）。
+                graph_run = None
                 controller = kernel.capabilities.get(GRAPH_CONTROLLER_CAPABILITY)
                 if controller is not None:
                     graph_run = controller.bind(req)
@@ -1113,6 +1175,7 @@ class ChatPipeline:
                     started=started,
                     turn=turn,
                     resume=runtime is not None and bool(bound.metadata.get("tool_resume")),
+                    graph_bound=graph_run is not None,
                 )
                 try:
                     async for ev in rounds:
@@ -1135,6 +1198,14 @@ class ChatPipeline:
             for ev in self._error_events(err, seq, req.id):
                 yield ev
         finally:
+            if status == "cancelled" and req.conversation_id and req.metadata.get("goal_round"):
+                # 用户中断了正在进行的 goal round：暂停 goal（对齐 DSH 的 cancel → pause）。
+                # 普通轮次里的断线不暂停，避免一次网络抖动把 goal 停掉。
+                agent_state = kernel.capabilities.get("agent_state")
+                pause_goal = getattr(agent_state, "pause_on_cancel", None)
+                if callable(pause_goal):
+                    with contextlib.suppress(Exception):
+                        pause_goal(req.conversation_id)
             final_bound = turn.bound or bound
             deployment = final_bound.deployment
             finish_reason = state.finish_reason
@@ -1168,7 +1239,6 @@ class ChatPipeline:
                 duration_ms=int((time.monotonic() - started) * 1000),
                 rounds=turn.rounds,
                 suspended=turn.suspended,
-                limit_reached=turn.limit_reached,
                 usage=turn.usage.model_dump(),
                 finish_reason=finish_reason,
             )
