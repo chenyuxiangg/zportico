@@ -485,37 +485,6 @@ class SessionStore:
 
     # ---------- 质量门缓存 ----------
 
-    def get_gate(self, session_id: str, head_sha: str) -> dict[str, Any] | None:
-        row = self._conn.execute(
-            "SELECT * FROM quality_gates WHERE session_id = ? AND head_sha = ?",
-            (session_id, head_sha),
-        ).fetchone()
-        if row is None:
-            return None
-        return {
-            "passed": bool(row["passed"]),
-            "result": json.loads(row["result_json"] or "{}"),
-            "created_at": row["created_at"],
-        }
-
-    def save_gate(
-        self, session_id: str, head_sha: str, *, passed: bool, result: dict[str, Any]
-    ) -> None:
-        with self._conn:
-            self._conn.execute(
-                "INSERT INTO quality_gates (session_id, head_sha, passed, result_json, created_at)"
-                " VALUES (?, ?, ?, ?, ?)"
-                " ON CONFLICT(session_id, head_sha) DO UPDATE SET passed = excluded.passed,"
-                " result_json = excluded.result_json, created_at = excluded.created_at",
-                (
-                    session_id,
-                    head_sha,
-                    1 if passed else 0,
-                    json.dumps(result, ensure_ascii=False, default=str),
-                    utcnow_iso(),
-                ),
-            )
-
     # ---------- durable prompt context ----------
 
     def sync_context(

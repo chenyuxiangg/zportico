@@ -727,8 +727,6 @@ class AgentSettingsOut(BaseModel):
     graph_paths: list[str] = Field(default_factory=list)
     approval_mode: Literal["manual", "auto", "partition", "always"] = "manual"
     auto_approve: list[str] = Field(default_factory=list)
-    quality_gate_commands: list[dict[str, Any]] = Field(default_factory=list)
-    quality_gate_timeout_s: int = 900
     self_dev: bool = False
     self_dev_repo: str = ""
 
@@ -804,24 +802,6 @@ class WorktreeStatusOut(BaseModel):
     files: list[WorktreeFileOut] = Field(default_factory=list)
 
 
-class GateCheckOut(BaseModel):
-    name: str
-    command: str = ""
-    passed: bool = False
-    exit_code: int | None = None
-    timed_out: bool = False
-    duration_ms: int = 0
-    output: str = ""
-
-
-class QualityGateOut(BaseModel):
-    session_id: str
-    head_sha: str
-    passed: bool = False
-    cached: bool = False
-    checks: list[GateCheckOut] = Field(default_factory=list)
-
-
 class ReloadItemOut(BaseModel):
     id: str
     ok: bool = False
@@ -829,11 +809,12 @@ class ReloadItemOut(BaseModel):
 
 
 class MergeOut(BaseModel):
+    """一次本地合并的结果（ship 用）。"""
+
     session_id: str
     target: str
     branch: str
     summary: str = ""
-    gate: QualityGateOut | None = None
     reloaded: list[ReloadItemOut] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
@@ -1027,7 +1008,7 @@ class Config(BaseModel):
 
 
 class ReleaseToolProvider:
-    """agent 侧发布工具：人工审批后走「质量门 → 合并 main → push → tag」。"""
+    """agent 侧发布工具：人工审批后走「合并 main → push → tag」。"""
 
     plugin_id = PLUGIN_ID
 
@@ -1039,10 +1020,11 @@ class ReleaseToolProvider:
             ToolSpec(
                 name="ship",
                 description=(
-                    "Release this session: run the configured quality gates, merge the session "
-                    "branch into the main branch with --no-ff, push main to origin, then create "
-                    "and push the next vX.Y.Z tag (which triggers the image build). Only use it "
-                    "when the user explicitly asks to ship or publish; it always needs approval."
+                    "Release this session: merge the session branch into the main branch with "
+                    "--no-ff, push main to origin, then create and push the next vX.Y.Z tag "
+                    "(which triggers the image build). Run the release checks from AGENTS.md "
+                    "first. Only use it when the user explicitly asks to ship or publish; it "
+                    "always needs approval."
                 ),
                 parameters={
                     "type": "object",
@@ -1178,52 +1160,20 @@ class Plugin(PluginBase):
             )
         return session
 
-    async def _run_gate(self, session: dict[str, Any], worktree: Path) -> dict[str, Any]:
-        """跑质量门并缓存结果（按 HEAD sha）。命令为空时直接通过。"""
+    def _require_ship_target(self, session: dict[str, Any]) -> None:
+        """self_dev 模式：只允许发布配置的目标仓库。"""
         agent = self._ctx.runtime.config.agent
-        commands = list(getattr(agent, "quality_gate_commands", []) or [])
+        if not getattr(agent, "self_dev", False):
+            return
         target = str(getattr(agent, "self_dev_repo", "") or "").strip()
+        if not target:
+            raise InvalidRequest("self_dev 模式必须配置 self_dev_repo")
         project_id = session.get("project_id")
         project = self.store.get_project(project_id) if project_id else None
-        target_session = bool(
-            target and project is not None and _same_repo(str(project.get("repo_url") or ""), target)
-        )
-        if getattr(agent, "self_dev", False):
-            if not commands:
-                raise InvalidRequest("self_dev 模式必须配置 quality_gate_commands")
-            if not target:
-                raise InvalidRequest("self_dev 模式必须配置 self_dev_repo")
-            if not target_session:
-                raise InvalidRequest(
-                    "self_dev 模式只允许在配置的目标仓库上合并；当前会话不属于该仓库。"
-                )
-        elif target and not target_session:
-            # 配置了 self_dev_repo 时，这套门禁只作用于该仓库，避免其他项目被误伤
-            commands = []
-        result = await asyncio.to_thread(
-            self.worktrees.run_quality_gate,
-            worktree=worktree,
-            commands=commands,
-            default_timeout_s=float(getattr(agent, "quality_gate_timeout_s", 900)),
-        )
-        head_sha = await asyncio.to_thread(self.worktrees.head_sha, worktree)
-        self.store.save_gate(
-            session["id"], head_sha, passed=bool(result.get("passed")), result=result
-        )
-        return result
-
-    async def _gate_for(
-        self, session: dict[str, Any], worktree: Path, *, force: bool = False
-    ) -> tuple[str, dict[str, Any], bool]:
-        """质量门结果：干净工作树按 HEAD 命中缓存；脏工作树或 force 时重跑。"""
-        head_sha = await asyncio.to_thread(self.worktrees.head_sha, worktree)
-        dirty = await asyncio.to_thread(self.worktrees.worktree_is_dirty, worktree)
-        if not force and not dirty:
-            cached = self.store.get_gate(session["id"], head_sha)
-            if cached is not None:
-                return head_sha, cached["result"], True
-        result = await self._run_gate(session, worktree)
-        return head_sha, result, False
+        if project is None or not _same_repo(str(project.get("repo_url") or ""), target):
+            raise InvalidRequest(
+                "self_dev 模式只允许发布配置的目标仓库；当前会话不属于该仓库。"
+            )
 
     async def _merge_and_reload(
         self, session: dict[str, Any], repo: Path
@@ -1260,20 +1210,14 @@ class Plugin(PluginBase):
         return result, reloaded, warnings
 
     async def _ship_session(self, session_id: str, *, push: bool, tag: bool) -> ShipOut:
-        """发布闭环：质量门 → 合并 main → 推送远端 → 打 tag 并推送。"""
+        """发布闭环：合并 main → 推送远端 → 打 tag 并推送。
+
+        发布前检查不再由网关内置：项目根 AGENTS.md 约定让 agent 自己跑
+        pytest/tsc/vitest/build（或部署方在 AGENTS.md 里写清单）。
+        """
         session = self._require_worktree_session(session_id)
-        worktree = Path(session["workspace"])
+        self._require_ship_target(session)
         repo = Path(session["repo"])
-        head_sha, gate_result, gate_cached = await self._gate_for(session, worktree)
-        if not gate_result.get("passed", True):
-            raise Conflict(
-                "质量门未通过，已拒绝发布；修好测试/检查后再试。",
-                details={
-                    "gate": self._gate_out(
-                        session_id, head_sha, gate_result, cached=gate_cached
-                    ).model_dump()
-                },
-            )
         result, reloaded, warnings = await self._merge_and_reload(session, repo)
         target = str(result["target"])
         pushed = False
@@ -1312,7 +1256,6 @@ class Plugin(PluginBase):
                 target=target,
                 branch=result["branch"],
                 summary=result["summary"],
-                gate=self._gate_out(session_id, head_sha, gate_result, cached=gate_cached),
                 reloaded=reloaded,
                 warnings=warnings,
             ),
@@ -1320,31 +1263,6 @@ class Plugin(PluginBase):
             push_output=push_output,
             tag=tag_name,
             push_error=push_error,
-        )
-
-    def _gate_out(
-        self, session_id: str, head_sha: str, result: dict[str, Any], *, cached: bool
-    ) -> QualityGateOut:
-        raw_checks = result.get("results") or []
-        checks: list[GateCheckOut] = []
-        for item in raw_checks:
-            checks.append(
-                GateCheckOut(
-                    name=str(item.get("name") or ""),
-                    command=str(item.get("command") or ""),
-                    passed=bool(item.get("passed")),
-                    exit_code=item.get("exit_code"),
-                    timed_out=bool(item.get("timed_out")),
-                    duration_ms=int(item.get("duration_ms") or 0),
-                    output=str(item.get("output") or ""),
-                )
-            )
-        return QualityGateOut(
-            session_id=session_id,
-            head_sha=head_sha,
-            passed=bool(result.get("passed")),
-            cached=cached,
-            checks=checks,
         )
 
     async def _setup_worktree(
@@ -1918,56 +1836,9 @@ class Plugin(PluginBase):
             )
 
         @router.post(
-            "/sessions/{session_id}/quality-gate",
-            response_model=QualityGateOut,
-            summary="在 worktree 里跑质量门（结果按 HEAD 缓存，force=true 强制重跑）",
-            responses=ERROR_RESPONSES,
-        )
-        async def run_quality_gate(
-            request: Request,
-            session_id: str,
-            force: bool = Query(default=False, description="忽略缓存重跑"),
-        ) -> QualityGateOut:
-            session = self._require_worktree_session(session_id)
-            worktree = Path(session["workspace"])
-            head_sha, result, cached = await self._gate_for(session, worktree, force=force)
-            return self._gate_out(session_id, head_sha, result, cached=cached)
-
-        @router.post(
-            "/sessions/{session_id}/merge",
-            response_model=MergeOut,
-            summary="质量门通过后把会话分支 --no-ff 合并回主仓库（不推送）",
-            responses=ERROR_RESPONSES,
-        )
-        async def merge_session(request: Request, session_id: str) -> MergeOut:
-            session = self._require_worktree_session(session_id)
-            worktree = Path(session["workspace"])
-            repo = Path(session["repo"])
-            head_sha, gate_result, gate_cached = await self._gate_for(session, worktree)
-            if not gate_result.get("passed", True):
-                raise Conflict(
-                    "质量门未通过，已拒绝合并；修好测试/检查后再试。",
-                    details={
-                        "gate": self._gate_out(
-                            session_id, head_sha, gate_result, cached=gate_cached
-                        ).model_dump()
-                    },
-                )
-            result, reloaded, warnings = await self._merge_and_reload(session, repo)
-            return MergeOut(
-                session_id=session_id,
-                target=result["target"],
-                branch=result["branch"],
-                summary=result["summary"],
-                gate=self._gate_out(session_id, head_sha, gate_result, cached=gate_cached),
-                reloaded=reloaded,
-                warnings=warnings,
-            )
-
-        @router.post(
             "/sessions/{session_id}/ship",
             response_model=ShipOut,
-            summary="发布：质量门 → 合并 main → 推送远端 → 打 tag 并推送",
+            summary="发布：合并 main → 推送远端 → 打 tag 并推送",
             responses=ERROR_RESPONSES,
         )
         async def ship_session(request: Request, session_id: str, body: ShipRequest) -> ShipOut:
@@ -2342,8 +2213,6 @@ class Plugin(PluginBase):
                 graph_paths=list(agent.graph_paths),
                 approval_mode=agent.approval_mode,
                 auto_approve=list(agent.auto_approve),
-                quality_gate_commands=[dict(item) for item in agent.quality_gate_commands],
-                quality_gate_timeout_s=agent.quality_gate_timeout_s,
                 self_dev=agent.self_dev,
                 self_dev_repo=agent.self_dev_repo,
             )

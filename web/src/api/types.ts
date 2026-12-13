@@ -121,50 +121,6 @@ export interface WorktreeStatusResponse {
   files: WorktreeFile[]
 }
 
-/** 质量门里的一项检查。 */
-export interface GateCheck {
-  name: string
-  command: string
-  passed: boolean
-  exit_code: number | null
-  timed_out: boolean
-  duration_ms: number
-  output: string
-}
-
-export interface QualityGateResponse {
-  session_id: string
-  head_sha: string
-  passed: boolean
-  cached: boolean
-  checks: GateCheck[]
-}
-
-export interface ReloadItem {
-  id: string
-  ok: boolean
-  error?: string | null
-}
-
-export interface MergeResponse {
-  session_id: string
-  target: string
-  branch: string
-  summary: string
-  gate?: QualityGateResponse | null
-  reloaded: ReloadItem[]
-  warnings: string[]
-}
-
-/** 发布结果：合并 + push main + tag。 */
-export interface ShipResponse {
-  merge: MergeResponse
-  pushed: boolean
-  push_output: string
-  tag: string | null
-  push_error: string | null
-}
-
 /** 工作区目录里的一个条目。 */
 export interface FileEntry {
   name: string
@@ -332,8 +288,6 @@ export interface AgentSettingsResponse {
   graph_paths: string[]
   approval_mode: 'manual' | 'auto' | 'partition' | 'always'
   auto_approve: string[]
-  quality_gate_commands: { name: string; command: string }[]
-  quality_gate_timeout_s: number
   self_dev: boolean
   self_dev_repo: string
 }

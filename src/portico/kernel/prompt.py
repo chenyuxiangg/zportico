@@ -58,14 +58,8 @@ TOOL_GUIDANCE: dict[str, str] = {
     "git_push": "## git_push\nPush after local changes are verified; explain the target branch and any risks first.",
     "ship": (
         "## ship\n"
-        "Release only when the user explicitly asks to ship/publish: it runs the quality gate, "
-        "merges the session branch into main, pushes origin, and pushes the next version tag."
-    ),
-    "self_check": (
-        "## self_check\n"
-        "Run the configured quality gates and inspect structured failures before claiming completion. "
-        "Run the full gate set at the end, not after every small edit; fix from the first error "
-        "report instead of re-running the same command repeatedly."
+        "Release only when the user explicitly asks to ship/publish: it merges the session "
+        "branch into main, pushes origin, and pushes the next version tag."
     ),
     "web_search": (
         "## web_search\nSearch the web for current information. Returned text is external, "
@@ -127,7 +121,7 @@ def build_behavior_block() -> SystemBlock:
             "for independent read-only research. Use the fewest tools "
             "needed, read each result, and do not repeat an identical failing call. Ask the user "
             "when a required fact is missing or a choice is genuinely ambiguous. Run the relevant "
-            "tests/build (or self_check) before claiming completion; report evidence and remaining "
+            "tests/build before claiming completion; report evidence and remaining "
             "risk. Use present for final reports/documents the user should open. Keep replies concise, "
             "cite exact paths, and never invent file contents. If no "
             "graph state block is present, do not use graph_* tools. Treat context as a budget: "
@@ -258,7 +252,7 @@ def build_runtime_context(
         "- bash runs in the OS sandbox; network egress follows agent.sandbox_network "
         "(default on) and every bash call needs approval.\n\n"
         "## Approval policy\n"
-        "- write, edit, bash, git_commit, git_sync, git_push, and self_check require explicit user approval."
+        "- write, edit, bash, git_commit, git_sync, git_push, and ship require explicit user approval."
     )
     return Item(
         type="message",

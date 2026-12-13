@@ -266,7 +266,7 @@ class SettingsWriter:
 
         和厂商表走同一条写入路径（先 staged 复核、再 `.bak`、原子替换）；
         额外做语义校验：允许目录必须存在、默认工作区必须落在允许目录内、
-        质量门命令不能为空。写坏的 agent 段会让工具/沙箱启动失败，不能赌。
+        写坏的 agent 段会让工具/沙箱启动失败，不能赌。
         """
         if not isinstance(agent, dict):
             raise SettingsError("agent 必须是映射")
@@ -300,21 +300,8 @@ class SettingsWriter:
         if turn_cost < 0:
             raise SettingsError("max_turn_cost 必须是 0（不限制）或正数")
 
-        commands = cleaned.get("quality_gate_commands") or []
-        if not isinstance(commands, list) or len(commands) > 20:
-            raise SettingsError("quality_gate_commands 必须是最多 20 条的列表")
-        for index, item in enumerate(commands):
-            if not isinstance(item, dict):
-                raise SettingsError(f"第 {index + 1} 条质量门命令必须是映射")
-            name = str(item.get("name") or "").strip()
-            command = str(item.get("command") or "").strip()
-            if not name or not command:
-                raise SettingsError(f"第 {index + 1} 条质量门命令的 name/command 不能为空")
-        if cleaned.get("self_dev"):
-            if not commands:
-                raise SettingsError("开启 self_dev 前必须配置至少一条 quality_gate_commands")
-            if not str(cleaned.get("self_dev_repo") or "").strip():
-                raise SettingsError("开启 self_dev 前必须配置 self_dev_repo（目标仓库 URL）")
+        if cleaned.get("self_dev") and not str(cleaned.get("self_dev_repo") or "").strip():
+            raise SettingsError("开启 self_dev 前必须配置 self_dev_repo（允许发布的仓库 URL）")
 
         raw = self._read_yaml(self._config_path)
         raw["agent"] = cleaned

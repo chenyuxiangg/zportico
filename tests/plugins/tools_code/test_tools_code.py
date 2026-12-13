@@ -65,7 +65,6 @@ def test_registers_tools(tools: CodeTools):
         "git_commit",
         "git_push",
         "git_sync",
-        "self_check",
     ]
 
 
@@ -80,7 +79,6 @@ def test_approval_semantics(tools: CodeTools):
     assert approvals["git_commit"] is True
     assert approvals["git_push"] is True
     assert approvals["git_sync"] is True
-    assert approvals["self_check"] is True
 
 
 def test_bash_can_be_disabled(tmp_path: Path):
@@ -323,7 +321,6 @@ async def test_runtime_approval_flow(rt_client, tmp_path: Path):
         "git_commit",
         "git_push",
         "git_sync",
-        "self_check",
     }
 
     def call(cid: str) -> ToolCall:
