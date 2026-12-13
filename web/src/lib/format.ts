@@ -37,6 +37,14 @@ export function formatUsage(usage: Usage | null | undefined): string {
   return parts.join(' · ')
 }
 
+/** 文件大小：B / KB / MB，一位小数（KB 以下取整）。 */
+export function formatBytes(value: number | undefined | null): string {
+  if (value === undefined || value === null || Number.isNaN(value)) return '—'
+  if (value < 1024) return `${value} B`
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
+  return `${(value / (1024 * 1024)).toFixed(1)} MB`
+}
+
 /** 相对时间：刚刚 / N 分钟前 / 昨天 / 日期。 */
 export function formatTime(value: string | undefined): string {
   if (!value) return ''

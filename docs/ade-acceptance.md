@@ -34,9 +34,10 @@
 
 - 三栏壳（浅色）：`docs/assets/ade-ui-shell-light.png`
 - 对话 + 工具卡 + 审批：`docs/assets/ade-ui-chat-tools.png`
-- Worktree 变更与 diff：`docs/assets/ade-ui-worktree.png`（质量门/合并按钮已移除，发布由 agent 的 ship 工具完成）
+- Worktree 变更与 diff：`docs/assets/ade-ui-worktree.png`（质量门/合并按钮已移除，发布由 agent 的 ship 工具完成）；变更文件按目录分层、列表独立滚动：`docs/assets/ade-ui-worktree-grouped.png`
 - 轨迹：`docs/assets/ade-ui-trajectory.png`；用量：`docs/assets/ade-ui-usage-turns.png`
 - 文件树 / Worktree / 设置（含技能）：`docs/assets/ade-ui-files.png`、`ade-ui-worktree.png`、`ade-ui-settings-skills.png`
+- 文件内容查看器（行号、折行开关、复制/下载）与文件树选中态：`docs/assets/ade-ui-file-viewer.png`、`ade-ui-files-selected.png`
 - 设置页重构（左导航 + 单行列表 + 展开编辑）：`docs/assets/ade-ui-settings-models.png`、`ade-ui-settings-vendor-edit.png`、`ade-ui-settings-sandbox.png`
 - 输入框聚焦（无边框高亮）：`docs/assets/ade-ui-composer-focus.png`、`ade-ui-input-focus.png`（服务商 API Key 输入框，计算样式为 outline none / 中性边框）
 - 请求覆盖入口（图标化）：`docs/assets/ade-ui-override-icon.png`
