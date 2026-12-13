@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Pencil, RefreshCw, Settings } from 'lucide-react'
+import { FileText, Pencil, RefreshCw, Settings } from 'lucide-react'
 
 import type { GraphModelSummary, Project, Session } from '../../api/types'
 import { ChevronIcon, PlusIcon, TrashIcon } from '../../components/icons'
@@ -18,6 +18,7 @@ interface SessionSidebarProps {
   onCreateProject: () => void
   onCreateInProject: (projectId: string) => void
   onSyncProject: (projectId: string) => Promise<void>
+  onEditProjectAgents: (project: Project) => void
   onDelete: (id: string) => void
   onRename: (id: string, title: string) => void
   onOpenSettings: () => void
@@ -149,6 +150,7 @@ export function SessionSidebar({
   onCreateProject,
   onCreateInProject,
   onSyncProject,
+  onEditProjectAgents,
   onDelete,
   onRename,
   onOpenSettings,
@@ -312,6 +314,15 @@ export function SessionSidebar({
                       <span className="tnum shrink-0 text-[10.5px] text-ink-3">
                         {project.session_count}
                       </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onEditProjectAgents(project)}
+                      aria-label={`编辑项目 ${project.name} 的 Agent 配置`}
+                      title="项目 Agent 配置（AGENTS.md，保存后下一轮生效）"
+                      className="shrink-0 rounded p-1 text-ink-3 hover:text-ink"
+                    >
+                      <FileText className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"

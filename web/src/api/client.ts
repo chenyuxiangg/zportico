@@ -11,6 +11,7 @@ import type {
   Project,
   ProjectSyncResponse,
   ProjectsResponse,
+  ProjectInstructions,
   ApiErrorBody,
   ApprovalDecision,
   CatalogResponse,
@@ -194,6 +195,17 @@ export const api = {
 
   createProject: (body: { name?: string; workspace: string; repo_url: string }) =>
     request<Project>('/projects', { method: 'POST', body: JSON.stringify(body) }),
+
+  /** 项目根 AGENTS.md 原文（面板「项目 Agent 配置」）。 */
+  getProjectInstructions: (id: string) =>
+    request<ProjectInstructions>(`/projects/${encodeURIComponent(id)}/instructions`),
+
+  /** 写入项目根 AGENTS.md；下一轮对话立即生效。 */
+  putProjectInstructions: (id: string, text: string) =>
+    request<ProjectInstructions>(`/projects/${encodeURIComponent(id)}/instructions`, {
+      method: 'PUT',
+      body: JSON.stringify({ text }),
+    }),
 
   syncProject: (id: string) =>
     request<ProjectSyncResponse>(`/projects/${encodeURIComponent(id)}/sync`, { method: 'POST' }),

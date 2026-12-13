@@ -23,7 +23,7 @@
 2. 设置页添加厂商（provider / base_url / `${secret:NAME}`）与密钥，选默认模型，保存（应显示写入路径、备份与重载结果，无需重启）。
 3. 新建会话：工作区选 `zportico` 仓库 → 自动出现 `ade/<session>` 分支，右栏 Worktree 显示 0 提交。
 4. 提问：「给设置页加一个深色模式开关，并补一个前端测试；UI 规范参考 ade-ui 技能」。
-5. 观察：模型先 `skill` 加载 `ade-ui`（轨迹里能看到 tool.call/result），然后 `grep`/`read`；`write`/`edit` 弹审批（允许一次 / 本会话始终允许 / 拒绝），批准后在工具卡展开看 diff。
+5. 观察：模型先 `skill` 加载 `ade-ui`（轨迹里能看到 tool.call/result），然后 `grep`/`read`；`write`/`edit` 弹审批（允许一次 / 本会话始终允许 / 拒绝），批准后在工具卡展开看 diff。项目名旁的文件图标可编辑项目根 `AGENTS.md`，保存后下一轮立即生效（无需重启）。
 6. `bash` 跑 `pytest -q` 与 `npx vitest run`（弹审批）；轨迹页核对每步耗时、TTFT、token。
 7. 让 agent 按项目根 `AGENTS.md` 的发布清单跑检查（pytest / ruff / tsc / vitest / build）；不绿就继续修。
 8. 让 agent 调 `ship`（会弹审批）：`merge --no-ff` → push origin → 打下一个 `vX.Y.Z` tag 并推送（触发 CI）；返回里列出重载的插件与需要重启/构建的提示。

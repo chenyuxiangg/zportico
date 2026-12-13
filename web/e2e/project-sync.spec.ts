@@ -21,3 +21,34 @@ test('创建项目并同步主仓', async ({ page }) => {
   await sync.click()
   await expect(page.getByRole('status')).toContainText('项目已同步到')
 })
+
+test('项目 Agent 配置：在项目名旁编辑 AGENTS.md 并立即保存', async ({ page }) => {
+  await login(page)
+  const name = `agents-proj-${Date.now().toString(36)}`
+  const info = (await (await page.request.get('/api/v1/e2e/info')).json()) as {
+    workspace: string
+    repo_url: string
+  }
+  const created = await page.request.post('/api/v1/projects', {
+    data: { name, workspace: info.workspace.replace('project-sync', name), repo_url: info.repo_url },
+  })
+  expect(created.ok()).toBeTruthy()
+  const project = (await created.json()) as { id: string }
+  await page.reload()
+
+  await page.getByRole('button', { name: `编辑项目 ${name} 的 Agent 配置` }).click()
+  const dialog = page.getByRole('dialog', { name: `${name} 的 Agent 配置` })
+  await expect(dialog).toBeVisible()
+  const editor = dialog.getByRole('textbox')
+  await expect(editor).toBeEnabled()
+  await editor.fill('# E2E 项目约定\n发布前跑 pytest\n')
+  await dialog.getByRole('button', { name: '保存' }).click()
+  await expect(dialog.getByText('已保存，下一轮对话立即生效。')).toBeVisible()
+
+  const saved = (await (
+    await page.request.get(`/api/v1/projects/${project.id}/instructions`)
+  ).json()) as { text: string; exists: boolean }
+  expect(saved.exists).toBe(true)
+  expect(saved.text).toContain('E2E 项目约定')
+  await dialog.getByRole('button', { name: '关闭' }).click()
+})

@@ -208,16 +208,38 @@ def _portico_home() -> Path:
     return Path(os.environ.get("PORTICO_HOME", Path.home() / ".portico")).expanduser()
 
 
-def build_instruction_context(workspace: str | Path) -> Item | None:
-    """AGENTS.md / CLAUDE.md 作为 `<system-reminder>` user 消息（DSH 结构）。"""
+def build_instruction_context(
+    workspace: str | Path, *, project_root: str | Path | None = None
+) -> Item | None:
+    """AGENTS.md / CLAUDE.md 作为 `<system-reminder>` user 消息（DSH 结构）。
+
+    project_root 由面板里「项目 Agent 配置」编辑的那份 AGENTS.md 所在目录提供：
+    有项目时以项目根为准（改完下一轮立即生效），项目根没有时回退到工作区
+    （worktree 里提交过的那份）。没有项目（普通目录会话）时只看工作区。
+    """
     root = Path(workspace).expanduser()
     candidates: list[tuple[str, str]] = []
-    for _label, base in (("user-global", _portico_home()), ("project", root)):
+    for _label, base in (("user-global", _portico_home()),):
         for name in INSTRUCTION_FILES:
             text = _read_candidate(base / name)
             if text is not None:
                 candidates.append((str((base / name).resolve()), text))
                 break
+    bases = [root]
+    if project_root is not None:
+        project_base = Path(project_root).expanduser()
+        if project_base != root:
+            bases = [project_base, root]
+    for base in bases:
+        found = False
+        for name in INSTRUCTION_FILES:
+            text = _read_candidate(base / name)
+            if text is not None:
+                candidates.append((str((base / name).resolve()), text))
+                found = True
+                break
+        if found:
+            break
     if not candidates:
         return None
     parts = [
@@ -277,6 +299,7 @@ def build_prompt_plan(
     workspace: str | Path | None,
     tools: list[str] | None = None,
     now: _dt.datetime | None = None,
+    instruction_root: str | Path | None = None,
 ) -> PromptPlan:
     """组装 system sections + user context items。"""
     plan = PromptPlan(system_blocks=build_system_blocks(workspace=workspace, tools=tools, now=now))
@@ -287,7 +310,7 @@ def build_prompt_plan(
             {"kind": "runtime", "source": "runtime", "text": runtime.text(), "order": 100}
         )
     if workspace:
-        instructions = build_instruction_context(workspace)
+        instructions = build_instruction_context(workspace, project_root=instruction_root)
         if instructions is not None:
             plan.context_items.append(instructions)
             plan.context_records.append(

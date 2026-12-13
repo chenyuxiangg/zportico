@@ -37,6 +37,7 @@ import {
   validateDraft,
   type OverrideDraft,
 } from './sessionOverrides'
+import { ProjectAgentsDialog } from './ProjectAgentsDialog'
 import { ProjectDialog } from './ProjectDialog'
 import { SessionSidebar } from './SessionSidebar'
 import { TopBar, type MainView } from './TopBar'
@@ -84,6 +85,7 @@ export function ChatPage() {
     return requested === 'events' || requested === 'usage' ? requested : 'chat'
   })
   const [projectDialogOpen, setProjectDialogOpen] = useState(false)
+  const [agentsProject, setAgentsProject] = useState<Project | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(() =>
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('settings') === '1',
@@ -774,6 +776,10 @@ export function ChatPage() {
               onDelete={handleDelete}
               onRename={handleRename}
               onSyncProject={handleSyncProject}
+              onEditProjectAgents={(project) => {
+                setAgentsProject(project)
+                toggleSidebar()
+              }}
               onOpenSettings={() => {
                 setSettingsOpen(true)
                 toggleSidebar()
@@ -801,6 +807,7 @@ export function ChatPage() {
             onDelete={handleDelete}
             onRename={handleRename}
             onSyncProject={handleSyncProject}
+            onEditProjectAgents={setAgentsProject}
             onOpenSettings={() => setSettingsOpen(true)}
             workspaceLabel={workspaceLabel}
             graphModels={graphModelsQuery.data?.models ?? []}
@@ -992,6 +999,10 @@ export function ChatPage() {
           </>
         )}
       </div>
+
+      {agentsProject ? (
+        <ProjectAgentsDialog project={agentsProject} onClose={() => setAgentsProject(null)} />
+      ) : null}
 
       {projectDialogOpen ? (
         <ProjectDialog
