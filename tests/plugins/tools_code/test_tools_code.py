@@ -55,7 +55,18 @@ def approval_map(tools: CodeTools) -> dict[str, bool]:
 
 
 def test_registers_tools(tools: CodeTools):
-    assert spec_names(tools) == ["read", "glob", "grep", "write", "edit", "bash", "git_push", "git_sync", "self_check"]
+    assert spec_names(tools) == [
+        "read",
+        "glob",
+        "grep",
+        "write",
+        "edit",
+        "bash",
+        "git_commit",
+        "git_push",
+        "git_sync",
+        "self_check",
+    ]
 
 
 def test_approval_semantics(tools: CodeTools):
@@ -66,6 +77,7 @@ def test_approval_semantics(tools: CodeTools):
     assert approvals["write"] is True
     assert approvals["edit"] is True
     assert approvals["bash"] is True
+    assert approvals["git_commit"] is True
     assert approvals["git_push"] is True
     assert approvals["git_sync"] is True
     assert approvals["self_check"] is True
@@ -308,6 +320,7 @@ async def test_runtime_approval_flow(rt_client, tmp_path: Path):
         "write",
         "edit",
         "bash",
+        "git_commit",
         "git_push",
         "git_sync",
         "self_check",

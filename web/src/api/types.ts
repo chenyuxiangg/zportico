@@ -295,6 +295,7 @@ export interface AgentSettingsResponse {
   max_output_chars: number
   allow_bash_sandbox: boolean
   bash_sandbox: 'auto' | 'bwrap' | 'none'
+  sandbox_network: boolean
   zgraph_tool_bin: string
   skills_dirs: string[]
   graph_paths: string[]

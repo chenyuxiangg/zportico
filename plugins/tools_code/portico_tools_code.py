@@ -9,8 +9,9 @@ ADE 的工具面，见 docs/design/ade-design-v1.html §3.3 与 docs/mvp-scope.m
   stdout/stderr 各 16 KiB head+tail；
 - `write` / `edit` / `bash` 需要人工审批（审批门归 tool.runtime）；
 - `bash` 在 macOS 走 zgraph-tool-exec（WorkspaceJail + Seatbelt）；在 Linux
-  由 Python 执行器套 bubblewrap（只读根 + 工作区可写 + 无网络），找不到 bwrap
-  时 fail-closed（不注册 bash）；`bash_sandbox=none` 才退化为「审批 + cwd + env」。
+  由 Python 执行器套 bubblewrap（只读根 + 工作区可写；网络由 `sandbox_network`
+  控制，默认放开），找不到 bwrap 时 fail-closed（不注册 bash）；
+  `bash_sandbox=none` 才退化为「审批 + cwd + env」。
 """
 
 from __future__ import annotations
@@ -61,6 +62,7 @@ TOOL_PROMPTS: dict[str, str] = {
     "grep": "## grep\nUse grep to search file contents; follow matches with read when context matters.",
     "read_text_file": "## read_text_file\nRead a UTF-8 text file; use read for large files.",
     "git_sync": "## git_sync\nSync the worktree from the project's main branch before making changes when the branch is stale.",
+    "git_commit": "## git_commit\nCommit the current workspace changes on the host side after reviewing the diff; write a concise message.",
     "git_push": "## git_push\nPush after local changes are verified; explain the target branch and any risks first.",
     "self_check": "## self_check\nRun the configured quality gates and inspect structured failures before claiming completion.",
     "now": "## now\nReturn the current time when the user asks for it.",
@@ -376,6 +378,7 @@ async def _bash(arguments: dict[str, Any], fs: WorkspaceFS, cfg: Config) -> Tool
                 bash=bash_bin,
                 # Docker 的嵌套 user namespace 里挂不了新 /proc；其余隔离不受影响
                 mount_proc=not in_container(),
+                allow_network=cfg.sandbox_network,
             )
             sandbox = "bwrap"
     if not argv:
@@ -470,6 +473,54 @@ async def _run_host_git(
         await proc.communicate()
         raise ToolError("git_push_timeout", f"git push 超过 {timeout_s:g} 秒，已终止。") from None
     return proc.returncode or 0, stdout, stderr
+
+
+async def _git_commit(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
+    """在宿主进程提交当前工作区；沙箱里不碰 `.git`（worktree 的 gitdir 在只读区）。"""
+    root = fs.root
+    if not (root / ".git").exists():
+        raise ToolError("not_a_repo", "当前工作区不是 git 仓库，无法提交。")
+    message = str(arguments.get("message") or "").strip()
+    if not message:
+        raise ToolError("invalid_args", "提交信息不能为空")
+    if len(message.encode("utf-8")) > 8192:
+        raise ToolError("invalid_args", "提交信息超过 8192 字节")
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "/bin/false",
+    }
+    started = time.monotonic()
+    code, out, err = await _run_host_git(root, ["add", "-A"], env=env, timeout_s=30)
+    if code != 0:
+        detail = (out + err).decode("utf-8", errors="replace").strip()
+        raise ToolError("git_commit_failed", f"git add 失败：{_tail_text(detail, 500)}")
+    code, stdout, stderr = await _run_host_git(
+        root, ["commit", "-m", message], env=env, timeout_s=60
+    )
+    text = (stdout + stderr).decode("utf-8", errors="replace").strip()
+    if code != 0:
+        lowered = text.lower()
+        if "nothing to commit" in lowered or "no changes added" in lowered:
+            raise ToolError("nothing_to_commit", "工作区没有可提交的改动。")
+        raise ToolError("git_commit_failed", _tail_text(text, 800) or "git commit 失败")
+    code, head, _ = await _run_host_git(root, ["rev-parse", "--short", "HEAD"], env=env, timeout_s=15)
+    sha = head.decode("utf-8", errors="replace").strip() if code == 0 else ""
+    duration_ms = int((time.monotonic() - started) * 1000)
+    summary = text or "（无输出）"
+    if sha:
+        summary += f"\n[commit {sha}]"
+    return ToolResult(
+        value=summary,
+        meta={"sha": sha, "duration_ms": duration_ms},
+    )
+
+
+def _tail_text(text: str, limit: int) -> str:
+    """错误详情只留尾部；git 的失败原因通常在最后几行。"""
+    if len(text) <= limit:
+        return text
+    return "…[输出已截断]…\n" + text[-limit:]
 
 
 async def _git_push(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
@@ -824,6 +875,24 @@ def _specs(cfg: Config, *, allow_bash: bool) -> list[ToolSpec]:
             "requires_approval": True,
             "timeout_s": BASH_MAX_TIMEOUT_S + 15.0,
         },
+        "git_commit": {
+            "description": "把当前工作区的修改/新增文件提交到 git（宿主侧执行，不进入沙箱）。需要人工确认。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "message": {
+                        "type": "string",
+                        "description": "提交信息（多行用 \\n）",
+                        "minLength": 1,
+                        "maxLength": 8192,
+                    },
+                },
+                "required": ["message"],
+                "additionalProperties": False,
+            },
+            "requires_approval": True,
+            "timeout_s": 60.0,
+        },
         "git_push": {
             "description": "把当前工作区分支推送到 git 远端（origin）。需要人工确认；令牌由部署方配置，不会传给模型。",
             "parameters": {
@@ -876,7 +945,18 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled_tools: list[str] = Field(
-        default_factory=lambda: ["read", "glob", "grep", "write", "edit", "bash", "git_push", "git_sync", "self_check"]
+        default_factory=lambda: [
+            "read",
+            "glob",
+            "grep",
+            "write",
+            "edit",
+            "bash",
+            "git_commit",
+            "git_push",
+            "git_sync",
+            "self_check",
+        ]
     )
     #: 与内核 agent.allow_bash_sandbox 取与：任一层关掉都不注册 bash（fail-closed）。
     allow_bash: bool = True
@@ -893,6 +973,8 @@ class Config(BaseModel):
     #: Linux bash 沙箱：auto（Linux 自动用 bwrap）/ bwrap（强制，缺失即失败）/ none（不套沙箱）。
     #: 插件 setup 会用内核 agent.bash_sandbox 覆盖；直接构造 CodeTools 时默认 none（测试/嵌入）。
     bash_sandbox: Literal["auto", "bwrap", "none"] = "none"
+    #: 沙箱内 bash 是否允许出网；插件 setup 会用内核 agent.sandbox_network 覆盖。
+    sandbox_network: bool = True
     #: bwrap 路径；留空走 PATH（测试或非标准安装用）。
     bwrap_bin: str = ""
 
@@ -953,6 +1035,8 @@ class CodeTools:
                 return _edit(arguments, fs)
             if name == "bash":
                 return await _bash(arguments, fs, self._cfg)
+            if name == "git_commit":
+                return await _git_commit(arguments, fs)
             if name == "git_push":
                 return await _git_push(arguments, fs)
             if name == "git_sync":
@@ -1018,7 +1102,12 @@ class Plugin(PluginBase):
                 "Linux bash 沙箱需要 bubblewrap（bwrap），未找到：本次不提供 bash 工具。"
             )
             allow_bash = False
-        effective_cfg = ctx.config.model_copy(update={"bash_sandbox": mode})
+        effective_cfg = ctx.config.model_copy(
+            update={
+                "bash_sandbox": mode,
+                "sandbox_network": bool(getattr(agent, "sandbox_network", True)),
+            }
+        )
         backend: ZgraphBackend | None = None
         if ctx.config.use_zgraph:
             bin_path = resolve_helper_bin(
@@ -1037,6 +1126,7 @@ class Plugin(PluginBase):
                     logger=ctx.logger,
                     expected_version=ctx.config.zgraph_version or None,
                     allow_bash=allow_bash,
+                    allow_network=bool(getattr(agent, "sandbox_network", True)),
                 )
                 try:
                     await candidate.version()

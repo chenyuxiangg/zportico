@@ -87,6 +87,10 @@ class AgentConfig(BaseModel):
     #: Linux bash 沙箱：auto（Linux 自动用 bubblewrap）/ bwrap（强制）/ none（不套沙箱）。
     #: macOS 走 zgraph-tool-exec 的 Seatbelt，与此无关。
     bash_sandbox: Literal["auto", "bwrap", "none"] = "auto"
+    #: 沙箱内 bash 是否允许出网。DSH 的沙箱只管文件效果、不限制网络；这里默认对齐：
+    #: 允许 agent 在会话工作区里安装依赖、拉取构建产物。关掉则只保留
+    #: 「工作区可写 + 只读根 + 无网络」的严格边界（旧行为）。
+    sandbox_network: bool = True
     skills_dirs: list[str] = Field(default_factory=list)
     #: 图模型资产加载路径（目录 / glob）；扫描到的 `.json` 图按 id 进入图资产目录。
     graph_paths: list[str] = Field(default_factory=list)

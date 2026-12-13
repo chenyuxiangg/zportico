@@ -1,6 +1,7 @@
 """tools.jobs：受控后台命令 + job 查询/输出/终止。
 
-启动路径复用 tools.code 的 Linux bwrap 约束（只读根、工作区可写、无网络），
+启动路径复用 tools.code 的 Linux bwrap 约束（只读根、工作区可写、网络由
+`sandbox_network` 控制，默认对齐 DSH 放开），
 输出落 data_dir；job 元数据落 SQLite。进程不跨网关重启存活。
 """
 from __future__ import annotations
@@ -42,6 +43,8 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
     db_name: str = "jobs.db"
     bash_sandbox: str = "auto"
+    #: 后台命令是否允许出网；与 tools.code 的 agent.sandbox_network 语义一致。
+    sandbox_network: bool = True
     bwrap_bin: str = ""
     #: 仅在部署方明确接受风险时允许无 bwrap 的后台命令；默认 fail-closed。
     allow_unsandboxed: bool = False
@@ -230,6 +233,7 @@ class JobProvider:
                     env=env,
                     bash=bash_bin,
                     mount_proc=not in_container(),
+                    allow_network=self._cfg.sandbox_network,
                 )
                 sandbox = "bwrap"
             elif not self._cfg.allow_unsandboxed:
@@ -350,7 +354,18 @@ class Plugin(PluginBase):
         self._conn = conn
         store = JobStore(conn)
         store.mark_interrupted()
-        self._provider = JobProvider(ctx.config, store, Path(ctx.data_dir))
+        # 沙箱网络跟随内核 agent.sandbox_network，避免后台 job 绕过部署方的选择。
+        agent = getattr(getattr(ctx.runtime, "config", None), "agent", None)
+        cfg = ctx.config
+        if agent is not None:
+            cfg = cfg.model_copy(
+                update={
+                    "sandbox_network": bool(
+                        getattr(agent, "sandbox_network", cfg.sandbox_network)
+                    )
+                }
+            )
+        self._provider = JobProvider(cfg, store, Path(ctx.data_dir))
         ctx.capabilities.provide("tool_provider", self._provider, priority=50)
 
     async def teardown(self) -> None:

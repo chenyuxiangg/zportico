@@ -48,8 +48,10 @@ POST /api/v1/sessions
 
 ## Agent 提交与推送
 
-agent 在沙箱里可以改代码、`git commit`（镜像已配置 system 级 git 身份），但沙箱**没有网络**，
-不能直接 `git push`。需要推送时使用新增的审批工具 `git_push`：
+agent 在沙箱里改代码，提交与推送都走宿主侧审批工具：`git_commit`（add + commit）和
+`git_push`。这样 `.git` 不必进沙箱（worktree 的 gitdir 在只读挂载里），PAT 也不会
+进入沙箱环境。沙箱本身的网络由 `agent.sandbox_network` 控制（默认放开，见
+[docker.md](docker.md#沙箱网络与开发工具安装)）。
 
 1. 部署端配置 GitHub token（不要写进聊天）：
 
@@ -60,7 +62,7 @@ PORTICO_GIT_TOKEN=github_pat_xxx
 
    fine-grained PAT 只需目标仓库的 `Contents: Read and write`。
 2. `cd /opt/zportico && docker compose up -d` 让容器读取新环境变量。
-3. 让 agent 在工作区/项目 worktree 里修改并 commit，然后调用 `git_push`。
+3. 让 agent 在工作区/项目 worktree 里修改，先调用 `git_commit`（需要人工确认），再调用 `git_push`。
 4. 工具需要人工审批；只允许推送当前分支（或显式 branch），`main`/`master` 会被拒绝。
 5. token 只用于 host 侧 `git push` 的 HTTP header，不会传给模型、不会出现在沙箱环境或工具参数里；
    只允许发往 `github.com` 的 HTTPS remote。
@@ -70,8 +72,9 @@ PORTICO_GIT_TOKEN=github_pat_xxx
 
 ## 同步项目代码（服务端）
 
-沙箱内的 bash 默认**没有外网**，且 `/workspaces/.git` 是只读挂载（worktree 工作目录才可写），
-因此 agent 在沙箱里执行 `git fetch`/`git pull` 会失败。这是安全边界，不建议放开。
+沙箱只把 worktree 工作目录绑成可写，父仓的 `.git` 在只读挂载里，因此 agent 在沙箱里
+执行 `git fetch`/`git pull`/`git commit` 仍会失败。这是文件边界，不建议把 `.git`
+整体塞进沙箱；提交与同步都走宿主侧工具。
 
 同步由宿主机侧完成：
 
@@ -80,7 +83,8 @@ PORTICO_GIT_TOKEN=github_pat_xxx
 - 主仓有未提交改动或没有 upstream 时返回 git 错误
 - **已有会话的 worktree 不会自动更新**（避免覆盖会话中的改动）；同步后新建会话会使用新 HEAD
 
-这样不需要给容器外网，也不需要把 `.git` 改成可写。
+这样不需要把 `.git` 改成可写；容器仍然需要出网（LLM、clone、push），沙箱是否出网
+由 `agent.sandbox_network` 单独控制。
 
 
 ### 让 agent 同步当前会话

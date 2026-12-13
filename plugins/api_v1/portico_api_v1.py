@@ -705,6 +705,8 @@ class AgentSettingsOut(BaseModel):
     max_output_chars: int = 20000
     allow_bash_sandbox: bool = True
     bash_sandbox: Literal["auto", "bwrap", "none"] = "auto"
+    #: 沙箱内 bash 是否允许出网；默认 true（对齐 DSH：沙箱只管文件效果）。
+    sandbox_network: bool = True
     zgraph_tool_bin: str = ""
     skills_dirs: list[str] = Field(default_factory=list)
     graph_paths: list[str] = Field(default_factory=list)
@@ -2119,6 +2121,7 @@ class Plugin(PluginBase):
                 max_output_chars=agent.max_output_chars,
                 allow_bash_sandbox=agent.allow_bash_sandbox,
                 bash_sandbox=agent.bash_sandbox,
+                sandbox_network=agent.sandbox_network,
                 zgraph_tool_bin=agent.zgraph_tool_bin,
                 skills_dirs=list(agent.skills_dirs),
                 graph_paths=list(agent.graph_paths),

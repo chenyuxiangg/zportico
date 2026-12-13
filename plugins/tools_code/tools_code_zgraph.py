@@ -45,11 +45,13 @@ class ZgraphBackend:
         logger: logging.Logger | None = None,
         expected_version: str | None = None,
         allow_bash: bool = True,
+        allow_network: bool = True,
     ) -> None:
         self._bin = str(bin_path)
         self._logger = logger
         self._expected_version = expected_version
         self._allow_bash = allow_bash
+        self._allow_network = allow_network
         self._version: str | None = None
         self._tool_names: set[str] | None = None
 
@@ -160,6 +162,9 @@ class ZgraphBackend:
             "allow_write_paths": [],
             # 只有 bash 需要 Seatbelt；文件工具走 jail，开启它反而在嵌套沙箱里连读都失败
             "allow_bash": bool(self._allow_bash and helper_name == "builtin__bash"),
+            # zgraph-tool-exec 0.5.0 还不读这个字段（硬编码 deny）；协议先带上，
+            # 等 helper 重建后 macOS 沙箱与 Linux 的 agent.sandbox_network 保持一致。
+            "allow_network": bool(self._allow_network and helper_name == "builtin__bash"),
             "tool": helper_name,
             "args": tool_args,
             "bash_timeout_ms": int(timeout_s * 1000),
