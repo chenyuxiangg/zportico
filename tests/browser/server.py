@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+import uuid
 
 # LiteLLM 默认会从 GitHub 拉远端成本表；E2E 必须完全离线启动。
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
@@ -30,6 +31,11 @@ WEB_DIR = REPO / "plugins" / "web_static"
 
 PORT = int(os.environ.get("E2E_PORT", "8798"))
 PASSWORD = os.environ.get("PORTICO_AUTH_PASSWORD", "e2e-password")
+
+
+def _call_id(prefix: str) -> str:
+    """每次调用生成唯一 call_id：审批记录按 call_id 全局落库，测试间不能复用。"""
+    return f"call_e2e_{prefix}_{uuid.uuid4().hex[:8]}"
 
 
 class E2EFakeLLM(FakeLLMProvider):
@@ -55,7 +61,7 @@ class E2EFakeLLM(FakeLLMProvider):
         if "htmlwrite" in prompt and not has_tool_result:
             yield StreamEvent(
                 type="tool_call.done",
-                call_id="call_e2e_htmlwrite",
+                call_id=_call_id("htmlwrite"),
                 name="write",
                 arguments={
                     "path": "preview.html",
@@ -72,7 +78,7 @@ class E2EFakeLLM(FakeLLMProvider):
             if not has_tool_result:
                 yield StreamEvent(
                     type="tool_call.done",
-                    call_id="call_e2e_htmlpresent_write",
+                    call_id=_call_id("htmlpresent_write"),
                     name="write",
                     arguments={
                         "path": "preview.html",
@@ -88,7 +94,7 @@ class E2EFakeLLM(FakeLLMProvider):
             if "present" not in called:
                 yield StreamEvent(
                     type="tool_call.done",
-                    call_id="call_e2e_htmlpresent",
+                    call_id=_call_id("htmlpresent"),
                     name="present",
                     arguments={"path": "preview.html", "title": "HTML 预览"},
                     raw={"requires_approval": False},
@@ -98,7 +104,7 @@ class E2EFakeLLM(FakeLLMProvider):
         if "diffwrite" in prompt and not has_tool_result:
             yield StreamEvent(
                 type="tool_call.done",
-                call_id="call_e2e_diffwrite",
+                call_id=_call_id("diffwrite"),
                 name="write",
                 arguments={"path": "demo.txt", "content": "hello\ndiff\n"},
                 raw={"requires_approval": True},
@@ -108,7 +114,7 @@ class E2EFakeLLM(FakeLLMProvider):
         if "approval" in prompt and not has_tool_result:
             yield StreamEvent(
                 type="tool_call.done",
-                call_id="call_e2e_approval",
+                call_id=_call_id("approval"),
                 name="write",
                 arguments={"path": "e2e.txt", "content": "approved\n"},
                 raw={"requires_approval": True},

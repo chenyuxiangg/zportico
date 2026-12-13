@@ -11,8 +11,10 @@ test('HTML 交付物可在工具内浏览器渲染，也能从文件树预览', 
   await page.getByRole('button', { name: '允许一次' }).click()
   await expect(page.getByText('E2E_OK').last()).toBeVisible()
 
-  // present 交付卡片在轮次结束后仍保留，HTML 文件可直接渲染
-  const render = page.getByRole('button', { name: '浏览器渲染' })
+  // 轮次结束后，本轮产出卡片自动列出 preview.html，可直接浏览器渲染
+  const deliverables = page.getByTestId('turn-deliverables')
+  await expect(deliverables).toContainText('preview.html')
+  const render = deliverables.getByRole('button', { name: '渲染 preview.html' })
   await expect(render).toBeVisible()
   await render.click()
 
