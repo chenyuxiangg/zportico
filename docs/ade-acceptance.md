@@ -78,6 +78,9 @@ bwrap --die-with-parent --unshare-all --ro-bind / / --tmpfs /tmp \
   bash --noprofile --norc -c 'touch ok.txt && echo RW_OK; touch /etc/nope || echo RO_OK; curl -m 3 https://example.com || echo NO_NET'
 # → RW_OK / RO_OK / NO_NET
 
+> 2026-12-13 起沙箱网络由 `agent.sandbox_network` 控制（默认放开，对齐 DSH）。
+> 上面的 `NO_NET` 现在对应显式设置 `sandbox_network: false`；默认配置下同一命令输出 `NET_OK`。
+
 # 镜像构建与启动
 docker compose up -d --build
 curl -fsS http://127.0.0.1:8787/api/v1/health

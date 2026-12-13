@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   READING_OFFSET_PX,
   STICK_THRESHOLD_PX,
+  activeTurnAt,
   activeTurnIdFromOffsets,
   anchorFromOffsets,
   initialFollowState,
@@ -112,6 +113,24 @@ describe('activeTurnIdFromOffsets', () => {
 
   it('没有轮时返回 null', () => {
     expect(activeTurnIdFromOffsets([], 0)).toBeNull()
+  })
+})
+
+describe('activeTurnAt', () => {
+  it('贴底一律算最后一轮（短轮次读完仍显示最后一轮）', () => {
+    // 内容不够长：滚到底部时 96px 阅读线还停在 t2，但用户看的是 t3
+    expect(activeTurnAt(offsets, 400, 0)).toBe('t3')
+    expect(activeTurnAt(offsets, 400, 40)).toBe('t3')
+    expect(activeTurnAt(offsets, 400, STICK_THRESHOLD_PX)).toBe('t3')
+  })
+
+  it('离开底部阈值后仍按阅读线判定', () => {
+    expect(activeTurnAt(offsets, 400, STICK_THRESHOLD_PX + 1)).toBe('t2')
+    expect(activeTurnAt(offsets, 0, 2000)).toBe('t1')
+  })
+
+  it('没有轮时返回 null', () => {
+    expect(activeTurnAt([], 0, 0)).toBeNull()
   })
 })
 

@@ -43,6 +43,12 @@ journalctl -u actions-runner-zportico.service -n 50 --no-pager
 4. `docker build --provenance=false` 构建 runtime（tag = Git tag + `latest`）
 5. 推送 `:dev`、`:TAG`、`:latest`，并 `docker manifest inspect` 回读
 
+`dev` 镜像在构建/测试阶段使用只存在于 runner 本地的
+`zportico-ci-dev:<run_id>` 标签，全部测试通过后才在推送步骤绑定到线上的 `:dev`。
+不能直接构建 `:dev`：构建完成到推送之间有两三分钟的测试窗口，此时人工 `update.sh`
+的 `docker compose pull` 会把 runner 本地 `:dev` 重定向到 registry 里的旧镜像，
+随后 CI 再把旧 `:dev` 推回去，线上会静默停在上一版本（v0.1.61 发布时踩过）。
+
 镜像 tag 规则：
 
 - 每个 Git tag 对应同名镜像 tag（含 `/` 的 tag 会替换成 `-`）
@@ -64,11 +70,13 @@ git tag v0.1.9
 git push origin v0.1.9
 ```
 
-Actions 成功后到 `ali_hy`：
+必须等 Actions 的 job **完成且镜像已推送**（不是 tag push 成功）再到 `ali_hy`。发布时把期望版本传给脚本，脚本会在健康检查后再校验 `/api/v1/health` 的 `version`，不符就回滚并退出非零：
 
 ```bash
-cd /opt/zportico && ./update.sh
+cd /opt/zportico && ./update.sh 0.1.62
 ```
+
+`update.sh` 只是 `scripts/update-rollback.sh` 的转发入口；不带版本参数会直接报用法错误，避免再出现「pull 到上一版但健康检查通过」的静默失败。
 
 ## 已知问题
 
@@ -82,9 +90,28 @@ cd /opt/zportico && ./update.sh
 
 ```bash
 cd /opt/zportico
-./scripts/update-rollback.sh
+./scripts/update-rollback.sh 0.1.62
 ```
 
-脚本会记录发布前镜像 ID、`docker compose pull/up`，等待健康检查；失败时把旧镜像重新
-tag 为 compose 使用的镜像并重建容器。自部署仍要求人工执行/确认，agent 不持有 Docker
-socket，避免自开发代码直接上线。
+脚本会记录发布前镜像 ID、`docker compose pull/up`，等待健康检查并校验线上
+`version` 与期望版本一致；健康检查失败或版本不符时把旧镜像重新 tag 为 compose 使用的
+镜像并重建容器。自部署仍要求人工执行/确认，agent 不持有 Docker socket，避免自开发代码
+直接上线。
+
+## CI 增量构建（2026-12-12）
+
+- `Dockerfile` 新增稳定 `toolchain` 阶段：apt/pip 依赖与源码、dist、版本层分离。
+  换 tag 或改源码不会让 Chromium/Node/node_modules 大层失效。
+- runner `ali_hy` 上维护 `/opt/zportico-ci-mirror.git`，systemd timer 每 30s fetch。
+- workflow checkout 优先从本地 mirror 浅取 tag（最多等 45s），miss 才回退 GitHub。
+- 测试阶段 pytest 与 tsc/vitest/E2E 并行；仍保留全量质量门。
+
+实测：
+
+| 版本 | CI 总耗时 | checkout | dev 构建+测试 |
+| --- | --- | --- | --- |
+| v0.1.38 | 14m00s | 1m49s | 11m48s |
+| v0.1.39 | 6m13s | 1m44s | 4m02s |
+| v0.1.40 | 3m40s | 1s | 3m13s |
+
+注意：`docker system prune` 会清掉 layer cache；mirror timer 未同步的新 tag 会回退一次慢 checkout。

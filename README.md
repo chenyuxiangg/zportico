@@ -11,6 +11,7 @@
 - 自研 MVP 范围：[`docs/mvp-scope.md`](docs/mvp-scope.md)
 - zgraph（graph_framework）复用评估：[`docs/zgraph-assessment.md`](docs/zgraph-assessment.md)
 - zgraph 直接集成方案：[`docs/zgraph-integration.md`](docs/zgraph-integration.md)
+- Token 成本治理（窗口/压缩/单轮预算/定价）：[`docs/token-cost.md`](docs/token-cost.md)
 
 ## 部署（Docker / Linux）
 
@@ -18,6 +19,8 @@
 - CI：推送 tag 自动构建镜像并推送阿里云 ACR，见 [docs/ci.md](docs/ci.md)
 - 登录鉴权：设置 `PORTICO_AUTH_PASSWORD` 开启，见 [docs/auth.md](docs/auth.md)
 - Linux bash 沙箱：bubblewrap（`apt install bubblewrap`），找不到时 fail-closed（不注册 bash）
+- 沙箱网络：默认放开（`agent.sandbox_network: false` 可关），agent 可在工作区装依赖
+- 联网搜索：宿主侧 `web_search` / `web_fetch`，见 [docs/docker.md](docs/docker.md#沙箱网络与开发工具安装)
 - macOS 仍用随包 `zgraph-tool-exec`（Seatbelt）
 
 ## 快速开始

@@ -2,15 +2,30 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
-import type { ApprovalDecision, Project, RequestOverrides } from '../../api/types'
+import type { ApprovalDecision, GraphSnapshot, Project, RequestOverrides } from '../../api/types'
 import { draftKey, useUiStore } from '../../lib/uiStore'
 import { useMediaQuery, MOBILE_QUERY } from '../../lib/useMediaQuery'
+import {
+  CENTER_MIN,
+  PANEL_DEFAULT,
+  PANEL_MAX,
+  PANEL_MIN,
+  RESIZER_TOTAL,
+  SIDEBAR_DEFAULT,
+  SIDEBAR_MAX,
+  SIDEBAR_MIN,
+  clampPanelWidth,
+  clampSidebarWidth,
+} from '../../lib/layout'
+import { useViewportWidth } from '../../lib/useViewportWidth'
 import { Composer } from './Composer'
+import { GraphPanel } from './GraphPanel'
 import { TrajectoryView } from './TrajectoryView'
 import { MessageList } from './MessageList'
 import { ModelMenu } from './ModelMenu'
 import { messageText } from './MessageBubble'
 import { RightPanel } from './RightPanel'
+import { ResizeHandle } from './ResizeHandle'
 import { SessionOverridePanel } from './SessionOverridePanel'
 import {
   draftFromOverrides,
@@ -28,10 +43,12 @@ import { TopBar, type MainView } from './TopBar'
 import { TurnNav } from './TurnNav'
 import { TurnRail } from './TurnRail'
 import { buildTurnIndex } from './turnIndex'
-import type { TurnJumpRequest } from './MessageList'
+import { readScrollAnchor, useScrollAnchorStore } from './scrollAnchorStore'
+import type { TurnJumpRequest } from './useTurnNav'
 import { UsageView } from './UsageView'
 import { useChatStream } from './useChatStream'
 import { SettingsPage } from '../settings/SettingsPage'
+import { GraphModelsDialog } from '../graph/GraphModelsDialog'
 
 /**
  * ADE 主界面（v2）：左会话 / 中对话·轨迹·用量 / 右文件·Worktree。
@@ -45,12 +62,18 @@ export function ChatPage() {
   const setSidebarOpen = useUiStore((state) => state.setSidebarOpen)
   const sidebarOpen = useUiStore((state) => state.sidebarOpen)
   const toggleSidebar = useUiStore((state) => state.toggleSidebar)
+  const storedSidebarWidth = useUiStore((state) => state.sidebarWidth)
+  const storedPanelWidth = useUiStore((state) => state.panelWidth)
+  const setSidebarWidth = useUiStore((state) => state.setSidebarWidth)
+  const setPanelWidth = useUiStore((state) => state.setPanelWidth)
+  const viewportWidth = useViewportWidth()
   const selectedModel = useUiStore((state) => state.selectedModel)
   const setSelectedModel = useUiStore((state) => state.setSelectedModel)
   const draft = useUiStore((state) => state.drafts[draftKey(activeSessionId)] ?? '')
   const setDraft = useUiStore((state) => state.setDraft)
 
   const [restError, setRestError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
   const [syncNotice, setSyncNotice] = useState<string | null>(null)
   const [pendingUser, setPendingUser] = useState<string | null>(null)
   const [view, setView] = useState<MainView>(() => {
@@ -73,6 +96,8 @@ export function ChatPage() {
   const [activeOverride, setActiveOverride] = useState<RequestOverrides | null>(null)
   const isMobile = useMediaQuery(MOBILE_QUERY)
   const [panelOpen, setPanelOpen] = useState(false)
+  const [graphModelId, setGraphModelId] = useState('')
+  const [graphModelsOpen, setGraphModelsOpen] = useState(false)
 
   // 手机上会话列表是抽屉：进入窄屏时先收起（桌面偏好可能把它持久化成 true）
   useEffect(() => {
@@ -83,9 +108,22 @@ export function ChatPage() {
     queryKey: ['sessions'],
     queryFn: () => api.listSessions({ limit: 100 }),
   })
+  const graphQuery = useQuery({
+    queryKey: ['session-graph', activeSessionId],
+    queryFn: () => api.getSessionGraph(activeSessionId ?? ''),
+    enabled: Boolean(activeSessionId),
+    retry: false,
+  })
   const projectsQuery = useQuery({
     queryKey: ['projects'],
     queryFn: api.listProjects,
+  })
+  const goalQuery = useQuery({
+    queryKey: ['goal', activeSessionId],
+    queryFn: () => api.getGoal(activeSessionId ?? ''),
+    enabled: Boolean(activeSessionId),
+    refetchInterval: 5_000,
+    retry: false,
   })
   const workspacesQuery = useQuery({
     queryKey: ['workspaces'],
@@ -96,6 +134,16 @@ export function ChatPage() {
     queryKey: ['models'],
     queryFn: api.models,
     staleTime: 60_000,
+  })
+  const graphModelsQuery = useQuery({
+    queryKey: ['graph-models'],
+    queryFn: api.listGraphModels,
+    staleTime: 60_000,
+  })
+  const agentSettingsQuery = useQuery({
+    queryKey: ['settings-agent'],
+    queryFn: api.agentSettings,
+    retry: false,
   })
   const catalogQuery = useQuery({
     queryKey: ['catalog'],
@@ -143,12 +191,40 @@ export function ChatPage() {
 
   const { state, send, decideTool, stop, reset, isStreaming } = useChatStream({
     onSettled: () => {
-      void queryClient.invalidateQueries({ queryKey: ['messages'] })
-      void queryClient.invalidateQueries({ queryKey: ['sessions'] })
-      void queryClient.invalidateQueries({ queryKey: ['tool-approvals'] })
-      void queryClient.invalidateQueries({ queryKey: ['worktree'] })
+      // 一轮结束后所有会被这一轮改动的服务端视图都要失效：
+      // 轨迹/用量按 turn 聚合，文件树与 Worktree 会被工具写入改掉。
+      // 只 invalidation 不等待，当前打开的视图会自己重新拉取。
+      for (const queryKey of [
+        ['messages'],
+        ['sessions'],
+        ['tool-approvals'],
+        ['all-tool-approvals'],
+        ['worktree'],
+        ['goal'],
+        ['trajectory'],
+        ['usage-turns'],
+        ['files'],
+        ['file'],
+        ['file-diff'],
+      ]) {
+        void queryClient.invalidateQueries({ queryKey })
+      }
     },
   })
+
+  // 图工具结果携带最新快照（meta.graph）：直接写入查询缓存，避免等轮询间隔。
+  const latestGraph = useMemo(() => {
+    for (let index = state.tools.length - 1; index >= 0; index -= 1) {
+      const graph = state.tools[index]?.meta?.graph
+      if (graph && typeof graph === 'object') return graph as GraphSnapshot
+    }
+    return null
+  }, [state.tools])
+
+  useEffect(() => {
+    if (!activeSessionId || !latestGraph) return
+    queryClient.setQueryData(['session-graph', activeSessionId], latestGraph)
+  }, [activeSessionId, latestGraph, queryClient])
 
   const sessions = sessionsQuery.data?.items ?? []
   const projects = projectsQuery.data?.items ?? []
@@ -175,14 +251,10 @@ export function ChatPage() {
   )
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null)
   const [jumpRequest, setJumpRequest] = useState<TurnJumpRequest | null>(null)
-  const setScrollAnchor = useUiStore((ui) => ui.setScrollAnchor)
-  const getScrollAnchor = useCallback(
-    (sessionId: string | null) => {
-      if (!sessionId) return null
-      return useUiStore.getState().scrollAnchors[sessionId] ?? null
-    },
-    [],
-  )
+  /** 列表是否离开底部（决定「回到最新」是否出现）。 */
+  const [awayFromBottom, setAwayFromBottom] = useState(false)
+  const setScrollAnchor = useScrollAnchorStore((store) => store.setAnchor)
+  const getScrollAnchor = readScrollAnchor
 
   const jumpToTurn = useCallback((turnId: string) => {
     setJumpRequest((previous) => ({ turnId, nonce: (previous?.nonce ?? 0) + 1 }))
@@ -216,6 +288,9 @@ export function ChatPage() {
     }
   }
   const restoreAnchor = restoreAnchorRef.current.anchor
+
+  // 列表回传的是「贴着底部」，按钮要看的是它的反面
+  const handleFollowChange = useCallback((stick: boolean) => setAwayFromBottom(!stick), [])
 
   const handleJumped = useCallback((turnId: string) => {
     setActiveTurnId(turnId)
@@ -330,14 +405,17 @@ export function ChatPage() {
     setRestError(null)
     setSettingsOpen(false)
     try {
-      const session = await api.createSession(selectedModel ? { model: selectedModel } : {})
+      const session = await api.createSession({
+        ...(selectedModel ? { model: selectedModel } : {}),
+        ...(graphModelId ? { graph_model_id: graphModelId } : {}),
+      })
       setActiveSessionId(session.id)
       setPendingUser(null)
       reset()
     } catch (err) {
       setRestError(err instanceof Error ? err.message : '新建会话失败')
     }
-  }, [selectedModel, setActiveSessionId, reset])
+  }, [selectedModel, graphModelId, setActiveSessionId, reset])
 
   const handleCreateInProject = useCallback(
     async (projectId: string) => {
@@ -348,6 +426,7 @@ export function ChatPage() {
         const session = await api.createSession({
           project_id: projectId,
           ...(selectedModel ? { model: selectedModel } : {}),
+          ...(graphModelId ? { graph_model_id: graphModelId } : {}),
         })
         setActiveSessionId(session.id)
         setPendingUser(null)
@@ -358,7 +437,21 @@ export function ChatPage() {
         setRestError(err instanceof Error ? err.message : '新建项目对话失败')
       }
     },
-    [selectedModel, setActiveSessionId, reset, queryClient],
+    [selectedModel, graphModelId, setActiveSessionId, reset, queryClient],
+  )
+
+  const changeApprovalMode = useCallback(
+    async (mode: 'manual' | 'auto' | 'partition' | 'always') => {
+      const base = agentSettingsQuery.data
+      if (!base) return
+      try {
+        await api.putAgent({ ...base, approval_mode: mode })
+        await queryClient.invalidateQueries({ queryKey: ['settings-agent'] })
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '切换审批模式失败')
+      }
+    },
+    [agentSettingsQuery.data, queryClient],
   )
 
   const handleProjectCreated = useCallback(
@@ -420,6 +513,8 @@ export function ChatPage() {
           reset()
         }
         await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+        // 项目卡片上的会话计数来自 projects 查询；删除会话后必须一起刷新
+        await queryClient.invalidateQueries({ queryKey: ['projects'] })
       } catch (err) {
         setRestError(err instanceof Error ? err.message : '删除会话失败')
       }
@@ -427,9 +522,74 @@ export function ChatPage() {
     [activeSessionId, setActiveSessionId, queryClient, reset],
   )
 
+  // 续行由服务端的 goal round driver 在同一个 turn 里推进（对齐 DSH）；
+  // 这里只保留人工入口：重新授权后续跑一轮。
+  const handleContinueGoal = useCallback(() => {
+    if (!activeSessionId || isStreaming) return
+    setNotice(null)
+    void (async () => {
+      try {
+        const result = await api.goalAction(activeSessionId, 'resume')
+        await queryClient.invalidateQueries({ queryKey: ['goal', activeSessionId] })
+        if (!result.goal) {
+          setNotice('当前会话没有 goal')
+          return
+        }
+        setNotice(`续行已开启：第 ${result.goal.rounds_started + 1}/${result.goal.max_rounds} 轮`)
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '恢复 goal 失败')
+        return
+      }
+      setPendingUser('继续推进当前目标…')
+      await send({
+        text: '继续推进当前目标。先核对 goal 状态和已有证据，再执行下一步；不要重复已完成的工作。',
+        sessionId: activeSessionId,
+        model: selectedModel,
+        tools: activeTools,
+        overrides: activeOverride,
+      })
+    })()
+  }, [
+    activeSessionId,
+    isStreaming,
+    selectedModel,
+    activeTools,
+    activeOverride,
+    send,
+    queryClient,
+  ])
+
+  const handleToggleGoal = useCallback(async () => {
+    if (!activeSessionId || isStreaming) return
+    const armed = goalQuery.data?.armed ?? false
+    try {
+      await api.goalAction(activeSessionId, armed ? 'pause' : 'resume')
+      await queryClient.invalidateQueries({ queryKey: ['goal', activeSessionId] })
+    } catch (err) {
+      setRestError(err instanceof Error ? err.message : '切换 goal 续行失败')
+    }
+  }, [activeSessionId, isStreaming, goalQuery.data?.armed, queryClient])
+
   const handleSend = useCallback(async () => {
     const text = draft.trim()
     if (!text || isStreaming) return
+    setNotice(null)
+    if (text === '/compact') {
+      setDraft(activeSessionId, '')
+      if (!activeSessionId) {
+        setRestError('先选择一个会话再压缩')
+        return
+      }
+      try {
+        const result = await api.compactSession(activeSessionId)
+        setNotice(`已压缩 ${result.dropped_items} 条历史，生成摘要 checkpoint`)
+        await queryClient.invalidateQueries({ queryKey: ['messages'] })
+        await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '压缩失败')
+      }
+      return
+    }
     setDraft(activeSessionId, '')
     setPendingUser(text)
     await send({
@@ -448,7 +608,12 @@ export function ChatPage() {
     activeOverride,
     setDraft,
     send,
+    queryClient,
   ])
+
+  const handleStop = useCallback(() => {
+    stop()
+  }, [stop])
 
   const handleRetry = useCallback(() => {
     const text = draft.trim() || messages.slice(-1)[0]?.content?.[0]?.text || ''
@@ -562,6 +727,18 @@ export function ChatPage() {
       ? ''
       : '网关状态未知'
 
+  // 视口变窄时按「正文至少 CENTER_MIN」重新收窄，拖拽范围也用同一套约束。
+  const panelWidth = clampPanelWidth(storedPanelWidth, viewportWidth, storedSidebarWidth)
+  const sidebarWidth = clampSidebarWidth(storedSidebarWidth, viewportWidth, panelWidth)
+  const panelMax = Math.min(
+    PANEL_MAX,
+    Math.max(PANEL_MIN, viewportWidth - (sidebarOpen ? sidebarWidth : 0) - CENTER_MIN - RESIZER_TOTAL),
+  )
+  const sidebarMax = Math.min(
+    SIDEBAR_MAX,
+    Math.max(SIDEBAR_MIN, viewportWidth - panelWidth - CENTER_MIN - RESIZER_TOTAL),
+  )
+
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-bg text-ink">
       {sidebarOpen && isMobile ? (
@@ -602,25 +779,46 @@ export function ChatPage() {
                 toggleSidebar()
               }}
               workspaceLabel={workspaceLabel}
+              graphModels={graphModelsQuery.data?.models ?? []}
+              graphModelId={graphModelId}
+              onGraphModelChange={setGraphModelId}
+              onOpenGraphModels={() => setGraphModelsOpen(true)}
             />
           </div>
         </div>
       ) : sidebarOpen ? (
-        <SessionSidebar
-          sessions={sessions}
-          activeId={activeSessionId}
-          loading={sessionsQuery.isLoading}
-          projects={projects}
-          onSelect={handleSelect}
-          onCreate={handleCreate}
-          onCreateProject={() => setProjectDialogOpen(true)}
-          onCreateInProject={(projectId) => void handleCreateInProject(projectId)}
-          onDelete={handleDelete}
-          onRename={handleRename}
-          onSyncProject={handleSyncProject}
-          onOpenSettings={() => setSettingsOpen(true)}
-          workspaceLabel={workspaceLabel}
-        />
+        <>
+          <SessionSidebar
+            width={sidebarWidth}
+            sessions={sessions}
+            activeId={activeSessionId}
+            loading={sessionsQuery.isLoading}
+            projects={projects}
+            onSelect={handleSelect}
+            onCreate={handleCreate}
+            onCreateProject={() => setProjectDialogOpen(true)}
+            onCreateInProject={(projectId) => void handleCreateInProject(projectId)}
+            onDelete={handleDelete}
+            onRename={handleRename}
+            onSyncProject={handleSyncProject}
+            onOpenSettings={() => setSettingsOpen(true)}
+            workspaceLabel={workspaceLabel}
+            graphModels={graphModelsQuery.data?.models ?? []}
+            graphModelId={graphModelId}
+            onGraphModelChange={setGraphModelId}
+            onOpenGraphModels={() => setGraphModelsOpen(true)}
+          />
+          <ResizeHandle
+            label="会话栏"
+            side="left"
+            value={sidebarWidth}
+            min={SIDEBAR_MIN}
+            max={sidebarMax}
+            onChange={(next) => setSidebarWidth(clampSidebarWidth(next, viewportWidth, panelWidth))}
+            onReset={() => setSidebarWidth(SIDEBAR_DEFAULT)}
+            testId="sidebar-resizer"
+          />
+        </>
       ) : null}
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -658,6 +856,38 @@ export function ChatPage() {
                 {restError}
               </div>
             ) : null}
+            {notice ? (
+              <div role="status" className="border-b border-line bg-surface-2 px-4 py-1.5 text-13 text-ok">
+                {notice}
+              </div>
+            ) : null}
+            {goalQuery.data?.goal?.phase === 'active' ? (
+              <div role="status" className="flex items-center gap-2 border-b border-line bg-surface-2 px-4 py-1.5 text-11.5 text-ink-3">
+                <span className="min-w-0 flex-1 truncate">
+                  Goal：{goalQuery.data.goal.objective} · 第 {goalQuery.data.goal.rounds_started}/
+                  {goalQuery.data.goal.max_rounds} 轮 · 续行 {goalQuery.data.armed ? '开' : '关'}
+                  {goalQuery.data.goal.blocked_reason ? ` · ${goalQuery.data.goal.blocked_reason}` : ''}
+                </span>
+                {graphQuery.data ? <span className="shrink-0 text-[10.5px]">图模式由 graph 驱动</span> : null}
+                {!graphQuery.data ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleGoal()}
+                    className="shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[10.5px] text-ink-3 hover:bg-surface"
+                  >
+                    {goalQuery.data.armed ? '暂停续行' : '恢复续行'}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={handleContinueGoal}
+                  disabled={isStreaming || goalQuery.data.goal.rounds_started >= goalQuery.data.goal.max_rounds}
+                  className="shrink-0 rounded-[6px] border border-line-strong px-2 py-0.5 text-[11px] text-ink-2 hover:bg-surface disabled:opacity-40"
+                >
+                  继续目标
+                </button>
+              </div>
+            ) : null}
             {allPending.length > 0 ? (
               <button
                 type="button"
@@ -678,6 +908,8 @@ export function ChatPage() {
               <p className="border-b border-line bg-surface px-4 py-1 text-[11px] text-warn">{healthHint}</p>
             ) : null}
 
+            <GraphPanel sessionId={activeSessionId} />
+
             {overrideOpen ? (
               <SessionOverridePanel
                 draft={overrideDraft}
@@ -692,6 +924,7 @@ export function ChatPage() {
             ) : null}
 
             {view === 'chat' ? (
+              <div className="@container relative flex min-h-0 min-w-0 flex-1 flex-col">
               <MessageList
                 sessionId={activeSessionId}
                 messages={messages}
@@ -708,17 +941,24 @@ export function ChatPage() {
                 jumpRequest={jumpRequest}
                 onJumped={handleJumped}
                 onReadingAnchor={handleReadingAnchor}
+                onFollowChange={handleFollowChange}
                 restoreAnchor={restoreAnchor}
-                rail={
-                  isMobile ? null : (
-                    <TurnRail
-                      turns={turns}
-                      activeTurnId={activeTurnId}
-                      onJumpTurn={jumpToTurn}
-                    />
-                  )
-                }
               />
+              {/* 轮次刻度轨与「回到最新」浮在消息区右侧，不参与列表内部的排布 */}
+              {!isMobile ? (
+                <TurnRail turns={turns} activeTurnId={activeTurnId} onJumpTurn={jumpToTurn} />
+              ) : null}
+              {awayFromBottom ? (
+                <button
+                  type="button"
+                  onClick={jumpToLatest}
+                  data-testid="back-to-latest"
+                  className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full border border-line bg-surface px-3 py-2 text-13 text-ink-2 shadow-[0_2px_10px_rgba(0,0,0,0.12)] transition-colors hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent md:bottom-4"
+                >
+                  回到最新
+                </button>
+              ) : null}
+              </div>
             ) : view === 'events' ? (
               <TrajectoryView sessionId={activeSessionId} />
             ) : (
@@ -730,7 +970,7 @@ export function ChatPage() {
                 value={draft}
               onChange={(value) => setDraft(activeSessionId, value)}
               onSend={handleSend}
-              onStop={stop}
+              onStop={handleStop}
               streaming={isStreaming}
               modelControl={
                 <ModelMenu
@@ -745,6 +985,8 @@ export function ChatPage() {
               onToggleTools={() => setToolsOn((on) => !on)}
               overrideActive={activeOverride !== null || overrideOpen}
                 onToggleOverride={() => setOverrideOpen((open) => !open)}
+              approvalMode={agentSettingsQuery.data?.approval_mode ?? 'manual'}
+              onChangeApprovalMode={(mode) => void changeApprovalMode(mode)}
               />
             </div>
           </>
@@ -759,7 +1001,23 @@ export function ChatPage() {
         />
       ) : null}
 
-      {!settingsOpen && !isMobile ? <RightPanel session={activeSession} /> : null}
+      <GraphModelsDialog open={graphModelsOpen} onClose={() => setGraphModelsOpen(false)} />
+
+      {!settingsOpen && !isMobile ? (
+        <>
+          <ResizeHandle
+            label="文件栏"
+            side="right"
+            value={panelWidth}
+            min={PANEL_MIN}
+            max={panelMax}
+            onChange={(next) => setPanelWidth(clampPanelWidth(next, viewportWidth, sidebarWidth))}
+            onReset={() => setPanelWidth(PANEL_DEFAULT)}
+            testId="panel-resizer"
+          />
+          <RightPanel width={panelWidth} session={activeSession} />
+        </>
+      ) : null}
       {!settingsOpen && isMobile && panelOpen ? (
         <div className="fixed inset-0 z-40">
           <button

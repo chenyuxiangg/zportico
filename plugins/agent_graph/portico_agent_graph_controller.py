@@ -21,7 +21,13 @@ from portico.kernel.graph import (
     NodeStatus,
     NodeType,
 )
-from portico.kernel.tooling import SKILLS_CAPABILITY, ToolResult, ToolSpec
+from portico.kernel.prompt import build_prompt_plan, build_runtime_context_block
+from portico.kernel.tooling import (
+    SKILLS_CAPABILITY,
+    TOOL_RUNTIME_CAPABILITY,
+    ToolResult,
+    ToolSpec,
+)
 from portico.kernel.types import (
     CanonicalRequest,
     ContentPart,
@@ -35,6 +41,28 @@ from portico.kernel.types import (
 )
 
 PLUGIN_ID = "agent.graph"
+
+#: 子 Agent 的权限声明：范围在派发时固定，审批类操作一律自动拒绝。
+DELEGATION_SCOPE = (
+    "你是被派发的子 Agent：权限范围在派发时固定，无法在本会话内扩大；"
+    "需要人工审批的操作会被自动拒绝。遇到被拒绝的操作不要重试，"
+    "把限制写进最终回复，交给主 Agent 处理。"
+)
+
+GRAPH_TOOL_PROMPTS: dict[str, str] = {
+    "graph_activate": "## graph_activate\nActivate a Ready graph node; never skip Ready/edge rules.",
+    "graph_advance": "## graph_advance\nAdvance all Ready nodes in graph order and return the dispatched set.",
+    "graph_complete": "## graph_complete\nComplete a Running node with a JSON output that downstream nodes can consume.",
+    "graph_fail": "## graph_fail\nMark a node Failed with an explicit error; do not hide tool failures.",
+    "graph_skip": "## graph_skip\nSkip a node only when the graph definition permits it; record the reason.",
+    "graph_write_edge": "## graph_write_edge\nWrite a new edge only when the graph rules allow dynamic routing.",
+    "graph_snapshot": "## graph_snapshot\nReturn the current graph snapshot for inspection.",
+    "graph_read_node_input": "## graph_read_node_input\nRead a node's mapped input before executing it.",
+    "graph_human": "## graph_human\nPause a node for human approval/answer and wait for the decision endpoint.",
+    "graph_ask_user": "## graph_ask_user\nAsk the user a clarifying question and suspend the node.",
+    "graph_dispatch": "## graph_dispatch\nDispatch a Ready node as a child agent with its mapped input.",
+    "graph_rework": "## graph_rework\nRequest another attempt for a node when its output is insufficient.",
+}
 
 #: 并发派发上限（设计 §7.6：无依赖就绪节点并发，上限 8）。
 MAX_CONCURRENCY = 8
@@ -178,11 +206,14 @@ _TOOLS: list[ToolSpec] = [
     _def("graph_human", "挂起节点等待人工决策（Pending→WaitingHuman）。", _NODE_PARAMS, requires_approval=True),
     _def(
         "graph_ask_user",
-        "向用户提出澄清问题（clarify 回环）；把问题原样返回给主 Agent 转述。",
+        "向用户提出澄清问题并挂起节点（WaitingHuman）；用户回答经决策端点回填为该节点产出。",
         {
             "type": "object",
-            "properties": {"question": {"type": "string"}},
-            "required": ["question"],
+            "properties": {
+                "node_id": {"type": "string"},
+                "question": {"type": "string"},
+            },
+            "required": ["node_id", "question"],
             "additionalProperties": False,
         },
     ),
@@ -288,8 +319,11 @@ def _handle_human(run: GraphRun, arguments: dict[str, Any]) -> Any:
 
 
 def _handle_ask_user(run: GraphRun, arguments: dict[str, Any]) -> Any:
-    del run
-    return {"question": _require_str(arguments, "question"), "status": "asking"}
+    node_id = _require_str(arguments, "node_id")
+    question = _require_str(arguments, "question")
+    state = run.wait_human(node_id)
+    state.question = question
+    return {"node_id": node_id, "question": question, "status": state.status.value}
 
 
 def _handle_rework(run: GraphRun, arguments: dict[str, Any]) -> Any:
@@ -360,10 +394,17 @@ class GraphController:
         self._session_model.pop(session_id, None)
         self._session_workspace.pop(session_id, None)
 
-    def decide_human(self, session_id: str, node_id: str, *, approved: bool) -> dict[str, Any]:
-        """人工决策端点：WaitingHuman → Completed / Cancelled 并落库。"""
+    def decide_human(
+        self,
+        session_id: str,
+        node_id: str,
+        *,
+        approved: bool,
+        answer: str | None = None,
+    ) -> dict[str, Any]:
+        """人工决策端点：WaitingHuman → Completed / Cancelled 并落库（可回填答案）。"""
         run = self._run(session_id)
-        state = run.decide_human(node_id, approved=approved)
+        state = run.decide_human(node_id, approved=approved, answer=answer)
         self._service.save_run(session_id, run)
         self._emit(
             "graph.node.human_decided",
@@ -373,6 +414,7 @@ class GraphController:
             "node_id": node_id,
             "status": state.status.value,
             "run_status": run.status.value,
+            "output": state.output,
         }
 
     # ---- tool_provider ----
@@ -394,7 +436,10 @@ class GraphController:
             raise KeyError(f"未知图控制工具：{name}")
         result = handler(run, dict(arguments or {}))
         self._service.save_run(session_id, run)
-        return ToolResult(value=result, meta={"tool": name, "run_status": run.status.value})
+        return ToolResult(
+            value=result,
+            meta={"tool": name, "run_status": run.status.value, "graph": run.snapshot()},
+        )
 
     # ---- 子 Agent / 子图派发 ----
 
@@ -402,7 +447,14 @@ class GraphController:
         node_id = _require_str(arguments, "node_id")
         instruction = arguments.get("instruction")
         result = await self._dispatch(session_id, node_id, instruction)
-        return ToolResult(value=result, meta={"tool": "graph_dispatch", "node_id": node_id})
+        return ToolResult(
+            value=result,
+            meta={
+                "tool": "graph_dispatch",
+                "node_id": node_id,
+                "graph": self._run(session_id).snapshot(),
+            },
+        )
 
     async def _advance_tool(self, session_id: str) -> ToolResult:
         run = self._run(session_id)
@@ -440,7 +492,7 @@ class GraphController:
         )
         return ToolResult(
             value={"dispatched": results, "run_status": run.status.value},
-            meta={"tool": "graph_advance", "count": len(results)},
+            meta={"tool": "graph_advance", "count": len(results), "graph": run.snapshot()},
         )
 
     async def _dispatch(
@@ -589,32 +641,67 @@ class GraphController:
     ) -> CanonicalRequest:
         token = uuid4().hex[:8]
         conversation_id = f"{session_id}/node/{node.id}/{state.attempt}-{token}"
-        blocks = [SystemBlock(name="node_step", text=node.step, order=40, source=PLUGIN_ID)]
+        workspace = self._session_workspace.get(session_id)
+        node_tools = [_tool_to_def(spec) for spec in self._child_tool_specs(node)]
+        # 子 Agent 也走同一套 DSH 式 prompt：identity/persona/tool guidance +
+        # runtime/instructions user context，然后叠加节点步骤与技能。
+        plan = build_prompt_plan(
+            workspace=workspace,
+            tools=[tool.name for tool in node_tools] or None,
+        )
+        registry = getattr(self._runtime, "system_prompt", None)
+        if registry is not None:
+            assembly = registry.assemble(
+                tools=node_tools,
+                context={"workspace": workspace, "model": node.model},
+            )
+            base_blocks = assembly.sections
+            node_tools = assembly.tools
+        else:
+            base_blocks = plan.system_blocks
+        runtime_block = build_runtime_context_block(
+            workspace, [tool.name for tool in node_tools] or None
+        )
+        if runtime_block is not None:
+            base_blocks = [*base_blocks, runtime_block]
+        blocks = [
+            *base_blocks,
+            SystemBlock(name="node_step", text=node.step, order=40, source=PLUGIN_ID),
+        ]
         skill_body = self._load_skill(session_id, node.skill)
         if skill_body:
             blocks.append(
                 SystemBlock(name="node_skill", text=skill_body, order=41, source=PLUGIN_ID)
             )
+        blocks.append(
+            SystemBlock(name="delegation_scope", text=DELEGATION_SCOPE, order=42, source=PLUGIN_ID)
+        )
         params = SamplingParams(reasoning_effort=node.reasoning_effort)
-        metadata: dict[str, Any] = {}
-        workspace = self._session_workspace.get(session_id)
+        metadata: dict[str, Any] = {"node_id": node.id}
         if workspace:
             metadata["workspace"] = workspace
+        instruction_items = [
+            item
+            for item in plan.context_items
+            if not item.text().startswith("Current runtime context")
+        ]
+        items = [
+            *instruction_items,
+            Item(
+                type="message",
+                role="user",
+                content=[ContentPart(type="text", text=user_text)],
+            ),
+        ]
         return CanonicalRequest(
             id=f"{session_id}:{node.id}:{token}",
             trace_id=f"{session_id}:{node.id}:{token}",
             conversation_id=conversation_id,
             model=node.model or self._session_model.get(session_id, ""),
-            items=[
-                Item(
-                    type="message",
-                    role="user",
-                    content=[ContentPart(type="text", text=user_text)],
-                )
-            ],
+            items=items,
             system_blocks=blocks,
             params=params,
-            tools=self._mcp_tools(node),
+            tools=node_tools,
             metadata=metadata,
         )
 
@@ -631,6 +718,32 @@ class GraphController:
         except Exception:  # noqa: BLE001 - 技能缺失不应中断派发
             return ""
         return f"# 技能 {skill.name}\n\n{skill.body}"
+
+    def _child_tool_specs(self, node: Any) -> list[ToolSpec]:
+        """子 Agent 工具集：工具运行时里除图控制工具外的全部工具 + 节点允许的 MCP 工具。"""
+        caps = getattr(self._runtime, "capabilities", None)
+        mcp_specs: list[ToolSpec] = []
+        mcp_runtime = caps.get(MCP_RUNTIME_CAPABILITY) if caps is not None else None
+        if mcp_runtime is not None and node.mcp is not None:
+            try:
+                mcp_specs = list(mcp_runtime.resolve(node.mcp.servers, node.mcp.allow))
+            except Exception:  # noqa: BLE001 - MCP 不可用不应中断派发
+                mcp_specs = []
+        allowed_mcp = {spec.name for spec in mcp_specs}
+        specs: list[ToolSpec] = []
+        tool_runtime = caps.get(TOOL_RUNTIME_CAPABILITY) if caps is not None else None
+        if tool_runtime is not None:
+            for spec in tool_runtime.list_tools():
+                if spec.provider == PLUGIN_ID:
+                    continue  # 图控制工具只给主 Agent
+                if spec.name.startswith("mcp__") and spec.name not in allowed_mcp:
+                    continue
+                specs.append(spec)
+        present = {spec.name for spec in specs}
+        for spec in mcp_specs:
+            if spec.name not in present:
+                specs.append(spec)
+        return specs
 
     def _mcp_tools(self, node: Any) -> list[ToolDef]:
         """按节点 `mcp: {servers, allow}` 解析 MCP 工具，挂到子 Agent 工具集。"""

@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from portico.kernel.graph import GraphDefinition, GraphRunError, NodeStatus
+from portico.kernel.tooling import ToolSpec
 from portico.kernel.types import CanonicalRequest, StreamEvent
 
 
@@ -24,12 +25,35 @@ class _FakeSkills:
         return _FakeSkill()
 
 
+class _FakeToolRuntime:
+    def list_tools(self) -> list[ToolSpec]:
+        return [
+            ToolSpec(
+                name="read_text_file",
+                description="read",
+                parameters={"type": "object", "properties": {}},
+                provider="tools.code",
+            ),
+            ToolSpec(
+                name="graph_complete",
+                description="graph control",
+                parameters={"type": "object", "properties": {}},
+                provider="agent.graph",
+            ),
+        ]
+
+
 class _FakeCapabilities:
     def __init__(self, skills: Any = None) -> None:
         self._skills = skills
+        self._tools = _FakeToolRuntime()
 
     def get(self, name: str) -> Any:
-        return self._skills if name == "skills" else None
+        if name == "skills":
+            return self._skills
+        if name == "tool_runtime":
+            return self._tools
+        return None
 
 
 class _FakeRuntime:
@@ -104,6 +128,19 @@ async def test_dispatch_step_node(service, graph_controller_cls):
     assert request.conversation_id.startswith("s1/node/a/")
     assert "node_step" in {block.name for block in request.system_blocks}
     assert request.model == "fake"
+    # 计量按节点记账：node_id 透传到子请求元数据（meter 读它写 usage.node_id）
+    assert request.metadata["node_id"] == "a"
+
+
+async def test_dispatch_child_gets_code_tools_but_not_graph_tools(service, graph_controller_cls):
+    runtime = _FakeRuntime(text='{"ok": true}')
+    controller = _bind(service, graph_controller_cls, runtime, graph_dict())
+    await _enter(controller)
+    await controller.execute("graph_dispatch", {"node_id": "a"}, context={"session_id": "s1"})
+    request = runtime.requests[0]
+    names = [tool.name for tool in request.tools]
+    assert "read_text_file" in names
+    assert "graph_complete" not in names
 
 
 async def test_dispatch_uses_node_model_and_effort(service, graph_controller_cls):

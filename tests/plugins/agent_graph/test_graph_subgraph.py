@@ -149,13 +149,29 @@ async def test_ask_user(service, graph_controller_cls):
             "review": {"enabled": False},
             "nodes": [
                 {"id": "enter", "type": "enter"},
+                {"id": "a", "type": "step", "step": "a"},
                 {"id": "end", "type": "end", "inputs": [{"port": "in"}]},
             ],
-            "edges": [{"from": "enter", "to": "end"}],
+            "edges": [
+                {"from": "enter", "to": "a"},
+                {"from": "a", "to": "end"},
+            ],
         },
     )
-    result = await controller.execute(
-        "graph_ask_user", {"question": "确认需求？"}, context={"session_id": "s1"}
+    await controller.execute("graph_activate", {"node_id": "enter"}, context={"session_id": "s1"})
+    await controller.execute(
+        "graph_complete", {"node_id": "enter", "output": {}}, context={"session_id": "s1"}
     )
-    assert result.value["question"] == "确认需求？"
-    assert result.value["status"] == "asking"
+    result = await controller.execute(
+        "graph_ask_user",
+        {"node_id": "a", "question": "确认需求？"},
+        context={"session_id": "s1"},
+    )
+    assert result.value["status"] == "WaitingHuman"
+    assert service.run_for("s1").node_states["a"].status is NodeStatus.WaitingHuman
+
+    decided = controller.decide_human("s1", "a", approved=True, answer="确认")
+    assert decided["status"] == "Completed"
+    run = service.run_for("s1")
+    assert run.node_states["a"].output == {"answer": "确认"}
+    assert run.node_states["end"].status is NodeStatus.Ready

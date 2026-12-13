@@ -1,0 +1,12 @@
+[plugin]
+id = "agent.state"
+name = "Agent State (todos/goals)"
+version = "0.1.0"
+api = "1"
+entry = "portico_agent_state:Plugin"
+provides = ["tool_provider", "agent_state"]
+requires = []
+depends = ["tool.runtime"]
+optional = []
+isolation = "inproc"
+permissions = ["storage:sqlite"]

@@ -1,12 +1,14 @@
 import { useMemo, useState } from 'react'
 import { Pencil, RefreshCw, Settings } from 'lucide-react'
 
-import type { Project, Session } from '../../api/types'
+import type { GraphModelSummary, Project, Session } from '../../api/types'
 import { ChevronIcon, PlusIcon, TrashIcon } from '../../components/icons'
 import { formatTime } from '../../lib/format'
 import { APP_VERSION } from '../../lib/version'
 
 interface SessionSidebarProps {
+  /** 桌面端宽度（px）；不传走默认宽度类，移动端抽屉用 w-full 覆盖。 */
+  width?: number
   sessions: Session[]
   projects: Project[]
   activeId: string | null
@@ -20,6 +22,10 @@ interface SessionSidebarProps {
   onRename: (id: string, title: string) => void
   onOpenSettings: () => void
   workspaceLabel?: string | null
+  graphModels?: GraphModelSummary[]
+  graphModelId?: string
+  onGraphModelChange?: (id: string) => void
+  onOpenGraphModels?: () => void
 }
 
 function SessionRow({
@@ -133,6 +139,7 @@ function SessionRow({
  * 普通对话不归属项目；项目内可以继续新建对话。
  */
 export function SessionSidebar({
+  width,
   sessions,
   projects,
   activeId,
@@ -146,6 +153,10 @@ export function SessionSidebar({
   onRename,
   onOpenSettings,
   workspaceLabel,
+  graphModels = [],
+  graphModelId = '',
+  onGraphModelChange,
+  onOpenGraphModels,
 }: SessionSidebarProps) {
   const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -199,7 +210,11 @@ export function SessionSidebar({
   const empty = !loading && plain.length === 0 && visibleProjects.length === 0
 
   return (
-    <aside className="flex h-full w-[236px] shrink-0 flex-col border-r border-line bg-surface-2">
+    <aside
+      data-testid="session-sidebar"
+      style={width ? { width } : undefined}
+      className="flex h-full w-[236px] shrink-0 flex-col border-r border-line bg-surface-2"
+    >
       <div className="flex items-center gap-2.5 px-3.5 pb-2.5 pt-3.5">
         <span
           className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-accent font-brand text-[12px] font-semibold text-white"
@@ -230,6 +245,28 @@ export function SessionSidebar({
           <PlusIcon className="h-3.5 w-3.5" />
         </button>
       </div>
+
+      {graphModels.length > 0 && onGraphModelChange ? (
+        <div className="px-3 pb-2">
+          <label className="mb-1 block text-[10.5px] text-ink-3" htmlFor="graph-model-select">
+            新会话图模型
+          </label>
+          <select
+            id="graph-model-select"
+            value={graphModelId}
+            onChange={(event) => onGraphModelChange(event.target.value)}
+            className="h-[30px] w-full rounded-[var(--radius-control)] border border-line-strong bg-surface px-2 text-12 text-ink-2"
+            aria-label="新会话图模型"
+          >
+            <option value="">无图（普通对话）</option>
+            {graphModels.map((model) => (
+              <option key={model.id} value={model.id}>
+                {model.name || model.id}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : null}
 
       <div className="px-3 pb-2">
         <input
@@ -356,6 +393,17 @@ export function SessionSidebar({
         >
           <Settings className="h-[20px] w-[20px]" strokeWidth={1.6} aria-hidden="true" />
         </button>
+        {onOpenGraphModels ? (
+          <button
+            type="button"
+            onClick={onOpenGraphModels}
+            aria-label="图模型"
+            title="图模型"
+            className="flex h-9 items-center justify-center rounded-[8px] px-2 text-[11.5px] text-ink-2 hover:bg-surface hover:text-ink"
+          >
+            图模型
+          </button>
+        ) : null}
         <span
           className="ml-auto max-w-[110px] truncate text-[11px] text-ink-3"
           title={workspaceLabel ?? ''}

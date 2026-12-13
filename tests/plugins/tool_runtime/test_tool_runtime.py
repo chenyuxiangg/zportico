@@ -65,11 +65,19 @@ def _text_events(text: str) -> list[StreamEvent]:
     ]
 
 
-async def _boot(tmp_path: Path, *, config: dict[str, Any] | None = None) -> tuple[PluginHarness, Any]:
+async def _boot(
+    tmp_path: Path,
+    *,
+    config: dict[str, Any] | None = None,
+    agent: dict[str, Any] | None = None,
+) -> tuple[PluginHarness, Any]:
     models_path = tmp_path / "models.yaml"
     models_path.write_text(MODELS_YAML, encoding="utf-8")
     harness = PluginHarness(root=tmp_path)
     harness.kernel.config.models_file = models_path
+    if agent:
+        for key, value in agent.items():
+            setattr(harness.kernel.config.agent, key, value)
     harness.fake_llm = ScriptedLLM()
     await harness.start()
     record = await harness.load(PLUGIN_DIR, config=config or None)
@@ -147,7 +155,7 @@ async def test_requested_approval_forces_the_gate(runtime):
 
 
 async def test_approval_mode_never_skips_the_gate(tmp_path):
-    harness, rt = await _boot(tmp_path, config={"approval_mode": "never"})
+    harness, rt = await _boot(tmp_path, agent={"approval_mode": "never"})
     try:
         decision = await rt.decide(ToolCall(call_id="c1", name="read_text_file"), session_id="s1")
         assert decision.action == "execute"
@@ -156,10 +164,76 @@ async def test_approval_mode_never_skips_the_gate(tmp_path):
 
 
 async def test_approval_mode_always_gates_everything(tmp_path):
-    harness, rt = await _boot(tmp_path, config={"approval_mode": "always"})
+    harness, rt = await _boot(tmp_path, agent={"approval_mode": "always"})
     try:
         decision = await rt.decide(ToolCall(call_id="c1", name="echo"), session_id="s1")
         assert decision.action == "suspend"
+    finally:
+        await harness.stop()
+
+
+async def test_approval_mode_partition_only_allows_listed(tmp_path):
+    """partition：白名单内直接放行，白名单外一律问。"""
+    harness, rt = await _boot(
+        tmp_path, agent={"approval_mode": "partition", "auto_approve": ["echo"]}
+    )
+    try:
+        allowed = await rt.decide(ToolCall(call_id="c1", name="echo"), session_id="s1")
+        assert allowed.action == "execute"
+        gated = await rt.decide(ToolCall(call_id="c2", name="read_text_file"), session_id="s1")
+        assert gated.action == "suspend"
+    finally:
+        await harness.stop()
+
+
+async def test_approval_mode_partition_supports_glob(tmp_path):
+    harness, rt = await _boot(
+        tmp_path, agent={"approval_mode": "partition", "auto_approve": ["read_*"]}
+    )
+    try:
+        allowed = await rt.decide(ToolCall(call_id="c1", name="read_text_file"), session_id="s1")
+        assert allowed.action == "execute"
+        gated = await rt.decide(ToolCall(call_id="c2", name="echo"), session_id="s1")
+        assert gated.action == "suspend"
+    finally:
+        await harness.stop()
+
+
+async def test_approval_mode_manual_is_default_alias(tmp_path):
+    harness, rt = await _boot(tmp_path, agent={"approval_mode": "manual"})
+    try:
+        assert (await rt.decide(ToolCall(call_id="c1", name="echo"), session_id="s1")).action == "execute"
+        assert (
+            await rt.decide(ToolCall(call_id="c2", name="read_text_file"), session_id="s1")
+        ).action == "suspend"
+    finally:
+        await harness.stop()
+
+
+async def test_approval_mode_reads_agent_config_at_call_time(tmp_path):
+    """设置页切换审批模式后立即生效：判定时读当前 agent 段，不用重启/重载插件。"""
+    harness, rt = await _boot(tmp_path, agent={"approval_mode": "manual"})
+    try:
+        gated = await rt.decide(ToolCall(call_id="c1", name="read_text_file"), session_id="s1")
+        assert gated.action == "suspend"
+
+        # 模拟 PUT /settings/agent：apply_settings 会整体替换 kernel.config.agent
+        harness.kernel.config.agent = harness.kernel.config.agent.model_copy(
+            update={"approval_mode": "auto"}
+        )
+        allowed = await rt.decide(ToolCall(call_id="c2", name="read_text_file"), session_id="s1")
+        assert allowed.action == "execute"
+
+        # partition 的白名单同样现读
+        harness.kernel.config.agent = harness.kernel.config.agent.model_copy(
+            update={"approval_mode": "partition", "auto_approve": ["read_*"]}
+        )
+        assert (
+            await rt.decide(ToolCall(call_id="c3", name="read_text_file"), session_id="s1")
+        ).action == "execute"
+        assert (
+            await rt.decide(ToolCall(call_id="c4", name="echo"), session_id="s1")
+        ).action == "suspend"
     finally:
         await harness.stop()
 
@@ -369,6 +443,34 @@ async def test_pipeline_suspends_on_gated_tool_and_stops(tmp_path):
         await harness.stop()
 
 
+async def test_delegated_child_denies_gated_tool_without_suspending(tmp_path):
+    """子 Agent（请求带 node_id）没有人工确认入口：需审批的工具直接拒绝并继续。"""
+    harness, rt = await _boot(tmp_path)
+    try:
+        llm: ScriptedLLM = harness.fake_llm  # type: ignore[assignment]
+        llm.scripts = [
+            _tool_call_events("c1", "read_text_file", {"path": "a.md"}),
+            _text_events("权限不足，已说明"),
+        ]
+        events = await collect(
+            harness.kernel.stream_chat(
+                make_request(conversation_id="s1", metadata={"node_id": "n1"}), make_rc()
+            )
+        )
+        await harness.kernel.drain()
+
+        types = [ev.type for ev in events]
+        assert "tool.approval_required" not in types
+        result = next(ev for ev in events if ev.type == "tool_result" and ev.call_id == "c1")
+        assert result.status == "denied"
+        assert "子 Agent 的权限范围" in str(result.output)
+        # 审批记录收口为 denied，不残留 pending
+        assert rt.list_approvals(session_id="s1", status="pending") == []
+        assert llm.rounds == 2  # 拿到拒绝结果后继续调模型
+    finally:
+        await harness.stop()
+
+
 async def test_resume_runs_the_tool_without_calling_the_model_first(tmp_path):
     harness, rt = await _boot(tmp_path)
     try:
@@ -465,36 +567,6 @@ async def test_unregistered_tool_is_only_forwarded(tmp_path):
         await harness.stop()
 
 
-async def test_tool_loop_stops_at_max_rounds(tmp_path):
-    harness, _ = await _boot(tmp_path, config={"max_rounds": 2})
-    # 管线以 agent.max_rounds 为准（tool.runtime 的配置只是没配时的回退）
-    harness.kernel.config.agent.max_rounds = 2
-    try:
-        llm: ScriptedLLM = harness.fake_llm  # type: ignore[assignment]
-        llm.scripts = [_tool_call_events("c1", "echo", {"text": "hi"})]
-        exhausted: list[dict] = []
-        completed: list[dict] = []
-        harness.kernel.events.subscribe("tool.loop_exhausted", lambda name, payload: exhausted.append(payload))
-        harness.kernel.events.subscribe("llm.completed", lambda name, payload: completed.append(payload))
-
-        events = await collect(harness.kernel.stream_chat(make_request(conversation_id="s1"), make_rc()))
-        await harness.kernel.drain()
-
-        assert llm.rounds == 2
-        assert exhausted and exhausted[0]["rounds"] == 2
-        # 第二轮的调用没执行，但必须收口：历史里不能留下悬空的 tool_calls
-        assert [ev.type for ev in events].count("tool_result") == 1
-        produced = [i.type for i in _items_of(completed[0])]
-        assert produced == [
-            "function_call",
-            "function_call_output",
-            "function_call",
-            "function_call_output",
-        ]
-        assert _items_of(completed[0])[-1].vendor["status"] == "denied"
-    finally:
-        await harness.stop()
-
 
 async def test_mixed_registered_and_unregistered_calls_are_not_executed(tmp_path):
     """一轮里混着没注册的工具时，整轮都归客户端：网关一个都不执行。"""
@@ -567,3 +639,16 @@ def test_readme_shape_is_stable():
     assert unsupported_keywords(spec.parameters) == []
     assert validate_arguments(spec.parameters, {"a": "1"}) == []
     assert ContentPart(type="text", text="x").type == "text"
+
+
+async def test_grant_closes_other_pending_approvals(runtime):
+    """选“本会话始终允许”后，已挂起的同类调用要同步关闭，不能永远 pending。"""
+    c1 = ToolCall(call_id="c1", name="read_text_file", arguments={"path": "a.md"})
+    c2 = ToolCall(call_id="c2", name="read_text_file", arguments={"path": "b.md"})
+    assert (await runtime.decide(c1, session_id="s1")).action == "suspend"
+    assert (await runtime.decide(c2, session_id="s1")).action == "suspend"
+    runtime.decide_approval("c1", session_id="s1", decision="always")
+    decision = await runtime.decide(c2, session_id="s1")
+    assert decision.action == "execute"
+    approval = runtime.list_approvals(session_id="s1", status="approved")
+    assert {item.call_id for item in approval} >= {"c1", "c2"}

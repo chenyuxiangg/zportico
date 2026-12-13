@@ -28,6 +28,10 @@ import type {
   MergeResponse,
   FileListResponse,
   FileContentResponse,
+  FileDiffResponse,
+  GraphModelDetail,
+  GraphModelSummary,
+  GraphSnapshot,
   UsageTurnsResponse,
   QualityGateResponse,
   SettingsRaw,
@@ -131,8 +135,62 @@ export const api = {
   listSessions: (opts: { cursor?: string; limit?: number } = {}) =>
     request<Page<Session>>(`/sessions${query({ cursor: opts.cursor, limit: opts.limit })}`),
 
-  createSession: (body: { title?: string; model?: string; project_id?: string } = {}) =>
+  createSession: (body: {
+    title?: string
+    model?: string
+    project_id?: string
+    graph_model_id?: string
+  } = {}) =>
     request<Session>('/sessions', { method: 'POST', body: JSON.stringify(body) }),
+
+  // ---------- 图模型（zportico_with_graph） ----------
+
+  listGraphModels: () => request<{ models: GraphModelSummary[] }>('/graph-models'),
+
+  getGraphModel: (id: string) =>
+    request<GraphModelDetail>(`/graph-models/${encodeURIComponent(id)}`),
+
+  createGraphModel: (body: unknown) =>
+    request<GraphModelSummary>('/graph-models', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateGraphModel: (id: string, body: unknown) =>
+    request<GraphModelSummary>(`/graph-models/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
+  deleteGraphModel: (id: string) =>
+    request<{ deleted: string }>(`/graph-models/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  /** 人工决策：批准/驳回等待节点；answer 用于 graph_ask_user 回填答案。 */
+  decideGraphNode: (
+    sessionId: string,
+    nodeId: string,
+    decision: 'approved' | 'rejected',
+    answer?: string,
+  ) =>
+    request<{ node_id: string; status: string; run_status: string; output?: unknown }>(
+      `/sessions/${encodeURIComponent(sessionId)}/graph/nodes/${encodeURIComponent(nodeId)}/decision`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ decision, ...(answer !== undefined ? { answer } : {}) }),
+      },
+    ),
+
+  /** 会话图运行态快照；未绑定图（404）返回 null。 */
+  getSessionGraph: async (id: string): Promise<GraphSnapshot | null> => {
+    try {
+      return await request<GraphSnapshot>(`/sessions/${encodeURIComponent(id)}/graph`)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null
+      throw err
+    }
+  },
 
   listProjects: () => request<ProjectsResponse>('/projects'),
 
@@ -151,6 +209,12 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
+
+  compactSession: (sessionId: string) =>
+    request<{ summary: string; through_seq: number; dropped_items: number }>(
+      `/sessions/${encodeURIComponent(sessionId)}/compact`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
 
   deleteSession: (id: string, opts: { confirm?: boolean } = {}) =>
     request<void>(
@@ -192,6 +256,16 @@ export const api = {
     }),
 
   /** 每轮用量（M4-c）：token / 费用 / step 数 + 会话总计。 */
+  getGoal: (id: string) =>
+    request<import('./types').GoalResponse>(`/sessions/${encodeURIComponent(id)}/goal`),
+
+  /** 人工控制 goal：resume / pause / clear。 */
+  goalAction: (id: string, action: 'resume' | 'pause' | 'clear') =>
+    request<import('./types').GoalResponse>(`/sessions/${encodeURIComponent(id)}/goal`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }),
+
   usageTurns: (id: string) =>
     request<UsageTurnsResponse>(`/sessions/${encodeURIComponent(id)}/usage/turns`),
 
@@ -199,6 +273,12 @@ export const api = {
   readFile: (id: string, path: string) =>
     request<FileContentResponse>(
       `/sessions/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}`,
+    ),
+
+  /** 单文件统一 diff（工作树相对基线，含未提交/未跟踪）。 */
+  getFileDiff: (id: string, path: string) =>
+    request<FileDiffResponse>(
+      `/sessions/${encodeURIComponent(id)}/diff?path=${encodeURIComponent(path)}`,
     ),
 
   listMessages: (id: string, opts: { cursor?: string; limit?: number } = {}) =>
@@ -284,10 +364,14 @@ export const api = {
     }),
 
   /** 整体替换模型别名与路由。 */
-  putModels: (models: Record<string, DeploymentSetting[]>, routing?: Record<string, unknown>) =>
+  putModels: (
+    models: Record<string, DeploymentSetting[]>,
+    routing?: Record<string, unknown>,
+    contextWindows?: Record<string, number>,
+  ) =>
     request<SettingsWriteResponse>('/settings/models', {
       method: 'PUT',
-      body: JSON.stringify({ models, routing }),
+      body: JSON.stringify({ models, routing, context_windows: contextWindows }),
     }),
 
   /** 写入一个密钥；响应里只有名字，值永不回显。 */

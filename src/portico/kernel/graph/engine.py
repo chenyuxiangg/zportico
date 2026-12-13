@@ -41,6 +41,8 @@ class NodeState:
     input: dict[str, Any] = field(default_factory=dict)
     output: Any = None
     error: str | None = None
+    #: `graph_ask_user` 挂起时的提问，供界面展示并回填答案。
+    question: str | None = None
 
 
 class GraphRun:
@@ -77,6 +79,7 @@ class GraphRun:
                     "attempt": state.attempt,
                     "output": state.output,
                     "error": state.error,
+                    "question": state.question,
                 }
                 for node_id, state in self.node_states.items()
             },
@@ -175,13 +178,15 @@ class GraphRun:
         state.status = NodeStatus.WaitingHuman
         return state
 
-    def decide_human(self, node_id: str, *, approved: bool) -> NodeState:
-        """人工决策：批准 → Completed（发布输入作为产出）；驳回 → Cancelled。"""
+    def decide_human(
+        self, node_id: str, *, approved: bool, answer: str | None = None
+    ) -> NodeState:
+        """人工决策：批准 → Completed（发布输入或用户答案作为产出）；驳回 → Cancelled。"""
         state = self._require(node_id, NodeStatus.WaitingHuman)
         if approved:
             state.status = NodeStatus.Completed
-            state.output = state.input
-            publish(self.graph, node_id, state.input, self.edge_states)
+            state.output = {"answer": answer} if answer is not None else state.input
+            publish(self.graph, node_id, state.output, self.edge_states)
         else:
             state.status = NodeStatus.Cancelled
         self._cascade_skip()

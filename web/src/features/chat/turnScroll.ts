@@ -103,12 +103,32 @@ export interface ReadingAnchor {
 }
 
 /** 由当前位置算出可持久化的锚点；找不到对应轮时返回 null。 */
+/**
+ * 实际「正在读第几轮」：贴底时一律算最后一轮。
+ *
+ * 只看阅读线会在短轮次上出错——内容不多时滚到底部，96px 阅读线仍停在上一轮，
+ * 顶栏计数落后（读完最后一轮却显示「第 4 / 6 轮」）。贴底=在看最新，与
+ * `showBackToLatest` 的口径一致。
+ */
+export function activeTurnAt(
+  offsets: TurnOffset[],
+  scrollTop: number,
+  distanceToBottom: number,
+): string | null {
+  if (offsets.length === 0) return null
+  if (distanceToBottom <= STICK_THRESHOLD_PX) return offsets[offsets.length - 1].turnId
+  return activeTurnIdFromOffsets(offsets, scrollTop)
+}
+
 export function anchorFromOffsets(
   offsets: TurnOffset[],
   scrollTop: number,
-  readingOffset: number = READING_OFFSET_PX,
+  distanceToBottom?: number,
 ): ReadingAnchor | null {
-  const turnId = activeTurnIdFromOffsets(offsets, scrollTop, readingOffset)
+  const turnId =
+    distanceToBottom === undefined
+      ? activeTurnIdFromOffsets(offsets, scrollTop)
+      : activeTurnAt(offsets, scrollTop, distanceToBottom)
   if (!turnId) return null
   const target = offsets.find((offset) => offset.turnId === turnId)
   if (!target) return null

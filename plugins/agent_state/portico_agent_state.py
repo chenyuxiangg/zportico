@@ -1,0 +1,699 @@
+"""agent.state：会话级 todo / goal 工具、goal round 驱动与 prompt 状态。
+
+goal 的语义对齐 DSH 的 `dsh-goal` + `dsh-goal-round-driver`：
+
+- phase / rounds / max_rounds / revision 持久化；调用方用 `id + revision` 做
+  compare-and-set，陈旧视图会被拒绝；
+- 「自动续行」权限是**进程本地**的（armed），插件重载或进程重启后全部 disarmed，
+  必须由人在顶层轮次里显式 resume——驱动器不会自行复活工作；
+- 只有 `phase=active` 且 armed、且还有轮次额度时，管线才会在同一会话里自动开
+  下一轮；每轮注入的是 `user` 角色的 `<goal_round>` 指令块（对齐 DSH 的 prompt），
+  不是隐藏的 system 提醒；
+- 模型自己报 blocker 需要同一理由连续若干轮（`blocked_after_rounds`，默认 3），
+  否则会被机械拒绝，避免一遇到困难就 blocked。
+"""
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from portico.kernel.storage import migrate
+from portico.kernel.tooling import ToolResult, ToolSpec
+from portico.sdk import PluginBase
+
+PLUGIN_ID = "agent.state"
+TodoStatus = Literal["pending", "in_progress", "completed"]
+GoalPhase = Literal["active", "paused", "complete", "blocked"]
+
+#: DSH `dsh-goal` 的默认轮次上限。
+DEFAULT_MAX_GOAL_ROUNDS = 256
+#: DSH `dsh-tool-goal` 的 blocker 连续轮数默认值。
+DEFAULT_BLOCKED_AFTER_ROUNDS = 3
+
+#: 上游因输出长度截断时的 finish_reason：对齐 DSH，这种情况直接停用续行。
+_MAX_TOKEN_REASONS = frozenset({"length", "max_tokens", "max-tokens", "max_output_tokens"})
+
+
+class TodoItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    content: str
+    status: TodoStatus = "pending"
+
+
+class Goal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = ""
+    objective: str
+    phase: GoalPhase = "active"
+    rounds_started: int = 0
+    max_rounds: int = DEFAULT_MAX_GOAL_ROUNDS
+    revision: int = 1
+    blocked_reason: str | None = None
+    blocked_code: str | None = None
+    #: 同一理由连续报 blocker 的轮数（内部策略，不直接给模型）。
+    blocked_streak: int = 0
+    blocked_last_round: int = 0
+
+
+class Config(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    db_name: str = "agent_state.db"
+    #: 未显式指定上限时 create_goal 用的轮次上限（对齐 DSH 的 defaultMaxGoalRounds）。
+    default_max_goal_rounds: int = DEFAULT_MAX_GOAL_ROUNDS
+    #: 模型自行报 blocked 前，同一理由至少要连续出现的轮数。
+    blocked_after_rounds: int = DEFAULT_BLOCKED_AFTER_ROUNDS
+
+
+class AgentStateStore:
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def replace_todos(self, session_id: str, todos: list[TodoItem]) -> list[TodoItem]:
+        with self._conn:
+            self._conn.execute("DELETE FROM todos WHERE session_id = ?", (session_id,))
+            for position, todo in enumerate(todos):
+                self._conn.execute(
+                    "INSERT INTO todos (session_id, position, id, content, status, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, datetime('now'))",
+                    (session_id, position, todo.id, todo.content, todo.status),
+                )
+        return todos
+
+    def list_todos(self, session_id: str) -> list[TodoItem]:
+        rows = self._conn.execute(
+            "SELECT id, content, status FROM todos WHERE session_id = ? ORDER BY position ASC",
+            (session_id,),
+        ).fetchall()
+        return [TodoItem(id=row["id"], content=row["content"], status=row["status"]) for row in rows]
+
+    def get_goal(self, session_id: str) -> Goal | None:
+        row = self._conn.execute("SELECT * FROM goals WHERE session_id = ?", (session_id,)).fetchone()
+        if row is None:
+            return None
+        columns = set(row.keys())
+        return Goal(
+            id=str(row["id"] or session_id),
+            objective=row["objective"],
+            phase=row["phase"],
+            rounds_started=int(row["rounds_started"]),
+            max_rounds=int(row["max_rounds"] or DEFAULT_MAX_GOAL_ROUNDS),
+            revision=int(row["revision"] or 1),
+            blocked_reason=row["blocked_reason"],
+            blocked_code=row["blocked_code"] if "blocked_code" in columns else None,
+            blocked_streak=int(row["blocked_streak"] or 0) if "blocked_streak" in columns else 0,
+            blocked_last_round=(
+                int(row["blocked_last_round"] or 0) if "blocked_last_round" in columns else 0
+            ),
+        )
+
+    def save_goal(self, session_id: str, goal: Goal) -> Goal:
+        now = datetime.now(UTC).isoformat()
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO goals"
+                " (session_id, id, objective, phase, rounds_started, max_rounds, revision,"
+                "  blocked_reason, blocked_code, blocked_streak, blocked_last_round,"
+                "  created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(session_id) DO UPDATE SET id=excluded.id,"
+                " objective=excluded.objective, phase=excluded.phase,"
+                " rounds_started=excluded.rounds_started, max_rounds=excluded.max_rounds,"
+                " revision=excluded.revision, blocked_reason=excluded.blocked_reason,"
+                " blocked_code=excluded.blocked_code, blocked_streak=excluded.blocked_streak,"
+                " blocked_last_round=excluded.blocked_last_round,"
+                " updated_at=excluded.updated_at",
+                (
+                    session_id,
+                    goal.id,
+                    goal.objective,
+                    goal.phase,
+                    goal.rounds_started,
+                    goal.max_rounds,
+                    goal.revision,
+                    goal.blocked_reason,
+                    goal.blocked_code,
+                    goal.blocked_streak,
+                    goal.blocked_last_round,
+                    now,
+                    now,
+                ),
+            )
+        return goal
+
+    def delete_goal(self, session_id: str) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM goals WHERE session_id = ?", (session_id,))
+
+
+def render_goal_round(goal: Goal, round_no: int) -> str:
+    """模型看到的一轮续行指令：对齐 DSH `dsh-goal-round-driver/src/prompt.ts`。"""
+    return (
+        "<goal_round>\n"
+        f"Objective: {json.dumps(goal.objective, ensure_ascii=False)}\n"
+        f"Round: {round_no}/{goal.max_rounds}\n\n"
+        "Continue working toward the objective in this same session. Treat the current workspace, "
+        "tool results, and durable session state as authoritative; inspect them instead of assuming "
+        "earlier narration is still current. Make concrete progress and verify the result. Before "
+        "claiming completion, gather evidence that the whole objective is achieved, read the current "
+        "goal, and mark it complete. If work remains, leave the goal active for the next round. Follow "
+        "the configured goal-tool policy before reporting a blocker.\n"
+        "</goal_round>"
+    )
+
+
+class AgentState:
+    plugin_id = PLUGIN_ID
+
+    def __init__(
+        self,
+        store: AgentStateStore,
+        *,
+        default_max_rounds: int = DEFAULT_MAX_GOAL_ROUNDS,
+        blocked_after_rounds: int = DEFAULT_BLOCKED_AFTER_ROUNDS,
+    ) -> None:
+        self._store = store
+        self._default_max_rounds = max(1, int(default_max_rounds))
+        self._blocked_after_rounds = max(1, int(blocked_after_rounds))
+        #: 续行权限是进程本地的：插件重载/进程重启后这里为空（全部 disarmed）。
+        self._armed: set[str] = set()
+
+    # ---------- todos ----------
+
+    def list_todos(self, session_id: str) -> list[TodoItem]:
+        return self._store.list_todos(session_id)
+
+    def write_todos(self, session_id: str, todos: list[TodoItem]) -> list[TodoItem]:
+        return self._store.replace_todos(session_id, todos)
+
+    def render_todos(self, session_id: str) -> str:
+        todos = self.list_todos(session_id)
+        if not todos:
+            return ""
+        marks = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
+        return "\n".join(["## Current todos", *(f"- {marks[t.status]} {t.content}" for t in todos)])
+
+    # ---------- goal：读 ----------
+
+    def get_goal(self, session_id: str) -> Goal | None:
+        return self._store.get_goal(session_id)
+
+    def is_armed(self, session_id: str) -> bool:
+        return session_id in self._armed
+
+    def goal_view(self, session_id: str) -> dict[str, Any]:
+        """工具返回值：没有 goal 时是 `{"goal": null}`（对齐 DSH）。"""
+        goal = self.get_goal(session_id)
+        if goal is None:
+            return {"goal": None}
+        return {"goal": self._goal_payload(goal, self.is_armed(session_id))}
+
+    def _goal_payload(self, goal: Goal, armed: bool) -> dict[str, Any]:
+        return {
+            "id": goal.id,
+            "revision": goal.revision,
+            "objective": goal.objective,
+            "phase": goal.phase,
+            "rounds_started": goal.rounds_started,
+            "max_rounds": goal.max_rounds,
+            "blocked_code": goal.blocked_code,
+            "blocked_reason": goal.blocked_reason,
+            "continuation": "armed" if armed else "disarmed",
+        }
+
+    def render_goal(self, session_id: str) -> str:
+        goal = self.get_goal(session_id)
+        if goal is None:
+            return ""
+        armed = self.is_armed(session_id)
+        lines = [
+            "## Current goal",
+            f"- id: {goal.id}",
+            f"- revision: {goal.revision}",
+            f"- objective: {goal.objective}",
+            f"- phase: {goal.phase}",
+            f"- rounds: {goal.rounds_started}/{goal.max_rounds}",
+            f"- continuation: {'armed' if armed else 'disarmed'}",
+        ]
+        if goal.blocked_code or goal.blocked_reason:
+            lines.append(f"- blocked: {goal.blocked_code or 'unknown'} — {goal.blocked_reason or ''}")
+        return "\n".join(lines)
+
+    # ---------- goal：写 ----------
+
+    def _save(self, session_id: str, goal: Goal) -> Goal:
+        return self._store.save_goal(session_id, goal)
+
+    def create_goal(
+        self, session_id: str, *, objective: str, max_rounds: int | None = None
+    ) -> Goal:
+        """创建并 arm。未完成的旧 goal 必须先 edit/pause/block/clear。"""
+        existing = self.get_goal(session_id)
+        if existing is not None and existing.phase != "complete":
+            raise ValueError(
+                f"已有未完成的 goal（phase={existing.phase}）；先 edit/pause/block/clear 它，"
+                "或等它 complete 之后再创建"
+            )
+        goal = Goal(
+            id=uuid4().hex,
+            objective=objective,
+            phase="active",
+            rounds_started=0,
+            max_rounds=int(max_rounds) if max_rounds else self._default_max_rounds,
+            revision=1,
+        )
+        self._save(session_id, goal)
+        self._armed.add(session_id)
+        return goal
+
+    def update_goal(
+        self,
+        session_id: str,
+        *,
+        goal_id: str,
+        revision: int,
+        action: str,
+        objective: str | None = None,
+        max_rounds: int | None = None,
+        blocked_reason: str | None = None,
+        human: bool = True,
+        goal_round: bool = False,
+    ) -> Goal:
+        """compare-and-set 更新；权限与 blocker 策略对齐 DSH `dsh-tool-goal`。"""
+        goal = self.get_goal(session_id)
+        if goal is None:
+            raise ValueError("当前会话没有 goal；先 create_goal")
+        if goal_id and goal_id != goal.id:
+            raise ValueError(f"goal_id 不匹配：当前是 {goal.id}")
+        if int(revision) != goal.revision:
+            raise ValueError(f"goal revision 已变化（当前 {goal.revision}）；先 get_goal 再更新")
+
+        if action == "edit":
+            self._require_human(human, action)
+            objective = (objective or "").strip()
+            rounds = int(max_rounds) if max_rounds else 0
+            if not objective and rounds <= 0:
+                raise ValueError("edit 至少需要一个有效替换值（objective 或 max_goal_rounds）")
+            changes: dict[str, Any] = {}
+            if objective:
+                changes["objective"] = objective
+            if rounds > 0:
+                changes["max_rounds"] = rounds
+        elif action == "pause":
+            self._require_human(human, action)
+            changes = {"phase": "paused"}
+        elif action == "resume":
+            self._require_human(human, action)
+            if goal.phase == "paused":
+                raise ValueError("paused goal 只能由用户通过 /goal resume 恢复")
+            if goal.phase not in ("active", "blocked"):
+                raise ValueError(f"goal 处于 {goal.phase}，不能 resume")
+            if goal.rounds_started >= goal.max_rounds:
+                raise ValueError("轮次额度已用完，resume 也没有容量")
+            changes = {"phase": "active", "blocked_reason": None, "blocked_code": None}
+        elif action == "complete":
+            if not (human or goal_round):
+                raise ValueError("complete 只能在用户轮次或 goal round 里调用")
+            changes = {"phase": "complete"}
+        elif action == "blocked":
+            if not (human or goal_round):
+                raise ValueError("blocked 只能在用户轮次或 goal round 里调用")
+            changes = self._blocked_changes(
+                session_id, goal, blocked_reason=blocked_reason, human=human
+            )
+        else:
+            raise ValueError(f"未知 goal action：{action}")
+
+        updated = goal.model_copy(update={**changes, "revision": goal.revision + 1})
+        self._save(session_id, updated)
+        if updated.phase in ("complete", "blocked", "paused"):
+            self._armed.discard(session_id)
+        elif updated.phase == "active" and action == "resume":
+            self._armed.add(session_id)
+        return updated
+
+    def _blocked_changes(
+        self,
+        session_id: str,
+        goal: Goal,
+        *,
+        blocked_reason: str | None,
+        human: bool,
+    ) -> dict[str, Any]:
+        reason = (blocked_reason or "").strip()
+        if not reason:
+            raise ValueError("blocked 需要非空的 blocked_reason")
+        if human:
+            return {
+                "phase": "blocked",
+                "blocked_reason": reason,
+                "blocked_code": "human",
+                "blocked_streak": 0,
+            }
+        round_no = goal.rounds_started
+        same_reason = reason == goal.blocked_reason
+        streak = goal.blocked_streak + 1 if same_reason else 1
+        if same_reason and goal.blocked_last_round == round_no:
+            streak = max(1, goal.blocked_streak)
+        if streak < self._blocked_after_rounds:
+            # 先把计数落盘（不涨 revision），下一轮继续累计。
+            self._save(
+                session_id,
+                goal.model_copy(
+                    update={
+                        "blocked_streak": streak,
+                        "blocked_last_round": round_no,
+                        "blocked_reason": reason,
+                    }
+                ),
+            )
+            raise ValueError(
+                f"同一 blocker 需要连续 {self._blocked_after_rounds} 轮才能上报"
+                f"（当前 {streak} 轮）；先继续尝试或换一条路径，不要提前 blocked"
+            )
+        return {
+            "phase": "blocked",
+            "blocked_reason": reason,
+            "blocked_code": "model-reported",
+            "blocked_streak": streak,
+        }
+
+    @staticmethod
+    def _require_human(human: bool, action: str) -> None:
+        if not human:
+            raise ValueError(f"{action} 只能在用户直接发起的轮次里调用")
+
+    def resume_for_human(self, session_id: str) -> Goal:
+        """`/goal resume`：active-but-disarmed 或 blocked 重新启用；paused 也由人恢复。"""
+        goal = self.get_goal(session_id)
+        if goal is None:
+            raise ValueError("当前会话没有 goal")
+        if goal.phase == "complete":
+            raise ValueError("goal 已完成，不能 resume")
+        if goal.rounds_started >= goal.max_rounds:
+            raise ValueError("轮次额度已用完")
+        updated = goal.model_copy(
+            update={
+                "phase": "active",
+                "blocked_reason": None,
+                "blocked_code": None,
+                "blocked_streak": 0,
+                "revision": goal.revision + 1,
+            }
+        )
+        self._save(session_id, updated)
+        self._armed.add(session_id)
+        return updated
+
+    def pause_for_human(self, session_id: str) -> Goal:
+        goal = self.get_goal(session_id)
+        if goal is None:
+            raise ValueError("当前会话没有 goal")
+        updated = goal.model_copy(update={"phase": "paused", "revision": goal.revision + 1})
+        self._save(session_id, updated)
+        self._armed.discard(session_id)
+        return updated
+
+    def clear_goal(self, session_id: str) -> None:
+        self._store.delete_goal(session_id)
+        self._armed.discard(session_id)
+
+    # ---------- goal round driver ----------
+
+    def next_goal_round(self, session_id: str, *, finish_reason: str | None) -> dict[str, Any] | None:
+        """turn 结束时的续行决策。
+
+        返回 `{"action": "continue", ...}` 时由管线把 `<goal_round>` 追加进下一轮请求；
+        返回 `{"action": "blocked", ...}` 只用于留痕（轮次额度用完时写 blocker）；
+        返回 None 表示这一轮就结束。
+        """
+        goal = self.get_goal(session_id)
+        if goal is None:
+            return None
+        if finish_reason in _MAX_TOKEN_REASONS:
+            # 对齐 DSH：max tokens 结束不续行，直接停用续行权限。
+            self._armed.discard(session_id)
+            return None
+        if goal.phase != "active" or session_id not in self._armed:
+            return None
+        if goal.rounds_started >= goal.max_rounds:
+            message = f"Goal reached its configured limit of {goal.max_rounds} rounds."
+            self._save(
+                session_id,
+                goal.model_copy(
+                    update={
+                        "phase": "blocked",
+                        "blocked_code": "round-limit",
+                        "blocked_reason": message,
+                        "revision": goal.revision + 1,
+                    }
+                ),
+            )
+            self._armed.discard(session_id)
+            return {"action": "blocked", "code": "round-limit", "message": message}
+
+        # 上一轮没有报 blocked：连续计数归零。
+        if goal.blocked_last_round < goal.rounds_started:
+            goal = goal.model_copy(update={"blocked_streak": 0})
+        round_no = goal.rounds_started + 1
+        updated = goal.model_copy(
+            update={"rounds_started": round_no, "revision": goal.revision + 1}
+        )
+        self._save(session_id, updated)
+        return {
+            "action": "continue",
+            "round": round_no,
+            "max_rounds": updated.max_rounds,
+            "prompt": render_goal_round(updated, round_no),
+        }
+
+    def pause_on_cancel(self, session_id: str) -> None:
+        """用户取消进行中的轮次：暂停 goal（对齐 DSH 的 cancel → pause）。"""
+        goal = self.get_goal(session_id)
+        if goal is None or goal.phase != "active":
+            return
+        self._save(
+            session_id,
+            goal.model_copy(update={"phase": "paused", "revision": goal.revision + 1}),
+        )
+        self._armed.discard(session_id)
+
+
+class AgentStateProvider:
+    plugin_id = PLUGIN_ID
+
+    def __init__(self, state: AgentState) -> None:
+        self._state = state
+
+    def tools(self) -> list[ToolSpec]:
+        no_args = {"type": "object", "properties": {}, "additionalProperties": False}
+        return [
+            ToolSpec(
+                name="todo_write",
+                description=(
+                    "Replace this session's todo list. Use for multi-step work; keep one item "
+                    "in_progress at a time, and mark completed only after verification."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "todos": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "content": {"type": "string"},
+                                    "status": {
+                                        "type": "string",
+                                        "enum": ["pending", "in_progress", "completed"],
+                                    },
+                                },
+                                "required": ["id", "content", "status"],
+                                "additionalProperties": False,
+                            },
+                        }
+                    },
+                    "required": ["todos"],
+                    "additionalProperties": False,
+                },
+                requires_approval=False,
+                timeout_s=10.0,
+                provider=PLUGIN_ID,
+            ),
+            ToolSpec(
+                name="create_goal",
+                description=(
+                    "Create this session's persisted long-running goal and enable automatic "
+                    "continuation. Only call it from a turn the user directly asked for, and only "
+                    "for work that needs many rounds."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "objective": {"type": "string"},
+                        "max_goal_rounds": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["objective"],
+                    "additionalProperties": False,
+                },
+                requires_approval=False,
+                timeout_s=10.0,
+                provider=PLUGIN_ID,
+            ),
+            ToolSpec(
+                name="get_goal",
+                description="Read the current session goal (null when there is none).",
+                parameters=no_args,
+                requires_approval=False,
+                timeout_s=10.0,
+                provider=PLUGIN_ID,
+            ),
+            ToolSpec(
+                name="update_goal",
+                description=(
+                    "Update the goal with its exact id and revision. complete/blocked must reflect "
+                    "verified evidence; a model-reported blocker is rejected until the same reason "
+                    "has persisted for several rounds."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "goal_id": {"type": "string"},
+                        "revision": {"type": "integer", "minimum": 1},
+                        "action": {
+                            "type": "string",
+                            "enum": ["edit", "pause", "resume", "complete", "blocked"],
+                        },
+                        "objective": {"type": "string"},
+                        "max_goal_rounds": {"type": "integer", "minimum": 1},
+                        "blocked_reason": {"type": "string"},
+                    },
+                    "required": ["goal_id", "revision", "action"],
+                    "additionalProperties": False,
+                },
+                requires_approval=False,
+                timeout_s=10.0,
+                provider=PLUGIN_ID,
+            ),
+        ]
+
+    async def execute(self, name: str, arguments: dict[str, Any], *, context: Any = None) -> Any:
+        context = context or {}
+        session_id = str(context.get("session_id") or "")
+        if not session_id:
+            raise ValueError("agent state 工具需要 session_id")
+        human = bool(context.get("human"))
+        goal_round = bool(context.get("goal_round"))
+        if name == "todo_write":
+            raw = arguments.get("todos")
+            if not isinstance(raw, list):
+                raise ValueError("todos 必须是数组")
+            try:
+                todos = [TodoItem.model_validate(item) for item in raw]
+            except ValidationError as exc:
+                raise ValueError(f"todos 参数非法：{exc}") from exc
+            if len({todo.id for todo in todos}) != len(todos):
+                raise ValueError("todo id 必须唯一")
+            saved = self._state.write_todos(session_id, todos)
+            return ToolResult(
+                value=json.dumps([t.model_dump() for t in saved], ensure_ascii=False),
+                meta={"todos": [t.model_dump() for t in saved], "count": len(saved)},
+            )
+        if name == "create_goal":
+            if not human:
+                raise ValueError("create_goal 只能在用户直接发起的轮次里调用")
+            objective = str(arguments.get("objective") or "").strip()
+            if not objective:
+                raise ValueError("objective 不能为空")
+            max_rounds = arguments.get("max_goal_rounds")
+            goal = self._state.create_goal(
+                session_id,
+                objective=objective,
+                max_rounds=int(max_rounds) if max_rounds is not None else None,
+            )
+            return ToolResult(
+                value=json.dumps(self._state.goal_view(session_id), ensure_ascii=False),
+                meta={"goal": self._state._goal_payload(goal, self._state.is_armed(session_id))},
+            )
+        if name == "get_goal":
+            return ToolResult(
+                value=json.dumps(self._state.goal_view(session_id), ensure_ascii=False),
+                meta=self._state.goal_view(session_id),
+            )
+        if name == "update_goal":
+            if not (human or goal_round):
+                raise ValueError("update_goal 只能在用户轮次或 goal round 里调用")
+            goal = self._state.update_goal(
+                session_id,
+                goal_id=str(arguments.get("goal_id") or ""),
+                revision=int(arguments.get("revision") or 0),
+                action=str(arguments.get("action") or ""),
+                objective=str(arguments.get("objective") or "") or None,
+                max_rounds=(
+                    int(arguments["max_goal_rounds"])
+                    if arguments.get("max_goal_rounds") is not None
+                    else None
+                ),
+                blocked_reason=(
+                    str(arguments.get("blocked_reason") or "") or None
+                ),
+                human=human,
+                goal_round=goal_round,
+            )
+            return ToolResult(
+                value=json.dumps(self._state.goal_view(session_id), ensure_ascii=False),
+                meta={"goal": self._state._goal_payload(goal, self._state.is_armed(session_id))},
+            )
+        raise KeyError(f"未知 agent state 工具：{name}")
+
+
+class Plugin(PluginBase):
+    config_model = Config
+
+    def __init__(self) -> None:
+        self._conn: Any = None
+        self._state: AgentState | None = None
+        self._provider: AgentStateProvider | None = None
+
+    async def setup(self, ctx: Any) -> None:
+        conn = ctx.storage.sqlite(name=ctx.config.db_name)
+        try:
+            migrate(conn, ctx.plugin_id, Path(__file__).parent / "migrations")
+        except Exception:
+            conn.close()
+            raise
+        self._conn = conn
+        store = AgentStateStore(conn)
+        self._state = AgentState(
+            store,
+            default_max_rounds=ctx.config.default_max_goal_rounds,
+            blocked_after_rounds=ctx.config.blocked_after_rounds,
+        )
+        self._provider = AgentStateProvider(self._state)
+        ctx.capabilities.provide("agent_state", self._state, priority=10)
+        ctx.capabilities.provide("tool_provider", self._provider, priority=40)
+
+    async def teardown(self) -> None:
+        self._state = None
+        self._provider = None
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+
+__all__ = [
+    "AgentState",
+    "AgentStateProvider",
+    "AgentStateStore",
+    "Config",
+    "Goal",
+    "Plugin",
+    "TodoItem",
+    "render_goal_round",
+]

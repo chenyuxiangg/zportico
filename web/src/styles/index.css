@@ -283,6 +283,51 @@ select:focus-visible {
   color: var(--ade-ink-3);
 }
 
+/* Diff 视图：行号 + 正文两列；整行着色，长行折行 */
+.ade-diff-row {
+  display: grid;
+  grid-template-columns: 3.25rem 3.25rem minmax(0, 1fr);
+  align-items: start;
+}
+
+.ade-diff-row > .ln {
+  padding-right: 0.5rem;
+  color: var(--ade-ink-3);
+  text-align: right;
+  user-select: none;
+}
+
+.ade-diff-row > .code {
+  padding-right: 0.75rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ade-diff-row.add {
+  background: color-mix(in srgb, var(--ade-ok) 8%, transparent);
+}
+
+.ade-diff-row.add > .code {
+  color: var(--ade-ok);
+}
+
+.ade-diff-row.del {
+  background: color-mix(in srgb, var(--ade-bad) 8%, transparent);
+}
+
+.ade-diff-row.del > .code {
+  color: var(--ade-bad);
+}
+
+.ade-diff-row.hunk {
+  background: var(--ade-surface-2);
+  color: var(--ade-ink-3);
+}
+
+.ade-diff-row.meta {
+  color: var(--ade-ink-3);
+}
+
 /* 数值一律等宽数字，避免跳动（设计 §4.2 #8） */
 .tnum {
   font-variant-numeric: tabular-nums;

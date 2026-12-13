@@ -3,7 +3,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from portico.kernel.config import VendorConfig
+from portico.kernel.errors import ConfigError
 from portico.kernel.registry import ModelRegistry
 
 
@@ -70,3 +73,64 @@ def test_known_deployment_keeps_its_own_base_url(tmp_path: Path) -> None:
 
     deployments = registry.resolve("zhipu/glm-4.7")
     assert deployments[0].base_url == "https://example.test/v4"
+
+
+def test_context_windows_apply_to_alias_deployments(tmp_path: Path) -> None:
+    """`context_windows` 是「按型号配一次」的入口：别名里的部署也吃得到。"""
+    path = _write_registry(
+        tmp_path,
+        "models:\n"
+        "  smart:\n"
+        "    - { provider: volcengine, model: deepseek-v4-1-flash-261017, priority: 1 }\n"
+        "context_windows:\n"
+        "  volcengine/deepseek-v4-1-flash-261017: 262144\n",
+    )
+    registry = ModelRegistry(path)
+    registry.load()
+
+    [deployment] = registry.resolve("smart")
+    assert deployment.caps is not None
+    assert deployment.caps.context_window == 262144
+
+
+def test_deployment_caps_win_over_context_windows(tmp_path: Path) -> None:
+    path = _write_registry(
+        tmp_path,
+        "models:\n"
+        "  smart:\n"
+        "    - { provider: fake, model: fake-model, priority: 1, caps: { context_window: 1000 } }\n"
+        "context_windows:\n"
+        "  fake/fake-model: 200000\n",
+    )
+    registry = ModelRegistry(path)
+    registry.load()
+
+    [deployment] = registry.resolve("smart")
+    assert deployment.caps is not None and deployment.caps.context_window == 1000
+
+
+def test_context_windows_apply_to_direct_provider_model(tmp_path: Path) -> None:
+    """直连 provider/model（没写进 models.yaml）也能用同一份窗口配置。"""
+    path = _write_registry(
+        tmp_path,
+        "models:\n  smart:\n    - { provider: fake, model: fake-model }\n"
+        "context_windows:\n"
+        "  volcengine/deepseek-v4-1-flash-261017: 131072\n",
+    )
+    registry = ModelRegistry(path)
+    registry.load()
+
+    [deployment] = registry.resolve("volcengine/deepseek-v4-1-flash-261017")
+    assert deployment.caps is not None
+    assert deployment.caps.context_window == 131072
+
+
+def test_context_windows_reject_invalid_values(tmp_path: Path) -> None:
+    path = _write_registry(
+        tmp_path,
+        "models:\n  smart:\n    - { provider: fake, model: fake-model }\n"
+        "context_windows:\n  fake/fake-model: not-a-number\n",
+    )
+    registry = ModelRegistry(path)
+    with pytest.raises(ConfigError):
+        registry.load()

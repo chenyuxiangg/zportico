@@ -6,15 +6,18 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .errors import ConfigError
+
+LOGGER = logging.getLogger("portico")
 
 _ENV_RE = re.compile(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -76,8 +79,12 @@ class AgentConfig(BaseModel):
     default_workspace: str = "~/code"
     #: 每会话一个 worktree 的存放位置（相对各仓库根）。
     worktrees_root: str = ".ade/worktrees"
-    #: 0 = 不限制（DSH 风格）；正数 = 可选的硬上限（1–100）。
-    max_rounds: int = 0
+    #: 单个 turn 的输入 token 预算（工具循环里每个模型回合累加）；0 = 不限制。
+    #: 超限时管线停下来把账单与进度讲清楚，等用户回复怎么继续，不自动续跑。
+    max_turn_input_tokens: int = 0
+    #: 单个 turn 的费用预算（币种由 meter 的 pricing.currency 决定）；0 = 不限制。
+    #: 需要配好价目表才有意义；算不出费用时按 token 预算兜底。
+    max_turn_cost: float = 0.0
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     #: zgraph-tool-exec 辅助二进制路径；留空走 PATH，找不到则 fail-closed。
@@ -87,9 +94,17 @@ class AgentConfig(BaseModel):
     #: Linux bash 沙箱：auto（Linux 自动用 bubblewrap）/ bwrap（强制）/ none（不套沙箱）。
     #: macOS 走 zgraph-tool-exec 的 Seatbelt，与此无关。
     bash_sandbox: Literal["auto", "bwrap", "none"] = "auto"
+    #: 沙箱内 bash 是否允许出网。DSH 的沙箱只管文件效果、不限制网络；这里默认对齐：
+    #: 允许 agent 在会话工作区里安装依赖、拉取构建产物。关掉则只保留
+    #: 「工作区可写 + 只读根 + 无网络」的严格边界（旧行为）。
+    sandbox_network: bool = True
     skills_dirs: list[str] = Field(default_factory=list)
     #: 图模型资产加载路径（目录 / glob）；扫描到的 `.json` 图按 id 进入图资产目录。
     graph_paths: list[str] = Field(default_factory=list)
+    #: 子 Agent 工具审批的全局放行模式（设计 manual/auto/partition）。
+    approval_mode: Literal["manual", "auto", "partition", "always"] = "manual"
+    #: partition 模式白名单：命中的工具直接放行，其余一律问；支持 `mcp__*` 通配。
+    auto_approve: list[str] = Field(default_factory=list)
     self_dev: bool = False
     #: self_dev 模式允许合并的目标仓库 URL（启用 self_dev 时必填）。
     self_dev_repo: str = ""
@@ -97,6 +112,15 @@ class AgentConfig(BaseModel):
     #: 每项形如 {name, command, timeout_s?}；留空表示不设门禁。
     quality_gate_commands: list[dict[str, Any]] = Field(default_factory=list)
     quality_gate_timeout_s: int = 900
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_removed_rounds(cls, data: Any) -> Any:
+        """兼容旧配置：max_rounds 已移除（不再有轮次硬上限），读到就忽略。"""
+        if isinstance(data, dict) and "max_rounds" in data:
+            LOGGER.warning("agent.max_rounds 已移除，配置里的这一项被忽略（改用单轮预算）")
+            return {key: value for key, value in data.items() if key != "max_rounds"}
+        return data
 
 
 class PluginConfig(BaseModel):

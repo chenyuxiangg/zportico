@@ -24,6 +24,10 @@ from .errors import Conflict, GatewayError, InvalidRequest, NotFound
 LOCAL_EXCLUDES = (".ade/",)
 
 GIT_TIMEOUT_S = 60.0
+#: 单文件 diff 返回上限：文件树里的 diff 视图，比工具卡 meta.diff 的 20k 宽一些。
+DIFF_MAX_CHARS = 200_000
+#: 未跟踪新文件合成 diff 时最多读这么多字节。
+DIFF_FILE_MAX_BYTES = 1_048_576
 
 
 class WorktreeError(GatewayError):
@@ -52,7 +56,7 @@ class WorktreeStatus:
     status: str
     dirty: bool
     commits_ahead: int
-    files: list[dict[str, Any]]  # {"path", "added", "removed"} from --numstat
+    files: list[dict[str, Any]]  # {"path", "added", "removed"}：工作树相对 merge-base
 
 
 class WorktreeService:
@@ -158,26 +162,33 @@ class WorktreeService:
         ahead_out = self._run(
             "rev-list", "--count", f"{base_ref}..{branch}", cwd=worktree, check=False
         ).strip()
-        files: list[dict[str, Any]] = []
-        numstat = self._run(
-            "diff",
-            "--numstat",
-            self._merge_base(repo, base_ref, branch),
-            "HEAD",
-            cwd=worktree,
-            check=False,
-        )
+        # 与 merge-base 的工作树对比：既包含分支上的提交，也包含尚未提交、尚未
+        # 提交的新文件——agent 刚写出的改动要立刻在右栏可见，不能等 commit。
+        base = self._merge_base(repo, base_ref, branch)
+        numstat = self._run("diff", "--numstat", base, cwd=worktree, check=False)
+        files: dict[str, dict[str, Any]] = {}
         for line in numstat.strip().splitlines():
             parts = line.split("\t")
             if len(parts) == 3:
                 added, removed, file_path = parts
-                files.append(
-                    {
-                        "path": file_path,
-                        "added": int(added) if added.isdigit() else 0,
-                        "removed": int(removed) if removed.isdigit() else 0,
-                    }
-                )
+                files[file_path] = {
+                    "path": file_path,
+                    "added": int(added) if added.isdigit() else 0,
+                    "removed": int(removed) if removed.isdigit() else 0,
+                }
+        # `git diff` 不包含未跟踪文件，单独补上（gitignore 内的不算）。
+        untracked = self._run(
+            "ls-files", "--others", "--exclude-standard", cwd=worktree, check=False
+        )
+        for file_path in untracked.splitlines():
+            file_path = file_path.strip()
+            if not file_path or file_path in files:
+                continue
+            files[file_path] = {
+                "path": file_path,
+                "added": _count_lines(worktree / file_path),
+                "removed": 0,
+            }
         return WorktreeStatus(
             branch=branch,
             base_ref=base_ref,
@@ -185,11 +196,93 @@ class WorktreeService:
             status="active",
             dirty=dirty,
             commits_ahead=int(ahead_out) if ahead_out.isdigit() else 0,
-            files=files,
+            files=[files[path] for path in sorted(files)],
         )
 
     def head_sha(self, worktree: Path) -> str:
         return self._run("rev-parse", "HEAD", cwd=worktree).strip()
+
+    def diff_file(
+        self,
+        *,
+        workspace: Path,
+        path: str,
+        repo: Path | None = None,
+        branch: str | None = None,
+        base_ref: str | None = None,
+    ) -> dict[str, Any]:
+        """返回单个文件的统一 diff（工作树相对基线，包含未提交与未跟踪改动）。
+
+        `path` 必须是相对工作区的路径（由调用方先过 WorkspaceFS 围栏）。
+        带 repo/branch/base_ref 的 worktree 会话用 merge-base 作基线，普通 git 工作区
+        退回 HEAD；不是 git 仓库时抛 WorktreeError，由接口翻译成 400。
+        """
+        if not self.is_git_repo(workspace):
+            raise WorktreeError("会话工作区不是 git 仓库，无法生成 diff")
+        base = (base_ref or "HEAD").strip() or "HEAD"
+        rev = "HEAD"
+        if repo is not None and branch and base_ref:
+            rev = self._merge_base(repo, base_ref, branch)
+            base = base_ref
+        diff = self._run(
+            "diff",
+            "--no-color",
+            "--unified=3",
+            rev,
+            "--",
+            path,
+            cwd=workspace,
+            check=False,
+        )
+        untracked = False
+        if not diff.strip():
+            listed = self._run(
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--",
+                path,
+                cwd=workspace,
+                check=False,
+            ).strip()
+            if listed:
+                untracked = True
+                diff = self._untracked_diff(workspace / path, path)
+        added = sum(
+            1 for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")
+        )
+        removed = sum(
+            1 for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")
+        )
+        truncated = len(diff) > DIFF_MAX_CHARS
+        if truncated:
+            diff = diff[:DIFF_MAX_CHARS] + "\n…[diff 已截断]"
+        return {
+            "path": path,
+            "base": base,
+            "diff": diff,
+            "added": added,
+            "removed": removed,
+            "untracked": untracked,
+            "truncated": truncated,
+        }
+
+    def _untracked_diff(self, target: Path, path: str) -> str:
+        """未跟踪文件不会出现在 git diff 里：按「全部新增」合成一段统一 diff。"""
+        try:
+            with target.open("rb") as handle:
+                data = handle.read(DIFF_FILE_MAX_BYTES)
+        except OSError:
+            return ""
+        if b"\0" in data[:8192]:
+            return f"--- /dev/null\n+++ b/{path}\nBinary file"
+        text = data.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        out = ["--- /dev/null", f"+++ b/{path}", f"@@ -0,0 +1,{len(lines)} @@"]
+        out.extend(f"+{line}" for line in lines)
+        if text and not text.endswith("\n"):
+            out.append("\\ No newline at end of file")
+        return "\n".join(out)
 
     def run_quality_gate(
         self,
@@ -295,3 +388,19 @@ def _tail(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return "…[输出已截断]…\n" + text[-limit:]
+
+
+#: 统计新文件行数时最多读这么多字节；更大的文件只按已读部分计。
+_LINE_COUNT_LIMIT = 4 * 1024 * 1024
+
+
+def _count_lines(path: Path) -> int:
+    """新文件的行数：二进制文件按 0 计，避免把图片当成上万行改动。"""
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(_LINE_COUNT_LIMIT)
+    except OSError:
+        return 0
+    if not data or b"\x00" in data:
+        return 0
+    return data.count(b"\n") + (0 if data.endswith(b"\n") else 1)

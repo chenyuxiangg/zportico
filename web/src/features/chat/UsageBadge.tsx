@@ -10,7 +10,7 @@ export function UsageBadge({ usage }: UsageBadgeProps) {
   if (!usage) return null
   const input = formatTokens(usage.input_tokens)
   const output = formatTokens(usage.output_tokens)
-  const cost = formatCost(usage.cost_usd)
+  const cost = formatCost(usage.cost_usd, usage.cost_currency)
   return (
     <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-3">
       <span>输入 {input}</span>

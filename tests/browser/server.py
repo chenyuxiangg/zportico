@@ -26,26 +26,95 @@ API_DIR = REPO / "plugins" / "api_v1"
 SSE_DIR = REPO / "plugins" / "stream_sse"
 TOOL_DIR = REPO / "plugins" / "tool_runtime"
 CODE_DIR = REPO / "plugins" / "tools_code"
+PRESENT_DIR = REPO / "plugins" / "tools_present"
 WEB_DIR = REPO / "plugins" / "web_static"
 
 PORT = int(os.environ.get("E2E_PORT", "8798"))
 PASSWORD = os.environ.get("PORTICO_AUTH_PASSWORD", "e2e-password")
 
 
+def _call_id(prefix: str) -> str:
+    """每次调用生成唯一 call_id：审批记录按 call_id 全局落库，测试间不能复用。"""
+    return f"call_e2e_{prefix}_{uuid.uuid4().hex[:8]}"
+
+
 class E2EFakeLLM(FakeLLMProvider):
     async def stream(self, req):  # type: ignore[override]
         self.requests.append(req)
-        prompt = "\n".join(item.text() for item in req.items if item.role == "user")
+        # 只看真正的用户输入，忽略 runtime context / instructions 注入消息
+        prompt = ""
+        for item in reversed(req.items):
+            if item.role != "user":
+                continue
+            text = item.text()
+            if text.startswith("Current runtime context") or text.startswith("<system-reminder>"):
+                continue
+            prompt = text
+            break
         has_tool_result = any(
             item.type == "function_call_output" or item.role == "tool" for item in req.items
         )
         yield StreamEvent(type="start", model="fake-model", provider="fake")
-        if "approval" in prompt and not has_tool_result:
-            # call_id 必须每次唯一：审批记录按 call_id 落库，复用同一个 id 会让
-            # 上一轮（甚至上一个会话）的「已批准」命中缓存，再也不弹审批卡。
+        called = {
+            item.name for item in req.items if item.type == "function_call" and item.name
+        }
+        if "htmlwrite" in prompt and not has_tool_result:
             yield StreamEvent(
                 type="tool_call.done",
-                call_id=f"call_e2e_approval_{uuid.uuid4().hex[:8]}",
+                call_id=_call_id("htmlwrite"),
+                name="write",
+                arguments={
+                    "path": "preview.html",
+                    "content": (
+                        "<!doctype html><html><body><h1>Hello Preview</h1>"
+                        "<p id=\"ok\">rendered-in-iframe</p></body></html>"
+                    ),
+                },
+                raw={"requires_approval": True},
+            )
+            yield StreamEvent(type="end", finish_reason="tool_calls")
+            return
+        if "htmlpresent" in prompt:
+            if not has_tool_result:
+                yield StreamEvent(
+                    type="tool_call.done",
+                    call_id=_call_id("htmlpresent_write"),
+                    name="write",
+                    arguments={
+                        "path": "preview.html",
+                        "content": (
+                            "<!doctype html><html><body><h1>Hello Preview</h1>"
+                            "<p id=\"ok\">rendered-in-iframe</p></body></html>"
+                        ),
+                    },
+                    raw={"requires_approval": True},
+                )
+                yield StreamEvent(type="end", finish_reason="tool_calls")
+                return
+            if "present" not in called:
+                yield StreamEvent(
+                    type="tool_call.done",
+                    call_id=_call_id("htmlpresent"),
+                    name="present",
+                    arguments={"path": "preview.html", "title": "HTML 预览"},
+                    raw={"requires_approval": False},
+                )
+                yield StreamEvent(type="end", finish_reason="tool_calls")
+                return
+        if "diffwrite" in prompt and not has_tool_result:
+            yield StreamEvent(
+                type="tool_call.done",
+                call_id=_call_id("diffwrite"),
+                name="write",
+                arguments={"path": "demo.txt", "content": "hello\ndiff\n"},
+                raw={"requires_approval": True},
+            )
+            yield StreamEvent(type="end", finish_reason="tool_calls")
+            return
+        if "approval" in prompt and not has_tool_result:
+            yield StreamEvent(
+                type="tool_call.done",
+                call_id=_call_id("approval"),
                 name="write",
                 arguments={"path": "e2e.txt", "content": "approved\n"},
                 raw={"requires_approval": True},
@@ -86,7 +155,6 @@ async def prepare() -> tuple[PluginHarness, object]:
         "agent:\n"
         "  allowed_roots:\n    - {code}\n"
         "  default_workspace: {code}\n"
-        "  max_rounds: 0\n"
         "  self_dev: false\n".format(root=root, dist=REPO / "web" / "dist", models=models, code=code),
         encoding="utf-8",
     )
@@ -113,7 +181,7 @@ async def prepare() -> tuple[PluginHarness, object]:
     await harness.kernel.startup(app)
     for name, directory in (
         ("api", API_DIR), ("sse", SSE_DIR), ("tools", TOOL_DIR),
-        ("code", CODE_DIR), ("web", WEB_DIR),
+        ("code", CODE_DIR), ("present", PRESENT_DIR), ("web", WEB_DIR),
     ):
         print(f"e2e: load {name}", flush=True)
         await harness.load(directory)

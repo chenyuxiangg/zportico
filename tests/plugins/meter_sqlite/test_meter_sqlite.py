@@ -529,3 +529,30 @@ async def test_disabled_plugin_does_not_break_chat(make_meter):
 
         rows = _rows(h, "SELECT request_id FROM usage_events")
         assert [row["request_id"] for row in rows] == ["req_before"]
+
+
+async def test_cost_is_written_back_with_configured_currency(make_meter):
+    """成本要写回响应（turn 卡片读它），并且带币种——账单不能只显示 $。"""
+    async with make_meter(db_name=DB_NAME, pricing=PRICING, currency="CNY") as h:
+        completed: list[dict[str, Any]] = []
+        h.kernel.events.subscribe("llm.completed", lambda name, payload: completed.append(payload))
+        req = make_request(id="req_cost", model="smart")
+        [ev async for ev in h.kernel.stream_chat(req, make_rc(request_id="req_cost"))]
+        await h.kernel.drain()
+
+        usage = completed[0]["usage"]
+        # 10 输入 × 3 + 2 输出 × 15 = 6e-05（单位：每 1M token）
+        assert usage["cost_usd"] == pytest.approx(0.00006)
+        assert usage["cost_currency"] == "CNY"
+
+        summary = await _meter(h).summary()
+        assert summary["totals"]["currency"] == "CNY"
+        rows = _rows(h, "SELECT cost_usd FROM usage_events")
+        assert rows[0]["cost_usd"] == pytest.approx(0.00006)
+
+
+async def test_currency_defaults_to_usd(make_meter):
+    async with make_meter(db_name=DB_NAME, pricing=PRICING) as h:
+        assert _meter(h).currency == "USD"
+        summary = await _meter(h).summary()
+        assert summary["totals"]["currency"] == "USD"

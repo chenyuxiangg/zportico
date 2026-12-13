@@ -36,6 +36,23 @@ async function distanceToBottom(page: Page): Promise<number> {
   })
 }
 
+/**
+ * 某一轮被「带到阅读线」：顶对齐到 ~96px 阅读线，**或者**已经贴底。
+ *
+ * 会话内容不够长时，最后几轮下方没有足够内容把它顶上来（滚动到顶也会被
+ * 浏览器夹在最大 scrollTop），此时贴底才是正确结果，不该按固定像素判定。
+ */
+async function expectTurnAligned(page: Page, turnId: string, tolerance = 140): Promise<void> {
+  await expect
+    .poll(async () => {
+      const top = await distanceToTop(page, turnId)
+      const bottom = await distanceToBottom(page)
+      if (top < tolerance || bottom <= 80) return 'ok'
+      return `top=${Math.round(top)} bottom=${Math.round(bottom)}`
+    })
+    .toBe('ok')
+}
+
 async function turnIds(page: Page): Promise<string[]> {
   return page.evaluate(() =>
     Array.from(document.querySelectorAll<HTMLElement>('[data-chat-scroll] [data-turn-id]')).map(
@@ -54,7 +71,7 @@ test('从轮次列表跳到第 3 轮', async ({ page }) => {
   await page.getByRole('button', { name: /当前第 \d+ 轮/ }).click()
   await page.getByRole('menuitem', { name: /^第 3 轮/ }).click()
 
-  await expect.poll(async () => distanceToTop(page, ids[2])).toBeLessThan(120)
+  await expectTurnAligned(page, ids[2], 120)
   await expect(page.getByRole('button', { name: /当前第 3 轮/ })).toBeVisible()
   // 轮次列表搜索：14 轮时出现搜索框
   await page.getByRole('button', { name: /当前第 \d+ 轮/ }).click()
@@ -73,11 +90,11 @@ test('跳转后位置稳定，发新消息才回到底部', async ({ page }) => 
 
   await page.getByRole('button', { name: /当前第 \d+ 轮/ }).click()
   await page.getByRole('menuitem', { name: /^第 2 轮/ }).click()
-  await expect.poll(async () => distanceToTop(page, ids[1])).toBeLessThan(120)
+  await expectTurnAligned(page, ids[1], 120)
 
   // 停在历史里：不需要「回到最新」以外的任何自动滚动
   await page.waitForTimeout(1200)
-  expect(await distanceToTop(page, ids[1])).toBeLessThan(140)
+  await expectTurnAligned(page, ids[1])
   await expect(page.getByRole('button', { name: '回到最新' })).toBeVisible()
 
   // 自己发新消息是明确的「我要看最新」意图：恢复跟随
@@ -95,7 +112,7 @@ test('上一轮 / 下一轮按钮按当前位置移动', async ({ page }) => {
   expect(start).toBeGreaterThan(1)
   await page.getByRole('button', { name: '上一轮' }).click()
   await expect.poll(currentTurnIndex.bind(null, page)).toBe(start - 1)
-  expect(await distanceToTop(page, ids[start - 2])).toBeLessThan(140)
+  await expectTurnAligned(page, ids[start - 2])
 
   await page.getByRole('button', { name: '下一轮' }).click()
   await expect.poll(currentTurnIndex.bind(null, page)).toBe(start)
@@ -133,7 +150,7 @@ test('手机宽度不横向溢出，抽屉可选轮次', async ({ page }) => {
   await expect(drawer).toBeVisible()
   await drawer.getByRole('menuitem', { name: /^第 2 轮/ }).click()
   await expect(drawer).toHaveCount(0)
-  await expect.poll(async () => distanceToTop(page, ids[1])).toBeLessThan(140)
+  await expectTurnAligned(page, ids[1])
 })
 
 test('键盘：Alt+↑ 上一轮、G 回最新', async ({ page }) => {
@@ -174,7 +191,7 @@ test('桌面右缘轮次轨：hover 出摘要，点击跳转，不压正文', as
   await expect(page.getByRole('tooltip')).toContainText('第 1 轮')
   await firstTick.click()
   await expect(page.getByRole('button', { name: /当前第 1 轮/ })).toBeVisible()
-  expect(await distanceToTop(page, ids[0])).toBeLessThan(140)
+  await expectTurnAligned(page, ids[0])
 })
 
 test('刷新后回到上次读到的那一轮', async ({ page }) => {
@@ -183,12 +200,12 @@ test('刷新后回到上次读到的那一轮', async ({ page }) => {
 
   await page.getByRole('button', { name: /当前第 \d+ 轮/ }).click()
   await page.getByRole('menuitem', { name: /^第 3 轮/ }).click()
-  await expect.poll(async () => distanceToTop(page, ids[2])).toBeLessThan(120)
+  await expectTurnAligned(page, ids[2], 120)
   // 等阅读锚点节流写入 localStorage
   await page.waitForTimeout(600)
 
   await page.reload()
   await expect(page.locator('#composer')).toBeEnabled()
-  await expect.poll(async () => distanceToTop(page, ids[2])).toBeLessThan(200)
+  await expectTurnAligned(page, ids[2], 200)
   await expect(page.getByRole('button', { name: '回到最新' })).toBeVisible()
 })

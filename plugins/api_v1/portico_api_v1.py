@@ -27,7 +27,7 @@ from typing import Any, Literal, NamedTuple
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from portico_api_v1_graph import register_graph_routes
 from portico_api_v1_store import SessionStore, new_id
@@ -55,7 +55,7 @@ from portico.kernel.errors import (
 from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS, is_sensitive_path
 from portico.kernel.graph import GRAPH_ENGINE_CAPABILITY
 from portico.kernel.plugins import affected_plugin_ids
-from portico.kernel.prompt import build_system_blocks
+from portico.kernel.prompt import ORDER_RUNTIME_CONTEXT, build_prompt_plan
 from portico.kernel.settings import SettingsError
 from portico.kernel.storage import migrate
 from portico.kernel.tooling import (
@@ -85,6 +85,11 @@ LOGGER = logging.getLogger("portico.plugin.api.v1")
 
 #: 用户没管审批就发了新消息时，悬空的工具调用收口成这句话。
 DANGLING_REASON = "这次工具调用没有等到确认，已取消。"
+COMPACTION_PREAMBLE = (
+    "This is an automatically generated checkpoint condensing an earlier span of the "
+    "conversation to free up context. Treat the captured context as established background "
+    "and build on it without restating it. Continue the task directly from the messages that follow."
+)
 
 #: 工具循环里后续各轮的请求留痕用这个序号起点：事件流的 seq 与 SSE 帧 id 对齐
 #: （从 1 递增），这些行排在全部响应事件之后，按轮次升序，回放时不会打乱顺序。
@@ -578,6 +583,14 @@ class StopRequest(BaseModel):
     session_id: str | None = None
 
 
+class GoalActionRequest(BaseModel):
+    """人工控制 goal：resume / pause / clear。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["resume", "pause", "clear"]
+
+
 class VendorsUpdate(BaseModel):
     """整体替换厂商表。字段合法性由内核写入器校验。"""
 
@@ -593,6 +606,8 @@ class ModelsUpdate(BaseModel):
 
     models: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     routing: dict[str, Any] | None = None
+    #: 按型号配的上下文窗口（provider/model → tokens）；不给就不动这一节。
+    context_windows: dict[str, Any] | None = None
 
 
 class SecretUpdate(BaseModel):
@@ -695,13 +710,21 @@ class AgentSettingsOut(BaseModel):
     allowed_roots: list[str] = Field(default_factory=list)
     default_workspace: str = ""
     worktrees_root: str = ".ade/worktrees"
-    max_rounds: int = 0  # 0 = 不限制（DSH 风格）
+    #: 单轮输入 token 预算；0 = 不限制。超限暂停并把账单/进度讲清楚。
+    max_turn_input_tokens: int = 0
+    #: 单轮费用预算（币种由 meter 的 pricing.currency 决定）；0 = 不限制。
+    max_turn_cost: float = 0.0
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     allow_bash_sandbox: bool = True
     bash_sandbox: Literal["auto", "bwrap", "none"] = "auto"
+    #: 沙箱内 bash 是否允许出网；默认 true（对齐 DSH：沙箱只管文件效果）。
+    sandbox_network: bool = True
     zgraph_tool_bin: str = ""
     skills_dirs: list[str] = Field(default_factory=list)
+    graph_paths: list[str] = Field(default_factory=list)
+    approval_mode: Literal["manual", "auto", "partition", "always"] = "manual"
+    auto_approve: list[str] = Field(default_factory=list)
     quality_gate_commands: list[dict[str, Any]] = Field(default_factory=list)
     quality_gate_timeout_s: int = 900
     self_dev: bool = False
@@ -723,6 +746,8 @@ class ModelsOut(BaseModel):
     aliases: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     routing: dict[str, Any] = Field(default_factory=dict)
     default: str | None = None
+    #: `models.yaml` 顶层按型号配的上下文窗口（provider/model → tokens）。
+    context_windows: dict[str, int] = Field(default_factory=dict)
 
 
 class SessionOut(BaseModel):
@@ -830,13 +855,24 @@ class FileContentOut(BaseModel):
     truncated: bool = False
 
 
+class FileDiffOut(BaseModel):
+    path: str
+    base: str
+    diff: str
+    added: int = 0
+    removed: int = 0
+    untracked: bool = False
+    truncated: bool = False
+
+
 class TurnUsageOut(BaseModel):
     turn_id: str
     input_tokens: int = 0
     output_tokens: int = 0
     reasoning_tokens: int = 0
     cached_tokens: int = 0
-    cost_usd: float = 0.0
+    #: 没配价格时为空（界面显示「—」），不能当成免费。
+    cost_usd: float | None = None
     steps: int = 0
     created_at: str = ""
 
@@ -1292,6 +1328,7 @@ class Plugin(PluginBase):
                 aliases=described.get("aliases") or {},
                 routing=routing,
                 default=routing.get("default"),
+                context_windows=described.get("context_windows") or {},
             )
 
         @router.get("/projects", response_model=ProjectsOut, summary="项目列表")
@@ -1609,6 +1646,65 @@ class Plugin(PluginBase):
             )
 
         @router.get(
+            "/sessions/{session_id}/diff",
+            response_model=FileDiffOut,
+            summary="单个文件的统一 diff（工作树相对基线，含未提交/未跟踪）",
+            responses=ERROR_RESPONSES,
+        )
+        async def file_diff(
+            request: Request,
+            session_id: str,
+            path: str = Query(..., description="相对工作区的文件路径"),
+        ) -> FileDiffOut:
+            del request
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise NotFound(f"未知会话：{session_id}")
+            workspace = session.get("workspace")
+            if not workspace:
+                raise InvalidRequest("会话未绑定工作区，没有 diff 可看。")
+            fs = WorkspaceFS(workspace)
+            target = fs.resolve(path)
+            if target.is_dir():
+                raise InvalidRequest("目标是目录，不能查看单文件 diff")
+            rel = str(target.relative_to(fs.root))
+            repo = Path(session["repo"]) if session.get("repo") else None
+            data = await asyncio.to_thread(
+                self.worktrees.diff_file,
+                workspace=Path(workspace),
+                path=rel,
+                repo=repo,
+                branch=session.get("branch"),
+                base_ref=session.get("base_ref"),
+            )
+            return FileDiffOut(**data)
+
+        @router.get(
+            "/sessions/{session_id}/download",
+            summary="下载工作区文件（present 交付卡片）",
+            responses=ERROR_RESPONSES,
+        )
+        async def download_file(
+            request: Request,
+            session_id: str,
+            path: str = Query(..., description="相对工作区的文件路径"),
+        ) -> FileResponse:
+            del request
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise NotFound(f"未知会话：{session_id}")
+            workspace = session.get("workspace")
+            if not workspace:
+                raise InvalidRequest("会话未绑定工作区，没有文件可下载。")
+            if is_sensitive_path(path):
+                raise PermissionDenied("不能下载敏感文件。")
+            fs = WorkspaceFS(workspace)
+            target = fs.resolve(path)
+            if not target.is_file():
+                raise InvalidRequest(f"目标不是文件：{path}")
+            return FileResponse(path=target, filename=target.name)
+
+        @router.get(
             "/sessions/{session_id}/worktree",
             response_model=WorktreeStatusOut,
             summary="会话的 worktree 状态（分支 / 脏标记 / diff 统计）",
@@ -1784,6 +1880,115 @@ class Plugin(PluginBase):
                     tool_runtime.purge_session(session_id)
             return Response(status_code=204)
 
+        @router.post(
+            "/sessions/{session_id}/compact",
+            summary="手动压缩会话（/compact）",
+            responses=ERROR_RESPONSES,
+        )
+        async def compact_session(request: Request, session_id: str) -> dict[str, Any]:
+            del request
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise NotFound(f"未知会话：{session_id}")
+            rows = self.store.message_rows(session_id)
+            keep = 8
+            if len(rows) <= keep:
+                raise InvalidRequest("没有可压缩的历史：至少需要超过保留窗口的消息")
+            keep_from = max(1, len(rows) - keep)
+            while keep_from < len(rows) and rows[keep_from]["role"] != "user":
+                keep_from += 1
+            if keep_from >= len(rows):
+                keep_from = len(rows) - 1
+            old_rows = rows[:keep_from]
+            if not old_rows:
+                raise InvalidRequest("没有可压缩的历史")
+            all_history = [Item(**entry) for entry in self.store.history_items(session_id)]
+            old_items = all_history[: len(old_rows)]
+            tool_names: list[str] = []
+            with contextlib.suppress(Exception):
+                tool_names = [spec.name for spec in self._tool_runtime().list_tools()]
+            prompt_plan = build_prompt_plan(
+                workspace=str(session["workspace"]) if session.get("workspace") else None,
+                tools=tool_names or None,
+            )
+            meta: dict[str, Any] = {}
+            if session.get("workspace"):
+                meta["workspace"] = session["workspace"]
+            req = CanonicalRequest(
+                id=f"{session_id}:manual-compact",
+                trace_id=f"{session_id}:manual-compact",
+                conversation_id=session_id,
+                model=session.get("model") or self._default_model() or "",
+                items=[*prompt_plan.context_items, *old_items],
+                tools=[],
+                stream=False,
+                metadata=meta,
+                system_blocks=prompt_plan.system_blocks,
+            )
+            deployment = await self._ctx.runtime.pipeline.route(req)
+            req = req.for_deployment(deployment)
+            compactor = self._ctx.capabilities.get("context_compactor")
+            if compactor is None or not hasattr(compactor, "summarize_items"):
+                raise GatewayError(
+                    "上下文压缩能力未启用，无法执行 /compact",
+                    code="not_implemented",
+                    status=501,
+                )
+            summary = await compactor.summarize_items(req, old_items, deployment)
+            if not summary:
+                raise InvalidRequest("当前模型未能生成有效压缩摘要")
+            cutoff = int(old_rows[-1]["seq"])
+            self.store.set_compaction(session_id, summary=summary, through_seq=cutoff)
+            return {
+                "summary": summary,
+                "through_seq": cutoff,
+                "dropped_items": len(old_rows),
+            }
+
+        @router.get(
+            "/sessions/{session_id}/goal",
+            summary="当前会话 goal（续轮状态）",
+            responses=ERROR_RESPONSES,
+        )
+        async def get_goal(request: Request, session_id: str) -> dict[str, Any]:
+            del request
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            state = self._ctx.capabilities.get("agent_state")
+            goal = state.get_goal(session_id) if state is not None else None
+            return {
+                "goal": goal.model_dump() if goal is not None else None,
+                "armed": bool(state.is_armed(session_id)) if state is not None else False,
+            }
+
+        @router.post(
+            "/sessions/{session_id}/goal",
+            summary="人工控制 goal（resume / pause / clear）",
+            responses=ERROR_RESPONSES,
+        )
+        async def goal_action(request: Request, session_id: str, body: GoalActionRequest) -> dict[str, Any]:
+            _require_local_origin(request)
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            state = self._ctx.capabilities.get("agent_state")
+            if state is None:
+                raise GatewayError(
+                    "agent state 插件未启用，无法操作 goal",
+                    code="not_implemented",
+                    status=501,
+                )
+            if body.action == "resume":
+                goal = state.resume_for_human(session_id)
+            elif body.action == "pause":
+                goal = state.pause_for_human(session_id)
+            else:
+                state.clear_goal(session_id)
+                goal = None
+            return {
+                "goal": goal.model_dump() if goal is not None else None,
+                "armed": bool(state.is_armed(session_id)),
+            }
+
         @router.get(
             "/sessions/{session_id}/usage/turns",
             response_model=UsageTurnsOut,
@@ -1794,12 +1999,15 @@ class Plugin(PluginBase):
             if self.store.get_session(session_id) is None:
                 raise NotFound(f"未知会话：{session_id}")
             items = [TurnUsageOut(**row) for row in self.store.usage_by_turn(session_id)]
+            costs = [item.cost_usd for item in items if item.cost_usd is not None]
             totals: dict[str, Any] = {
                 "input_tokens": sum(item.input_tokens for item in items),
                 "output_tokens": sum(item.output_tokens for item in items),
                 "reasoning_tokens": sum(item.reasoning_tokens for item in items),
                 "cached_tokens": sum(item.cached_tokens for item in items),
-                "cost_usd": sum(item.cost_usd for item in items),
+                "cost_usd": sum(costs) if costs else None,
+                "currency": getattr(self._ctx.capabilities.get("meter"), "currency", None)
+                or "USD",
                 "turns": len(items),
             }
             return UsageTurnsOut(items=items, totals=totals)
@@ -1937,6 +2145,7 @@ class Plugin(PluginBase):
                 aliases=described.get("aliases") or {},
                 routing=routing,
                 default=routing.get("default"),
+                context_windows=described.get("context_windows") or {},
             )
 
         # ---------- 配置平面 ----------
@@ -1959,13 +2168,18 @@ class Plugin(PluginBase):
                 allowed_roots=list(agent.allowed_roots),
                 default_workspace=agent.default_workspace,
                 worktrees_root=agent.worktrees_root,
-                max_rounds=agent.max_rounds,
+                max_turn_input_tokens=agent.max_turn_input_tokens,
+                max_turn_cost=agent.max_turn_cost,
                 command_timeout_s=agent.command_timeout_s,
                 max_output_chars=agent.max_output_chars,
                 allow_bash_sandbox=agent.allow_bash_sandbox,
                 bash_sandbox=agent.bash_sandbox,
+                sandbox_network=agent.sandbox_network,
                 zgraph_tool_bin=agent.zgraph_tool_bin,
                 skills_dirs=list(agent.skills_dirs),
+                graph_paths=list(agent.graph_paths),
+                approval_mode=agent.approval_mode,
+                auto_approve=list(agent.auto_approve),
                 quality_gate_commands=[dict(item) for item in agent.quality_gate_commands],
                 quality_gate_timeout_s=agent.quality_gate_timeout_s,
                 self_dev=agent.self_dev,
@@ -2018,7 +2232,8 @@ class Plugin(PluginBase):
         async def put_models(request: Request, body: ModelsUpdate) -> SettingsWriteOut:
             _require_local_origin(request)
             return await _write_settings(
-                runtime, lambda w: w.write_models(body.models, body.routing)
+                runtime,
+                lambda w: w.write_models(body.models, body.routing, body.context_windows),
             )
 
         @router.put(
@@ -2245,8 +2460,31 @@ class Plugin(PluginBase):
                     decision=decision,  # type: ignore[arg-type]
                 )
 
-        # 历史条目（本次请求之前落库的部分）+ 本次条目
-        history = [Item(**entry) for entry in self.store.history_items(session_id)]
+        # 历史条目（本次请求之前落库的部分）+ 本次条目。
+        # 手动 /compact 的 cutoff 之前不再发送，由 summary 代表。
+        compaction = self.store.get_compaction(session_id)
+        history = [
+            Item(**entry)
+            for entry in self.store.history_items(
+                session_id,
+                after_seq=compaction["through_seq"] if compaction else None,
+            )
+        ]
+        compaction_item = None
+        if compaction:
+            compaction_item = Item(
+                type="message",
+                role="user",
+                content=[
+                    ContentPart(
+                        type="text",
+                        text=(
+                            f"{COMPACTION_PREAMBLE}\n\n"
+                            f"<compacted-summary>\n{compaction['summary']}\n</compacted-summary>"
+                        ),
+                    )
+                ],
+            )
         parent_id = self.store.last_message_id(session_id)
         first_user: Item | None = None
         for item in body.items:
@@ -2272,6 +2510,9 @@ class Plugin(PluginBase):
         items.extend(body.items)
 
         metadata = dict(body.metadata)
+        # 用户直接发起的轮次：goal 工具据此放行 create/edit/pause/resume。
+        metadata["human"] = True
+        request_tools = list(body.tools)
         if resuming:
             metadata["tool_resume"] = True
         # 工具执行的会话上下文：workspace 只认会话记录里的这份，客户端传的不算数
@@ -2280,16 +2521,91 @@ class Plugin(PluginBase):
         if session.get("workspace"):
             metadata["workspace"] = session["workspace"]
 
-        # 代码 agent 的缺省系统提示词：会话绑定了工作区且客户端没自带系统块时注入。
+        # DSH 式 prompt：system sections + runtime/instructions user context。
         default_blocks: list[SystemBlock] = []
-        if session.get("workspace") and not metadata.get("skip_default_prompt"):
+        context_items = []
+        if not metadata.get("skip_default_prompt"):
             tool_names: list[str] = []
             with contextlib.suppress(Exception):
                 tool_names = [spec.name for spec in self._tool_runtime().list_tools()]
-            default_blocks = build_system_blocks(
-                workspace=str(session["workspace"]),
+            prompt_plan = build_prompt_plan(
+                workspace=str(session["workspace"]) if session.get("workspace") else None,
                 tools=tool_names or None,
             )
+            registry = getattr(self._ctx.runtime, "system_prompt", None)
+            if registry is not None:
+                assembly = registry.assemble(
+                    tools=[ToolDef(name=name) for name in (tool_names or [])],
+                    context={
+                        "provider": None,
+                        "model": model,
+                        "workspace": session.get("workspace"),
+                    },
+                )
+                default_blocks = assembly.sections
+                if request_tools:
+                    request_tools = registry.order_tools(request_tools)
+            else:
+                default_blocks = prompt_plan.system_blocks
+            # Durable context: sync to session_context, then build items from
+            # the persisted rows so replay/resume and compaction see the same text.
+            if prompt_plan.context_records:
+                stored = self.store.sync_context(session_id, prompt_plan.context_records)
+                # runtime facts 放 system 段（DSH 式），只有 instructions 继续作为
+                # <system-reminder> user 消息；两者都来自 durable session_context。
+                runtime_blocks = []
+                context_items = []
+                for row in stored:
+                    if row["kind"] == "runtime":
+                        runtime_blocks.append(
+                            SystemBlock(
+                                name="runtime:context",
+                                order=ORDER_RUNTIME_CONTEXT,
+                                text=row["text"],
+                                source="portico.prompt",
+                            )
+                        )
+                    else:
+                        context_items.append(
+                            Item(
+                                type="message",
+                                role="user",
+                                content=[ContentPart(type="text", text=row["text"])],
+                            )
+                        )
+                default_blocks = sorted(
+                    [*default_blocks, *runtime_blocks], key=lambda b: (b.order, b.name)
+                )
+            else:
+                context_items = prompt_plan.context_items
+            state = self._ctx.capabilities.get("agent_state")
+            if state is not None:
+                todo_text = state.render_todos(session_id)
+                if todo_text:
+                    default_blocks.append(
+                        SystemBlock(
+                            name="todo:state",
+                            order=9100,
+                            text=todo_text,
+                            source="agent.state",
+                        )
+                    )
+                    default_blocks.sort(key=lambda b: (b.order, b.name))
+                goal_text = state.render_goal(session_id)
+                if goal_text:
+                    default_blocks.append(
+                        SystemBlock(
+                            name="goal:state",
+                            order=9200,
+                            text=goal_text,
+                            source="agent.state",
+                        )
+                    )
+                    default_blocks.sort(key=lambda b: (b.order, b.name))
+        if context_items:
+            items = [*context_items, *items]
+        if compaction_item is not None:
+            items = [compaction_item, *items]
         trace_id = new_trace_id()
         req = CanonicalRequest(
             id=request_id,
@@ -2297,7 +2613,7 @@ class Plugin(PluginBase):
             conversation_id=session_id,
             model=model,
             items=items,
-            tools=list(body.tools),
+            tools=request_tools,
             params=body.params,
             stream=True,
             required_caps=set(body.required_caps),
@@ -2509,6 +2825,8 @@ class Plugin(PluginBase):
                 "estimated_tokens_before": payload.get("estimated_tokens_before"),
                 "estimated_tokens_after": payload.get("estimated_tokens_after"),
                 "context_window": payload.get("context_window"),
+                "summarized": bool(payload.get("summarized")),
+                "summary_chars": int(payload.get("summary_chars") or 0),
                 "dropped": payload.get("dropped") or [],
             }
         )

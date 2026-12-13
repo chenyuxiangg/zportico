@@ -293,9 +293,12 @@ class SettingsWriter:
         if Path(worktrees_root).is_absolute() or ".." in Path(worktrees_root).parts:
             raise SettingsError("worktrees_root 必须是仓库内的相对路径（不能绝对路径，也不能含 ..）")
 
-        rounds = int(cleaned.get("max_rounds") or 0)
-        if not 0 <= rounds <= 100:
-            raise SettingsError("max_rounds 必须是 0（不限制）或 1–100")
+        turn_tokens = int(cleaned.get("max_turn_input_tokens") or 0)
+        if turn_tokens < 0:
+            raise SettingsError("max_turn_input_tokens 必须是 0（不限制）或正整数")
+        turn_cost = float(cleaned.get("max_turn_cost") or 0.0)
+        if turn_cost < 0:
+            raise SettingsError("max_turn_cost 必须是 0（不限制）或正数")
 
         commands = cleaned.get("quality_gate_commands") or []
         if not isinstance(commands, list) or len(commands) > 20:
@@ -320,9 +323,12 @@ class SettingsWriter:
     # ---------- 写：模型注册表 ----------
 
     def write_models(
-        self, models: dict[str, list[dict[str, Any]]], routing: dict[str, Any] | None = None
+        self,
+        models: dict[str, list[dict[str, Any]]],
+        routing: dict[str, Any] | None = None,
+        context_windows: dict[str, Any] | None = None,
     ) -> WriteResult:
-        """整体替换 `models.yaml` 的别名与（可选的）routing 段。"""
+        """整体替换 `models.yaml` 的别名与（可选的）routing / context_windows 段。"""
         if self._models_path is None:
             raise SettingsError("没有配置 models_file，无法写入模型注册表")
         if not isinstance(models, dict):
@@ -356,6 +362,24 @@ class SettingsWriter:
                 raw["routing"] = RoutingConfig.model_validate(routing).model_dump()
             except ValidationError as exc:
                 raise SettingsError(f"routing 段非法：{exc}") from exc
+        if context_windows is not None:
+            windows: dict[str, int] = {}
+            for key, value in context_windows.items():
+                name = str(key).strip()
+                if not name or "/" not in name:
+                    raise SettingsError(
+                        f"context_windows 的键必须是 provider/model（收到：{key!r}）"
+                    )
+                try:
+                    window = int(value)
+                except (TypeError, ValueError) as exc:
+                    raise SettingsError(
+                        f"context_windows[{name}] 必须是整数 token 数"
+                    ) from exc
+                if window <= 0:
+                    raise SettingsError(f"context_windows[{name}] 必须大于 0")
+                windows[name] = window
+            raw["context_windows"] = windows
         return self._commit_yaml(self._models_path, raw, verify=self._verify_models)
 
     # ---------- 写：密钥 ----------

@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import json
 import logging
 import sqlite3
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -63,10 +65,16 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     db_name: str = "tool_runtime.db"
-    #: 一次请求里最多几轮「模型调工具 → 回填 → 模型再想」。
-    max_rounds: int = 4
-    #: per_tool = 按工具自己的 requires_approval；never = 一律不问；always = 一律问。
-    approval_mode: Literal["per_tool", "never", "always"] = "per_tool"
+    #: 全局放行模式（设计 manual/auto/partition）：
+    #: - manual：按工具自己的 requires_approval 问（旧名 per_tool 为别名）；
+    #: - auto：一律不问（旧名 never 为别名）；
+    #: - partition：只有 auto_approve 白名单内的工具放行，其余一律问（部分放行）。
+    #: - always：一律问（保留的旧模式）。
+    approval_mode: Literal[
+        "manual", "auto", "partition", "per_tool", "never", "always"
+    ] = "manual"
+    #: `partition` 模式的白名单：工具名，支持 `mcp__*` 这类通配。
+    auto_approve: list[str] = []
     #: 工具没声明超时时的默认值。
     default_timeout_s: float = 30.0
     #: 回灌给模型的输出上限。
@@ -262,14 +270,36 @@ class ApprovalStore:
 class ToolRuntime:
     """`tool_runtime` 能力的实现：注册表、判定、执行、审批面。"""
 
-    def __init__(self, *, config: Config, capabilities: Any, store: ApprovalStore) -> None:
+    def __init__(
+        self,
+        *,
+        config: Config,
+        capabilities: Any,
+        store: ApprovalStore,
+        agent_config: Callable[[], Any] | None = None,
+    ) -> None:
         self._cfg = config
         self._caps = capabilities
         self._store = store
+        #: 取「当前」agent 配置（设置页改完立即生效，不能只在 setup 时读一次）。
+        self._agent_config = agent_config
 
-    @property
-    def max_rounds(self) -> int:
-        return max(1, self._cfg.max_rounds)
+    def _approval_policy(self) -> tuple[str, list[str]]:
+        """审批策略：agent 段的当前值优先于插件配置。"""
+        mode = self._cfg.approval_mode
+        allowed = list(self._cfg.auto_approve)
+        if self._agent_config is not None:
+            try:
+                agent = self._agent_config()
+            except Exception:  # noqa: BLE001 - 读配置失败就退回插件配置
+                agent = None
+            current = getattr(agent, "approval_mode", None)
+            if current:
+                mode = current
+            values = getattr(agent, "auto_approve", None)
+            if values is not None:
+                allowed = list(values)
+        return mode, allowed
 
     # ----- 注册表 -----
 
@@ -311,13 +341,17 @@ class ToolRuntime:
     # ----- 判定 -----
 
     def _needs_approval(self, spec: ToolSpec, session_id: str, requested: bool) -> bool:
-        mode = self._cfg.approval_mode
-        if mode == "never":
+        mode, auto_approve = self._approval_policy()
+        if mode in ("auto", "never"):
             return False
         if self._store.has_grant(session_id, spec.name):
             return False
         if mode == "always":
             return True
+        if mode == "partition":
+            # 部分放行：白名单内不问（支持 `mcp__*` 通配），其余一律问。
+            return not any(fnmatch.fnmatch(spec.name, pattern) for pattern in auto_approve)
+        # manual / per_tool：按工具自己的 requires_approval。
         return bool(spec.requires_approval or requested)
 
     async def decide(
@@ -334,6 +368,12 @@ class ToolRuntime:
             return ToolDecision(action="passthrough", reason=f"工具 {call.name} 未在网关注册")
 
         if not self._needs_approval(spec, session_id, requested_approval):
+            # 用户之前对本工具选了「本会话始终允许」时，后续并行调用直接执行；
+            # 但旧的 pending approval 记录必须同步关闭，否则界面/轨迹会一直挂着。
+            approval = self._store.get(call.call_id)
+            if approval is not None and approval.status == "pending":
+                decision = "always" if self._store.has_grant(session_id, spec.name) else "approve"
+                self._store.set_status(call.call_id, status="approved", decision=decision)
             return ToolDecision(action="execute", reason="无需审批")
 
         approval = self._store.get(call.call_id)
@@ -352,6 +392,13 @@ class ToolRuntime:
         return ToolDecision(
             action="execute", reason=f"审批已处理：{approval.status}", approval=approval
         )
+
+    def grant(self, session_id: str, tool_name: str) -> None:
+        """为子 agent/子会话授予工具授权；用于一次性显式子任务审批。"""
+        self._store.grant(session_id, tool_name)
+
+    def has_grant(self, session_id: str, tool_name: str) -> bool:
+        return self._store.has_grant(session_id, tool_name)
 
     # ----- 执行 -----
 
@@ -533,10 +580,28 @@ class Plugin(PluginBase):
         )
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, self._builtin, priority=10)
 
+        agent = getattr(getattr(ctx, "runtime", None), "config", None)
+        agent = getattr(agent, "agent", None)
+        effective = ctx.config
+        if agent is not None:
+            updates: dict[str, Any] = {}
+            mode = getattr(agent, "approval_mode", None)
+            if mode:
+                updates["approval_mode"] = mode
+            allow = getattr(agent, "auto_approve", None)
+            if allow is not None:
+                updates["auto_approve"] = list(allow)
+            if updates:
+                effective = ctx.config.model_copy(update=updates)
         self._runtime = ToolRuntime(
-            config=ctx.config,
+            config=effective,
             capabilities=ctx.capabilities,
             store=ApprovalStore(conn),
+            # 设置页/输入框切换审批模式只改 agent 段，不会重载本插件；
+            # 判定时现读，避免「选了全放行仍弹审批卡」。
+            agent_config=lambda: getattr(
+                getattr(getattr(ctx, "runtime", None), "config", None), "agent", None
+            ),
         )
         ctx.capabilities.provide(TOOL_RUNTIME_CAPABILITY, self._runtime, priority=10)
 

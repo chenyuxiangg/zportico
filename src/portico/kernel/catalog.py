@@ -128,21 +128,42 @@ def _litellm_model_map() -> dict[str, dict[str, Any]]:
         return {}
 
 
+#: 末尾的版本/日期后缀：`-261017`、`-1017`、`-20241022`。
+#: 厂商型号列表里带快照版本，LiteLLM 表里往往只登记了不带后缀的型号。
+_SNAPSHOT_SUFFIX_RE = re.compile(r"-\d{4,}$")
+
+
+def normalize_model_id(model_id: str) -> str:
+    """去掉型号末尾的快照/版本数字后缀。
+
+    `deepseek-v4-1-flash-261017` → `deepseek-v4-1-flash`；
+    `claude-3-5-sonnet-20241022` → `claude-3-5-sonnet`。
+
+    只去掉**纯数字**后缀（4 位以上），像 `-32b`、`-4o` 这种带字母的型号名不受影响。
+    """
+    return _SNAPSHOT_SUFFIX_RE.sub("", model_id.strip())
+
+
 def _static_info(model_map: dict[str, dict[str, Any]], provider: str, model_id: str) -> dict[str, Any]:
     """LiteLLM 表里查这个型号。
 
     配置里的厂商名和 LiteLLM 的前缀不一定一致（zhipuai 对应 zai），
-    两边都试一遍。
+    两边都试一遍；带快照后缀的型号再按去掉后缀的名字试一遍。
     """
     prefixes = {provider}
     aliased = LITELLM_PROVIDER_ALIASES.get(provider)
     if aliased:
         prefixes.add(aliased)
+    names = [model_id]
+    normalized = normalize_model_id(model_id)
+    if normalized and normalized != model_id:
+        names.append(normalized)
     for prefix in prefixes:
-        for candidate in (f"{prefix}/{model_id}", model_id):
-            info = model_map.get(candidate)
-            if isinstance(info, dict):
-                return info
+        for name in names:
+            for candidate in (f"{prefix}/{name}", name):
+                info = model_map.get(candidate)
+                if isinstance(info, dict):
+                    return info
     return {}
 
 

@@ -692,7 +692,7 @@
       <li><strong>交互范式复用 <code>ModelMenu</code></strong>：↑↓ 选择、Enter 跳、Esc 关；默认把当前轮滚进可视区。</li>
       <li><strong>搜索</strong>：超过 8 轮出现搜索框（手机上 <code>text-16</code> 防缩放）。</li>
       <li><strong>固定项</strong>：顶部一行「跳到最新」。</li>
-      <li><strong>上 / 下一轮按钮</strong>：各 44×44；仅在非首 / 末轮可用，用 <code>disabled</code> 而不是隐藏，避免布局跳动。</li>
+      <li><strong>上 / 下一轮按钮</strong>：各 44×44；仅在非首 / 末轮可用，用 <code>disabled</code> 而不是隐藏，避免布局跳动。实测口径：&lt; 1024px 时两个按钮<b>隐藏</b>（宽度不够，轮次列表 / 抽屉承担同一能力），≥ 1024px 显示并按首 / 末轮置 <code>disabled</code>；E2E 按这个口径断言。</li>
     </ul>
 
     <h3>2.3 键盘</h3>
@@ -818,7 +818,7 @@ TurnOut = {
       <li><strong>跳转</strong>：<code>el.scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' })</code>。</li>
       <li><strong>暂停跟随</strong>：<code>MessageList</code> 暴露 <code>jumpToTurn(turnId)</code>；跳转瞬间设 <code>stickRef.current = false</code> 并置 <code>suppressFollow</code> 标记，直到用户手动滚回底部 80px 内才恢复。不改这一条，流式进行中跳转必然被拉回底部。</li>
       <li><strong>回到最新</strong>：<code>suppressFollow</code> 为真时，容器右下角浮出「回到最新」按钮（44×44、<code>aria-label="回到最新"</code>、<code>--ade-surface</code> + <code>shadow-pop</code> + 胶囊圆角），点击恢复跟随并滚到底。</li>
-      <li><strong>位置持久化</strong>：<code>uiStore</code> 加 <code>scrollAnchors: Record&lt;sessionId, { turnId: string; offset: number }&gt;</code>（persist 只存 turnId + offset，不存像素）。刷新 / 切会话：有锚点回锚点，无锚点回最新（保持现行为）。</li>
+      <li><strong>位置持久化</strong>：单独一个 <code>scrollAnchorStore</code>（<code>ade.reading</code>，persist 只存 turnId + offset，不存像素）。刷新 / 切会话：有锚点回锚点，无锚点回最新（保持现行为）。<b>没有塞进 <code>uiStore</code></b>：那样会和上游对 <code>uiStore.ts</code> 的改动天天冲突，独立 store 让这个文件可以逐字保持上游版本。</li>
       <li><strong>首屏抖动</strong>：Markdown 里的图片 / 表格加载会改变高度，<code>scrollIntoView</code> 后可能偏。用 <code>ResizeObserver</code> 观察目标轮容器，首次尺寸变化时在 <code>requestAnimationFrame</code> 内校正一次位置（仅一次）。</li>
       <li><strong>虚拟化</strong>：不做。200 条消息的 DOM 规模可控；虚拟化会破坏 <code>scrollIntoView</code> 与高度估算，收益小于风险。可选优化：非当前轮的容器加 <code>content-visibility: auto; contain-intrinsic-size: 400px</code>（不支持则自然降级）。</li>
     </ol>
@@ -865,7 +865,7 @@ TurnOut = {
             <td><span class="stage p0">P1 ✓</span></td>
             <td>桌面右缘轨道 + 手机底部抽屉 + 键盘快捷键 + 焦点管理 + a11y</td>
             <td class="est">1 天</td>
-            <td><code>TurnRail.tsx</code>、<code>TurnNav.tsx</code>（抽屉内联）、<code>turnScroll.ts</code>、<code>uiStore.ts</code></td>
+            <td><code>TurnRail.tsx</code>、<code>TurnNav.tsx</code>（抽屉内联）、<code>turnScroll.ts</code>、<code>scrollAnchorStore.ts</code></td>
           </tr>
           <tr>
             <td><span class="stage p2">P2</span></td>
@@ -909,6 +909,7 @@ TurnOut = {
     <ul class="plain">
       <li><code>turnIndex.test.ts</code>：多轮分组、<code>turn_id</code> 为 null 的旧数据、流式中补「进行中」条目、编号连续。</li>
       <li><code>useTurnNav.test.ts</code>：上一轮 / 下一轮边界（首轮 disabled、末轮 disabled）。</li>
+      <li><code>turnScroll.test.ts</code>：跟随状态机、阅读线容差、锚点换算、<code>neighbourTurnId</code> 边界。</li>
     </ul>
 
     <h3>E2E（<code>web/e2e/turn-nav.spec.ts</code>）</h3>
@@ -1022,8 +1023,12 @@ TurnOut = {
             <td>每轮首条消息挂 <code>data-turn-id</code>；跳转滚到阅读线（96px）、<code>ResizeObserver</code> 校正一次；新内容只在 stick 时贴底；离开底部浮「回到最新」；滚动节流写阅读锚点</td>
           </tr>
           <tr>
-            <td><code>web/src/lib/uiStore.ts</code></td>
-            <td><code>scrollAnchors</code> 按会话持久化（turnId + offset），刷新回到上次位置</td>
+            <td><code>web/src/features/chat/useTurnNav.ts</code></td>
+            <td>跟随 / 跳转 / 阅读位置全部收在这一个 hook 里（<code>scrollRef</code>、<code>handleScroll</code>、<code>jumpToTurn</code>、<code>backToLatest</code>、<code>turnById</code>）。抽出来的唯一目的是让 <code>MessageList.tsx</code> 的 JSX 保持上游原样，只留窄改动块，避免和上游改动反复冲突</td>
+          </tr>
+          <tr>
+            <td><code>web/src/features/chat/scrollAnchorStore.ts</code></td>
+            <td>阅读位置按会话持久化到 <code>ade.reading</code>（turnId + offset），刷新回到上次位置</td>
           </tr>
           <tr>
             <td><code>web/e2e/turn-nav.spec.ts</code></td>
@@ -1069,9 +1074,30 @@ TurnOut = {
       <code>project-sync.spec.ts</code> 改用时间戳项目名（重复跑会产生同名项目）。
     </p>
 
+    <h3>P2 未实施（明确遗留）</h3>
     <p>
-      已验证：<code>tsc --noEmit</code>、<code>vitest</code> 132 passed、<code>vite build</code>、
-      Playwright 全量 15 passed；轮次导航 8 条 ×4 连跑 32 passed；全量 ×2 连跑 30 passed。
+      <code>GET /sessions/{id}/turns</code> 索引端点、按轮取消息、轨迹 <code>focusTurnId</code> 联动都没做。
+      因此导航范围就是<b>已加载的窗口</b>（约 200 条消息、25–40 轮）；更早的轮次要先「加载更早」才有刻度。
+      这也是 P2 唯一真正要解决的问题，不装成已完成。
+    </p>
+
+    <h3>验收记录（本轮实测）</h3>
+    <table>
+      <thead><tr><th>门</th><th>结果</th></tr></thead>
+      <tbody>
+        <tr><td><code>tsc --noEmit</code></td><td>0 error</td></tr>
+        <tr><td><code>vitest run</code></td><td>155 passed / 17 files</td></tr>
+        <tr><td><code>vite build</code></td><td><code>index-l8LiwNtL.js</code> 602022 B、<code>index-CiBKao6b.css</code> 36479 B</td></tr>
+        <tr><td>Playwright 全量</td><td>20 passed（含 turn-nav 8 条）</td></tr>
+        <tr><td>Playwright <code>turn-nav</code> ×3</td><td>24 passed</td></tr>
+        <tr><td><code>pytest tests -q</code></td><td>783 passed, 5 skipped（180.6s）</td></tr>
+        <tr><td>与 <code>origin/main</code> 合并</td><td><code>git merge-tree</code> 零冲突，合并后的树与工作树一致</td></tr>
+      </tbody>
+    </table>
+    <p>
+      另：<code>uiStore.ts</code>、<code>MessageList.tsx</code> 的渲染块都保持上游原样，轮次能力通过
+      <code>useTurnNav</code> hook + 窄改动（<code>data-turn-id</code>、<code>onScroll</code>、分隔线编号）接入；
+      <code>scrollAnchorStore.ts</code> 是新增文件。这样 <code>git merge --no-ff origin/main</code> 不需要手工解冲突。
     </p>
   </section>
 

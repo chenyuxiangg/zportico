@@ -65,6 +65,15 @@ function numberOr(value: unknown, fallback: number | null): number | null {
 
 /** 把事件流折成「turn → step → tool」的账本（M4-b）。 */
 function buildTurns(events: SessionEvent[]): TurnView[] {
+  // 同一 call_id 可能因恢复/审批在多个 turn 重复出现；结果状态以全局为准，
+  // 并且同一个工具调用只渲染一行，避免后到的 tool.call 把已完成状态重置成 pending。
+  const resultStatus = new Map<string, string>()
+  for (const event of events) {
+    if (event.type !== 'tool.result') continue
+    const callId = String(event.payload?.call_id ?? '')
+    if (callId) resultStatus.set(callId, String(event.payload?.status ?? 'ok'))
+  }
+  const toolRows = new Map<string, ToolRow>()
   const buckets = new Map<string, SessionEvent[]>()
   for (const event of events) {
     const list = buckets.get(event.turn_id) ?? []
@@ -89,7 +98,6 @@ function buildTurns(events: SessionEvent[]): TurnView[] {
       cost: 0,
       rows: [],
     }
-    const toolRows = new Map<string, ToolRow>()
     for (const event of list) {
       const payload = event.payload ?? {}
       switch (event.type) {
@@ -122,12 +130,19 @@ function buildTurns(events: SessionEvent[]): TurnView[] {
           break
         }
         case 'tool.call': {
+          const callId = String(payload.call_id ?? '')
+          const existing = toolRows.get(callId)
+          if (existing) {
+            existing.payload = payload
+            existing.arguments = nested(payload, 'arguments')
+            break
+          }
           const row: ToolRow = {
             kind: 'tool',
-            callId: String(payload.call_id ?? ''),
+            callId,
             name: String(payload.name ?? '工具'),
             arguments: nested(payload, 'arguments'),
-            status: 'pending',
+            status: resultStatus.get(callId) ?? 'pending',
             durationMs: null,
             exitCode: null,
             path: null,
@@ -136,7 +151,7 @@ function buildTurns(events: SessionEvent[]): TurnView[] {
             round: Number(payload.round ?? 0),
             payload,
           }
-          toolRows.set(row.callId, row)
+          toolRows.set(callId, row)
           turn.rows.push(row)
           break
         }

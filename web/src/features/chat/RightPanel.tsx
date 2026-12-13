@@ -4,18 +4,39 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client'
 import type { MergeResponse, QualityGateResponse, Session } from '../../api/types'
 import { formatTokens } from '../../lib/format'
+import { isHtmlPath } from '../../lib/fileKinds'
+import { DiffView } from './DiffView'
+import { HtmlPreview } from './HtmlPreview'
 
 interface RightPanelProps {
+  /** 桌面端宽度（px）；不传走默认宽度类，移动端抽屉用 w-full 覆盖。 */
+  width?: number
   session: Session | undefined
 }
 
 type Tab = 'files' | 'worktree'
 
+/** 单文件 diff：右键入口（文件树 / Worktree 变更）共用。 */
+function useFileDiff(sessionId: string | null, path: string | null) {
+  return useQuery({
+    queryKey: ['file-diff', sessionId, path],
+    queryFn: () => api.getFileDiff(sessionId ?? '', path ?? ''),
+    enabled: Boolean(sessionId && path),
+    staleTime: 0,
+    retry: false,
+  })
+}
+
+function diffErrorOf(query: { isError: boolean; error: unknown }): string | null {
+  if (!query.isError) return null
+  return query.error instanceof Error ? query.error.message : '读取 diff 失败'
+}
+
 /**
  * 右栏（v2）：文件 / Worktree 两个 tab。
  * 文件 tab 是工作区目录树 + 文本预览；Worktree tab 是分支、变更文件、合并入口。
  */
-export function RightPanel({ session }: RightPanelProps) {
+export function RightPanel({ width, session }: RightPanelProps) {
   // ?panel=worktree 深链（验收截图/分享用），默认文件
   const [tab, setTab] = useState<Tab>(() =>
     typeof window !== 'undefined' &&
@@ -26,7 +47,11 @@ export function RightPanel({ session }: RightPanelProps) {
   const active = session?.worktree_status === 'active' || session?.worktree_status === 'merged'
 
   return (
-    <aside className="flex h-full w-[296px] shrink-0 flex-col overflow-hidden border-l border-line bg-surface-2">
+    <aside
+      data-testid="right-panel"
+      style={width ? { width } : undefined}
+      className="flex h-full w-[296px] shrink-0 flex-col overflow-hidden border-l border-line bg-surface-2"
+    >
       <div className="flex gap-0.5 border-b border-line px-2.5 pt-2" role="tablist" aria-label="右栏">
         {(
           [
@@ -63,6 +88,8 @@ export function RightPanel({ session }: RightPanelProps) {
 function FilesTab({ sessionId }: { sessionId: string | null }) {
   const [path, setPath] = useState('.')
   const [selected, setSelected] = useState<string | null>(null)
+  const [diffPath, setDiffPath] = useState<string | null>(null)
+  const [previewPath, setPreviewPath] = useState<string | null>(null)
   const filesQuery = useQuery({
     queryKey: ['files', sessionId, path],
     queryFn: () => api.listFiles(sessionId ?? '', path),
@@ -75,6 +102,7 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
     enabled: Boolean(sessionId && selected),
     retry: false,
   })
+  const diffQuery = useFileDiff(sessionId, diffPath)
 
   if (!sessionId) {
     return <p className="px-4 py-4 text-13 text-ink-3">先选一个会话。</p>
@@ -150,8 +178,28 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
         <div className="flex min-h-0 flex-[1.2] flex-col border-t border-line">
           <div className="flex items-center gap-2 px-3 py-1.5 text-11 text-ink-3">
             <span className="truncate font-mono">{selected}</span>
+            {isHtmlPath(selected) ? (
+              <button
+                type="button"
+                onClick={() => setPreviewPath(selected)}
+                aria-label={`预览 ${selected}`}
+                className="ml-auto shrink-0 rounded-[6px] border border-line-strong px-1.5 py-0.5 text-[10.5px] text-ink-2 hover:bg-surface"
+              >
+                预览 HTML
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => setDiffPath(selected)}
+              aria-label={`查看 ${selected} 的 diff`}
+              className={`shrink-0 rounded-[6px] border border-line-strong px-1.5 py-0.5 text-[10.5px] text-ink-2 hover:bg-surface ${
+                isHtmlPath(selected) ? '' : 'ml-auto'
+              }`}
+            >
+              Diff
+            </button>
             {fileQuery.data ? (
-              <span className="tnum ml-auto">{fileQuery.data.size} B</span>
+              <span className="tnum shrink-0">{fileQuery.data.size} B</span>
             ) : null}
           </div>
           {fileQuery.isError ? (
@@ -165,6 +213,27 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
           )}
         </div>
       ) : null}
+
+      <DiffView
+        open={diffPath !== null}
+        title={diffPath ?? ''}
+        path={diffPath ?? undefined}
+        base={diffQuery.data?.base}
+        diff={diffQuery.data?.diff ?? ''}
+        added={diffQuery.data?.added}
+        removed={diffQuery.data?.removed}
+        untracked={diffQuery.data?.untracked}
+        truncated={diffQuery.data?.truncated}
+        loading={diffQuery.isLoading}
+        error={diffErrorOf(diffQuery)}
+        onClose={() => setDiffPath(null)}
+      />
+      <HtmlPreview
+        open={previewPath !== null}
+        sessionId={sessionId}
+        path={previewPath ?? ''}
+        onClose={() => setPreviewPath(null)}
+      />
     </div>
   )
 }
@@ -172,6 +241,7 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
 /** Worktree tab：分支、变更文件、质量门占位与合并主操作。 */
 function WorktreeTab({ session }: { session: Session }) {
   const queryClient = useQueryClient()
+  const [diffPath, setDiffPath] = useState<string | null>(null)
   const [merging, setMerging] = useState(false)
   const [gateRunning, setGateRunning] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -187,6 +257,7 @@ function WorktreeTab({ session }: { session: Session }) {
   })
   const status = statusQuery.data
   const files = status?.files ?? []
+  const diffQuery = useFileDiff(session.id, diffPath)
   const total = useMemo(
     () =>
       files.reduce(
@@ -250,13 +321,23 @@ function WorktreeTab({ session }: { session: Session }) {
       {files.length > 0 ? (
         <div className="overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface">
           {files.map((file) => (
-            <div key={file.path} className="flex items-center gap-2 border-b border-line px-2.5 py-1.5 last:border-b-0">
-              <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-2" title={file.path}>
+            <button
+              key={file.path}
+              type="button"
+              onClick={() => setDiffPath(file.path)}
+              aria-label={`查看 ${file.path} 的 diff`}
+              title={`查看 ${file.path} 的 diff`}
+              className="flex w-full items-center gap-2 border-b border-line px-2.5 py-1.5 text-left last:border-b-0 hover:bg-surface-2"
+            >
+              <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-2">
                 {file.path}
               </span>
               <span className="tnum shrink-0 text-[11px] text-ok">+{file.added}</span>
               <span className="tnum shrink-0 text-[11px] text-bad">−{file.removed}</span>
-            </div>
+              <span className="shrink-0 text-[10px] text-ink-3" aria-hidden="true">
+                diff
+              </span>
+            </button>
           ))}
           <div className="flex items-center gap-2 bg-surface-2 px-2.5 py-1.5 text-[11px] text-ink-3">
             <span>合计</span>
@@ -342,6 +423,21 @@ function WorktreeTab({ session }: { session: Session }) {
         </button>
 
       </div>
+
+      <DiffView
+        open={diffPath !== null}
+        title={diffPath ?? ''}
+        path={diffPath ?? undefined}
+        base={diffQuery.data?.base}
+        diff={diffQuery.data?.diff ?? ''}
+        added={diffQuery.data?.added}
+        removed={diffQuery.data?.removed}
+        untracked={diffQuery.data?.untracked}
+        truncated={diffQuery.data?.truncated}
+        loading={diffQuery.isLoading}
+        error={diffErrorOf(diffQuery)}
+        onClose={() => setDiffPath(null)}
+      />
     </div>
   )
 }

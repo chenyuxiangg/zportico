@@ -48,7 +48,7 @@
   - 行高 44px；左 `第 N 轮`，中用户首句，右时间；
   - 默认把当前轮滚进可视区；超过 8 轮出现搜索框（`text-16` 在手机上防缩放）；
   - 顶部固定一行「跳到最新」。
-- 左右两个 44×44 按钮：上一轮 / 下一轮（仅在非首/末轮可用，`disabled` 而不是隐藏，避免布局跳动）。
+- 左右两个 44×44 按钮：上一轮 / 下一轮（仅在非首/末轮可用，`disabled` 而不是隐藏，避免布局跳动）。实测口径：< 1024px 时两个按钮**隐藏**（宽度不够，轮次列表/抽屉承担同一能力），≥ 1024px 显示并按首/末轮置 `disabled`；E2E 按这个口径断言。
 
 ### 2.3 键盘
 
@@ -135,7 +135,7 @@ TurnOut = {
 2. **跳转**：`el.scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' })`。
 3. **暂停跟随**：`MessageList` 暴露 `jumpToTurn(turnId)`；跳转瞬间设 `stickRef.current = false` 并置 `suppressFollow` 标记，直到用户手动滚回底部 80px 内才恢复 `stickRef`。**不改这一条，流式进行中跳转必然被拉回底部。**
 4. **回到最新**：`suppressFollow` 为真时，容器右下角浮出「回到最新」按钮（44×44、`aria-label="回到最新"`、`--ade-surface` + `shadow-pop` + `radius-pill`），点击恢复跟随并滚到底。
-5. **位置持久化**：`uiStore` 加 `scrollAnchors: Record<sessionId, { turnId: string; offset: number }>`（persist 里只存 turnId + offset，不存像素）。刷新/切会话：有锚点回到锚点，无锚点回最新（保持现行为）。
+5. **位置持久化**：单独一个 `scrollAnchorStore`（`ade.reading`，persist 里只存 turnId + offset，不存像素）。刷新/切会话：有锚点回到锚点，无锚点回最新（保持现行为）。**没有塞进 `uiStore`**：那样会和上游对 `uiStore.ts` 的改动天天冲突，独立 store 让这个文件可以逐字保持上游版本。
 6. **首屏抖动**：Markdown 里的图片/表格加载会改变高度，`scrollIntoView` 后可能偏。用一个 `ResizeObserver` 观察目标轮容器，首次尺寸变化时再校正一次位置（`requestAnimationFrame` 内，仅校正一次）。
 7. **虚拟化**：不做。`MessageList` 目前全量渲染，200 条消息的 DOM 规模可控；虚拟化会破坏 `scrollIntoView` 与高度估算，收益小于风险。可选优化：非当前轮的 `<div>` 加 `content-visibility: auto; contain-intrinsic-size: 400px`（Firefox 不支持则自然降级）。
 
@@ -157,7 +157,7 @@ TurnOut = {
 | 阶段 | 内容 | 估时 | 产出文件 |
 |---|---|---|---|
 | **P0** ✅ | `turnIndex.ts` + 顶栏「第 N / M 轮 ⌄」popover + 上/下一轮 + `data-turn-id` 锚点 + 跳转暂停跟随 + 「回到最新」+ 修 O(n²) 编号 | 0.5–1 天 | `web/src/features/chat/turnIndex.ts`、`TurnNav.tsx`、`MessageList.tsx`、`TopBar.tsx` |
-| **P1** ✅ | 桌面右缘轨道 + 手机底部抽屉 + 键盘快捷键 + 焦点管理 + a11y | 1 天 | `TurnRail.tsx`、`TurnNav.tsx`（抽屉内联）、`turnScroll.ts`、`uiStore.ts` |
+| **P1** ✅ | 桌面右缘轨道 + 手机底部抽屉 + 键盘快捷键 + 焦点管理 + a11y | 1 天 | `TurnRail.tsx`、`TurnNav.tsx`（抽屉内联）、`turnScroll.ts`、`scrollAnchorStore.ts` |
 | **P2** | `GET /sessions/{id}/turns` 索引端点 + 按轮取消息 + 与轨迹双向联动（`focusTurnId`） | 1.5–2 天 | `portico_api_v1_store.py`、`portico_api_v1.py`、`api/types.ts`、`api/client.ts`、`TrajectoryView.tsx` |
 | **P3**（可选） | 轮内 step 折叠、跳转位置写入 URL（`?turn=`，可分享） | 0.5 天 | — |
 
@@ -183,6 +183,7 @@ cd web && npx tsc --noEmit && npx vitest run && npm run build
 
 - `turnIndex.test.ts`：多轮分组、`turn_id` 为 null 的旧数据、流式中补「进行中」条目、编号连续。
 - `useTurnNav.test.ts`：上一轮/下一轮边界（首轮 disabled、末轮 disabled）。
+- `turnScroll.test.ts`：跟随状态机、阅读线容差、锚点换算、`neighbourTurnId` 边界。
 
 **E2E（`web/e2e/turn-nav.spec.ts`）**
 
@@ -221,7 +222,8 @@ cd web && npx tsc --noEmit && npx vitest run && npm run build
 | `web/src/features/chat/TurnNav.tsx` | 顶栏 `第 N / M 轮 ▾` + 上/下一轮 + 列表浮层（桌面）/ 底部抽屉（手机）；>8 轮出搜索；`role="menu"` + ↑↓/Enter/Esc；`Alt+↑/↓`、`gg`、`G`；`aria-live` 播报当前轮 |
 | `web/src/features/chat/TurnRail.tsx` | 桌面右缘刻度轨（>40 轮抽样，保留首/末/当前），hover/focus 出 220px 摘要卡；容器宽度 ≥820px 才出现，避免压正文 |
 | `web/src/features/chat/MessageList.tsx` | 每轮首条消息挂 `data-turn-id`；跳转滚到阅读线（96px）、`ResizeObserver` 校正一次；新内容只在 stick 时贴底；离开底部浮「回到最新」；滚动节流写阅读锚点 |
-| `web/src/lib/uiStore.ts` | `scrollAnchors` 按会话持久化（turnId + offset），刷新回到上次位置 |
+| `web/src/features/chat/useTurnNav.ts` | 跟随/跳转/阅读位置全部收在这一个 hook 里（`scrollRef`、`handleScroll`、`jumpToTurn`、`backToLatest`、`turnById`）。抽出来的唯一目的是让 `MessageList.tsx` 的 JSX 保持上游原样，只留窄改动块，避免和上游改动反复冲突 |
+| `web/src/features/chat/scrollAnchorStore.ts` | 阅读位置按会话持久化到 `ade.reading`（turnId + offset），刷新回到上次位置 |
 | `web/e2e/turn-nav.spec.ts` | 8 条 E2E：列表跳转/搜索、跳转后不被流式拽回、上/下一轮、回到最新、手机 320px 无溢出且抽屉可用、键盘、右缘轨几何、刷新恢复锚点 |
 
 ### 实施中修掉的三个真问题（连点/连跑才暴露）
@@ -235,4 +237,20 @@ cd web && npx tsc --noEmit && npx vitest run && npm run build
 
 另：`web/e2e/chat.spec.ts`、`approval.spec.ts` 的 `E2E_OK` 断言改成 `.last()`（流式块与落库消息会短暂各存在一份，严格模式会撞车）；`project-sync.spec.ts` 用时间戳项目名（重复跑会产生同名项目，侧栏两个「同步」按钮撞车）。
 
-已验证：`tsc --noEmit`、`vitest` 132 passed、`vite build`、Playwright 全量 15 passed；轮次导航 8 条 ×4 连跑 32 passed；全量 ×2 连跑 30 passed。
+### P2 未实施（明确遗留）
+
+`GET /sessions/{id}/turns` 索引端点、按轮取消息、轨迹 `focusTurnId` 联动都没做。因此导航范围就是**已加载的窗口**（约 200 条消息、25–40 轮）；更早的轮次要先「加载更早」才有刻度。这也是 P2 唯一真正要解决的问题，不装成已完成。
+
+### 验收记录（本轮实测）
+
+| 门 | 结果 |
+|---|---|
+| `tsc --noEmit` | 0 error |
+| `vitest run` | 155 passed / 17 files |
+| `vite build` | `index-l8LiwNtL.js` 602022 B、`index-CiBKao6b.css` 36479 B |
+| Playwright 全量 | 20 passed（含 turn-nav 8 条） |
+| Playwright `turn-nav` ×3 | 24 passed |
+| `pytest tests -q` | 783 passed, 5 skipped（180.6s） |
+| 与 `origin/main` 合并 | `git merge-tree` 零冲突，合并后的树与工作树一致 |
+
+另：`uiStore.ts`、`MessageList.tsx` 的渲染块都保持上游原样，轮次能力通过 `useTurnNav` hook + 窄改动（`data-turn-id`、`onScroll`、分隔线编号）接入；`scrollAnchorStore.ts` 是新增文件。这样 `git merge --no-ff origin/main` 不需要手工解冲突。

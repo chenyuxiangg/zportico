@@ -28,6 +28,7 @@ from portico.kernel.plugins import PluginState
 from portico.kernel.types import ContentPart, Deployment, Item, ModelCaps
 
 PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins" / "context_compaction"
+PRUNER_DIR = Path(__file__).resolve().parents[3] / "plugins" / "tool_result_pruner"
 
 MODELS = """
 models:
@@ -49,6 +50,8 @@ async def _boot(tmp_path: Path, *, models: str = MODELS, **config):
     await harness.start()
     record = await harness.load(PLUGIN_DIR, config=config or None)
     assert record.state is PluginState.ACTIVE, record.error
+    pruner = await harness.load(PRUNER_DIR)
+    assert pruner.state is PluginState.ACTIVE, pruner.error
     compactor = harness.kernel.capabilities.get("context_compactor")
     assert compactor is not None
     return harness, compactor
@@ -363,6 +366,93 @@ async def test_plugin_uses_configured_context_window_override(tmp_path):
         await harness.stop()
 
 
+async def test_compaction_keeps_original_and_latest_user_task(tmp_path):
+    """压缩不能把用户任务裁掉：首条原始任务和最新指令都必须保留。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [_msg("user", "原始任务：给对话界面加轮次跳转")] + [
+            _msg("assistant", "中间工具输出" * 80) for _ in range(20)
+        ] + [_msg("user", "最新指令：先看 DSH 的实现")]
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted
+        texts = [item.text() for item in result.request.items]
+        assert "原始任务：给对话界面加轮次跳转" in texts
+        assert "最新指令：先看 DSH 的实现" in texts
+    finally:
+        await harness.stop()
+
+
+async def test_compaction_uses_dsh_style_summary_checkpoint(tmp_path):
+    """参考 DSH：旧跨度替换成模型生成的结构化 checkpoint，而不是直接丢掉任务。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = """## Primary Request and Intent
+- Add turn jump navigation to the chat UI, following DSH.
+## Key Technical Concepts
+- React, MessageList, DSH turn outline.
+## Files and Code
+- web/src/features/chat/MessageList.tsx
+## Errors and Fixes
+- (none)
+## Pending Jobs
+- Implement the turn outline.
+## Current Work
+- Read the existing chat UI and DSH behavior.
+## Next Step
+- Add the turn navigation component.
+## Critical Context
+- User asked to reference DSH."""
+        items = [_msg("user", "给对话界面加轮次跳转，参考 DSH")] + [
+            _msg("assistant", "中间工具输出" * 80) for _ in range(20)
+        ]
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.summary_text
+        assert result.request.items[0].text().startswith("This is an automatically generated checkpoint")
+        assert "<compacted-summary>" in result.request.items[0].text()
+        assert result.estimated_tokens_after < result.estimated_tokens_before
+        # 摘要请求确实包含了被裁剪的原始任务
+        summary_req = harness.fake_llm.requests[-1]
+        assert "给对话界面加轮次跳转，参考 DSH" in summary_req.items[0].text()
+    finally:
+        await harness.stop()
+
+
+async def test_prunes_oversized_tool_result_before_summary(tmp_path):
+    """DSH pruner：超长 tool result 先削 head/tail，仍保留调用配对。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [
+            _msg("user", "执行一个会返回大量输出的命令"),
+            Item(type="function_call", call_id="c1", name="bash", arguments={"command": "x"}),
+            Item(
+                type="function_call_output",
+                call_id="c1",
+                content=[ContentPart(type="text", text="A" * 4000 + "B" * 12000)],
+            ),
+        ]
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        # 小窗口先触发压缩，再由 pruner 削工具输出
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted
+        output = next(i for i in result.request.items if i.type == "function_call_output")
+        assert "[... tool result middle pruned ...]" in output.text()
+        assert len(output.text()) < 4000 + 12000
+        assert any(record["action"] == "prune_tool_result" for record in result.dropped)
+    finally:
+        await harness.stop()
+
+
 async def test_plugin_falls_back_when_window_unknown(tmp_path):
     """窗口查不到时用兜底值，不会崩。"""
     harness, compactor = await _boot(tmp_path, fallback_context_window=64000)
@@ -544,5 +634,64 @@ async def test_pipeline_passes_through_when_no_compactor_installed(tmp_path):
         events = await collect(harness.kernel.stream_chat(req, make_rc()))
         assert any(ev.type == "end" for ev in events)
         assert harness.fake_llm.requests[0].items == items
+    finally:
+        await harness.stop()
+
+
+# ---------- 一个 turn 只压一次：复用 checkpoint 才能保住提示缓存 ----------
+
+
+async def test_previous_compaction_is_reused_until_window_is_tight(tmp_path):
+    """带 previous 时，只有逼近窗口才允许改写前缀。"""
+    harness, compactor = await _boot(tmp_path, models=MODELS)
+    try:
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        # 50 × 25 token = 1250：超过 75% 压力线，第一次真的裁
+        heavy = make_request(items=[_msg("user", "a" * 100) for _ in range(50)], model="small")
+        first = await compactor.compact(heavy, deployment=deployment, trigger="pressure")
+        assert first.compacted
+
+        # 900 token：没有 previous 时会裁掉两条；带 previous 且没到 95% 就复用 checkpoint
+        reuse = make_request(items=[_msg("user", "a" * 100) for _ in range(36)], model="small")
+        alone = await compactor.compact(reuse, deployment=deployment, trigger="pressure")
+        assert alone.compacted
+        second = await compactor.compact(
+            reuse, deployment=deployment, trigger="pressure", previous=first
+        )
+        assert not second.compacted
+
+        # 1000 token：超过 95%，允许再压一次
+        tight = make_request(items=[_msg("user", "a" * 100) for _ in range(40)], model="small")
+        third = await compactor.compact(
+            tight, deployment=deployment, trigger="pressure", previous=first
+        )
+        assert third.compacted
+
+        # 上游已经报装不下时不要犹豫：溢出触发不看 previous
+        fourth = await compactor.compact(
+            reuse, deployment=deployment, trigger="context-overflow", previous=first
+        )
+        assert fourth.compacted
+    finally:
+        await harness.stop()
+
+
+async def test_recompact_ratio_is_configurable(tmp_path):
+    """recompact_ratio 调低后，第二次就会被允许重压（不想留太大余量时）。"""
+    harness, compactor = await _boot(tmp_path, models=MODELS, recompact_ratio=0.5)
+    try:
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        heavy = make_request(items=[_msg("user", "a" * 100) for _ in range(50)], model="small")
+        first = await compactor.compact(heavy, deployment=deployment, trigger="pressure")
+        assert first.compacted
+        reuse = make_request(items=[_msg("user", "a" * 100) for _ in range(36)], model="small")
+        second = await compactor.compact(
+            reuse, deployment=deployment, trigger="pressure", previous=first
+        )
+        assert second.compacted
     finally:
         await harness.stop()

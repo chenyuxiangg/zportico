@@ -143,7 +143,7 @@ def register_graph_routes(router: APIRouter, *, runtime: Any) -> None:
 
     @router.post(
         "/sessions/{session_id}/graph/nodes/{node_id}/decision",
-        summary="人工决策（graph_human 节点恢复）",
+        summary="人工决策（graph_human / graph_ask_user 节点恢复，可回填答案）",
     )
     async def decide_graph_node(session_id: str, node_id: str, body: dict) -> dict[str, Any]:
         decision = str(body.get("decision") or "")
@@ -152,7 +152,13 @@ def register_graph_routes(router: APIRouter, *, runtime: Any) -> None:
         controller = runtime.capabilities.get(GRAPH_CONTROLLER_CAPABILITY)
         if controller is None:
             raise NotFound("图控制器未启用")
+        answer = body.get("answer")
         try:
-            return controller.decide_human(session_id, node_id, approved=decision == "approved")
+            return controller.decide_human(
+                session_id,
+                node_id,
+                approved=decision == "approved",
+                answer=str(answer) if answer is not None else None,
+            )
         except Exception as exc:  # noqa: BLE001 - 非 WaitingHuman 等统一转 400
             raise InvalidRequest(str(exc)) from exc

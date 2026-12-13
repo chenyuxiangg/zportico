@@ -1,0 +1,15 @@
+[plugin]
+id = "tools.web"
+name = "Web Tools"
+version = "0.1.0"
+api = "1"
+entry = "portico_tools_web:Plugin"
+provides = ["tool_provider"]
+requires = []
+depends = ["tool.runtime"]
+optional = []
+isolation = "inproc"
+# web_fetch 需要访问任意公网 URL；目标地址由工具内部做 SSRF/协议/大小校验。
+permissions = ["network:egress", "secrets:read"]
+egress = ["*"]
+secrets = ["tavily_api_key", "brave_api_key", "serper_api_key"]

@@ -1,0 +1,12 @@
+[plugin]
+id = "tool.result.pruner"
+name = "Tool Result Pruner"
+version = "0.1.0"
+api = "1"
+entry = "portico_tool_result_pruner:Plugin"
+provides = ["tool_result_pruner"]
+requires = []
+depends = []
+optional = []
+isolation = "inproc"
+permissions = []

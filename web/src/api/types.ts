@@ -22,6 +22,8 @@ export interface Usage {
   reasoning_tokens?: number
   cached_tokens?: number
   cost_usd?: number
+  /** cost_usd 的币种（USD / CNY）；缺省按 USD 显示。 */
+  cost_currency?: string
 }
 
 /** 一条消息。 */
@@ -174,7 +176,10 @@ export interface TurnUsage {
   output_tokens: number
   reasoning_tokens: number
   cached_tokens: number
-  cost_usd: number
+  /** 没配价格时为空：界面显示「—」，不是 0。 */
+  cost_usd: number | null
+  /** cost_usd 的币种；缺省按 USD。 */
+  cost_currency?: string
   steps: number
   created_at: string
 }
@@ -186,7 +191,8 @@ export interface UsageTurnsResponse {
     output_tokens: number
     reasoning_tokens: number
     cached_tokens: number
-    cost_usd: number
+    cost_usd: number | null
+    currency?: string
     turns: number
   }
 }
@@ -196,6 +202,38 @@ export interface FileContentResponse {
   content: string
   size: number
   truncated: boolean
+}
+
+/** 单文件 diff（GET /sessions/{id}/diff）。 */
+export interface FileDiffResponse {
+  path: string
+  /** 基线：worktree 会话是 base_ref（可能是 commit SHA），普通仓库是 HEAD。 */
+  base: string
+  diff: string
+  added: number
+  removed: number
+  untracked: boolean
+  truncated: boolean
+}
+
+/** 会话 goal（GET /sessions/{id}/goal）。 */
+export interface Goal {
+  id: string
+  revision: number
+  objective: string
+  phase: 'active' | 'paused' | 'complete' | 'blocked'
+  rounds_started: number
+  max_rounds: number
+  blocked_code?: string | null
+  blocked_reason: string | null
+  /** armed = 允许自动续行（进程本地状态，重载后需要人显式恢复）。 */
+  continuation?: 'armed' | 'disarmed'
+}
+
+export interface GoalResponse {
+  goal: Goal | null
+  /** 续行是否已授权（进程本地）。 */
+  armed: boolean
 }
 
 /** 游标分页的一页。 */
@@ -209,6 +247,8 @@ export interface Deployment {
   provider: string
   model: string
   priority: number
+  /** 部署声明的能力（含 context_window）；未声明时看目录或 models.yaml 的 context_windows。 */
+  caps?: { context_window?: number | null; [key: string]: unknown } | null
   [key: string]: unknown
 }
 
@@ -269,13 +309,20 @@ export interface AgentSettingsResponse {
   allowed_roots: string[]
   default_workspace: string
   worktrees_root: string
-  max_rounds: number
+  /** 单轮输入 token 预算；0 = 不限制。 */
+  max_turn_input_tokens: number
+  /** 单轮费用预算（币种由计量配置决定）；0 = 不限制。 */
+  max_turn_cost: number
   command_timeout_s: number
   max_output_chars: number
   allow_bash_sandbox: boolean
   bash_sandbox: 'auto' | 'bwrap' | 'none'
+  sandbox_network: boolean
   zgraph_tool_bin: string
   skills_dirs: string[]
+  graph_paths: string[]
+  approval_mode: 'manual' | 'auto' | 'partition' | 'always'
+  auto_approve: string[]
   quality_gate_commands: { name: string; command: string }[]
   quality_gate_timeout_s: number
   self_dev: boolean
@@ -307,6 +354,8 @@ export interface ModelsResponse {
   aliases: Record<string, Deployment[]>
   routing: { default?: string; [key: string]: unknown }
   default?: string
+  /** models.yaml 顶层按型号配的上下文窗口（provider/model → tokens）。 */
+  context_windows?: Record<string, number>
 }
 
 /** 插件信息（GET /api/v1/plugins、重载端点都返回这个形状）。 */
@@ -552,6 +601,7 @@ export interface UsageEvent {
   reasoning_tokens?: number
   cached_tokens?: number
   cost_usd?: number
+  cost_currency?: string
 }
 
 export interface ErrorEvent {
@@ -586,3 +636,49 @@ export type StreamEvent =
   | { type: 'done'; data: DoneEvent }
   | { type: 'memory.updated'; data: MemoryUpdatedEvent }
   | { type: 'unknown'; data: { event: string; raw: unknown } }
+
+// ---------- 图模型（zportico_with_graph） ----------
+
+export interface GraphModelSummary {
+  id: string
+  name: string
+  graph_hash: string
+  node_count: number
+  edge_count: number
+  review_injected: boolean
+  source?: string
+}
+
+export interface GraphNodeSnapshot {
+  status: string
+  attempt: number
+  output?: unknown
+  error?: string | null
+  question?: string | null
+}
+
+export interface GraphEdgeSnapshot {
+  delivered: boolean
+  verdict?: unknown
+  data?: unknown
+}
+
+export interface GraphSnapshot {
+  graph_id: string
+  graph_hash: string
+  run_status: string
+  usage?: {
+    input_tokens: number
+    output_tokens: number
+    cost_usd?: number | null
+  }
+  nodes: Record<string, GraphNodeSnapshot>
+  edges: Record<string, GraphEdgeSnapshot>
+}
+
+export interface GraphModelDetail extends GraphModelSummary {
+  dsl_json: string
+  review_node: string | null
+  nodes: string[]
+  edges: Array<{ id: string; from: string; to: string; to_port: string }>
+}

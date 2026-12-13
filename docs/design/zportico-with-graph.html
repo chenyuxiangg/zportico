@@ -210,7 +210,7 @@ td code{font-size:12px}
           <tr><td>graph_hash</td><td>覆盖<b>全字段</b>，<b>子图引用纳入父图 hash</b></td></tr>
           <tr><td>图更新</td><td>已绑定会话<b>用旧图</b>（不动态变更，除非重开会话）</td></tr>
           <tr><td>id 规范</td><td>全小写、字母/数字/下划线、不能数字开头；<code>enter/end/__review__</code> 撞名 → 加载报错</td></tr>
-          <tr><td>审批模式</td><td>子 Agent 工具走 tool_runtime 审批，tool_runtime 增加<b>全局放行模式 manual/auto/partition</b></td></tr>
+          <tr><td>审批模式</td><td>子 Agent 工具走 tool_runtime 审批，tool_runtime 增加<b>全局放行模式 manual/auto/partition</b>（已落地：<code>approval_mode</code> + <code>auto_approve</code> 白名单）</td></tr>
           <tr><td>MCP 生命周期</td><td>server <b>全局所有会话复用</b>（网关级单例）</td></tr>
         </table></div>
       </section>
@@ -301,7 +301,7 @@ plugins/mcp_runtime/           <span class="syn-c">← 新增：MCP 管理插件
         <div class="code">
           <div class="code-h"><span>graph.json · 示例（enter/end + step + subgraph）</span><button type="button" data-copy>复制</button></div>
           <pre><code>{
-  <span class="syn-k">"id"</span>: <span class="syn">"software-sop"</span>,                    <span class="syn-c">// 全局唯一引用键（子图引用它；文件图缺省=文件名去扩展名）</span>
+  <span class="syn-k">"id"</span>: <span class="syn">"software_sop"</span>,                    <span class="syn-c">// 全局唯一引用键（子图引用它；文件图缺省=文件名去扩展名）</span>
   <span class="syn-k">"version"</span>: <span class="syn">"1.0"</span>,
   <span class="syn-k">"name"</span>: <span class="syn">"软件工程 SOP"</span>,
   <span class="syn-k">"failure_policy"</span>: <span class="syn">"fail"</span>,                  <span class="syn-c">// "fail"（缺省）| "recover"</span>
@@ -543,7 +543,8 @@ _TRANSITIONS = { (Pending,WaitingHuman), (Pending,Ready), (Pending,Cancelled), (
         <p class="tnote">节点激活时，<code>graph_controller</code> 从 skill 管理插件 <code>load</code> 正文、从 MCP 管理插件 <code>resolve(servers, allow)</code> 拿到该节点工具子集，注入子 Agent 执行上下文。MCP 属 P1：schema 从 v1 就支持，运行时能力缺失则回灌明确的 <code>mcp_unavailable</code>（fail-closed）。</p>
         <ul>
           <li><b>MCP 生命周期</b>：server 为<b>网关级单例，全局所有会话复用</b>（stdio 子进程或 HTTP 连接常驻）；单次 <code>tools/call</code> 超时缺省 30s、启动/握手超时缺省 10s；空闲回收属 P1。</li>
-          <li><b>审批模式</b>：子 Agent 的 skill/MCP 工具走 tool_runtime 审批，tool_runtime 增加<b>全局放行模式</b>（会话/图级配置）：<code>manual</code>（逐次审批，现状）/ <code>auto</code>（图内全放行）/ <code>partition</code>（<b>部分工具放行</b>——白名单 <code>auto_approve: ["read","grep","mcp__jira__*"]</code>，命中即放行、未命中走审批）。</li>
+          <li><b>审批模式</b>：子 Agent 的 skill/MCP 工具走 tool_runtime 审批，tool_runtime 增加<b>全局放行模式</b>（会话/图级配置）：<code>manual</code>（逐次审批，现状）/ <code>auto</code>（图内全放行）/ <code>partition</code>（<b>部分工具放行</b>——白名单 <code>auto_approve: ["read","grep","mcp__jira__*"]</code>，命中即放行、未命中走审批）。<b>已落地</b>：<code>agent.approval_mode</code> + <code>agent.auto_approve</code>（支持 <code>mcp__*</code> 通配，设置页/输入框可切）。</li>
+          <li><b>子 Agent 工具与审批语义</b>：派发时带上工具运行时里<b>除图控制工具外的全部工具</b>（含 read/write/bash）+ 节点 <code>mcp</code> 允许的 MCP 工具；子 Agent <b>没有人工确认入口</b>，需审批的调用一律<b>自动拒绝</b>并回写「权限范围在派发时固定、不要重试」的说明（同步执行，不挂起）。</li>
         </ul>
 
         <h3>7.5 图控制工具契约（JSON Schema）</h3>
@@ -615,14 +616,14 @@ _TRANSITIONS = { (Pending,WaitingHuman), (Pending,Ready), (Pending,Cancelled), (
         <div class="code">
           <div class="code-h"><span>examples · 关键端点请求/响应</span><button type="button" data-copy>复制</button></div>
           <pre><code><span class="syn-c">// POST /api/v1/graph-models（body = GraphDefinition §5 全文）→ 201</span>
-{ <span class="syn-k">"id"</span>: <span class="syn">"software-sop"</span>, <span class="syn-k">"graph_hash"</span>: <span class="syn">"3f9a..."</span>,
+{ <span class="syn-k">"id"</span>: <span class="syn">"software_sop"</span>, <span class="syn-k">"graph_hash"</span>: <span class="syn">"3f9a..."</span>,
   <span class="syn-k">"node_count"</span>: 4, <span class="syn-k">"edge_count"</span>: 3, <span class="syn-k">"review_injected"</span>: <span class="syn-b">true</span> }
 
 <span class="syn-c">// POST /api/v1/sessions/{id}/graph   → 200</span>
-{ <span class="syn-k">"session_id"</span>: <span class="syn">"..."</span>, <span class="syn-k">"graph_model_id"</span>: <span class="syn">"software-sop"</span>, <span class="syn-k">"status"</span>: <span class="syn">"Running"</span> }
+{ <span class="syn-k">"session_id"</span>: <span class="syn">"..."</span>, <span class="syn-k">"graph_model_id"</span>: <span class="syn">"software_sop"</span>, <span class="syn-k">"status"</span>: <span class="syn">"Running"</span> }
 
 <span class="syn-c">// GET /api/v1/sessions/{id}/graph    → 200</span>
-{ <span class="syn-k">"graph_model_id"</span>: <span class="syn">"software-sop"</span>, <span class="syn-k">"run_status"</span>: <span class="syn">"Running"</span>,
+{ <span class="syn-k">"graph_model_id"</span>: <span class="syn">"software_sop"</span>, <span class="syn-k">"run_status"</span>: <span class="syn">"Running"</span>,
   <span class="syn-k">"nodes"</span>: { <span class="syn">"clarify"</span>: { <span class="syn-k">"status"</span>: <span class="syn">"Completed"</span>, <span class="syn-k">"attempt"</span>: 1 } },
   <span class="syn-k">"edges"</span>: { <span class="syn">"e2"</span>: { <span class="syn-k">"delivered"</span>: <span class="syn-b">true</span>, <span class="syn-k">"verdict"</span>: <span class="syn-b">null</span> } } }</code></pre>
         </div>

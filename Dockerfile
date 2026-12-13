@@ -11,16 +11,16 @@ RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi 
 COPY web/ ./
 RUN VITE_APP_VERSION="$APP_VERSION" npm run build
 
-FROM python:3.13-slim-bookworm AS runtime
 
-# 可选构建参数：国内服务器可用镜像源显著提速；默认保持官方源。
+# toolchain 只放系统依赖与 Python 依赖，不包含 src/plugins/dist。
+# 这样源码或 tag 变化不会让 apt/pip 层失效；dev 的 Chromium/node 层也能复用。
+FROM python:3.13-slim-bookworm AS toolchain
+
 ARG APT_MIRROR=""
 ARG PIP_INDEX_URL=""
-ARG APP_VERSION="0.1.0"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PORTICO_VERSION="$APP_VERSION" \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
@@ -40,7 +40,6 @@ RUN git config --system user.name "ZPortico Agent" \
     && git config --system user.email "zportico-agent@localhost"
 
 COPY pyproject.toml README.md ./
-# 依赖层只依赖 pyproject.toml：源码变更不会让 400MB+ 的依赖层重装/重推
 RUN if [ -n "$PIP_INDEX_URL" ]; then \
       pip config set global.index-url "$PIP_INDEX_URL"; \
     fi \
@@ -48,14 +47,7 @@ RUN if [ -n "$PIP_INDEX_URL" ]; then \
     && pip install --upgrade pip \
     && pip install -r /tmp/requirements.txt
 
-COPY src ./src
-COPY plugins ./plugins
-COPY deploy ./deploy
-COPY --from=web /build/web/dist ./web/dist
-RUN pip install --no-deps .
-
-RUN mkdir -p /app/config /data /workspaces \
-    && chmod 755 /app/deploy/docker-entrypoint.sh
+RUN mkdir -p /app/config /data /workspaces
 
 EXPOSE 8787
 VOLUME ["/data"]
@@ -67,9 +59,22 @@ ENTRYPOINT ["/app/deploy/docker-entrypoint.sh"]
 CMD ["portico", "-c", "/app/config/portico.yaml", "serve"]
 
 
-# 自开发/质量门镜像：带 pytest、ruff、Node/npm 和前端依赖。
-# 生产仍用 runtime target；自开发部署可用 target=dev。
-FROM runtime AS dev
+# 生产 runtime：在 toolchain 上叠加源码与前端产物；版本层只影响很小的尾部。
+FROM toolchain AS runtime
+
+COPY src ./src
+COPY plugins ./plugins
+COPY deploy ./deploy
+COPY --from=web /build/web/dist ./web/dist
+RUN pip install --no-deps . \
+    && chmod 755 /app/deploy/docker-entrypoint.sh
+
+ARG APP_VERSION="0.1.0"
+ENV PORTICO_VERSION="$APP_VERSION"
+
+
+# 自开发/质量门镜像：先装测试工具链，再叠加源码，避免源码/tag 变化让大层失效。
+FROM toolchain AS dev
 
 ARG PIP_INDEX_URL=""
 
@@ -90,13 +95,23 @@ RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 
 # 前端测试依赖与源码（worktree 通过符号链接复用 node_modules）
 COPY --from=web /build/web/node_modules /app/web/node_modules
-COPY --from=web /build/web/dist /app/web/dist
 COPY web/package.json web/package-lock.json web/tsconfig.json web/vite.config.ts web/index.html web/playwright.config.ts /app/web/
 COPY web/src /app/web/src
 COPY web/e2e /app/web/e2e
 
-# 后端测试
+# 应用源码与测试
+COPY src ./src
+COPY plugins ./plugins
+COPY deploy ./deploy
+COPY --from=web /build/web/dist ./web/dist
+RUN pip install --no-deps . \
+    && chmod 755 /app/deploy/docker-entrypoint.sh
 COPY tests ./tests
+
+# 版本层放在最后：tag 变化只影响这一层
+ARG APP_VERSION="0.1.0"
+ENV PORTICO_VERSION="$APP_VERSION"
+
 
 # 默认构建目标仍是精简 runtime（dev 仅供自开发/质量门使用）
 FROM runtime AS release

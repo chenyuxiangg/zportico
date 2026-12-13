@@ -45,6 +45,7 @@ interface FieldProps {
   list?: string
   min?: number
   max?: number
+  step?: string | number
   readOnly?: boolean
 }
 
@@ -57,6 +58,7 @@ function Field({
   list,
   min,
   max,
+  step,
   readOnly,
 }: FieldProps) {
   return (
@@ -70,6 +72,7 @@ function Field({
         list={list}
         min={min}
         max={max}
+        step={step}
         readOnly={readOnly}
         onChange={(event) => onChange?.(event.target.value)}
       />
@@ -197,12 +200,17 @@ export function SettingsPage({
     rootsText: string
     defaultWorkspace: string
     worktreesRoot: string
-    maxRounds: string
+    maxTurnTokens: string
+    maxTurnCost: string
     allowBash: boolean
     bashSandbox: 'auto' | 'bwrap' | 'none'
+    sandboxNetwork: boolean
     selfDev: boolean
     selfDevRepo: string
     skillsText: string
+    graphPathsText: string
+    approvalMode: 'manual' | 'auto' | 'partition' | 'always'
+    autoApproveText: string
     gateText: string
   }>(null)
 
@@ -221,12 +229,17 @@ export function SettingsPage({
       rootsText: agent.allowed_roots.join('\n'),
       defaultWorkspace: agent.default_workspace,
       worktreesRoot: agent.worktrees_root,
-      maxRounds: String(agent.max_rounds),
+      maxTurnTokens: String(agent.max_turn_input_tokens ?? 0),
+      maxTurnCost: String(agent.max_turn_cost ?? 0),
       allowBash: agent.allow_bash_sandbox,
       bashSandbox: agent.bash_sandbox ?? 'auto',
+      sandboxNetwork: agent.sandbox_network ?? true,
       selfDev: agent.self_dev,
       selfDevRepo: agent.self_dev_repo,
       skillsText: agent.skills_dirs.join('\n'),
+      graphPathsText: agent.graph_paths.join('\n'),
+      approvalMode: agent.approval_mode ?? 'manual',
+      autoApproveText: agent.auto_approve.join('\n'),
       gateText: agent.quality_gate_commands.map((item) => `${item.name}: ${item.command}`).join('\n'),
     })
   }, [agentQuery.data, agentDraft])
@@ -692,9 +705,14 @@ export function SettingsPage({
                           command: line.slice(index + 1).trim(),
                         })
                       }
-                      const rounds = Number(agentDraft.maxRounds)
-                      if (!Number.isInteger(rounds) || rounds < 0 || rounds > 100) {
-                        setError('工具循环上限必须是 0（不限制）或 1–100 的整数')
+                      const turnTokens = Number(agentDraft.maxTurnTokens || 0)
+                      if (!Number.isInteger(turnTokens) || turnTokens < 0) {
+                        setError('单轮 token 预算必须是 0（不限制）或正整数')
+                        return
+                      }
+                      const turnCost = Number(agentDraft.maxTurnCost || 0)
+                      if (!Number.isFinite(turnCost) || turnCost < 0) {
+                        setError('单轮费用预算必须是 0（不限制）或正数')
                         return
                       }
                       const base = agentQuery.data
@@ -705,12 +723,17 @@ export function SettingsPage({
                           allowed_roots: lines(agentDraft.rootsText),
                           default_workspace: agentDraft.defaultWorkspace.trim(),
                           worktrees_root: agentDraft.worktreesRoot.trim(),
-                          max_rounds: rounds,
+                          max_turn_input_tokens: turnTokens,
+                          max_turn_cost: turnCost,
                           allow_bash_sandbox: agentDraft.allowBash,
                           bash_sandbox: agentDraft.bashSandbox,
+                          sandbox_network: agentDraft.sandboxNetwork,
                           self_dev: agentDraft.selfDev,
                           self_dev_repo: agentDraft.selfDevRepo.trim(),
                           skills_dirs: lines(agentDraft.skillsText),
+                          graph_paths: lines(agentDraft.graphPathsText),
+                          approval_mode: agentDraft.approvalMode,
+                          auto_approve: lines(agentDraft.autoApproveText),
                           quality_gate_commands: gate,
                         })
                         await agentQuery.refetch()
@@ -752,12 +775,21 @@ export function SettingsPage({
                     </div>
                     <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-3">
                       <Field
-                        label="工具循环上限（0 = 不限制）"
+                        label="单轮 token 预算（0 = 不限制）"
                         type="number"
                         min={0}
-                        max={100}
-                        value={agentDraft.maxRounds}
-                        onChange={(value) => setAgentDraft({ ...agentDraft, maxRounds: value })}
+                        value={agentDraft.maxTurnTokens}
+                        onChange={(value) =>
+                          setAgentDraft({ ...agentDraft, maxTurnTokens: value })
+                        }
+                      />
+                      <Field
+                        label="单轮费用预算（0 = 不限制）"
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={agentDraft.maxTurnCost}
+                        onChange={(value) => setAgentDraft({ ...agentDraft, maxTurnCost: value })}
                       />
                       <label className="flex h-8 items-center gap-2 text-13 text-ink-2">
                         <input
@@ -768,6 +800,19 @@ export function SettingsPage({
                           }
                         />
                         启用 bash
+                      </label>
+                      <label
+                        className="flex h-8 items-center gap-2 text-13 text-ink-2"
+                        title="对齐 DSH：沙箱只管文件效果。关闭后沙箱内 bash 无外网，将无法安装依赖或访问 Web。"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={agentDraft.sandboxNetwork}
+                          onChange={(event) =>
+                            setAgentDraft({ ...agentDraft, sandboxNetwork: event.target.checked })
+                          }
+                        />
+                        沙箱允许出网
                       </label>
                       <label className="flex h-8 items-center gap-2 text-13 text-ink-2" title="自开发模式：必须有质量门和目标仓库；合并前必须全绿">
                         <input
@@ -824,6 +869,54 @@ export function SettingsPage({
                         className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:outline-none"
                       />
                     </label>
+                    <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                      图模型资产路径（目录或 glob，一行一个）
+                      <textarea
+                        rows={2}
+                        value={agentDraft.graphPathsText}
+                        placeholder="examples/graphs"
+                        onChange={(event) =>
+                          setAgentDraft({ ...agentDraft, graphPathsText: event.target.value })
+                        }
+                        className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:outline-none"
+                      />
+                    </label>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                        工具审批模式
+                        <select
+                          value={agentDraft.approvalMode}
+                          onChange={(event) =>
+                            setAgentDraft({
+                              ...agentDraft,
+                              approvalMode: event.target.value as
+                                | 'manual'
+                                | 'auto'
+                                | 'partition'
+                                | 'always',
+                            })
+                          }
+                          className="h-8 rounded-md border border-line-strong bg-surface px-2 text-13 text-ink focus:outline-none"
+                        >
+                          <option value="manual">manual（逐次审批）</option>
+                          <option value="auto">auto（全放行）</option>
+                          <option value="partition">partition（白名单放行）</option>
+                          <option value="always">always（全问）</option>
+                        </select>
+                      </label>
+                      <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                        partition 白名单（工具名，支持 mcp__* 通配）
+                        <textarea
+                          rows={3}
+                          value={agentDraft.autoApproveText}
+                          placeholder={'read_text_file\nmcp__jira__*'}
+                          onChange={(event) =>
+                            setAgentDraft({ ...agentDraft, autoApproveText: event.target.value })
+                          }
+                          className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:outline-none"
+                        />
+                      </label>
+                    </div>
                   </div>
                 ) : (
                   <p className="text-13 text-ink-3">读取中…</p>

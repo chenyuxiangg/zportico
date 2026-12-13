@@ -140,3 +140,24 @@ async def test_static_models_join_the_catalog(provider: str) -> None:
     assert ids["glm-4.7-flash"].free is True
     assert ids["glm-5.3"].free is False
     assert "gpt-4o" not in ids
+
+
+def test_normalize_model_id_strips_snapshot_suffix() -> None:
+    """快照后缀是版本号，不是型号名的一部分。"""
+    from portico.kernel.catalog import normalize_model_id
+
+    assert normalize_model_id("deepseek-v4-1-flash-261017") == "deepseek-v4-1-flash"
+    assert normalize_model_id("claude-3-5-sonnet-20241022") == "claude-3-5-sonnet"
+    assert normalize_model_id("gpt-4-0613") == "gpt-4"
+    # 带字母的型号名不能被截断
+    assert normalize_model_id("qwen-2.5-32b") == "qwen-2.5-32b"
+    assert normalize_model_id("glm-4.7-flash") == "glm-4.7-flash"
+
+
+def test_static_lookup_falls_back_to_normalized_snapshot() -> None:
+    """厂商列表给的是带日期后缀的快照，LiteLLM 表里只有不带后缀的名字。"""
+    from portico.kernel.catalog import _static_info
+
+    model_map = {"deepseek/deepseek-v4-1-flash": {"max_input_tokens": 1048576}}
+    info = _static_info(model_map, "deepseek", "deepseek-v4-1-flash-261017")
+    assert info["max_input_tokens"] == 1048576
