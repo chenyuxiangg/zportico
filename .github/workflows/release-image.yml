@@ -57,6 +57,14 @@ jobs:
           git init -q .
           if [ "$use_mirror" = 1 ]; then
             git fetch --depth 1 "$MIRROR" "$ref"
+            # mirror 每 30s 同步一次：同名 tag 被移动时它可能还指着旧提交，
+            # 只检查「ref 存在」不够，必须和本次运行的 GITHUB_SHA 对齐。
+            if [ "$(git rev-parse FETCH_HEAD)" != "${GITHUB_SHA}" ]; then
+              echo "mirror tag points to $(git rev-parse FETCH_HEAD), expected ${GITHUB_SHA}; falling back to github"
+              use_mirror=0
+            fi
+          fi
+          if [ "$use_mirror" = 1 ]; then
             echo "checkout source: local mirror"
           else
             git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
