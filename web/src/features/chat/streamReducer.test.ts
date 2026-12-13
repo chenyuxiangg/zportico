@@ -152,6 +152,8 @@ describe('streamReducer', () => {
     expect(state.tools[0].requires_approval).toBe(true)
     expect(state.tools[0].reason).toBe('等待人工确认')
     expect(state.tools[0].arguments).toBe('{"path":"a.md"}')
+    // 挂起时这一轮已经停了：状态回到 done，不再一直显示「生成中」
+    expect(state.status).toBe('done')
   })
 
   it('结果回来后清掉待确认标记', () => {

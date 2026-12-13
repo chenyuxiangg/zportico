@@ -1170,18 +1170,18 @@ class Plugin(PluginBase):
         repo = str(session.get("repo") or "").strip()
         return repo or None
 
-    def _require_worktree_session(self, session_id: str) -> dict[str, Any]:
-        """取一个 worktree 处于 active 状态的会话记录；否则给出明确错误。"""
+    def _require_worktree_session(
+        self, session_id: str, *, allow_merged: bool = False
+    ) -> dict[str, Any]:
+        """取一个 worktree 处于 active（或允许已合并）状态的会话记录。"""
         session = self.store.get_session(session_id)
         if session is None:
             raise NotFound(f"未知会话：{session_id}")
-        if (
-            session.get("worktree_status") != "active"
-            or not session.get("repo")
-            or not session.get("branch")
-        ):
+        state = session.get("worktree_status")
+        allowed = state == "active" or (allow_merged and state == "merged")
+        if not allowed or not session.get("repo") or not session.get("branch"):
             raise Conflict(
-                f"会话 {session_id} 没有活跃的 worktree（状态：{session.get('worktree_status')}）"
+                f"会话 {session_id} 没有活跃的 worktree（状态：{state}）"
             )
         return session
 
@@ -1888,7 +1888,8 @@ class Plugin(PluginBase):
             responses=ERROR_RESPONSES,
         )
         async def get_worktree_status(request: Request, session_id: str) -> WorktreeStatusOut:
-            session = self._require_worktree_session(session_id)
+            # 已合并的会话仍然允许看状态：面板要展示「已合并」并只列未提交改动。
+            session = self._require_worktree_session(session_id, allow_merged=True)
             status = await asyncio.to_thread(
                 self.worktrees.status,
                 repo=Path(session["repo"]),

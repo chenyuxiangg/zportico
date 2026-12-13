@@ -100,7 +100,11 @@ export function buildTurnIndex(
     if (message.role === 'assistant' && message.status) entry.status = message.status
   }
 
-  const liveTurnId = options.liveTurnId ?? null
+  // 终态（done/error/stopped）之后不能再把 generationId 当 live：否则顶栏和
+  // 轮次轨会一直显示「生成中」。未知/缺失状态按 streaming 处理，保持原行为。
+  const liveStatus = options.liveStatus ?? ''
+  const ended = liveStatus === 'done' || liveStatus === 'error' || liveStatus === 'stopped'
+  const liveTurnId = ended ? null : (options.liveTurnId ?? null)
   if (liveTurnId) {
     const status = LIVE_STATUS[options.liveStatus ?? ''] ?? 'streaming'
     const existing = byId.get(liveTurnId)

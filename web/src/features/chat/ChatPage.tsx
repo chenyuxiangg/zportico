@@ -47,7 +47,7 @@ import { buildTurnIndex } from './turnIndex'
 import { readScrollAnchor, useScrollAnchorStore } from './scrollAnchorStore'
 import type { TurnJumpRequest } from './useTurnNav'
 import { UsageView } from './UsageView'
-import { useChatStream } from './useChatStream'
+import { useChatStream, type SendOptions } from './useChatStream'
 import { SettingsPage } from '../settings/SettingsPage'
 import { GraphModelsDialog } from '../graph/GraphModelsDialog'
 
@@ -75,6 +75,9 @@ export function ChatPage() {
 
   const [restError, setRestError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  // 生成期间用户发的消息先排队，本轮结束后按会话顺序自动发出（不再静默丢弃）。
+  const queuedSendsRef = useRef<SendOptions[]>([])
+  const [queuedCount, setQueuedCount] = useState(0)
   const [syncNotice, setSyncNotice] = useState<string | null>(null)
   const [pendingUser, setPendingUser] = useState<string | null>(null)
   const [view, setView] = useState<MainView>(() => {
@@ -246,10 +249,10 @@ export function ChatPage() {
   const turns = useMemo(
     () =>
       buildTurnIndex(messages, {
-        liveTurnId: state.generationId,
+        liveTurnId: isStreaming ? state.generationId : null,
         liveStatus: state.status,
       }),
-    [messages, state.generationId, state.status],
+    [messages, state.generationId, state.status, isStreaming],
   )
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null)
   const [jumpRequest, setJumpRequest] = useState<TurnJumpRequest | null>(null)
@@ -574,7 +577,22 @@ export function ChatPage() {
 
   const handleSend = useCallback(async () => {
     const text = draft.trim()
-    if (!text || isStreaming) return
+    if (!text) return
+    if (isStreaming) {
+      queuedSendsRef.current.push({
+        text,
+        sessionId: activeSessionId,
+        model: selectedModel,
+        tools: activeTools,
+        overrides: activeOverride,
+      })
+      setDraft(activeSessionId, '')
+      setQueuedCount(queuedSendsRef.current.length)
+      setNotice(
+        `正在生成，已排队 ${queuedSendsRef.current.length} 条；本轮结束后自动发送`,
+      )
+      return
+    }
     setNotice(null)
     if (text === '/compact') {
       setDraft(activeSessionId, '')
@@ -612,6 +630,20 @@ export function ChatPage() {
     send,
     queryClient,
   ])
+
+  // 一轮结束（且没有待审批的工具）时，把当前会话排在最前面的消息发出去。
+  useEffect(() => {
+    if (isStreaming) return
+    if (state.tools.some((tool) => tool.awaitingApproval)) return
+    const index = queuedSendsRef.current.findIndex(
+      (item) => (item.sessionId ?? null) === (activeSessionId ?? null),
+    )
+    if (index < 0) return
+    const [next] = queuedSendsRef.current.splice(index, 1)
+    setQueuedCount(queuedSendsRef.current.length)
+    setNotice(null)
+    void send(next)
+  }, [isStreaming, state.tools, activeSessionId, send])
 
   const handleStop = useCallback(() => {
     stop()
@@ -866,6 +898,11 @@ export function ChatPage() {
             {notice ? (
               <div role="status" className="border-b border-line bg-surface-2 px-4 py-1.5 text-13 text-ok">
                 {notice}
+              </div>
+            ) : null}
+            {queuedCount > 0 ? (
+              <div role="status" className="border-b border-line bg-surface-2 px-4 py-1.5 text-12 text-ink-2">
+                已排队 {queuedCount} 条消息，本轮结束后自动发送
               </div>
             ) : null}
             {goalQuery.data?.goal?.phase === 'active' ? (

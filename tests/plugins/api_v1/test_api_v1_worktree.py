@@ -232,6 +232,11 @@ async def test_session_lifecycle_with_worktree(client):
     assert (repo / "feature.txt").read_text(encoding="utf-8") == "feat\n"
     detail = (await http.get(f"/api/v1/sessions/{session['id']}")).json()
     assert detail["worktree_status"] == "merged"
+    # 已合并后状态接口仍可用，且不再把已合并的提交算成「有修改」
+    status = (await http.get(f"/api/v1/sessions/{session['id']}/worktree")).json()
+    assert status["status"] == "merged"
+    assert status["commits_ahead"] == 0
+    assert status["files"] == []
 
     # 合并后删除会话不再需要确认
     resp = await http.delete(f"/api/v1/sessions/{session['id']}")

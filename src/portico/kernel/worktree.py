@@ -168,12 +168,27 @@ class WorktreeService:
         if not worktree.exists():
             raise NotFound(f"会话 {session_id} 的 worktree 不存在")
         dirty = bool(self._run("status", "--porcelain", cwd=worktree, check=False).strip())
-        ahead_out = self._run(
-            "rev-list", "--count", f"{base_ref}..{branch}", cwd=worktree, check=False
-        ).strip()
-        # 与 merge-base 的工作树对比：既包含分支上的提交，也包含尚未提交、尚未
-        # 提交的新文件——agent 刚写出的改动要立刻在右栏可见，不能等 commit。
-        base = self._merge_base(repo, base_ref, branch)
+        # 主仓库当前分支（main）：分支已经合进来时，再拿 merge-base 算 diff 会把
+        # 已合并的提交继续当成「变更」展示。此时只看未提交改动（vs HEAD）。
+        main_branch = self._run(
+            "rev-parse", "--abbrev-ref", "HEAD", cwd=repo, check=False
+        ).strip() or "main"
+        merged = (
+            self._run(
+                "rev-list", "--count", f"{main_branch}..{branch}", cwd=worktree, check=False
+            ).strip()
+            == "0"
+        )
+        ahead_out = (
+            "0"
+            if merged
+            else self._run(
+                "rev-list", "--count", f"{base_ref}..{branch}", cwd=worktree, check=False
+            ).strip()
+        )
+        # 未合并：与 merge-base 的工作树对比（含分支提交 + 未提交改动 + 未跟踪文件）；
+        # 已合并：只展示尚未提交的改动，合并过的内容不再算「有修改」。
+        base = "HEAD" if merged else self._merge_base(repo, base_ref, branch)
         numstat = self._run("diff", "--numstat", base, cwd=worktree, check=False)
         files: dict[str, dict[str, Any]] = {}
         for line in numstat.strip().splitlines():
@@ -202,7 +217,7 @@ class WorktreeService:
             branch=branch,
             base_ref=base_ref,
             worktree=str(worktree),
-            status="active",
+            status="merged" if merged else "active",
             dirty=dirty,
             commits_ahead=int(ahead_out) if ahead_out.isdigit() else 0,
             files=[files[path] for path in sorted(files)],

@@ -249,6 +249,7 @@ function WorktreeTab({ session }: { session: Session }) {
     retry: false,
   })
   const status = statusQuery.data
+  const merged = status?.status === 'merged' || session.worktree_status === 'merged'
   const files = status?.files ?? []
   const diffQuery = useFileDiff(session.id, diffPath)
   const total = useMemo(
@@ -307,8 +308,10 @@ function WorktreeTab({ session }: { session: Session }) {
       )}
 
       <p className="text-[11px] leading-relaxed text-ink-3">
-        {session.worktree_status === 'merged'
-          ? '已合并到 main。'
+        {merged
+          ? files.length > 0
+            ? `已合并到 main；工作区还有 ${files.length} 个未提交改动。`
+            : '已合并到 main。'
           : '合并与发布由 agent 的 ship 工具执行：合并 main → 推送 origin → 打 tag 并推送（需要审批）。发布前检查走项目根 AGENTS.md 的约定。'}
       </p>
 
