@@ -28,6 +28,7 @@ import type {
   MergeResponse,
   FileListResponse,
   FileContentResponse,
+  FileDiffResponse,
   GraphModelDetail,
   GraphModelSummary,
   GraphSnapshot,
@@ -267,6 +268,12 @@ export const api = {
   readFile: (id: string, path: string) =>
     request<FileContentResponse>(
       `/sessions/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}`,
+    ),
+
+  /** 单文件统一 diff（工作树相对基线，含未提交/未跟踪）。 */
+  getFileDiff: (id: string, path: string) =>
+    request<FileDiffResponse>(
+      `/sessions/${encodeURIComponent(id)}/diff?path=${encodeURIComponent(path)}`,
     ),
 
   listMessages: (id: string, opts: { cursor?: string; limit?: number } = {}) =>

@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 
 import type { ApprovalDecision } from '../../api/types'
 import { ChevronIcon } from '../../components/icons'
+import { DiffView } from './DiffView'
 import type { ToolCallState } from './streamReducer'
 
 interface ToolCallCardProps {
@@ -64,6 +65,7 @@ function diffLines(diff: string): { kind: 'add' | 'del' | 'hunk' | 'ctx'; text: 
 /** 工具卡（v2）：默认单行，点开看参数、diff 与输出；待确认时内嵌审批行。 */
 export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCardProps) {
   const [open, setOpen] = useState(false)
+  const [diffOpen, setDiffOpen] = useState(false)
   const awaiting = Boolean(tool.awaitingApproval && onDecide)
   const summary = useMemo(() => argSummary(tool), [tool.arguments])
   const meta = tool.meta ?? {}
@@ -72,6 +74,7 @@ export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCa
     meta.present && typeof meta.present === 'object'
       ? (meta.present as { path?: string; title?: string; description?: string; size?: number })
       : null
+  const filePath = typeof meta.path === 'string' ? meta.path : (present?.path ?? '')
   const added = typeof meta.added === 'number' ? meta.added : null
   const removed = typeof meta.removed === 'number' ? meta.removed : null
   const durationMs = typeof meta.duration_ms === 'number' ? meta.duration_ms : null
@@ -143,7 +146,23 @@ export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCa
           ) : null}
           {diff ? (
             <div className="border-b border-line px-3 py-2">
-              <p className="mb-1 text-[11px] text-ink-3">改动</p>
+              <div className="mb-1 flex items-center gap-2">
+                <p className="text-[11px] text-ink-3">改动</p>
+                {filePath ? (
+                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-3">
+                    {filePath}
+                  </span>
+                ) : (
+                  <span className="flex-1" />
+                )}
+                <button
+                  type="button"
+                  onClick={() => setDiffOpen(true)}
+                  className="shrink-0 rounded-[6px] border border-line-strong px-2 py-0.5 text-[11px] text-ink-2 hover:bg-surface-2"
+                >
+                  Diff 视图
+                </button>
+              </div>
               <div className="ade-diff rounded-[7px] bg-surface-2 p-2">
                 {diffLines(diff).map((line, index) =>
                   line.kind === 'add' ? (
@@ -217,6 +236,16 @@ export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCa
           </div>
         </div>
       ) : null}
+
+      <DiffView
+        open={diffOpen}
+        title={filePath || `${tool.name || '工具'} 改动`}
+        path={filePath || undefined}
+        diff={diff}
+        added={added ?? undefined}
+        removed={removed ?? undefined}
+        onClose={() => setDiffOpen(false)}
+      />
     </div>
   )
 }

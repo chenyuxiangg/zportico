@@ -48,6 +48,16 @@ class E2EFakeLLM(FakeLLMProvider):
             item.type == "function_call_output" or item.role == "tool" for item in req.items
         )
         yield StreamEvent(type="start", model="fake-model", provider="fake")
+        if "diffwrite" in prompt and not has_tool_result:
+            yield StreamEvent(
+                type="tool_call.done",
+                call_id="call_e2e_diffwrite",
+                name="write",
+                arguments={"path": "demo.txt", "content": "hello\ndiff\n"},
+                raw={"requires_approval": True},
+            )
+            yield StreamEvent(type="end", finish_reason="tool_calls")
+            return
         if "approval" in prompt and not has_tool_result:
             yield StreamEvent(
                 type="tool_call.done",

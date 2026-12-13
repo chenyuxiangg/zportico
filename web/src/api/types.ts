@@ -198,6 +198,18 @@ export interface FileContentResponse {
   truncated: boolean
 }
 
+/** 单文件 diff（GET /sessions/{id}/diff）。 */
+export interface FileDiffResponse {
+  path: string
+  /** 基线：worktree 会话是 base_ref（可能是 commit SHA），普通仓库是 HEAD。 */
+  base: string
+  diff: string
+  added: number
+  removed: number
+  untracked: boolean
+  truncated: boolean
+}
+
 /** 会话 goal（GET /sessions/{id}/goal）。 */
 export interface Goal {
   objective: string

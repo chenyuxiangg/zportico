@@ -205,6 +205,7 @@ export function ChatPage() {
         ['usage-turns'],
         ['files'],
         ['file'],
+        ['file-diff'],
       ]) {
         void queryClient.invalidateQueries({ queryKey })
       }
