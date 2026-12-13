@@ -1,5 +1,7 @@
 import { Settings } from 'lucide-react'
 
+import type { ReactNode } from 'react'
+
 import { MenuIcon } from '../../components/icons'
 
 export type MainView = 'chat' | 'events' | 'usage'
@@ -16,6 +18,8 @@ interface TopBarProps {
   /** 手机端：打开右栏（文件/Worktree）抽屉。 */
   mobile?: boolean
   onOpenPanel?: () => void
+  /** 轮次导航（只在对话视图显示；由 ChatPage 组装，避免把轮次状态塞进顶栏）。 */
+  turnNav?: ReactNode
 }
 
 const VIEWS: { key: MainView; label: string }[] = [
@@ -66,6 +70,7 @@ export function TopBar({
   onOpenSettings,
   mobile = false,
   onOpenPanel,
+  turnNav,
 }: TopBarProps) {
   const branchChip = branch ? (
     <span
@@ -96,6 +101,7 @@ export function TopBar({
           </span>
         ) : null}
         <div className="ml-auto flex shrink-0 items-center gap-2">
+          {turnNav}
           {mobile ? null : <Tabs view={view} onViewChange={onViewChange} />}
           {mobile && onOpenPanel ? (
             <button

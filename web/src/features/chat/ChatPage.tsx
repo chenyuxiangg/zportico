@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
@@ -25,6 +25,10 @@ import {
 import { ProjectDialog } from './ProjectDialog'
 import { SessionSidebar } from './SessionSidebar'
 import { TopBar, type MainView } from './TopBar'
+import { TurnNav } from './TurnNav'
+import { TurnRail } from './TurnRail'
+import { buildTurnIndex } from './turnIndex'
+import type { TurnJumpRequest } from './MessageList'
 import { UsageView } from './UsageView'
 import { useChatStream } from './useChatStream'
 import { SettingsPage } from '../settings/SettingsPage'
@@ -158,6 +162,70 @@ export function ChatPage() {
   const pendingCallIds = useMemo(
     () => new Set((approvalsQuery.data?.items ?? []).map((item) => item.call_id)),
     [approvalsQuery.data],
+  )
+
+  // ---- 轮次导航 ----
+  const turns = useMemo(
+    () =>
+      buildTurnIndex(messages, {
+        liveTurnId: state.generationId,
+        liveStatus: state.status,
+      }),
+    [messages, state.generationId, state.status],
+  )
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null)
+  const [jumpRequest, setJumpRequest] = useState<TurnJumpRequest | null>(null)
+  const setScrollAnchor = useUiStore((ui) => ui.setScrollAnchor)
+  const getScrollAnchor = useCallback(
+    (sessionId: string | null) => {
+      if (!sessionId) return null
+      return useUiStore.getState().scrollAnchors[sessionId] ?? null
+    },
+    [],
+  )
+
+  const jumpToTurn = useCallback((turnId: string) => {
+    setJumpRequest((previous) => ({ turnId, nonce: (previous?.nonce ?? 0) + 1 }))
+  }, [])
+  const jumpToLatest = useCallback(() => {
+    const last = turns[turns.length - 1]
+    if (!last) return
+    setJumpRequest((previous) => ({
+      turnId: last.turnId,
+      nonce: (previous?.nonce ?? 0) + 1,
+      latest: true,
+    }))
+  }, [turns])
+
+  // 换会话：重置当前轮与待跳转请求
+  useEffect(() => {
+    setActiveTurnId(null)
+    setJumpRequest(null)
+  }, [activeSessionId])
+
+  // 每个会话只在切过去那一刻取一次锚点快照：之后滚动会不断写锚点，
+  // 若继续订阅就会在还原中途被自己的写入触发，来回拉扯。
+  const restoreAnchorRef = useRef<{
+    sessionId: string | null
+    anchor: { turnId: string; offset: number } | null
+  } | null>(null)
+  if (!restoreAnchorRef.current || restoreAnchorRef.current.sessionId !== activeSessionId) {
+    restoreAnchorRef.current = {
+      sessionId: activeSessionId,
+      anchor: getScrollAnchor(activeSessionId),
+    }
+  }
+  const restoreAnchor = restoreAnchorRef.current.anchor
+
+  const handleJumped = useCallback((turnId: string) => {
+    setActiveTurnId(turnId)
+  }, [])
+
+  const handleReadingAnchor = useCallback(
+    (anchor: { turnId: string; offset: number }) => {
+      if (activeSessionId) setScrollAnchor(activeSessionId, anchor)
+    },
+    [activeSessionId, setScrollAnchor],
   )
 
   // 模型选择只认 provider/model：旧的别名（含持久化的）自动解析成首个部署
@@ -571,6 +639,18 @@ export function ChatPage() {
               onOpenSettings={() => setSettingsOpen(true)}
               mobile={isMobile}
               onOpenPanel={() => setPanelOpen(true)}
+              turnNav={
+                view === 'chat' && turns.length > 0 ? (
+                  <TurnNav
+                    turns={turns}
+                    activeTurnId={activeTurnId}
+                    onJumpTurn={jumpToTurn}
+                    onJumpLatest={jumpToLatest}
+                    mobile={isMobile}
+                    truncated={(messagesQuery.data?.next_cursor ?? null) !== null}
+                  />
+                ) : null
+              }
             />
 
             {restError ? (
@@ -622,6 +702,22 @@ export function ChatPage() {
                 decidingTool={decidingTool}
                 pendingCallIds={pendingCallIds}
                 pendingApprovals={approvalsQuery.data?.items ?? []}
+                turns={turns}
+                activeTurnId={activeTurnId}
+                onActiveTurnChange={setActiveTurnId}
+                jumpRequest={jumpRequest}
+                onJumped={handleJumped}
+                onReadingAnchor={handleReadingAnchor}
+                restoreAnchor={restoreAnchor}
+                rail={
+                  isMobile ? null : (
+                    <TurnRail
+                      turns={turns}
+                      activeTurnId={activeTurnId}
+                      onJumpTurn={jumpToTurn}
+                    />
+                  )
+                }
               />
             ) : view === 'events' ? (
               <TrajectoryView sessionId={activeSessionId} />

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 import subprocess
+import uuid
 
 # LiteLLM 默认会从 GitHub 拉远端成本表；E2E 必须完全离线启动。
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
@@ -40,9 +41,11 @@ class E2EFakeLLM(FakeLLMProvider):
         )
         yield StreamEvent(type="start", model="fake-model", provider="fake")
         if "approval" in prompt and not has_tool_result:
+            # call_id 必须每次唯一：审批记录按 call_id 落库，复用同一个 id 会让
+            # 上一轮（甚至上一个会话）的「已批准」命中缓存，再也不弹审批卡。
             yield StreamEvent(
                 type="tool_call.done",
-                call_id="call_e2e_approval",
+                call_id=f"call_e2e_approval_{uuid.uuid4().hex[:8]}",
                 name="write",
                 arguments={"path": "e2e.txt", "content": "approved\n"},
                 raw={"requires_approval": True},
