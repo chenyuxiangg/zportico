@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
@@ -40,6 +40,11 @@ import {
 import { ProjectDialog } from './ProjectDialog'
 import { SessionSidebar } from './SessionSidebar'
 import { TopBar, type MainView } from './TopBar'
+import { TurnNav } from './TurnNav'
+import { TurnRail } from './TurnRail'
+import { buildTurnIndex } from './turnIndex'
+import { readScrollAnchor, useScrollAnchorStore } from './scrollAnchorStore'
+import type { TurnJumpRequest } from './useTurnNav'
 import { UsageView } from './UsageView'
 import { useChatStream } from './useChatStream'
 import { SettingsPage } from '../settings/SettingsPage'
@@ -233,6 +238,69 @@ export function ChatPage() {
   const pendingCallIds = useMemo(
     () => new Set((approvalsQuery.data?.items ?? []).map((item) => item.call_id)),
     [approvalsQuery.data],
+  )
+
+  // ---- 轮次导航 ----
+  const turns = useMemo(
+    () =>
+      buildTurnIndex(messages, {
+        liveTurnId: state.generationId,
+        liveStatus: state.status,
+      }),
+    [messages, state.generationId, state.status],
+  )
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null)
+  const [jumpRequest, setJumpRequest] = useState<TurnJumpRequest | null>(null)
+  /** 列表是否离开底部（决定「回到最新」是否出现）。 */
+  const [awayFromBottom, setAwayFromBottom] = useState(false)
+  const setScrollAnchor = useScrollAnchorStore((store) => store.setAnchor)
+  const getScrollAnchor = readScrollAnchor
+
+  const jumpToTurn = useCallback((turnId: string) => {
+    setJumpRequest((previous) => ({ turnId, nonce: (previous?.nonce ?? 0) + 1 }))
+  }, [])
+  const jumpToLatest = useCallback(() => {
+    const last = turns[turns.length - 1]
+    if (!last) return
+    setJumpRequest((previous) => ({
+      turnId: last.turnId,
+      nonce: (previous?.nonce ?? 0) + 1,
+      latest: true,
+    }))
+  }, [turns])
+
+  // 换会话：重置当前轮与待跳转请求
+  useEffect(() => {
+    setActiveTurnId(null)
+    setJumpRequest(null)
+  }, [activeSessionId])
+
+  // 每个会话只在切过去那一刻取一次锚点快照：之后滚动会不断写锚点，
+  // 若继续订阅就会在还原中途被自己的写入触发，来回拉扯。
+  const restoreAnchorRef = useRef<{
+    sessionId: string | null
+    anchor: { turnId: string; offset: number } | null
+  } | null>(null)
+  if (!restoreAnchorRef.current || restoreAnchorRef.current.sessionId !== activeSessionId) {
+    restoreAnchorRef.current = {
+      sessionId: activeSessionId,
+      anchor: getScrollAnchor(activeSessionId),
+    }
+  }
+  const restoreAnchor = restoreAnchorRef.current.anchor
+
+  // 列表回传的是「贴着底部」，按钮要看的是它的反面
+  const handleFollowChange = useCallback((stick: boolean) => setAwayFromBottom(!stick), [])
+
+  const handleJumped = useCallback((turnId: string) => {
+    setActiveTurnId(turnId)
+  }, [])
+
+  const handleReadingAnchor = useCallback(
+    (anchor: { turnId: string; offset: number }) => {
+      if (activeSessionId) setScrollAnchor(activeSessionId, anchor)
+    },
+    [activeSessionId, setScrollAnchor],
   )
 
   // 模型选择只认 provider/model：旧的别名（含持久化的）自动解析成首个部署
@@ -769,6 +837,18 @@ export function ChatPage() {
               onOpenSettings={() => setSettingsOpen(true)}
               mobile={isMobile}
               onOpenPanel={() => setPanelOpen(true)}
+              turnNav={
+                view === 'chat' && turns.length > 0 ? (
+                  <TurnNav
+                    turns={turns}
+                    activeTurnId={activeTurnId}
+                    onJumpTurn={jumpToTurn}
+                    onJumpLatest={jumpToLatest}
+                    mobile={isMobile}
+                    truncated={(messagesQuery.data?.next_cursor ?? null) !== null}
+                  />
+                ) : null
+              }
             />
 
             {restError ? (
@@ -844,6 +924,7 @@ export function ChatPage() {
             ) : null}
 
             {view === 'chat' ? (
+              <div className="@container relative flex min-h-0 min-w-0 flex-1 flex-col">
               <MessageList
                 sessionId={activeSessionId}
                 messages={messages}
@@ -854,7 +935,30 @@ export function ChatPage() {
                 decidingTool={decidingTool}
                 pendingCallIds={pendingCallIds}
                 pendingApprovals={approvalsQuery.data?.items ?? []}
+                turns={turns}
+                activeTurnId={activeTurnId}
+                onActiveTurnChange={setActiveTurnId}
+                jumpRequest={jumpRequest}
+                onJumped={handleJumped}
+                onReadingAnchor={handleReadingAnchor}
+                onFollowChange={handleFollowChange}
+                restoreAnchor={restoreAnchor}
               />
+              {/* 轮次刻度轨与「回到最新」浮在消息区右侧，不参与列表内部的排布 */}
+              {!isMobile ? (
+                <TurnRail turns={turns} activeTurnId={activeTurnId} onJumpTurn={jumpToTurn} />
+              ) : null}
+              {awayFromBottom ? (
+                <button
+                  type="button"
+                  onClick={jumpToLatest}
+                  data-testid="back-to-latest"
+                  className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full border border-line bg-surface px-3 py-2 text-13 text-ink-2 shadow-[0_2px_10px_rgba(0,0,0,0.12)] transition-colors hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent md:bottom-4"
+                >
+                  回到最新
+                </button>
+              ) : null}
+              </div>
             ) : view === 'events' ? (
               <TrajectoryView sessionId={activeSessionId} />
             ) : (

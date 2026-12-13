@@ -1,0 +1,1113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>对话轮次快速跳转方案（参考 DSH） · ZPortico</title>
+<style>
+  /* ===== ADE 设计 token（与 web/src/styles/index.css 同源） ===== */
+  :root {
+    --bg: #f5f6f7;
+    --surface: #ffffff;
+    --surface-2: #fafbfc;
+    --line: rgb(0 0 0 / 0.07);
+    --line-strong: #dfe2e6;
+    --ink: #1a1b1e;
+    --ink-2: #5b6168;
+    --ink-3: #71767f;
+    --accent: #4176e6;
+    --accent-soft: #eef4ff;
+    --ok: #1a7f4b;
+    --warn: #a05c00;
+    --warn-soft: #fdf3dd;
+    --bad: #c03434;
+    --radius-card: 12px;
+    --radius-control: 8px;
+    --shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 2px 8px rgb(16 24 40 / 0.03);
+    --shadow-pop: 0 8px 24px rgb(16 24 40 / 0.12);
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115;
+      --surface: #15181d;
+      --surface-2: #1b1f25;
+      --line: rgb(255 255 255 / 0.08);
+      --line-strong: #2a2f37;
+      --ink: #e8eaed;
+      --ink-2: #a9b0b8;
+      --ink-3: #7b828b;
+      --accent: #7aaaff;
+      --accent-soft: #16233d;
+      --ok: #3ba36d;
+      --warn: #e5a63b;
+      --warn-soft: #2c2416;
+      --bad: #e06c6c;
+      --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 2px 8px rgb(0 0 0 / 0.25);
+      --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.45);
+      color-scheme: dark;
+    }
+  }
+
+  * { box-sizing: border-box; }
+
+  html { -webkit-text-size-adjust: 100%; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .page {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 40px 24px 80px;
+  }
+
+  /* ===== 页头 ===== */
+  .doc-head { margin-bottom: 32px; }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    color: var(--ink-3);
+    margin-bottom: 12px;
+  }
+  .eyebrow .dot {
+    width: 6px; height: 6px; border-radius: 999px;
+    background: var(--accent);
+  }
+
+  h1 {
+    font-size: 27px;
+    line-height: 1.3;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    margin: 0 0 12px;
+  }
+
+  .lede {
+    font-size: 15px;
+    color: var(--ink-2);
+    max-width: 70ch;
+    margin: 0 0 20px;
+  }
+
+  .meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--ink-3);
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    padding: 2px 10px;
+    background: var(--surface);
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .chip.accent {
+    border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  /* ===== 目录 ===== */
+  .toc {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    box-shadow: var(--shadow-card);
+    padding: 16px 20px;
+    margin-bottom: 40px;
+  }
+  .toc h2 {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink-3);
+    margin: 0 0 10px;
+    letter-spacing: 0.02em;
+  }
+  .toc ol {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px 24px;
+  }
+  .toc a {
+    display: flex;
+    gap: 8px;
+    padding: 5px 0;
+    color: var(--ink-2);
+    text-decoration: none;
+    font-size: 13px;
+    border-radius: 6px;
+  }
+  .toc a .n {
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
+    min-width: 18px;
+  }
+  .toc a:hover { color: var(--accent); }
+
+  /* ===== 章节 ===== */
+  section { margin-bottom: 44px; scroll-margin-top: 24px; }
+
+  h2.sec {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    font-size: 19px;
+    font-weight: 650;
+    margin: 0 0 6px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+  }
+  h2.sec .n {
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  h3 {
+    font-size: 15px;
+    font-weight: 600;
+    margin: 28px 0 10px;
+  }
+
+  p { margin: 0 0 12px; max-width: 76ch; }
+
+  strong { font-weight: 650; }
+
+  code {
+    font-family: var(--mono);
+    font-size: 0.86em;
+    /* 长路径 / 长标识符要能断行，否则窄屏整页横向溢出 */
+    overflow-wrap: anywhere;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 0.05em 0.32em;
+    /* 不锁 nowrap：正文里的长路径/长签名要能换行 */
+    white-space: normal;
+    word-break: break-word;
+  }
+
+  a { color: var(--accent); }
+
+  /* ===== 表格 ===== */
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    margin: 14px 0 18px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    min-width: 560px;
+  }
+  thead th {
+    text-align: left;
+    font-weight: 600;
+    color: var(--ink-2);
+    background: var(--surface-2);
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  tbody td {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+    color: var(--ink-2);
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody td:first-child { color: var(--ink); }
+  td code, th code { white-space: normal; }
+
+  /* ===== 列表 ===== */
+  ul.plain, ol.plain {
+    margin: 0 0 14px;
+    padding-left: 20px;
+    max-width: 76ch;
+  }
+  ul.plain li, ol.plain li { margin: 5px 0; color: var(--ink-2); }
+  ul.plain li > strong, ol.plain li > strong { color: var(--ink); }
+  ul.plain li::marker, ol.plain li::marker { color: var(--ink-3); }
+
+  /* ===== 提示块 ===== */
+  .callout {
+    display: flex;
+    gap: 10px;
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--ink-3);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+    padding: 12px 16px;
+    margin: 16px 0;
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+  .callout .mark { font-weight: 700; color: var(--ink-3); flex: 0 0 auto; }
+  .callout.accent { border-left-color: var(--accent); background: var(--accent-soft); }
+  .callout.accent .mark { color: var(--accent); }
+  .callout.warn { border-left-color: var(--warn); background: var(--warn-soft); }
+  .callout.warn .mark { color: var(--warn); }
+  .callout strong { color: var(--ink); }
+
+  /* ===== 代码块 ===== */
+  pre {
+    margin: 14px 0;
+    padding: 14px 16px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: var(--ink);
+    -webkit-overflow-scrolling: touch;
+  }
+  pre code {
+    background: none;
+    border: none;
+    padding: 0;
+    white-space: pre;
+    font-size: inherit;
+  }
+  .cmt { color: var(--ink-3); }
+  .kw { color: var(--accent); }
+
+  /* ===== 轮次轨示意图 ===== */
+  .mock {
+    position: relative;
+    display: grid;
+    grid-template-columns: 1fr 120px;
+    gap: 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    overflow: hidden;
+    margin: 18px 0;
+    min-height: 200px;
+  }
+  .mock-chat {
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    justify-content: center;
+  }
+  .mock-line {
+    height: 8px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+  }
+  .mock-line.w80 { width: 80%; }
+  .mock-line.w60 { width: 60%; }
+  .mock-line.w45 { width: 45%; }
+  .mock-line.w90 { width: 90%; }
+  .mock-rail {
+    border-left: 1px solid var(--line);
+    background: var(--surface-2);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    padding: 16px 0;
+    position: relative;
+  }
+  .tick {
+    width: 2px;
+    height: 14px;
+    border-radius: 999px;
+    background: var(--line-strong);
+  }
+  .tick.active {
+    width: 6px;
+    height: 18px;
+    background: var(--accent);
+  }
+  .tick.failed { background: var(--warn); opacity: 0.7; }
+  .mock-pop {
+    position: absolute;
+    right: 58px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 200px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    box-shadow: var(--shadow-pop);
+    padding: 10px 12px;
+    text-align: left;
+  }
+  .mock-pop .r1 {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 11px;
+    color: var(--ink-3);
+    margin-bottom: 4px;
+  }
+  .mock-pop .r1 b { font-size: 13px; color: var(--ink); font-variant-numeric: tabular-nums; }
+  .mock-pop .r2 {
+    font-size: 13px;
+    color: var(--ink);
+    margin-bottom: 6px;
+    line-height: 1.45;
+  }
+  .mock-pop .r3 {
+    font-size: 11px;
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .mock-cap {
+    font-size: 11px;
+    color: var(--ink-3);
+    text-align: center;
+    padding: 0 0 12px;
+    grid-column: 1 / -1;
+    border-top: 1px solid var(--line);
+    padding-top: 10px;
+    background: var(--surface);
+  }
+
+  /* ===== 顶栏胶囊示意 ===== */
+  .bar-mock {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    padding: 10px 12px;
+    margin: 16px 0;
+    flex-wrap: wrap;
+  }
+  .bar-mock .ttl {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 200px;
+  }
+  .bar-mock .spacer { flex: 1 1 auto; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface-2);
+    font-size: 13px;
+    color: var(--ink-2);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .pill.is-active {
+    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .pill .caret { font-size: 10px; opacity: 0.7; }
+  .tab-mock {
+    height: 26px;
+    padding: 0 9px;
+    display: inline-flex;
+    align-items: center;
+    border-radius: 7px;
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+  .tab-mock.on {
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .mock-note {
+    font-size: 11px;
+    color: var(--ink-3);
+    margin: -6px 0 18px;
+  }
+
+  /* ===== 阶段表里的徽章 ===== */
+  .stage {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 650;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface-2);
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .stage.p0 { border-color: color-mix(in srgb, var(--accent) 30%, transparent); background: var(--accent-soft); color: var(--accent); }
+  .stage.p2 { border-color: color-mix(in srgb, var(--warn) 30%, transparent); background: var(--warn-soft); color: var(--warn); }
+  .est { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+  /* ===== 页脚 ===== */
+  footer {
+    margin-top: 56px;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+    font-size: 12px;
+    color: var(--ink-3);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 18px;
+  }
+
+  /* ===== 窄屏 ===== */
+  @media (max-width: 767px) {
+    .page { padding: 24px 16px 64px; }
+    /* 窄屏：长 chip（如“参照 docs/…”）必须能换行，否则整页横向溢出 */
+    .chip { white-space: normal; word-break: break-word; }
+    h1 { font-size: 22px; }
+    .lede { font-size: 14px; }
+    .toc ol { grid-template-columns: 1fr; }
+    .mock { grid-template-columns: 1fr 76px; }
+    .mock-pop { display: none; }
+    table { min-width: 520px; }
+    h2.sec { font-size: 17px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+  }
+
+  @media print {
+    body { background: #fff; }
+    .page { max-width: none; padding: 0; }
+    .toc { display: none; }
+    section { break-inside: avoid-page; }
+    pre, .table-wrap, .mock, .bar-mock { box-shadow: none; }
+    a { color: inherit; text-decoration: none; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="doc-head">
+    <div class="eyebrow"><span class="dot"></span>ZPortico · 技术方案</div>
+    <h1>对话轮次快速跳转方案（参考 DSH）</h1>
+    <p class="lede">
+      给对话界面加「按轮跳转」：长会话不必一路滚到底。参考 DSH 的会话头 turn outline 与
+      Chat / Trajectory 同源投影，但按 Portico 现有的双表数据模型做取舍。
+    </p>
+    <div class="meta">
+      <span class="chip accent">方案 v1</span>
+      <span class="chip">2026-12-13</span>
+      <span class="chip">状态：P0 + P1 已实现</span>
+      <span class="chip">参照 docs/gap-analysis-deepseek-harness-v2.md §4.4 #4、§4.5</span>
+    </div>
+  </header>
+
+  <nav class="toc" aria-label="目录">
+    <h2>目录</h2>
+    <ol>
+      <li><a href="#s1"><span class="n">1</span>现状盘点（已核对代码）</a></li>
+      <li><a href="#s2"><span class="n">2</span>交互方案</a></li>
+      <li><a href="#s3"><span class="n">3</span>数据与接口</a></li>
+      <li><a href="#s4"><span class="n">4</span>滚动与锚点</a></li>
+      <li><a href="#s5"><span class="n">5</span>遵守 ade-ui 规范</a></li>
+      <li><a href="#s6"><span class="n">6</span>分阶段落地</a></li>
+      <li><a href="#s7"><span class="n">7</span>验收</a></li>
+      <li><a href="#s8"><span class="n">8</span>风险与取舍</a></li>
+      <li><a href="#s9"><span class="n">9</span>与 DSH 的差异</a></li>
+      <li><a href="#s10"><span class="n">10</span>实现落点（P0/P1 已交付）</a></li>
+    </ol>
+  </nav>
+
+  <!-- ================= 1 ================= -->
+  <section id="s1">
+    <h2 class="sec"><span class="n">1</span>现状盘点（已核对代码）</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>事实</th><th>位置</th><th>对方案的影响</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>对话是单个滚动容器 <code>[data-chat-scroll]</code>，<code>max-w-3xl</code>，无锚点、无虚拟化</td>
+            <td><code>web/src/features/chat/MessageList.tsx:160</code></td>
+            <td>跳转只能用 DOM 锚点 + <code>scrollIntoView</code></td>
+          </tr>
+          <tr>
+            <td>已按 <code>turn_id</code> 变化插「第 N 轮 · 时间」分隔线</td>
+            <td><code>MessageList.tsx:179-190</code></td>
+            <td>分组逻辑已有，只需要把它变成可寻址的索引</td>
+          </tr>
+          <tr>
+            <td>轮次编号靠 <code>turnNumber()</code> 每次 O(n) 扫全表</td>
+            <td><code>MessageList.tsx:56</code></td>
+            <td>应改成一次 <code>useMemo</code> 建索引（<code>Map&lt;turnId, index&gt;</code>）</td>
+          </tr>
+          <tr>
+            <td>底部跟随：<code>stickRef</code>，流式增量时无条件 <code>scrollToBottom()</code></td>
+            <td><code>MessageList.tsx:108-128</code></td>
+            <td><strong>跳转后必须暂停跟随</strong>，否则一有增量就被拽回底部</td>
+          </tr>
+          <tr>
+            <td>进会话 / 刷新一律落到最新</td>
+            <td><code>MessageList.tsx:113-116</code></td>
+            <td>需要「恢复上次阅读位置」，否则跳转结果不持久</td>
+          </tr>
+          <tr>
+            <td>消息只取一页：<code>limit: 200</code>，无翻页</td>
+            <td><code>web/src/features/chat/ChatPage.tsx:109</code></td>
+            <td><strong>硬阻塞</strong>：超过 200 条消息的会话，早期轮次根本不在 DOM 里</td>
+          </tr>
+          <tr>
+            <td><code>messages.turn_id</code> 与 <code>session_events.turn_id</code> 是同一个 <code>generation_id</code></td>
+            <td><code>plugins/api_v1/portico_api_v1.py:2230,2261,2339</code></td>
+            <td>「同源」这一层已经存在（迁移 004），差的只是投影</td>
+          </tr>
+          <tr>
+            <td>事件流有 <code>turn.start / step.* / tool.* / turn.end</code>，可全量翻页</td>
+            <td><code>trajectoryEvents.ts</code>、<code>TrajectoryView.tsx</code></td>
+            <td>轮次的耗时 / 轮数 / token 只能从事件流拿</td>
+          </tr>
+          <tr>
+            <td>store 里已有 <code>turn_ids()</code>，但没有任何路由用它</td>
+            <td><code>portico_api_v1_store.py:606</code></td>
+            <td>后端只需补聚合读模型 + 一个端点</td>
+          </tr>
+          <tr>
+            <td>有 <code>usage_by_turn()</code>（按 <code>messages.turn_id</code> 聚合，带 steps）</td>
+            <td><code>portico_api_v1_store.py:481</code></td>
+            <td>索引里的 token / 费用 / 步数可直接复用</td>
+          </tr>
+          <tr>
+            <td>顶栏只有 对话 / 轨迹 / 用量 三个 tab，无轮次入口</td>
+            <td><code>web/src/features/chat/TopBar.tsx:21</code></td>
+            <td>入口要新加，且手机上不能挤进第二行</td>
+          </tr>
+          <tr>
+            <td>全仓无 <code>IntersectionObserver</code>、无虚拟化</td>
+            <td><code>web/src</code></td>
+            <td>不引虚拟化库，只用 <code>content-visibility</code> 可选优化</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout accent">
+      <span class="mark">结论</span>
+      <div>
+        DSH 的 turn 导航依赖「Chat 与 Trajectory 从同一事件窗口投影」。Portico 的
+        <code>turn_id</code> 已经同源，但<strong>轮的元数据（耗时 / token / step / 状态）散在两张表</strong>：
+        <code>messages</code> 有内容和用量，<code>session_events</code> 有耗时与步数。所以要做的不是「重造事件源」，
+        而是<strong>加一个 turn 索引读模型</strong>。这一点必须在方案里说清楚，不承诺做不到的「完全同源」。
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 2 ================= -->
+  <section id="s2">
+    <h2 class="sec"><span class="n">2</span>交互方案</h2>
+
+    <h3>2.1 桌面临右缘轮次轨（turn rail）</h3>
+
+    <div class="mock" role="img" aria-label="轮次轨示意图：对话区右侧一列刻度，当前轮为强调色实心块，hover 时右侧浮出摘要卡片">
+      <div class="mock-chat">
+        <div class="mock-line w45"></div>
+        <div class="mock-line w90"></div>
+        <div class="mock-line w80"></div>
+        <div class="mock-line w60"></div>
+        <div class="mock-line w90"></div>
+        <div class="mock-line w45"></div>
+      </div>
+      <div class="mock-rail">
+        <span class="tick"></span>
+        <span class="tick"></span>
+        <span class="tick failed"></span>
+        <span class="tick active"></span>
+        <span class="tick"></span>
+        <span class="tick"></span>
+        <div class="mock-pop">
+          <div class="r1"><b>第 4 轮</b><span>12:41</span></div>
+          <div class="r2">重构 turn 事件的分页</div>
+          <div class="r3">3 步 · 8.2s · $0.004</div>
+        </div>
+      </div>
+      <div class="mock-cap">刻度 = 一轮；强调色 = 当前视口内的轮；橙色 = 失败轮；hover / focus 展开摘要卡</div>
+    </div>
+
+    <ul class="plain">
+      <li><strong>位置</strong>：对话视图右侧内缘，视觉轨道宽 12px；点击热区按 44px 高 × 20px 宽做（视觉细、热区大）。</li>
+      <li><strong>刻度状态</strong>：常规 1px 线；当前视口内的轮为强调色实心块（<code>--ade-accent</code>）；失败轮用 <code>--ade-warn</code> 点缀，<strong>同屏只有一个 accent</strong>。</li>
+      <li><strong>摘要卡</strong>：hover / 键盘 focus 时右侧浮出 220px 卡片（<code>--ade-surface</code>、<code>radius-card</code>、<code>shadow-pop</code>），显示「第 N 轮」、用户首句（截断 24 字）、时间、<code>N 步 · 时长 · 费用</code>。</li>
+      <li><strong>触发</strong>：点击 / Enter 滚到该轮首条消息。</li>
+      <li><strong>规模</strong>：超过约 40 轮时轨道内自动均分（不做滚动轨），浮层显示真实序号。</li>
+    </ul>
+
+    <h3>2.2 顶栏轮次计数器（桌面 + 手机共用）</h3>
+
+    <div class="bar-mock" role="img" aria-label="顶栏示意图：标题、分支徽章、轮次胶囊、对话/轨迹/用量三个 tab">
+      <span class="ttl">给设置页加深色模式开关</span>
+      <span class="pill" style="font-family:var(--mono);font-size:11px;">ade/feat-ui</span>
+      <span class="spacer"></span>
+      <span class="pill is-active">第 7 / 24 轮 <span class="caret">▾</span></span>
+      <span class="tab-mock on">对话</span>
+      <span class="tab-mock">轨迹</span>
+      <span class="tab-mock">用量</span>
+    </div>
+    <p class="mock-note">轮次胶囊在 tab 左侧，<code>text-13</code> + <code>tnum</code>；点击展开 popover 列表。</p>
+
+    <ul class="plain">
+      <li><strong>列表</strong>：行高 44px；左「第 N 轮」，中用户首句，右时间。</li>
+      <li><strong>交互范式复用 <code>ModelMenu</code></strong>：↑↓ 选择、Enter 跳、Esc 关；默认把当前轮滚进可视区。</li>
+      <li><strong>搜索</strong>：超过 8 轮出现搜索框（手机上 <code>text-16</code> 防缩放）。</li>
+      <li><strong>固定项</strong>：顶部一行「跳到最新」。</li>
+      <li><strong>上 / 下一轮按钮</strong>：各 44×44；仅在非首 / 末轮可用，用 <code>disabled</code> 而不是隐藏，避免布局跳动。实测口径：&lt; 1024px 时两个按钮<b>隐藏</b>（宽度不够，轮次列表 / 抽屉承担同一能力），≥ 1024px 显示并按首 / 末轮置 <code>disabled</code>；E2E 按这个口径断言。</li>
+    </ul>
+
+    <h3>2.3 键盘</h3>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>键</th><th>行为</th><th>作用域</th></tr></thead>
+        <tbody>
+          <tr><td><code>Alt+↑</code> / <code>Alt+↓</code></td><td>上一轮 / 下一轮</td><td>输入框未聚焦时；聚焦时交给输入框</td></tr>
+          <tr><td><code>g</code> <code>g</code></td><td>滚到顶（第 1 轮）</td><td>同上</td></tr>
+          <tr><td><code>G</code>（Shift+g）</td><td>滚到最新</td><td>同上</td></tr>
+          <tr><td><code>Esc</code></td><td>收起轮次浮层 / 抽屉</td><td>全局</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      键盘绑定写在 <code>useTurnNav()</code> 里，节点标
+      <code>aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"</code>；触发跳转后用
+      <code>aria-live="polite"</code> 播报「已跳到第 7 轮」。
+    </p>
+
+    <h3>2.4 手机（&lt;768px）</h3>
+
+    <ul class="plain">
+      <li>不显示右缘轨道（横向空间不够，触屏也容易误触）。</li>
+      <li>顶栏第二行右侧放一个「第 7/24 轮 ▾」胶囊，与分支 chip、三 tab 同一行；<code>shrink-0</code>，不换行。</li>
+      <li>点击出<strong>底部抽屉</strong>：<code>role="dialog" aria-modal="true"</code>、行高 44px、
+          <code>padding-bottom: env(safe-area-inset-bottom)</code>、点遮罩关、焦点陷阱、关闭后焦点回到胶囊。</li>
+      <li>抽屉打开时 <code>overscroll-behavior: contain</code>，避免滚动惯性传给底层列表。</li>
+    </ul>
+
+    <h3>2.5 与轨迹视图双向联动（DSH 的关键价值）</h3>
+
+    <ul class="plain">
+      <li><code>uiStore</code> 增加 <code>focusTurnId: string | null</code>。</li>
+      <li>对话里跳到第 7 轮 → 切到「轨迹」时自动滚到 Turn 7 并高亮。</li>
+      <li>轨迹里点某轮标题 →「回对话看这一轮」→ 切回 chat 并滚到该轮锚点。</li>
+      <li>这是 DSH「同一轮在 Chat / Trajectory 里是同一份东西」的最小可用版本。</li>
+    </ul>
+  </section>
+
+  <!-- ================= 3 ================= -->
+  <section id="s3">
+    <h2 class="sec"><span class="n">3</span>数据与接口</h2>
+
+    <h3>3.1 阶段一：纯前端（P0，不动后端）</h3>
+
+    <p>新增 <code>web/src/features/chat/turnIndex.ts</code>：</p>
+
+<pre><code><span class="kw">export interface</span> TurnEntry {
+  turnId: string
+  index: number            <span class="cmt">// 1 起</span>
+  anchorMessageId: string  <span class="cmt">// 该轮第一条可见消息</span>
+  firstUserText: string    <span class="cmt">// 摘要，截断 40 字</span>
+  createdAt: string
+  status: string           <span class="cmt">// completed / failed / streaming</span>
+}
+
+<span class="kw">export function</span> buildTurnIndex(messages: Message[], stream?: StreamState): TurnEntry[]</code></pre>
+
+    <ul class="plain">
+      <li>一次遍历 <code>messages</code>（已按 seq 升序），<code>turn_id</code> 首次出现即建条目；<code>stream.generationId</code> 不在索引里时补一条「进行中」条目。</li>
+      <li>顺手修掉 <code>MessageList</code> 里 O(n²) 的 <code>turnNumber()</code>：分隔线改用 <code>indexMap.get(turnId)</code>。</li>
+      <li>纯函数，vitest 直接覆盖（含 <code>turn_id</code> 为 null 的旧数据 → 归到「第 0 轮」不显示）。</li>
+    </ul>
+
+    <div class="callout">
+      <span class="mark">上限</span>
+      <div>阶段一只能覆盖已加载的 200 条消息（约 25–40 轮），且没有耗时 / token / step。</div>
+    </div>
+
+    <h3>3.2 阶段二：后端 turn 索引端点（P2）</h3>
+
+<pre><code>GET /api/v1/sessions/{session_id}/turns?limit=50&amp;cursor=...
+→ { items: [TurnOut...], next_cursor: "..." }
+
+TurnOut = {
+  turn_id, index, created_at, status,
+  duration_ms, rounds, steps,
+  input_tokens, output_tokens, cost_usd,
+  anchor_message_id, first_user_text
+}</code></pre>
+
+    <p>实现路径（全部用现有能力拼装，<strong>无新表、无迁移</strong>）：</p>
+
+    <ol class="plain">
+      <li><code>SessionStore.turn_outline(session_id)</code>：一条 SQL 从 <code>session_events</code> 按 <code>turn_id</code> 取 <code>MIN(created_at)</code>、<code>turn.end</code> 的 <code>payload.status / duration_ms / rounds</code>、<code>type='step.end'</code> 的 count。</li>
+      <li>与 <code>messages</code> left join 取 <code>anchor_message_id = MIN(seq)</code> 与该轮用户消息首句。</li>
+      <li>与 <code>usage_by_turn()</code> 的聚合结果合并 token / 费用。</li>
+      <li>按出现顺序编 <code>index</code>（与前端 <code>buildTurnIndex</code> 同一套规则，测试里对齐）。</li>
+    </ol>
+
+    <div class="callout accent">
+      <span class="mark">必要性</span>
+      <div>
+        这正是<strong>修掉「只取 200 条消息」这个真 bug</strong> 的路径。索引端点本身很轻（一屏只需 40 行摘要），
+        可以一次拉全量轮次；内容仍按需取。
+      </div>
+    </div>
+
+    <p>
+      配套：<code>GET /sessions/{id}/turns/{turn_id}/messages</code>（复用现有游标分页语义），
+      供「跳到早期轮次」时只拉那一轮。
+    </p>
+
+    <h3>3.3 什么不做</h3>
+
+    <p>
+      不做 DSH 那种「把 <code>messages</code> 降级成事件流的物化视图」的重构。理由写在
+      <code>docs/gap-analysis-deepseek-harness-v2.md</code> §4.5：那需要连客户端运行时一起复刻，收益与成本不匹配。
+      本方案只加一个<strong>只读聚合投影</strong>，<code>messages</code> / <code>session_events</code>
+      的写入路径一条不改。
+    </p>
+  </section>
+
+  <!-- ================= 4 ================= -->
+  <section id="s4">
+    <h2 class="sec"><span class="n">4</span>滚动与锚点（最容易翻车的地方）</h2>
+
+    <ol class="plain">
+      <li><strong>锚点</strong>：<code>MessageList</code> 里每轮首条消息外层加 <code>id={'turn-' + turnId}</code>、<code>data-turn-id</code>、<code>scroll-mt-3</code>；容器上加 <code>scroll-padding-top</code>。</li>
+      <li><strong>跳转</strong>：<code>el.scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' })</code>。</li>
+      <li><strong>暂停跟随</strong>：<code>MessageList</code> 暴露 <code>jumpToTurn(turnId)</code>；跳转瞬间设 <code>stickRef.current = false</code> 并置 <code>suppressFollow</code> 标记，直到用户手动滚回底部 80px 内才恢复。不改这一条，流式进行中跳转必然被拉回底部。</li>
+      <li><strong>回到最新</strong>：<code>suppressFollow</code> 为真时，容器右下角浮出「回到最新」按钮（44×44、<code>aria-label="回到最新"</code>、<code>--ade-surface</code> + <code>shadow-pop</code> + 胶囊圆角），点击恢复跟随并滚到底。</li>
+      <li><strong>位置持久化</strong>：单独一个 <code>scrollAnchorStore</code>（<code>ade.reading</code>，persist 只存 turnId + offset，不存像素）。刷新 / 切会话：有锚点回锚点，无锚点回最新（保持现行为）。<b>没有塞进 <code>uiStore</code></b>：那样会和上游对 <code>uiStore.ts</code> 的改动天天冲突，独立 store 让这个文件可以逐字保持上游版本。</li>
+      <li><strong>首屏抖动</strong>：Markdown 里的图片 / 表格加载会改变高度，<code>scrollIntoView</code> 后可能偏。用 <code>ResizeObserver</code> 观察目标轮容器，首次尺寸变化时在 <code>requestAnimationFrame</code> 内校正一次位置（仅一次）。</li>
+      <li><strong>虚拟化</strong>：不做。200 条消息的 DOM 规模可控；虚拟化会破坏 <code>scrollIntoView</code> 与高度估算，收益小于风险。可选优化：非当前轮的容器加 <code>content-visibility: auto; contain-intrinsic-size: 400px</code>（不支持则自然降级）。</li>
+    </ol>
+
+    <div class="callout warn">
+      <span class="mark">最容易漏</span>
+      <div>第 3 条「暂停跟随」。现有实现里 <code>stream.text / status</code> 一变就 <code>scrollToBottom()</code>，「加个跳转按钮」若不动这里，用户点了跳转会被立刻拽回底部，看起来像坏了。</div>
+    </div>
+  </section>
+
+  <!-- ================= 5 ================= -->
+  <section id="s5">
+    <h2 class="sec"><span class="n">5</span>遵守 ade-ui 规范（硬约束）</h2>
+
+    <ul class="plain">
+      <li><strong>色</strong>：只用 <code>--ade-accent</code>（dark 下 <code>#7aaaFF</code>）与 <code>--ade-line</code> / <code>--ade-ink-*</code> / <code>--ade-surface*</code>；失败轮才用 <code>--ade-warn</code>，且只出现在文字 / 小点上。</li>
+      <li><strong>字号</strong>：只取 13 / 14 / 15 / 17；序号与时间加 <code>tnum</code>。</li>
+      <li><strong>圆角</strong>：浮层 <code>--radius-card</code>(12)、按钮与胶囊 999。</li>
+      <li><strong>hover</strong>：只在 <code>@media (hover: hover)</code> 内；触屏不做 hover 依赖。</li>
+      <li><strong>触摸目标</strong> ≥44×44（轨道刻度视觉细，但点击区按 44 高做）。</li>
+      <li><strong>焦点环</strong>：<code>focus-visible</code> 统一 2px <code>--ade-accent</code> 轮廓（样式层已有全局规则，别覆盖）。</li>
+      <li><strong>动效</strong> ≤200ms、只动 transform / opacity；<code>prefers-reduced-motion</code> 下 <code>behavior: 'auto'</code>。</li>
+      <li><strong>320px 宽 / 200% 缩放</strong>不得出现横向溢出或裁切（顶栏胶囊必须 <code>shrink-0</code> 且文字可省略）。</li>
+      <li><strong>图标</strong>用 lucide（<code>web/src/components/icons.tsx</code>），1.5px 描边。</li>
+      <li><strong>手机输入控件</strong> ≥16px 字号（popover 搜索框）。</li>
+    </ul>
+  </section>
+
+  <!-- ================= 6 ================= -->
+  <section id="s6">
+    <h2 class="sec"><span class="n">6</span>分阶段落地</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>阶段</th><th>内容</th><th>估时</th><th>产出文件</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><span class="stage p0">P0 ✓</span></td>
+            <td><code>turnIndex.ts</code> + 顶栏「第 N / M 轮 ▾」popover + 上 / 下一轮 + <code>data-turn-id</code> 锚点 + 跳转暂停跟随 + 「回到最新」+ 修 O(n²) 编号</td>
+            <td class="est">0.5–1 天</td>
+            <td><code>turnIndex.ts</code>、<code>TurnNav.tsx</code>、<code>MessageList.tsx</code>、<code>TopBar.tsx</code></td>
+          </tr>
+          <tr>
+            <td><span class="stage p0">P1 ✓</span></td>
+            <td>桌面右缘轨道 + 手机底部抽屉 + 键盘快捷键 + 焦点管理 + a11y</td>
+            <td class="est">1 天</td>
+            <td><code>TurnRail.tsx</code>、<code>TurnNav.tsx</code>（抽屉内联）、<code>turnScroll.ts</code>、<code>scrollAnchorStore.ts</code></td>
+          </tr>
+          <tr>
+            <td><span class="stage p2">P2</span></td>
+            <td><code>GET /sessions/{id}/turns</code> 索引端点 + 按轮取消息 + 与轨迹双向联动（<code>focusTurnId</code>）</td>
+            <td class="est">1.5–2 天</td>
+            <td><code>portico_api_v1_store.py</code>、<code>portico_api_v1.py</code>、<code>api/types.ts</code>、<code>api/client.ts</code>、<code>TrajectoryView.tsx</code></td>
+          </tr>
+          <tr>
+            <td><span class="stage">P3</span></td>
+            <td>（可选）轮内 step 折叠、跳转位置写入 URL（<code>?turn=</code>，可分享）</td>
+            <td class="est">0.5 天</td>
+            <td>—</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>P0 单独上线就有价值（不再手动滚 20 屏），且完全不动后端；P2 才解决「200 条截断」这个真实缺陷。</p>
+  </section>
+
+  <!-- ================= 7 ================= -->
+  <section id="s7">
+    <h2 class="sec"><span class="n">7</span>验收</h2>
+
+    <h3>后端（P2）</h3>
+
+<pre><code>.venv/bin/python -m pytest tests/plugins/api_v1/test_api_v1_turns.py -q
+.venv/bin/python -m ruff check src plugins tests
+.venv/bin/portico plugin check</code></pre>
+
+    <p>
+      新测试 <code>test_api_v1_turns.py</code> 覆盖：索引顺序与 <code>index</code> 编号、
+      字段完整性（duration / rounds / steps / token）、<code>anchor_message_id</code> 指向该轮最小 seq、
+      游标分页、未知会话 404、无事件的空会话返回空列表。
+    </p>
+
+    <h3>前端</h3>
+
+<pre><code>cd web &amp;&amp; npx tsc --noEmit &amp;&amp; npx vitest run &amp;&amp; npm run build</code></pre>
+
+    <ul class="plain">
+      <li><code>turnIndex.test.ts</code>：多轮分组、<code>turn_id</code> 为 null 的旧数据、流式中补「进行中」条目、编号连续。</li>
+      <li><code>useTurnNav.test.ts</code>：上一轮 / 下一轮边界（首轮 disabled、末轮 disabled）。</li>
+      <li><code>turnScroll.test.ts</code>：跟随状态机、阅读线容差、锚点换算、<code>neighbourTurnId</code> 边界。</li>
+    </ul>
+
+    <h3>E2E（<code>web/e2e/turn-nav.spec.ts</code>）</h3>
+
+    <ol class="plain">
+      <li>14 轮会话（复用 <code>helpers.ts</code> 的 <code>login / newChat / send</code>），点 popover 里「第 3 轮」→ 断言第 3 轮用户文本在视口内且距容器顶部 &lt; 120px。</li>
+      <li>流式进行中执行跳转 → 等 1.5s → 断言仍停在第 3 轮（没被 <code>scrollToBottom</code> 拽回）。</li>
+      <li>「回到最新」→ 断言回到底部（距底 ≤80px，与现有 <code>scroll-trajectory.spec.ts</code> 口径一致）。</li>
+      <li>视口 320×640：<code>document.documentElement.scrollWidth &lt;= clientWidth</code>，顶栏不裁切。</li>
+      <li>手机 393×852：点轮次胶囊 → 抽屉可见 → 点第 2 轮 → 抽屉关闭且跳转生效。</li>
+    </ol>
+  </section>
+
+  <!-- ================= 8 ================= -->
+  <section id="s8">
+    <h2 class="sec"><span class="n">8</span>风险与取舍</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>风险</th><th>处理</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>迁移 004 之前的老会话 <code>turn_id</code> 为 null</td>
+            <td>前端归为「第 0 轮」不显示刻度、不参与编号；如需修史另写回填脚本（不在本方案）</td>
+          </tr>
+          <tr>
+            <td>跳转与流式跟随冲突</td>
+            <td><code>suppressFollow</code> 是硬要求（§4 第 3 条），E2E 第 2 条专门守它</td>
+          </tr>
+          <tr>
+            <td>消息 &gt;200 条时早期轮次不可达（P0/P1 期间）</td>
+            <td>popover 里该轮标灰 + 提示「更早的轮次需要按轮加载（P2）」；P2 后消失</td>
+          </tr>
+          <tr>
+            <td><code>scrollIntoView</code> 与动态高度抖动</td>
+            <td><code>ResizeObserver</code> 校正一次（§4 第 6 条）</td>
+          </tr>
+          <tr>
+            <td>双源导致 Chat 与 Trajectory 轮号不一致</td>
+            <td>索引编号规则只写在一处（前端 <code>buildTurnIndex</code> / 后端 <code>turn_outline</code> 同一规则），并加对齐测试</td>
+          </tr>
+          <tr>
+            <td>顶栏在 320px 挤爆</td>
+            <td>胶囊 <code>shrink-0</code> + 只在 chat 视图显示 + 文字优先省略</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ================= 9 ================= -->
+  <section id="s9">
+    <h2 class="sec"><span class="n">9</span>与 DSH 的差异（如实说明）</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>维度</th><th>DSH</th><th>本方案</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>数据来源</td>
+            <td>单一事件日志，Chat / Trajectory 各自投影</td>
+            <td>双表（<code>messages</code> / <code>session_events</code>）+ 只读聚合索引；<code>turn_id</code> 已同源</td>
+          </tr>
+          <tr>
+            <td>outline 位置</td>
+            <td>会话头操作带</td>
+            <td>顶栏计数器 + 右缘轨道（桌面）/ 底部抽屉（手机）</td>
+          </tr>
+          <tr>
+            <td>轮内</td>
+            <td>Step 分组、4 种展示模式、过程折叠</td>
+            <td>不做（P3 可选）</td>
+          </tr>
+          <tr>
+            <td>跳转后状态</td>
+            <td>折叠态、滚动位置、右侧栏布局全恢复</td>
+            <td>只恢复轮次锚点 + offset；折叠态不做（Portico 无折叠模型）</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+
+  <!-- ================= 10 ================= -->
+  <section id="s10">
+    <h2 class="sec"><span class="n">10</span>实现落点（P0/P1 已交付）</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>文件</th><th>内容</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><code>web/src/features/chat/turnIndex.ts</code> + 测试</td>
+            <td><code>buildTurnIndex</code>：按 <code>turn_id</code> 首次出现编号、用户首句摘要（40 字）、状态取最后一条助手消息、流式中补 live 条目；17 个用例</td>
+          </tr>
+          <tr>
+            <td><code>web/src/features/chat/turnScroll.ts</code> + 测试</td>
+            <td>跟随状态机 <code>reduceFollow</code>（stick / suppress）、<code>activeTurnIdFromOffsets</code>、<code>anchorFromOffsets</code> / <code>scrollTopFromAnchor</code>、<code>neighbourTurnId</code>、<code>isTypingTarget</code>；25 个用例</td>
+          </tr>
+          <tr>
+            <td><code>web/src/features/chat/TurnNav.tsx</code></td>
+            <td>顶栏 <code>第 N / M 轮 ▾</code> + 上 / 下一轮 + 列表浮层（桌面）/ 底部抽屉（手机）；&gt;8 轮出搜索；<code>role="menu"</code> + ↑↓ / Enter / Esc；<code>Alt+↑/↓</code>、<code>gg</code>、<code>G</code>；<code>aria-live</code> 播报当前轮</td>
+          </tr>
+          <tr>
+            <td><code>web/src/features/chat/TurnRail.tsx</code></td>
+            <td>桌面右缘刻度轨（&gt;40 轮抽样，保留首 / 末 / 当前），hover / focus 出 220px 摘要卡；容器宽度 ≥820px 才出现，避免压正文</td>
+          </tr>
+          <tr>
+            <td><code>web/src/features/chat/MessageList.tsx</code></td>
+            <td>每轮首条消息挂 <code>data-turn-id</code>；跳转滚到阅读线（96px）、<code>ResizeObserver</code> 校正一次；新内容只在 stick 时贴底；离开底部浮「回到最新」；滚动节流写阅读锚点</td>
+          </tr>
+          <tr>
+            <td><code>web/src/features/chat/useTurnNav.ts</code></td>
+            <td>跟随 / 跳转 / 阅读位置全部收在这一个 hook 里（<code>scrollRef</code>、<code>handleScroll</code>、<code>jumpToTurn</code>、<code>backToLatest</code>、<code>turnById</code>）。抽出来的唯一目的是让 <code>MessageList.tsx</code> 的 JSX 保持上游原样，只留窄改动块，避免和上游改动反复冲突</td>
+          </tr>
+          <tr>
+            <td><code>web/src/features/chat/scrollAnchorStore.ts</code></td>
+            <td>阅读位置按会话持久化到 <code>ade.reading</code>（turnId + offset），刷新回到上次位置</td>
+          </tr>
+          <tr>
+            <td><code>web/e2e/turn-nav.spec.ts</code></td>
+            <td>8 条 E2E：列表跳转 / 搜索、跳转后不被流式拽回、上 / 下一轮、回到最新、手机 320px 无溢出且抽屉可用、键盘、右缘轨几何、刷新恢复锚点</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>实施中修掉的三个真问题（连点 / 连跑才暴露）</h3>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>问题</th><th>现象</th><th>修法</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>阅读线判定没有容差</td>
+            <td>跳转把目标轮顶对齐到阅读线后，取整 / 半像素误差让 <code>activeTurnIdFromOffsets</code> 判成 <strong>上一轮</strong>，于是「下一轮」点了不动</td>
+            <td><code>READING_TOLERANCE_PX = 2</code>，3px 边界写进单测</td>
+          </tr>
+          <tr>
+            <td>两次平滑滚动互相覆盖</td>
+            <td>连点「上一轮」→「下一轮」，浏览器把第二次 <code>scrollTo({behavior:'smooth'})</code> 接续到上一次动画的剩余行程，最终停在两轮之间</td>
+            <td>跳转前 <code>scrollTo({top: el.scrollTop, behavior:'auto'})</code> 瞬时钉住当前位移，再发起新的平滑滚动</td>
+          </tr>
+          <tr>
+            <td>过期的高度校正把人拉回去</td>
+            <td><code>ResizeObserver</code> 的一次性校正若在用户已跳到别处后才触发，会把视图拉回旧目标</td>
+            <td>校正回调比对 <code>settleRef.current</code> 引用，过期就丢弃</td>
+          </tr>
+          <tr>
+            <td>E2E 假 LLM 复用 <code>call_id</code>（测试设施）</td>
+            <td><code>call_e2e_approval</code> 固定不变，审批记录按 <code>call_id</code> 落库，重复跑时命中上一轮的「已批准」，审批卡不再出现</td>
+            <td><code>tests/browser/server.py</code> 每次生成带 uuid 后缀的 <code>call_id</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      另：<code>chat.spec.ts</code> / <code>approval.spec.ts</code> 的 <code>E2E_OK</code> 断言改成
+      <code>.last()</code>（流式块与落库消息会短暂各存在一份，严格模式会撞车）；
+      <code>project-sync.spec.ts</code> 改用时间戳项目名（重复跑会产生同名项目）。
+    </p>
+
+    <h3>P2 未实施（明确遗留）</h3>
+    <p>
+      <code>GET /sessions/{id}/turns</code> 索引端点、按轮取消息、轨迹 <code>focusTurnId</code> 联动都没做。
+      因此导航范围就是<b>已加载的窗口</b>（约 200 条消息、25–40 轮）；更早的轮次要先「加载更早」才有刻度。
+      这也是 P2 唯一真正要解决的问题，不装成已完成。
+    </p>
+
+    <h3>验收记录（本轮实测）</h3>
+    <table>
+      <thead><tr><th>门</th><th>结果</th></tr></thead>
+      <tbody>
+        <tr><td><code>tsc --noEmit</code></td><td>0 error</td></tr>
+        <tr><td><code>vitest run</code></td><td>155 passed / 17 files</td></tr>
+        <tr><td><code>vite build</code></td><td><code>index-l8LiwNtL.js</code> 602022 B、<code>index-CiBKao6b.css</code> 36479 B</td></tr>
+        <tr><td>Playwright 全量</td><td>20 passed（含 turn-nav 8 条）</td></tr>
+        <tr><td>Playwright <code>turn-nav</code> ×3</td><td>24 passed</td></tr>
+        <tr><td><code>pytest tests -q</code></td><td>783 passed, 5 skipped（180.6s）</td></tr>
+        <tr><td>与 <code>origin/main</code> 合并</td><td><code>git merge-tree</code> 零冲突，合并后的树与工作树一致</td></tr>
+      </tbody>
+    </table>
+    <p>
+      另：<code>uiStore.ts</code>、<code>MessageList.tsx</code> 的渲染块都保持上游原样，轮次能力通过
+      <code>useTurnNav</code> hook + 窄改动（<code>data-turn-id</code>、<code>onScroll</code>、分隔线编号）接入；
+      <code>scrollAnchorStore.ts</code> 是新增文件。这样 <code>git merge --no-ff origin/main</code> 不需要手工解冲突。
+    </p>
+  </section>
+
+  <footer>
+    <span>对话轮次快速跳转方案 · v1</span>
+    <span>2026-12-13</span>
+    <span>状态：P0 + P1 已实现，P2 待做</span>
+    <span>单文件自包含：无外链、无脚本，可直接打印 / 离线打开</span>
+  </footer>
+
+</div>
+</body>
+</html>

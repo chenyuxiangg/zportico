@@ -40,3 +40,12 @@ workspaces/
 # Browser E2E artifacts
 web/test-results/
 web/playwright-report/
+
+# 沙箱里 e2e / 构建跑出来的临时目录（Chromium profile、fontconfig、npm 缓存等）
+.cache/
+.config/
+.npm/
+.tmp/
+
+# 沙箱里 HOME 落在工作区时产生的本地目录（证书库、缓存等）
+.local/

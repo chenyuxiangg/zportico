@@ -12,6 +12,9 @@ import { collectTurnFiles } from './turnFiles'
 import { callIdOf, pairToolResults } from './toolItems'
 import { UsageBadge } from './UsageBadge'
 import type { StreamState } from './streamReducer'
+import { useTurnNav, type TurnJumpRequest } from './useTurnNav'
+import type { ReadingAnchor } from './turnScroll'
+import type { TurnEntry } from './turnIndex'
 
 interface MessageListProps {
   sessionId: string | null
@@ -29,6 +32,20 @@ interface MessageListProps {
   pendingCallIds?: Set<string>
   /** 服务端 pending 审批记录：即使消息里没有对应 function_call，也要显示卡片。 */
   pendingApprovals?: ToolApproval[]
+  /** 轮次索引（由 buildTurnIndex 生成，顶栏与分隔线共用同一份）。 */
+  turns?: TurnEntry[]
+  /** 当前正在读的轮。 */
+  activeTurnId?: string | null
+  onActiveTurnChange?: (turnId: string | null) => void
+  /** 跳转请求（`nonce` 变化才执行）。 */
+  jumpRequest?: TurnJumpRequest | null
+  onJumped?: (turnId: string) => void
+  /** 阅读位置变化（节流后回调，用于刷新后回到原处）。 */
+  onReadingAnchor?: (anchor: ReadingAnchor) => void
+  /** 是否贴着底部（上层据此显示「回到最新」）。 */
+  onFollowChange?: (stick: boolean) => void
+  /** 该会话上次读到的位置。 */
+  restoreAnchor?: ReadingAnchor | null
 }
 
 const TOOL_ACTIVITY: Record<string, string> = {
@@ -81,9 +98,15 @@ export function MessageList({
   decidingTool,
   pendingCallIds,
   pendingApprovals,
+  turns,
+  activeTurnId,
+  onActiveTurnChange,
+  jumpRequest,
+  onJumped,
+  onReadingAnchor,
+  onFollowChange,
+  restoreAnchor,
 }: MessageListProps) {
-  const scrollRef = useRef<HTMLDivElement | null>(null)
-  const stickRef = useRef(true)
   const startedAtRef = useRef<number | null>(null)
   const [elapsed, setElapsed] = useState(0)
 
@@ -112,28 +135,22 @@ export function MessageList({
           ? '等待工具确认…'
           : '正在思考…'
 
-  const scrollToBottom = () => {
-    const el = scrollRef.current
-    if (el) el.scrollTop = el.scrollHeight
-  }
-
-  // 刷新/切换会话：直接落到最新消息，而不是历史开头
-  useEffect(() => {
-    stickRef.current = true
-    scrollToBottom()
-  }, [sessionId])
-
-  // 新消息或流式增量：只有用户本来就在底部时才跟随，避免打断阅读历史
-  useEffect(() => {
-    if (stickRef.current) scrollToBottom()
-  }, [messages.length, stream.text, stream.reasoning, stream.status])
-
-  // 只在“刚发出用户消息”这一刻拉到底；之后用户上滑不再被每帧重置
-  useEffect(() => {
-    if (!pendingUser) return
-    stickRef.current = true
-    scrollToBottom()
-  }, [pendingUser])
+  // 跟随、跳转、阅读位置都在这个 hook 里；列表只负责渲染
+  const turnList = turns ?? []
+  const { scrollRef, handleScroll, turnById } = useTurnNav({
+    sessionId,
+    messages,
+    pendingUser,
+    stream,
+    turns: turnList,
+    activeTurnId,
+    onActiveTurnChange,
+    jumpRequest,
+    onJumped,
+    onReadingAnchor,
+    onFollowChange,
+    restoreAnchor,
+  })
 
   const empty = messages.length === 0 && !pendingUser && stream.status === 'idle'
   // 调用与结果在库里是两条记录：结果并进调用卡片，单独的结果条目不再重复渲染
@@ -175,10 +192,7 @@ export function MessageList({
     <div
       ref={scrollRef}
       data-chat-scroll
-      onScroll={(event) => {
-        const el = event.currentTarget
-        stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
-      }}
+      onScroll={handleScroll}
       className="mx-auto flex w-full min-w-0 max-w-3xl flex-1 flex-col gap-5 overflow-y-auto px-3 py-4 md:px-5 md:py-6"
     >
       {empty ? (
@@ -192,12 +206,18 @@ export function MessageList({
         const previousTurn = index > 0 ? visible[index - 1].turn_id : null
         const showTurnLabel = Boolean(message.turn_id) && message.turn_id !== previousTurn
         return (
-          <div key={message.id} className="flex flex-col gap-2">
+          <div
+            key={message.id}
+            className="flex flex-col gap-2"
+            // 每轮的首条消息就是跳转锚点（轮次导航按它量位置）
+            data-turn-id={showTurnLabel ? message.turn_id : undefined}
+          >
             {showTurnLabel ? (
               <div className="flex items-center gap-2 text-[11px] text-ink-3">
                 <span className="h-px flex-1 bg-line" />
                 <span className="tnum">
-                  第 {turnNumber(visible, message.turn_id)} 轮 · {formatTime(message.created_at)}
+                  第 {turnById.get(message.turn_id ?? '')?.index ?? turnNumber(visible, message.turn_id)} 轮 ·{' '}
+                  {formatTime(message.created_at)}
                 </span>
                 <span className="h-px flex-1 bg-line" />
               </div>
