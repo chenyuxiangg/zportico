@@ -838,6 +838,16 @@ class FileContentOut(BaseModel):
     truncated: bool = False
 
 
+class FileDiffOut(BaseModel):
+    path: str
+    base: str
+    diff: str
+    added: int = 0
+    removed: int = 0
+    untracked: bool = False
+    truncated: bool = False
+
+
 class TurnUsageOut(BaseModel):
     turn_id: str
     input_tokens: int = 0
@@ -1615,6 +1625,40 @@ class Plugin(PluginBase):
                 size=len(data),
                 truncated=truncated,
             )
+
+        @router.get(
+            "/sessions/{session_id}/diff",
+            response_model=FileDiffOut,
+            summary="单个文件的统一 diff（工作树相对基线，含未提交/未跟踪）",
+            responses=ERROR_RESPONSES,
+        )
+        async def file_diff(
+            request: Request,
+            session_id: str,
+            path: str = Query(..., description="相对工作区的文件路径"),
+        ) -> FileDiffOut:
+            del request
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise NotFound(f"未知会话：{session_id}")
+            workspace = session.get("workspace")
+            if not workspace:
+                raise InvalidRequest("会话未绑定工作区，没有 diff 可看。")
+            fs = WorkspaceFS(workspace)
+            target = fs.resolve(path)
+            if target.is_dir():
+                raise InvalidRequest("目标是目录，不能查看单文件 diff")
+            rel = str(target.relative_to(fs.root))
+            repo = Path(session["repo"]) if session.get("repo") else None
+            data = await asyncio.to_thread(
+                self.worktrees.diff_file,
+                workspace=Path(workspace),
+                path=rel,
+                repo=repo,
+                branch=session.get("branch"),
+                base_ref=session.get("base_ref"),
+            )
+            return FileDiffOut(**data)
 
         @router.get(
             "/sessions/{session_id}/download",

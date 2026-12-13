@@ -24,6 +24,10 @@ from .errors import Conflict, GatewayError, InvalidRequest, NotFound
 LOCAL_EXCLUDES = (".ade/",)
 
 GIT_TIMEOUT_S = 60.0
+#: 单文件 diff 返回上限：文件树里的 diff 视图，比工具卡 meta.diff 的 20k 宽一些。
+DIFF_MAX_CHARS = 200_000
+#: 未跟踪新文件合成 diff 时最多读这么多字节。
+DIFF_FILE_MAX_BYTES = 1_048_576
 
 
 class WorktreeError(GatewayError):
@@ -197,6 +201,88 @@ class WorktreeService:
 
     def head_sha(self, worktree: Path) -> str:
         return self._run("rev-parse", "HEAD", cwd=worktree).strip()
+
+    def diff_file(
+        self,
+        *,
+        workspace: Path,
+        path: str,
+        repo: Path | None = None,
+        branch: str | None = None,
+        base_ref: str | None = None,
+    ) -> dict[str, Any]:
+        """返回单个文件的统一 diff（工作树相对基线，包含未提交与未跟踪改动）。
+
+        `path` 必须是相对工作区的路径（由调用方先过 WorkspaceFS 围栏）。
+        带 repo/branch/base_ref 的 worktree 会话用 merge-base 作基线，普通 git 工作区
+        退回 HEAD；不是 git 仓库时抛 WorktreeError，由接口翻译成 400。
+        """
+        if not self.is_git_repo(workspace):
+            raise WorktreeError("会话工作区不是 git 仓库，无法生成 diff")
+        base = (base_ref or "HEAD").strip() or "HEAD"
+        rev = "HEAD"
+        if repo is not None and branch and base_ref:
+            rev = self._merge_base(repo, base_ref, branch)
+            base = base_ref
+        diff = self._run(
+            "diff",
+            "--no-color",
+            "--unified=3",
+            rev,
+            "--",
+            path,
+            cwd=workspace,
+            check=False,
+        )
+        untracked = False
+        if not diff.strip():
+            listed = self._run(
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--",
+                path,
+                cwd=workspace,
+                check=False,
+            ).strip()
+            if listed:
+                untracked = True
+                diff = self._untracked_diff(workspace / path, path)
+        added = sum(
+            1 for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")
+        )
+        removed = sum(
+            1 for line in diff.splitlines() if line.startswith("-") and not line.startswith("---")
+        )
+        truncated = len(diff) > DIFF_MAX_CHARS
+        if truncated:
+            diff = diff[:DIFF_MAX_CHARS] + "\n…[diff 已截断]"
+        return {
+            "path": path,
+            "base": base,
+            "diff": diff,
+            "added": added,
+            "removed": removed,
+            "untracked": untracked,
+            "truncated": truncated,
+        }
+
+    def _untracked_diff(self, target: Path, path: str) -> str:
+        """未跟踪文件不会出现在 git diff 里：按「全部新增」合成一段统一 diff。"""
+        try:
+            with target.open("rb") as handle:
+                data = handle.read(DIFF_FILE_MAX_BYTES)
+        except OSError:
+            return ""
+        if b"\0" in data[:8192]:
+            return f"--- /dev/null\n+++ b/{path}\nBinary file"
+        text = data.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        out = ["--- /dev/null", f"+++ b/{path}", f"@@ -0,0 +1,{len(lines)} @@"]
+        out.extend(f"+{line}" for line in lines)
+        if text and not text.endswith("\n"):
+            out.append("\\ No newline at end of file")
+        return "\n".join(out)
 
     def run_quality_gate(
         self,
