@@ -314,8 +314,6 @@ async def test_put_agent_writes_and_applies(client, tmp_path: Path):
         "bash_sandbox": "none",
         "sandbox_network": False,
         "approval_mode": "auto",
-        "quality_gate_commands": [{"name": "pytest", "command": "pytest -q"}],
-        "quality_gate_timeout_s": 300,
     }
     resp = await http.put("/api/v1/settings/agent", json={"agent": payload})
     assert resp.status_code == 200, resp.text
@@ -331,7 +329,6 @@ async def test_put_agent_writes_and_applies(client, tmp_path: Path):
     assert data["bash_sandbox"] == "none"
     assert data["sandbox_network"] is False
     assert data["approval_mode"] == "auto"
-    assert data["quality_gate_commands"] == [{"name": "pytest", "command": "pytest -q"}]
 
     text = config_path.read_text(encoding="utf-8")
     assert "agent:" in text

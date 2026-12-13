@@ -65,6 +65,14 @@ class WebConfig(BaseModel):
     dist: str = "web/dist"
 
 
+#: 已移除的 agent 字段：读到就忽略并告警，避免升级后 extra=forbid 起不来。
+_REMOVED_AGENT_FIELDS = {
+    "max_rounds": "改用单轮预算与 goal 轮次上限",
+    "quality_gate_commands": "质量门已移除，发布前检查改由 AGENTS.md 指导 agent 自己执行",
+    "quality_gate_timeout_s": "质量门已移除",
+}
+
+
 class AgentConfig(BaseModel):
     """代码 agent 的运行边界（ADE，见 docs/design/ade-design-v1.html §5）。
 
@@ -106,20 +114,18 @@ class AgentConfig(BaseModel):
     #: partition 模式白名单：命中的工具直接放行，其余一律问；支持 `mcp__*` 通配。
     auto_approve: list[str] = Field(default_factory=list)
     self_dev: bool = False
-    #: self_dev 模式允许合并的目标仓库 URL（启用 self_dev 时必填）。
+    #: self_dev 模式只允许发布（ship）这个仓库；启用 self_dev 时必填。
     self_dev_repo: str = ""
-    #: 合并前的质量门（在 worktree 里按顺序跑；任一失败则拒绝合并）。
-    #: 每项形如 {name, command, timeout_s?}；留空表示不设门禁。
-    quality_gate_commands: list[dict[str, Any]] = Field(default_factory=list)
-    quality_gate_timeout_s: int = 900
 
     @model_validator(mode="before")
     @classmethod
-    def _drop_removed_rounds(cls, data: Any) -> Any:
-        """兼容旧配置：max_rounds 已移除（不再有轮次硬上限），读到就忽略。"""
-        if isinstance(data, dict) and "max_rounds" in data:
-            LOGGER.warning("agent.max_rounds 已移除，配置里的这一项被忽略（改用单轮预算）")
-            return {key: value for key, value in data.items() if key != "max_rounds"}
+    def _drop_removed_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        for key, reason in _REMOVED_AGENT_FIELDS.items():
+            if key in data:
+                LOGGER.warning("agent.%s 已移除（%s），配置里的这一项被忽略", key, reason)
+                data = {field: value for field, value in data.items() if field != key}
         return data
 
 

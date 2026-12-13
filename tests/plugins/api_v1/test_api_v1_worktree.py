@@ -1,7 +1,7 @@
 """契约测试：每会话一个 git worktree（ADE M2）。
 
 - 内核 `WorktreeService`：创建 / 状态 / 合并 / 删除 / 分支合并判定；
-- api.v1 端到端：建会话自动开 worktree、GET worktree 状态、POST merge、
+- api.v1 端到端：建会话自动开 worktree、GET worktree 状态、POST ship（不推送）、
   删除未合并分支要确认、创建失败降级为目录工作区。
 
 合并护栏（主仓库脏则 409）与「不自动 push」按设计 §3.7。
@@ -222,9 +222,13 @@ async def test_session_lifecycle_with_worktree(client):
     assert status["commits_ahead"] == 1
     assert [f["path"] for f in status["files"]] == ["feature.txt"]
 
-    # 合并：主仓库出现 feature.txt，状态转为 merged
-    merge = (await http.post(f"/api/v1/sessions/{session['id']}/merge")).json()
-    assert merge["target"] == "main"
+    # 发布：主仓库出现 feature.txt，状态转为 merged（本地 bare 仓库没有 origin，故不推送）
+    ship = (
+        await http.post(
+            f"/api/v1/sessions/{session['id']}/ship", json={"push": False, "tag": False}
+        )
+    ).json()
+    assert ship["merge"]["target"] == "main"
     assert (repo / "feature.txt").read_text(encoding="utf-8") == "feat\n"
     detail = (await http.get(f"/api/v1/sessions/{session['id']}")).json()
     assert detail["worktree_status"] == "merged"
@@ -274,5 +278,5 @@ async def test_worktree_status_404_for_plain_session(client, tmp_path: Path):
     assert session["worktree_status"] == "none"
     resp = await http.get(f"/api/v1/sessions/{session['id']}/worktree")
     assert resp.status_code == 409
-    resp = await http.post(f"/api/v1/sessions/{session['id']}/merge")
+    resp = await http.post(f"/api/v1/sessions/{session['id']}/ship", json={})
     assert resp.status_code == 409

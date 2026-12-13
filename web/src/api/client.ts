@@ -25,8 +25,6 @@ import type {
   SkillListResponse,
   WorktreeStatusResponse,
   WorkspacesResponse,
-  MergeResponse,
-  ShipResponse,
   FileListResponse,
   FileContentResponse,
   FileDiffResponse,
@@ -34,7 +32,6 @@ import type {
   GraphModelSummary,
   GraphSnapshot,
   UsageTurnsResponse,
-  QualityGateResponse,
   SettingsRaw,
   SettingsSnapshot,
   SettingsWriteResponse,
@@ -226,24 +223,6 @@ export const api = {
   /** 会话的 worktree 状态：分支、脏标记、领先提交与变更文件。 */
   getWorktree: (id: string) =>
     request<WorktreeStatusResponse>(`/sessions/${encodeURIComponent(id)}/worktree`),
-
-  /** 在 worktree 里跑质量门；默认按 HEAD 缓存，force 时强制重跑。 */
-  runQualityGate: (id: string, opts: { force?: boolean } = {}) =>
-    request<QualityGateResponse>(
-      `/sessions/${encodeURIComponent(id)}/quality-gate${opts.force ? '?force=true' : ''}`,
-      { method: 'POST' },
-    ),
-
-  /** 把会话分支合并回主仓库（--no-ff）；质量门不过或主仓库脏时返回 409。 */
-  mergeWorktree: (id: string) =>
-    request<MergeResponse>(`/sessions/${encodeURIComponent(id)}/merge`, { method: 'POST' }),
-
-  /** 发布：质量门 → 合并 main → push origin → 打 tag 并推送。 */
-  shipWorktree: (id: string, opts: { push?: boolean; tag?: boolean } = {}) =>
-    request<ShipResponse>(`/sessions/${encodeURIComponent(id)}/ship`, {
-      method: 'POST',
-      body: JSON.stringify({ push: opts.push ?? true, tag: opts.tag ?? true }),
-    }),
 
   /** 工作区目录列表（跳过敏感与噪声目录）。 */
   listFiles: (id: string, path = '.') =>

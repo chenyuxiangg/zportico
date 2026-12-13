@@ -374,8 +374,6 @@ def _agent_payload(tmp_path: Path) -> dict:
         "default_workspace": str(tmp_path),
         "worktrees_root": ".ade/worktrees",
         "allow_bash_sandbox": True,
-        "quality_gate_commands": [{"name": "pytest", "command": "pytest -q"}],
-        "quality_gate_timeout_s": 600,
     }
 
 
@@ -383,7 +381,6 @@ def test_write_agent_round_trips_and_keeps_vendors(writer: SettingsWriter, tmp_p
     writer.write_agent(_agent_payload(tmp_path))
     config = writer._load_config()
     assert config.agent.allowed_roots == [str(tmp_path)]
-    assert config.agent.quality_gate_commands == [{"name": "pytest", "command": "pytest -q"}]
     # 其它段不动
     assert config.vendors, "厂商表应保留"
     raw = writer._read_yaml(writer._config_path)
@@ -417,13 +414,6 @@ def test_write_agent_rejects_bad_worktrees_root(writer: SettingsWriter, tmp_path
         writer.write_agent(payload)
 
 
-def test_write_agent_rejects_empty_gate_command(writer: SettingsWriter, tmp_path: Path) -> None:
-    payload = _agent_payload(tmp_path)
-    payload["quality_gate_commands"] = [{"name": "pytest", "command": " "}]
-    with pytest.raises(SettingsError, match="name/command"):
-        writer.write_agent(payload)
-
-
 def test_write_agent_invalid_does_not_touch_file(writer: SettingsWriter, tmp_path: Path) -> None:
     before = writer._config_path.read_bytes()
     payload = _agent_payload(tmp_path)
@@ -446,13 +436,9 @@ def test_write_agent_rejects_unknown_bash_sandbox(writer: SettingsWriter, tmp_pa
         writer.write_agent(_agent_payload(tmp_path) | {"bash_sandbox": "nsjail"})
 
 
-def test_self_dev_requires_quality_gate(writer: SettingsWriter, tmp_path: Path) -> None:
+def test_self_dev_requires_target_repo(writer: SettingsWriter, tmp_path: Path) -> None:
     payload = _agent_payload(tmp_path)
     payload["self_dev"] = True
-    payload["quality_gate_commands"] = []
-    with pytest.raises(SettingsError, match="self_dev"):
-        writer.write_agent(payload)
-    payload["quality_gate_commands"] = [{"name": "pytest", "command": "pytest -q"}]
     with pytest.raises(SettingsError, match="self_dev_repo"):
         writer.write_agent(payload)
     payload["self_dev_repo"] = "git@github.com:chenyuxiangg/zportico.git"

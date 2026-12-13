@@ -16,7 +16,6 @@ import base64
 import os
 import re
 import subprocess
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -294,79 +293,6 @@ class WorktreeService:
             out.append("\\ No newline at end of file")
         return "\n".join(out)
 
-    def run_quality_gate(
-        self,
-        *,
-        worktree: Path,
-        commands: list[dict[str, Any]],
-        default_timeout_s: float = 900.0,
-    ) -> dict[str, Any]:
-        """在 worktree 里顺序跑质量门命令；返回逐项结果与总是否通过。
-
-        `commands` 留空表示不设门禁（直接通过）。命令在 worktree 根执行，
-        超时按项中止并记为失败；输出只保留尾部，避免撑爆接口与事件流。
-        """
-        results: list[dict[str, Any]] = []
-        if not commands:
-            return {"passed": True, "results": []}
-        if not worktree.is_dir():
-            raise NotFound(f"worktree 不存在：{worktree}")
-        for index, item in enumerate(commands):
-            name = str(item.get("name") or f"check-{index + 1}")
-            command = str(item.get("command") or "").strip()
-            if not command:
-                results.append(
-                    {"name": name, "command": "", "passed": False, "exit_code": None, "timed_out": False, "duration_ms": 0, "output": "命令为空"}
-                )
-                continue
-            timeout = float(item.get("timeout_s") or default_timeout_s)
-            started = time.monotonic()
-            timed_out = False
-            try:
-                proc = subprocess.run(
-                    command,
-                    shell=True,
-                    cwd=str(worktree),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    # 质量门是「测试命令」，不是服务进程：绝不能继承网关的鉴权密码/
-                    # 发布令牌（否则 pytest 会认为 auth 开启，全部 API 测试 401）。
-                    env=_gate_env(),
-                )
-                exit_code: int | None = proc.returncode
-                output = (proc.stdout or "") + (proc.stderr or "")
-            except subprocess.TimeoutExpired as exc:
-                timed_out = True
-                exit_code = None
-                stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-                stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-                output = stdout + stderr + f"\n[超时] 命令超过 {timeout:g} 秒已中止。"
-            except OSError as exc:
-                timed_out = False
-                exit_code = None
-                output = f"无法执行：{exc}"
-            duration_ms = int((time.monotonic() - started) * 1000)
-            passed = (exit_code == 0) and not timed_out
-            results.append(
-                {
-                    "name": name,
-                    "command": command,
-                    "passed": passed,
-                    "exit_code": exit_code,
-                    "timed_out": timed_out,
-                    "duration_ms": duration_ms,
-                    "output": _tail(output, 4000),
-                }
-            )
-        return {"passed": all(item["passed"] for item in results), "results": results}
-
-    def worktree_is_dirty(self, worktree: Path) -> bool:
-        """工作树是否有未提交改动（含未跟踪、非 ignore）。"""
-        return bool(
-            self._run("status", "--porcelain", cwd=worktree, check=False).strip()
-        )
-
     def _merge_base(self, repo: Path, base_ref: str, branch: str) -> str:
         out = self._run("merge-base", base_ref, branch, cwd=repo, check=False).strip()
         return out or base_ref
@@ -474,26 +400,6 @@ class WorktreeService:
     def create_tag(self, *, repo: Path, tag: str, message: str) -> None:
         """在 HEAD 上创建 annotated tag（发布镜像的 CI 由 tag 触发）。"""
         self._run("tag", "-a", tag, "-m", message, "HEAD", cwd=repo)
-
-
-#: 质量门命令不该继承的网关运行态变量：鉴权密码会让测试全部 401，
-#: 发布令牌也不该出现在任意测试命令的环境里。
-_GATE_ENV_DENY = ("PORTICO_AUTH_PASSWORD", "PORTICO_GIT_TOKEN")
-
-
-def _gate_env() -> dict[str, str]:
-    """给质量门命令的干净环境：去掉鉴权密码与发布令牌。"""
-    env = {key: value for key, value in os.environ.items() if key not in _GATE_ENV_DENY}
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    return env
-
-
-def _tail(text: str, limit: int) -> str:
-    """质量门输出只留尾部：失败信息通常在最后几行。"""
-    text = text.strip()
-    if len(text) <= limit:
-        return text
-    return "…[输出已截断]…\n" + text[-limit:]
 
 
 #: 统计新文件行数时最多读这么多字节；更大的文件只按已读部分计。

@@ -1,0 +1,31 @@
+# ZPortico 仓库约定
+
+## 提交与分支
+
+- 一特性一分支，合入 main 用 `git merge --no-ff`。
+- 提交信息用单行长消息：`类型：Feature|Fix 本次修改详细说明：… 测试用例说明：… 测试报告：… 遗留问题：…`。
+
+## 发布前检查（必须自己跑，不要跳过）
+
+在 worktree 根执行，任何一项失败都不要发布：
+
+```bash
+# 后端
+.venv/bin/python -m pytest -q
+.venv/bin/python -m ruff check src plugins tests
+
+# 前端（改了 web/ 才需要）
+cd web && npx tsc --noEmit && npx vitest run && npm run build
+
+# 改了对话/审批/文件树等 UI 时再跑 E2E
+cd web && npx playwright test
+```
+
+- 先在本地跑，失败先修；不要把同一个失败命令反复重跑刷屏。
+- 报告里写清通过数量与仍未跑的项目（例如没有浏览器时的 E2E）。
+
+## 发布
+
+- 只有用户明确要求发布时才调用 `ship` 工具（需要审批）；它会：`merge --no-ff` 合入 main → push origin → 打下一个 `vX.Y.Z` tag 并推送。
+- 打完 tag 后 CI 构建镜像；部署由部署方执行 `update-rollback.sh <版本>`，不要自动重启线上。
+- 不要用 `git_push` 直接推 main（工具本身也禁止受保护分支）。

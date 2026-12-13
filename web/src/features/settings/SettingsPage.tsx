@@ -211,7 +211,6 @@ export function SettingsPage({
     graphPathsText: string
     approvalMode: 'manual' | 'auto' | 'partition' | 'always'
     autoApproveText: string
-    gateText: string
   }>(null)
 
   const snapshot = settingsQuery.data
@@ -240,7 +239,6 @@ export function SettingsPage({
       graphPathsText: agent.graph_paths.join('\n'),
       approvalMode: agent.approval_mode ?? 'manual',
       autoApproveText: agent.auto_approve.join('\n'),
-      gateText: agent.quality_gate_commands.map((item) => `${item.name}: ${item.command}`).join('\n'),
     })
   }, [agentQuery.data, agentDraft])
 
@@ -693,18 +691,6 @@ export function SettingsPage({
                           .split('\n')
                           .map((line) => line.trim())
                           .filter(Boolean)
-                      const gate: { name: string; command: string }[] = []
-                      for (const line of lines(agentDraft.gateText)) {
-                        const index = line.indexOf(':')
-                        if (index <= 0 || !line.slice(index + 1).trim()) {
-                          setError(`质量门命令格式应为 name: command：${line}`)
-                          return
-                        }
-                        gate.push({
-                          name: line.slice(0, index).trim(),
-                          command: line.slice(index + 1).trim(),
-                        })
-                      }
                       const turnTokens = Number(agentDraft.maxTurnTokens || 0)
                       if (!Number.isInteger(turnTokens) || turnTokens < 0) {
                         setError('单轮 token 预算必须是 0（不限制）或正整数')
@@ -734,7 +720,6 @@ export function SettingsPage({
                           graph_paths: lines(agentDraft.graphPathsText),
                           approval_mode: agentDraft.approvalMode,
                           auto_approve: lines(agentDraft.autoApproveText),
-                          quality_gate_commands: gate,
                         })
                         await agentQuery.refetch()
                         return describe(result)
@@ -814,7 +799,7 @@ export function SettingsPage({
                         />
                         沙箱允许出网
                       </label>
-                      <label className="flex h-8 items-center gap-2 text-13 text-ink-2" title="自开发模式：必须有质量门和目标仓库；合并前必须全绿">
+                      <label className="flex h-8 items-center gap-2 text-13 text-ink-2" title="自开发模式：只允许向配置的目标仓库发布（ship）">
                         <input
                           type="checkbox"
                           checked={agentDraft.selfDev}
@@ -850,16 +835,6 @@ export function SettingsPage({
                         </select>
                       </label>
                     </div>
-                    <label className="flex flex-col gap-1 text-[11px] text-ink-3">
-                      质量门命令
-                      <textarea
-                        rows={3}
-                        value={agentDraft.gateText}
-                        placeholder="pytest: PYTHONPATH=src .venv/bin/python -m pytest tests -q"
-                        onChange={(event) => setAgentDraft({ ...agentDraft, gateText: event.target.value })}
-                        className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:outline-none"
-                      />
-                    </label>
                     <label className="flex flex-col gap-1 text-[11px] text-ink-3">
                       额外技能目录
                       <textarea
