@@ -105,7 +105,9 @@ VPC 端点只解析到内网地址（本环境为 `registry-vpc.cn-heyuan.aliyun
 ```
 /opt/zportico
 ├── docker-compose.yml   # image 指向 VPC 地址 + config/data/workspaces 挂载
-├── update.sh            # docker compose pull && up -d
+├── update.sh            # 转发 scripts/update-rollback.sh，需带期望版本
+├── scripts/
+│   └── update-rollback.sh  # pull → up → 健康检查 → 版本校验 → 失败回滚
 ├── config/portico.yaml
 ├── data/                # SQLite / secrets.yaml
 └── workspaces/          # agent 工作区

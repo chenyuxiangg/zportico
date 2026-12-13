@@ -70,11 +70,13 @@ git tag v0.1.9
 git push origin v0.1.9
 ```
 
-必须等 Actions 的 job **完成且镜像已推送**（不是 tag push 成功）再到 `ali_hy`，否则 `:dev` 还是上一版：
+必须等 Actions 的 job **完成且镜像已推送**（不是 tag push 成功）再到 `ali_hy`。发布时把期望版本传给脚本，脚本会在健康检查后再校验 `/api/v1/health` 的 `version`，不符就回滚并退出非零：
 
 ```bash
-cd /opt/zportico && ./update.sh
+cd /opt/zportico && ./update.sh 0.1.62
 ```
+
+`update.sh` 只是 `scripts/update-rollback.sh` 的转发入口；不带版本参数会直接报用法错误，避免再出现「pull 到上一版但健康检查通过」的静默失败。
 
 ## 已知问题
 
@@ -88,12 +90,13 @@ cd /opt/zportico && ./update.sh
 
 ```bash
 cd /opt/zportico
-./scripts/update-rollback.sh
+./scripts/update-rollback.sh 0.1.62
 ```
 
-脚本会记录发布前镜像 ID、`docker compose pull/up`，等待健康检查；失败时把旧镜像重新
-tag 为 compose 使用的镜像并重建容器。自部署仍要求人工执行/确认，agent 不持有 Docker
-socket，避免自开发代码直接上线。
+脚本会记录发布前镜像 ID、`docker compose pull/up`，等待健康检查并校验线上
+`version` 与期望版本一致；健康检查失败或版本不符时把旧镜像重新 tag 为 compose 使用的
+镜像并重建容器。自部署仍要求人工执行/确认，agent 不持有 Docker socket，避免自开发代码
+直接上线。
 
 ## CI 增量构建（2026-12-12）
 
