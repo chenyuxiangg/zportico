@@ -63,6 +63,7 @@ from portico.kernel.tooling import (
     TOOL_RUNTIME_CAPABILITY,
     ApprovalDecision,
     ToolApproval,
+    ToolResult,
     ToolSpec,
     close_dangling_calls,
 )
@@ -81,6 +82,7 @@ from portico.sdk import (
 )
 
 PREFIX = "/api/v1"
+PLUGIN_ID = "api.v1"
 LOGGER = logging.getLogger("portico.plugin.api.v1")
 
 #: 用户没管审批就发了新消息时，悬空的工具调用收口成这句话。
@@ -836,6 +838,24 @@ class MergeOut(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class ShipRequest(BaseModel):
+    """发布选项：默认合并后推送 main 并打/推 tag。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    push: bool = True
+    tag: bool = True
+
+
+class ShipOut(BaseModel):
+    merge: MergeOut
+    pushed: bool = False
+    push_output: str = ""
+    tag: str | None = None
+    #: 合并已成功但推送/tag 失败时的错误（此时 merge 仍然有效）。
+    push_error: str | None = None
+
+
 class FileEntryOut(BaseModel):
     name: str
     path: str
@@ -1006,6 +1026,61 @@ class Config(BaseModel):
     default_message_limit: int = 100
 
 
+class ReleaseToolProvider:
+    """agent 侧发布工具：人工审批后走「质量门 → 合并 main → push → tag」。"""
+
+    plugin_id = PLUGIN_ID
+
+    def __init__(self, plugin: Plugin) -> None:
+        self._plugin = plugin
+
+    def tools(self) -> list[ToolSpec]:
+        return [
+            ToolSpec(
+                name="ship",
+                description=(
+                    "Release this session: run the configured quality gates, merge the session "
+                    "branch into the main branch with --no-ff, push main to origin, then create "
+                    "and push the next vX.Y.Z tag (which triggers the image build). Only use it "
+                    "when the user explicitly asks to ship or publish; it always needs approval."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "push": {"type": "boolean"},
+                        "tag": {"type": "boolean"},
+                    },
+                    "additionalProperties": False,
+                },
+                requires_approval=True,
+                timeout_s=1800.0,
+                provider=PLUGIN_ID,
+            )
+        ]
+
+    async def execute(self, name: str, arguments: dict[str, Any], *, context: Any = None) -> Any:
+        session_id = str((context or {}).get("session_id") or "")
+        if not session_id:
+            raise ValueError("ship 工具需要 session_id")
+        if name != "ship":
+            raise KeyError(f"未知 api 工具：{name}")
+        result = await self._plugin._ship_session(
+            session_id,
+            push=bool(arguments.get("push", True)),
+            tag=bool(arguments.get("tag", True)),
+        )
+        lines = [f"已合并到 {result.merge.target}"]
+        lines.append(
+            f"已推送 origin/{result.merge.target}" if result.pushed else "未推送（push 关闭或失败）"
+        )
+        if result.tag:
+            lines.append(f"已推送 tag {result.tag}（CI 会构建镜像）")
+        if result.push_error:
+            lines.append(f"错误：{result.push_error}")
+        lines.extend(result.merge.warnings)
+        return ToolResult(value="\n".join(lines), meta=result.model_dump())
+
+
 class Plugin(PluginBase):
     """api.v1 插件：挂载 /api/v1 下的 REST 与 SSE 路由。"""
 
@@ -1044,6 +1119,8 @@ class Plugin(PluginBase):
         )
 
         ctx.capabilities.provide("endpoint", self)
+        # agent 侧发布工具（需要人工审批）：让自开发流程能自己走到 push + tag。
+        ctx.capabilities.provide("tool_provider", ReleaseToolProvider(self), priority=60)
         ctx.events.subscribe("llm.completed", self._on_llm_completed)
         # 请求侧留痕：管线在 on_llm_pre 之后、真正发给模型之前发布的
         ctx.events.subscribe("request.bound", self._on_request_bound)
@@ -1134,6 +1211,116 @@ class Plugin(PluginBase):
             session["id"], head_sha, passed=bool(result.get("passed")), result=result
         )
         return result
+
+    async def _gate_for(
+        self, session: dict[str, Any], worktree: Path, *, force: bool = False
+    ) -> tuple[str, dict[str, Any], bool]:
+        """质量门结果：干净工作树按 HEAD 命中缓存；脏工作树或 force 时重跑。"""
+        head_sha = await asyncio.to_thread(self.worktrees.head_sha, worktree)
+        dirty = await asyncio.to_thread(self.worktrees.worktree_is_dirty, worktree)
+        if not force and not dirty:
+            cached = self.store.get_gate(session["id"], head_sha)
+            if cached is not None:
+                return head_sha, cached["result"], True
+        result = await self._run_gate(session, worktree)
+        return head_sha, result, False
+
+    async def _merge_and_reload(
+        self, session: dict[str, Any], repo: Path
+    ) -> tuple[dict[str, Any], list[ReloadItemOut], list[str]]:
+        """把会话分支合进主仓库并热重载受影响的插件。"""
+        status = await asyncio.to_thread(
+            self.worktrees.status,
+            repo=repo,
+            session_id=session["id"],
+            branch=session["branch"],
+            base_ref=session.get("base_ref") or "HEAD",
+        )
+        changed = [item["path"] for item in status.files]
+        result = await asyncio.to_thread(
+            self.worktrees.merge, repo=repo, branch=session["branch"]
+        )
+        self.store.set_worktree(session["id"], worktree_status="merged")
+
+        # 合并后热重载改动过的插件；内核与前端改动只能给出重启/构建提示
+        reloaded: list[ReloadItemOut] = []
+        warnings: list[str] = []
+        plugin_ids = affected_plugin_ids(changed, self._ctx.runtime.plugin_infos(), repo)
+        for plugin_id in plugin_ids:
+            try:
+                await self._ctx.runtime.reload_plugin(plugin_id)
+                reloaded.append(ReloadItemOut(id=plugin_id, ok=True))
+            except Exception as exc:  # noqa: BLE001 - 重载失败不改写合并结果
+                reloaded.append(ReloadItemOut(id=plugin_id, ok=False, error=str(exc)))
+                warnings.append(f"插件 {plugin_id} 重载失败：{exc}")
+        if any(path.startswith("src/portico/kernel/") for path in changed):
+            warnings.append("改动包含内核代码：需要重启网关进程才会生效。")
+        if any(path.startswith("web/") for path in changed):
+            warnings.append("改动包含前端源码：需要 npm run build 重新生成产物。")
+        return result, reloaded, warnings
+
+    async def _ship_session(self, session_id: str, *, push: bool, tag: bool) -> ShipOut:
+        """发布闭环：质量门 → 合并 main → 推送远端 → 打 tag 并推送。"""
+        session = self._require_worktree_session(session_id)
+        worktree = Path(session["workspace"])
+        repo = Path(session["repo"])
+        head_sha, gate_result, gate_cached = await self._gate_for(session, worktree)
+        if not gate_result.get("passed", True):
+            raise Conflict(
+                "质量门未通过，已拒绝发布；修好测试/检查后再试。",
+                details={
+                    "gate": self._gate_out(
+                        session_id, head_sha, gate_result, cached=gate_cached
+                    ).model_dump()
+                },
+            )
+        result, reloaded, warnings = await self._merge_and_reload(session, repo)
+        target = str(result["target"])
+        pushed = False
+        push_output = ""
+        push_error: str | None = None
+        tag_name: str | None = None
+        if push:
+            try:
+                pushed_result = await asyncio.to_thread(
+                    self.worktrees.push, repo=repo, refspec=f"HEAD:refs/heads/{target}"
+                )
+                pushed = True
+                push_output = str(pushed_result.get("output") or "")
+            except Exception as exc:  # noqa: BLE001 - 合并已成功，推送失败要如实返回
+                push_error = f"推送到远端失败：{exc}"
+                warnings.append(push_error)
+        if pushed and tag:
+            try:
+                tag_name = await asyncio.to_thread(self.worktrees.next_release_tag, repo=repo)
+                await asyncio.to_thread(
+                    self.worktrees.create_tag,
+                    repo=repo,
+                    tag=tag_name,
+                    message=f"ZPortico {tag_name}",
+                )
+                await asyncio.to_thread(
+                    self.worktrees.push, repo=repo, refspec=f"refs/tags/{tag_name}"
+                )
+                warnings.append(f"已推送 tag {tag_name}（会触发 CI 构建镜像）")
+            except Exception as exc:  # noqa: BLE001
+                push_error = f"打 tag / 推送标签失败：{exc}"
+                warnings.append(push_error)
+        return ShipOut(
+            merge=MergeOut(
+                session_id=session_id,
+                target=target,
+                branch=result["branch"],
+                summary=result["summary"],
+                gate=self._gate_out(session_id, head_sha, gate_result, cached=gate_cached),
+                reloaded=reloaded,
+                warnings=warnings,
+            ),
+            pushed=pushed,
+            push_output=push_output,
+            tag=tag_name,
+            push_error=push_error,
+        )
 
     def _gate_out(
         self, session_id: str, head_sha: str, result: dict[str, Any], *, cached: bool
@@ -1733,37 +1920,30 @@ class Plugin(PluginBase):
         @router.post(
             "/sessions/{session_id}/quality-gate",
             response_model=QualityGateOut,
-            summary="在 worktree 里跑质量门（结果按 HEAD 缓存）",
+            summary="在 worktree 里跑质量门（结果按 HEAD 缓存，force=true 强制重跑）",
             responses=ERROR_RESPONSES,
         )
-        async def run_quality_gate(request: Request, session_id: str) -> QualityGateOut:
+        async def run_quality_gate(
+            request: Request,
+            session_id: str,
+            force: bool = Query(default=False, description="忽略缓存重跑"),
+        ) -> QualityGateOut:
             session = self._require_worktree_session(session_id)
             worktree = Path(session["workspace"])
-            head_sha = await asyncio.to_thread(self.worktrees.head_sha, worktree)
-            cached = self.store.get_gate(session_id, head_sha)
-            if cached is not None:
-                return self._gate_out(session_id, head_sha, cached["result"], cached=True)
-            result = await self._run_gate(session, worktree)
-            return self._gate_out(session_id, head_sha, result, cached=False)
+            head_sha, result, cached = await self._gate_for(session, worktree, force=force)
+            return self._gate_out(session_id, head_sha, result, cached=cached)
 
         @router.post(
             "/sessions/{session_id}/merge",
             response_model=MergeOut,
-            summary="质量门通过后把会话分支 --no-ff 合并回主仓库",
+            summary="质量门通过后把会话分支 --no-ff 合并回主仓库（不推送）",
             responses=ERROR_RESPONSES,
         )
         async def merge_session(request: Request, session_id: str) -> MergeOut:
             session = self._require_worktree_session(session_id)
             worktree = Path(session["workspace"])
             repo = Path(session["repo"])
-            head_sha = await asyncio.to_thread(self.worktrees.head_sha, worktree)
-            cached = self.store.get_gate(session_id, head_sha)
-            if cached is not None:
-                gate_result = cached["result"]
-                gate_cached = True
-            else:
-                gate_result = await self._run_gate(session, worktree)
-                gate_cached = False
+            head_sha, gate_result, gate_cached = await self._gate_for(session, worktree)
             if not gate_result.get("passed", True):
                 raise Conflict(
                     "质量门未通过，已拒绝合并；修好测试/检查后再试。",
@@ -1773,34 +1953,7 @@ class Plugin(PluginBase):
                         ).model_dump()
                     },
                 )
-
-            status = await asyncio.to_thread(
-                self.worktrees.status,
-                repo=repo,
-                session_id=session_id,
-                branch=session["branch"],
-                base_ref=session.get("base_ref") or "HEAD",
-            )
-            changed = [item["path"] for item in status.files]
-            result = await asyncio.to_thread(self.worktrees.merge, repo=repo, branch=session["branch"])
-            self.store.set_worktree(session_id, worktree_status="merged")
-
-            # 合并后热重载改动过的插件；内核与前端改动只能给出重启/构建提示
-            reloaded: list[ReloadItemOut] = []
-            warnings: list[str] = []
-            plugin_ids = affected_plugin_ids(changed, runtime.plugin_infos(), repo)
-            for plugin_id in plugin_ids:
-                try:
-                    await runtime.reload_plugin(plugin_id)
-                    reloaded.append(ReloadItemOut(id=plugin_id, ok=True))
-                except Exception as exc:  # noqa: BLE001 - 重载失败不改写合并结果
-                    reloaded.append(ReloadItemOut(id=plugin_id, ok=False, error=str(exc)))
-                    warnings.append(f"插件 {plugin_id} 重载失败：{exc}")
-            if any(path.startswith("src/portico/kernel/") for path in changed):
-                warnings.append("改动包含内核代码：需要重启网关进程才会生效。")
-            if any(path.startswith("web/") for path in changed):
-                warnings.append("改动包含前端源码：需要 npm run build 重新生成产物。")
-
+            result, reloaded, warnings = await self._merge_and_reload(session, repo)
             return MergeOut(
                 session_id=session_id,
                 target=result["target"],
@@ -1810,6 +1963,15 @@ class Plugin(PluginBase):
                 reloaded=reloaded,
                 warnings=warnings,
             )
+
+        @router.post(
+            "/sessions/{session_id}/ship",
+            response_model=ShipOut,
+            summary="发布：质量门 → 合并 main → 推送远端 → 打 tag 并推送",
+            responses=ERROR_RESPONSES,
+        )
+        async def ship_session(request: Request, session_id: str, body: ShipRequest) -> ShipOut:
+            return await self._ship_session(session_id, push=body.push, tag=body.tag)
 
         @router.patch(
             "/sessions/{session_id}",
