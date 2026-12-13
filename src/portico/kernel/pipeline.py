@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import itertools
 import json
 import time
@@ -220,6 +221,10 @@ class _Turn:
     rounds: int = 0
     #: 是否因为工具轮次达到上限而停止（可选正数上限时才会发生）。
     limit_reached: bool = False
+    #: 是否因为单轮预算用完而暂停（等用户决定怎么继续）。
+    budget_paused: bool = False
+    #: 本 turn 里已经做过的压缩；后续轮次复用它，保持 prompt 前缀稳定。
+    compaction: CompactionResult | None = None
     #: 连续相同工具调用的状态（DSH 风格提醒用）。
     repeat_key: str | None = None
     repeat_count: int = 0
@@ -344,16 +349,196 @@ class ChatPipeline:
         deployment: Deployment,
         *,
         trigger: CompactionTrigger,
+        previous: CompactionResult | None = None,
     ) -> CompactionResult | None:
         """调用压缩能力；没装压缩插件时返回 None（请求原样发给模型）。
 
         压缩是可选能力：能力缺失、插件停用、或插件认为不需要压，都不动请求。
+
+        `previous` 是同一个 turn 里上一次压缩的结果。插件据此决定「继续复用已有
+        checkpoint」还是「再压一次」——每压一次都会改写 prompt 前缀，缓存全失效。
         """
         compactor = self._k.capabilities.get(COMPACTOR_CAPABILITY)
         if compactor is None:
             return None
-        result = await compactor.compact(req, deployment=deployment, trigger=trigger)
+        compact = compactor.compact
+        try:
+            accepts_previous = "previous" in inspect.signature(compact).parameters
+        except (TypeError, ValueError):  # 签名拿不到就按旧接口调用
+            accepts_previous = False
+        if accepts_previous:
+            result = await compact(
+                req, deployment=deployment, trigger=trigger, previous=previous
+            )
+        else:  # 兼容不认 previous 的第三方压缩插件
+            result = await compact(req, deployment=deployment, trigger=trigger)
         return result if isinstance(result, CompactionResult) else None
+
+    # ---------- 单轮预算 ----------
+
+    #: 预算暂停报告里列出的文件/最近动作上限（报告是给人看的，不追求全）。
+    _BUDGET_MAX_FILES = 8
+    _BUDGET_MAX_STEPS = 4
+    _CURRENCY_SYMBOLS = {"USD": "$", "CNY": "¥", "EUR": "€"}
+
+    def _turn_cost(self, turn: _Turn, deployment: Deployment) -> tuple[float | None, str]:
+        """本 turn 的费用与币种：优先用已算好的，否则按 meter 的价目表现算。"""
+        usage = turn.usage
+        meter = self._k.capabilities.get("meter")
+        currency = (getattr(meter, "currency", None) or "USD") if meter is not None else "USD"
+        if usage.cost_usd is not None:
+            return usage.cost_usd, usage.cost_currency or currency
+        price = None
+        price_for = getattr(meter, "price_for", None)
+        if callable(price_for):
+            price = price_for(deployment.provider, deployment.model)
+        if price is None:
+            return None, currency
+        cached = min(usage.cached_tokens, usage.input_tokens)
+        # 口径与 meter.sqlite 的 compute_cost 一致：推理 token 计入输出。
+        cost = (
+            (usage.input_tokens - cached) * price.input
+            + cached * price.cached_read
+            + usage.cache_write_tokens * price.cached_write
+            + (usage.output_tokens + usage.reasoning_tokens) * price.output
+        ) / 1_000_000
+        return cost, currency
+
+    def _money(self, value: float, currency: str) -> str:
+        symbol = self._CURRENCY_SYMBOLS.get((currency or "USD").upper(), "")
+        return f"{symbol}{value:.2f}"
+
+    @staticmethod
+    def _brief(value: Any, limit: int = 60) -> str:
+        text = str(value or "").replace("\n", " ").strip()
+        return text if len(text) <= limit else text[: limit - 1] + "…"
+
+    def _budget_files(self, turn: _Turn) -> list[str]:
+        """本 turn 里写过的文件（只认 write/edit/present 的参数）。"""
+        files: list[str] = []
+        for item in turn.items:
+            if item.type != "function_call" or item.name not in ("write", "edit", "present"):
+                continue
+            arguments = item.arguments or {}
+            path = arguments.get("file_path") or arguments.get("path")
+            if path and str(path) not in files:
+                files.append(str(path))
+            if len(files) >= self._BUDGET_MAX_FILES:
+                break
+        return files
+
+    def _budget_steps(self, turn: _Turn) -> list[str]:
+        steps: list[str] = []
+        for item in reversed(turn.items):
+            if item.type != "function_call":
+                continue
+            arguments = item.arguments or {}
+            detail = (
+                arguments.get("command")
+                or arguments.get("file_path")
+                or arguments.get("path")
+                or arguments.get("pattern")
+                or ""
+            )
+            steps.append(f"{item.name} `{self._brief(detail)}`")
+            if len(steps) >= self._BUDGET_MAX_STEPS:
+                break
+        return list(reversed(steps))
+
+    def _budget_gate(
+        self,
+        turn: _Turn,
+        deployment: Deployment,
+        req: CanonicalRequest,
+        started: float,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """单轮预算检查：超了返回（给人看的报告，给事件流的结构化数据）。"""
+        agent = getattr(self._k.config, "agent", None)
+        max_tokens = int(getattr(agent, "max_turn_input_tokens", 0) or 0)
+        max_cost = float(getattr(agent, "max_turn_cost", 0.0) or 0.0)
+        if max_tokens <= 0 and max_cost <= 0:
+            return None
+        usage = turn.usage
+        cost, currency = self._turn_cost(turn, deployment)
+        over_tokens = max_tokens > 0 and usage.input_tokens >= max_tokens
+        over_cost = max_cost > 0 and cost is not None and cost >= max_cost
+        if not (over_tokens or over_cost):
+            return None
+
+        rounds = max(1, turn.rounds)
+        elapsed_s = max(0, int(time.monotonic() - started))
+        avg_cost = (cost / rounds) if cost is not None else None
+        avg_input = usage.input_tokens // rounds
+        files = self._budget_files(turn)
+        steps = self._budget_steps(turn)
+        todos = ""
+        state = self._k.capabilities.get("agent_state")
+        session_id = req.conversation_id or ""
+        if state is not None and session_id:
+            with contextlib.suppress(Exception):
+                todos = state.render_todos(session_id) or ""
+
+        lines = ["## 单轮预算用完，先停在这里", ""]
+        lines.append("不是失败：我按你设的单轮上限主动停的，已经做完的改动都已落盘。")
+        lines.append("")
+        limits = []
+        if max_tokens > 0:
+            limits.append(f"输入 {max_tokens:,} token")
+        if max_cost > 0:
+            limits.append(self._money(max_cost, currency))
+        lines.append(
+            f"**这一轮花了**：{rounds} 轮模型调用 / {elapsed_s // 60} 分 {elapsed_s % 60} 秒；"
+            f"输入 {usage.input_tokens:,} token（其中缓存命中 {usage.cached_tokens:,}）、"
+            f"输出 {usage.output_tokens:,} token"
+            + (f" ≈ **{self._money(cost, currency)}**" if cost is not None else "")
+            + f"；单轮上限：{'、'.join(limits)}。"
+        )
+        if cost is None:
+            lines.append("")
+            lines.append(
+                "（这个模型没配价目表，费用算不出来；在设置里补上定价后才能按金额设预算。）"
+            )
+        if files:
+            lines.append("")
+            lines.append(f"**改过的文件**（{len(files)} 个）：")
+            lines.extend(f"- `{path}`" for path in files)
+        if steps:
+            lines.append("")
+            lines.append(f"**最后几步**：{' → '.join(steps)}")
+        if todos:
+            lines.append("")
+            lines.append("**待办**：")
+            lines.append(todos)
+        lines.append("")
+        pace = f"平均每轮 {avg_input:,} token"
+        if avg_cost is not None:
+            pace += f" ≈ {self._money(avg_cost, currency)}"
+        lines.append(f"**继续的代价**：{pace}；按这个节奏，再跑 20 轮约 ")
+        lines[-1] += (
+            f"{self._money(avg_cost * 20, currency)}。" if avg_cost is not None else "未知费用。"
+        )
+        lines.append("")
+        lines.append("怎么继续（回复其中一条即可）：")
+        lines.append("1. `继续` —— 新一轮重新计预算，从当前进度接着做")
+        lines.append("2. `先收尾` —— 我只整理当前改动、测试结果与遗留项，不再动代码")
+        lines.append("3. `换模型 <别名>` —— 换更便宜的模型接着做")
+        lines.append("4. 想放宽上限：设置 → 沙箱与 agent → 单轮预算，改完再回复「继续」")
+        report = "\n".join(lines)
+
+        payload = {
+            "request_id": req.id,
+            "conversation_id": req.conversation_id,
+            "rounds": rounds,
+            "elapsed_ms": elapsed_s * 1000,
+            "usage": usage.model_dump(),
+            "cost": cost,
+            "currency": currency,
+            "limits": {"max_input_tokens": max_tokens, "max_cost": max_cost},
+            "files": files,
+            "steps": steps,
+            "report": report,
+        }
+        return report, payload
 
     async def _publish_compaction(
         self,
@@ -721,10 +906,40 @@ class ChatPipeline:
             round_no = turn.rounds + 1
             round_started = time.monotonic()
             clock: dict[str, int] = {}
+            # 单轮预算：跑完一轮才检查，保证已经做完的事不白费；超了就停在这里
+            # 把账单和进度讲清楚，等用户决定怎么继续（不是失败，也不自动续跑）。
+            if turn.rounds > 0:
+                paused = self._budget_gate(turn, deployment, req, started)
+                if paused is not None:
+                    report, payload = paused
+                    await self._k.events.publish("budget.paused", payload)
+                    turn.items.append(
+                        Item(
+                            type="message",
+                            role="assistant",
+                            content=[ContentPart(type="text", text=report)],
+                        )
+                    )
+                    state.finish_reason = "budget"
+                    turn.budget_paused = True
+                    yield StreamEvent(
+                        type="text.delta", index=0, text=report, seq=next(seq), request_id=req.id
+                    )
+                    yield StreamEvent(
+                        type="end",
+                        seq=next(seq),
+                        request_id=req.id,
+                        finish_reason="budget",
+                    )
+                    return
             await self._publish_turn_event("step.start", req, round=round_no)
-            # 每一轮都重新压一次：工具结果会把上下文顶上去，上一轮的预算早就不作数了。
-            compaction = await self._compact(bound, deployment, trigger="pressure")
+            # 同一个 turn 里复用已有的压缩结果（见 previous）：只有逼近窗口才重压，
+            # 否则每轮都改写前缀会让厂商的提示缓存全部失效。
+            compaction = await self._compact(
+                bound, deployment, trigger="pressure", previous=turn.compaction
+            )
             if compaction is not None and compaction.compacted:
+                turn.compaction = compaction
                 bound = compaction.request
             turn.bound = bound
             await self._publish_compaction(bound, compaction)
@@ -745,6 +960,7 @@ class ChatPipeline:
                     retry = await self._compact(bound, deployment, trigger="context-overflow")
                     if retry is None or not retry.compacted:
                         raise
+                    turn.compaction = retry
                     bound = retry.request
                     turn.bound = bound
                     await self._publish_compaction(bound, retry)

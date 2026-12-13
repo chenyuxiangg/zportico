@@ -598,6 +598,8 @@ class ModelsUpdate(BaseModel):
 
     models: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     routing: dict[str, Any] | None = None
+    #: 按型号配的上下文窗口（provider/model → tokens）；不给就不动这一节。
+    context_windows: dict[str, Any] | None = None
 
 
 class SecretUpdate(BaseModel):
@@ -701,6 +703,10 @@ class AgentSettingsOut(BaseModel):
     default_workspace: str = ""
     worktrees_root: str = ".ade/worktrees"
     max_rounds: int = 0  # 0 = 不限制（DSH 风格）
+    #: 单轮输入 token 预算；0 = 不限制。超限暂停并把账单/进度讲清楚。
+    max_turn_input_tokens: int = 0
+    #: 单轮费用预算（币种由 meter 的 pricing.currency 决定）；0 = 不限制。
+    max_turn_cost: float = 0.0
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     allow_bash_sandbox: bool = True
@@ -733,6 +739,8 @@ class ModelsOut(BaseModel):
     aliases: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     routing: dict[str, Any] = Field(default_factory=dict)
     default: str | None = None
+    #: `models.yaml` 顶层按型号配的上下文窗口（provider/model → tokens）。
+    context_windows: dict[str, int] = Field(default_factory=dict)
 
 
 class SessionOut(BaseModel):
@@ -856,7 +864,8 @@ class TurnUsageOut(BaseModel):
     output_tokens: int = 0
     reasoning_tokens: int = 0
     cached_tokens: int = 0
-    cost_usd: float = 0.0
+    #: 没配价格时为空（界面显示「—」），不能当成免费。
+    cost_usd: float | None = None
     steps: int = 0
     created_at: str = ""
 
@@ -1312,6 +1321,7 @@ class Plugin(PluginBase):
                 aliases=described.get("aliases") or {},
                 routing=routing,
                 default=routing.get("default"),
+                context_windows=described.get("context_windows") or {},
             )
 
         @router.get("/projects", response_model=ProjectsOut, summary="项目列表")
@@ -1951,12 +1961,15 @@ class Plugin(PluginBase):
             if self.store.get_session(session_id) is None:
                 raise NotFound(f"未知会话：{session_id}")
             items = [TurnUsageOut(**row) for row in self.store.usage_by_turn(session_id)]
+            costs = [item.cost_usd for item in items if item.cost_usd is not None]
             totals: dict[str, Any] = {
                 "input_tokens": sum(item.input_tokens for item in items),
                 "output_tokens": sum(item.output_tokens for item in items),
                 "reasoning_tokens": sum(item.reasoning_tokens for item in items),
                 "cached_tokens": sum(item.cached_tokens for item in items),
-                "cost_usd": sum(item.cost_usd for item in items),
+                "cost_usd": sum(costs) if costs else None,
+                "currency": getattr(self._ctx.capabilities.get("meter"), "currency", None)
+                or "USD",
                 "turns": len(items),
             }
             return UsageTurnsOut(items=items, totals=totals)
@@ -2094,6 +2107,7 @@ class Plugin(PluginBase):
                 aliases=described.get("aliases") or {},
                 routing=routing,
                 default=routing.get("default"),
+                context_windows=described.get("context_windows") or {},
             )
 
         # ---------- 配置平面 ----------
@@ -2117,6 +2131,8 @@ class Plugin(PluginBase):
                 default_workspace=agent.default_workspace,
                 worktrees_root=agent.worktrees_root,
                 max_rounds=agent.max_rounds,
+                max_turn_input_tokens=agent.max_turn_input_tokens,
+                max_turn_cost=agent.max_turn_cost,
                 command_timeout_s=agent.command_timeout_s,
                 max_output_chars=agent.max_output_chars,
                 allow_bash_sandbox=agent.allow_bash_sandbox,
@@ -2179,7 +2195,8 @@ class Plugin(PluginBase):
         async def put_models(request: Request, body: ModelsUpdate) -> SettingsWriteOut:
             _require_local_origin(request)
             return await _write_settings(
-                runtime, lambda w: w.write_models(body.models, body.routing)
+                runtime,
+                lambda w: w.write_models(body.models, body.routing, body.context_windows),
             )
 
         @router.put(

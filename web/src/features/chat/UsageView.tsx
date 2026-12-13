@@ -18,9 +18,24 @@ export function UsageView({ sessionId, model }: UsageViewProps) {
     staleTime: 60_000,
     retry: false,
   })
-  // 目录里按 id / provider/model 找窗口大小；别名或未发现时不给环
+  const modelsQuery = useQuery({
+    queryKey: ['models'],
+    queryFn: api.models,
+    staleTime: 60_000,
+    retry: false,
+  })
+  // 窗口大小：先看 models.yaml 里这份部署声明的 caps.context_window（任何模型都能配），
+  // 再看动态目录（只对目录认识的型号有效）。
   const contextWindow = useMemo(() => {
     if (!model) return null
+    for (const deployment of modelsQuery.data?.aliases?.[model] ?? []) {
+      const window = deployment.caps?.context_window
+      if (typeof window === 'number' && window > 0) return window
+      const configured = modelsQuery.data?.context_windows?.[
+        `${deployment.provider}/${deployment.model}`
+      ]
+      if (typeof configured === 'number' && configured > 0) return configured
+    }
     for (const vendor of catalogQuery.data?.vendors ?? []) {
       for (const item of vendor.models ?? []) {
         if (item.id === model || `${vendor.provider}/${item.id}` === model) {
@@ -28,8 +43,11 @@ export function UsageView({ sessionId, model }: UsageViewProps) {
         }
       }
     }
+    // 直连 provider/model（不在别名里）也能用顶层配置
+    const direct = modelsQuery.data?.context_windows?.[model]
+    if (typeof direct === 'number' && direct > 0) return direct
     return null
-  }, [catalogQuery.data, model])
+  }, [catalogQuery.data, modelsQuery.data, model])
   const usageQuery = useQuery({
     queryKey: ['usage-turns', sessionId],
     queryFn: () => api.usageTurns(sessionId ?? ''),
@@ -71,7 +89,7 @@ export function UsageView({ sessionId, model }: UsageViewProps) {
         <StatCell label="输入" value={formatTokens(totals?.input_tokens)} />
         <StatCell label="输出" value={formatTokens(totals?.output_tokens)} />
         <StatCell label="缓存读" value={formatTokens(totals?.cached_tokens)} />
-        <StatCell label="费用" value={formatCost(totals?.cost_usd)} />
+        <StatCell label="费用" value={formatCost(totals?.cost_usd, totals?.currency)} />
       </div>
 
       {contextWindow && contextWindow > 0 ? (
@@ -102,14 +120,14 @@ export function UsageView({ sessionId, model }: UsageViewProps) {
               {formatTokens(item.output_tokens)} out
             </span>
             <span className="tnum w-16 shrink-0 text-right text-[11.5px] text-ink-2">
-              {formatCost(item.cost_usd)}
+              {formatCost(item.cost_usd, totals?.currency)}
             </span>
           </div>
         ))}
       </div>
 
       <p className="tnum text-center text-[11px] text-ink-3">
-        会话总计 · {formatCost(totals?.cost_usd)} · {totals?.turns ?? 0} 轮
+        会话总计 · {formatCost(totals?.cost_usd, totals?.currency)} · {totals?.turns ?? 0} 轮
       </p>
     </div>
   )

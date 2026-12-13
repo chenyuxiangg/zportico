@@ -359,10 +359,14 @@ export const api = {
     }),
 
   /** 整体替换模型别名与路由。 */
-  putModels: (models: Record<string, DeploymentSetting[]>, routing?: Record<string, unknown>) =>
+  putModels: (
+    models: Record<string, DeploymentSetting[]>,
+    routing?: Record<string, unknown>,
+    contextWindows?: Record<string, number>,
+  ) =>
     request<SettingsWriteResponse>('/settings/models', {
       method: 'PUT',
-      body: JSON.stringify({ models, routing }),
+      body: JSON.stringify({ models, routing, context_windows: contextWindows }),
     }),
 
   /** 写入一个密钥；响应里只有名字，值永不回显。 */

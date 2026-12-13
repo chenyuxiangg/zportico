@@ -45,6 +45,7 @@ interface FieldProps {
   list?: string
   min?: number
   max?: number
+  step?: string | number
   readOnly?: boolean
 }
 
@@ -57,6 +58,7 @@ function Field({
   list,
   min,
   max,
+  step,
   readOnly,
 }: FieldProps) {
   return (
@@ -70,6 +72,7 @@ function Field({
         list={list}
         min={min}
         max={max}
+        step={step}
         readOnly={readOnly}
         onChange={(event) => onChange?.(event.target.value)}
       />
@@ -198,6 +201,8 @@ export function SettingsPage({
     defaultWorkspace: string
     worktreesRoot: string
     maxRounds: string
+    maxTurnTokens: string
+    maxTurnCost: string
     allowBash: boolean
     bashSandbox: 'auto' | 'bwrap' | 'none'
     sandboxNetwork: boolean
@@ -226,6 +231,8 @@ export function SettingsPage({
       defaultWorkspace: agent.default_workspace,
       worktreesRoot: agent.worktrees_root,
       maxRounds: String(agent.max_rounds),
+      maxTurnTokens: String(agent.max_turn_input_tokens ?? 0),
+      maxTurnCost: String(agent.max_turn_cost ?? 0),
       allowBash: agent.allow_bash_sandbox,
       bashSandbox: agent.bash_sandbox ?? 'auto',
       sandboxNetwork: agent.sandbox_network ?? true,
@@ -705,6 +712,16 @@ export function SettingsPage({
                         setError('工具循环上限必须是 0（不限制）或 1–100 的整数')
                         return
                       }
+                      const turnTokens = Number(agentDraft.maxTurnTokens || 0)
+                      if (!Number.isInteger(turnTokens) || turnTokens < 0) {
+                        setError('单轮 token 预算必须是 0（不限制）或正整数')
+                        return
+                      }
+                      const turnCost = Number(agentDraft.maxTurnCost || 0)
+                      if (!Number.isFinite(turnCost) || turnCost < 0) {
+                        setError('单轮费用预算必须是 0（不限制）或正数')
+                        return
+                      }
                       const base = agentQuery.data
                       if (!base) return
                       void run(async () => {
@@ -714,6 +731,8 @@ export function SettingsPage({
                           default_workspace: agentDraft.defaultWorkspace.trim(),
                           worktrees_root: agentDraft.worktreesRoot.trim(),
                           max_rounds: rounds,
+                          max_turn_input_tokens: turnTokens,
+                          max_turn_cost: turnCost,
                           allow_bash_sandbox: agentDraft.allowBash,
                           bash_sandbox: agentDraft.bashSandbox,
                           sandbox_network: agentDraft.sandboxNetwork,
@@ -770,6 +789,23 @@ export function SettingsPage({
                         max={100}
                         value={agentDraft.maxRounds}
                         onChange={(value) => setAgentDraft({ ...agentDraft, maxRounds: value })}
+                      />
+                      <Field
+                        label="单轮 token 预算（0 = 不限制）"
+                        type="number"
+                        min={0}
+                        value={agentDraft.maxTurnTokens}
+                        onChange={(value) =>
+                          setAgentDraft({ ...agentDraft, maxTurnTokens: value })
+                        }
+                      />
+                      <Field
+                        label="单轮费用预算（0 = 不限制）"
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={agentDraft.maxTurnCost}
+                        onChange={(value) => setAgentDraft({ ...agentDraft, maxTurnCost: value })}
                       />
                       <label className="flex h-8 items-center gap-2 text-13 text-ink-2">
                         <input

@@ -365,3 +365,75 @@ async def test_put_agent_requires_local_origin(client, tmp_path: Path):
         headers={"origin": "https://evil.example"},
     )
     assert resp.status_code == 403
+
+
+async def test_put_agent_persists_turn_budget(client, tmp_path: Path):
+    """单轮预算可调：token 与费用两个阈值都落盘、立刻生效。"""
+    http, harness, config_path = client
+    payload = {
+        "allowed_roots": [str(tmp_path)],
+        "default_workspace": str(tmp_path),
+        "max_rounds": 40,
+        "max_turn_input_tokens": 1_500_000,
+        "max_turn_cost": 2.5,
+    }
+    resp = await http.put("/api/v1/settings/agent", json={"agent": payload})
+    assert resp.status_code == 200, resp.text
+    assert harness.kernel.config.agent.max_turn_input_tokens == 1_500_000
+    assert harness.kernel.config.agent.max_turn_cost == 2.5
+
+    data = (await http.get("/api/v1/settings/agent")).json()
+    assert data["max_turn_input_tokens"] == 1_500_000
+    assert data["max_turn_cost"] == 2.5
+    text = config_path.read_text(encoding="utf-8")
+    assert "max_turn_input_tokens: 1500000" in text
+    assert "max_turn_cost: 2.5" in text
+
+
+async def test_put_agent_rejects_negative_budget(client, tmp_path: Path):
+    http, harness, config_path = client
+    before = config_path.read_bytes()
+    resp = await http.put(
+        "/api/v1/settings/agent",
+        json={
+            "agent": {
+                "allowed_roots": [str(tmp_path)],
+                "max_turn_input_tokens": -1,
+            }
+        },
+    )
+    assert resp.status_code == 400
+    assert config_path.read_bytes() == before
+    assert harness.kernel.config.agent.max_turn_input_tokens == 0
+
+
+async def test_context_windows_can_be_written_per_model(client, tmp_path: Path):
+    """按型号配窗口：写进去立刻生效（部署解析时补上 caps），并在 /models 里可见。"""
+    http, harness, _ = client
+    response = await http.put(
+        "/api/v1/settings/models",
+        json={
+            "models": {
+                "only": [
+                    {"provider": "volcengine", "model": "deepseek-v4-1-flash-261017"}
+                ]
+            },
+            "context_windows": {"volcengine/deepseek-v4-1-flash-261017": 262144},
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    [deployment] = harness.kernel.registry.resolve("only")
+    assert deployment.caps is not None and deployment.caps.context_window == 262144
+    models = (await http.get("/api/v1/models")).json()
+    assert models["context_windows"]["volcengine/deepseek-v4-1-flash-261017"] == 262144
+
+    # 校验不过时原文件不变
+    before = (tmp_path / "models.yaml").read_bytes()
+    bad = await http.put(
+        "/api/v1/settings/models",
+        json={"models": {"only": [{"provider": "volcengine", "model": "x"}]},
+              "context_windows": {"no-slash": 1000}},
+    )
+    assert bad.status_code == 400
+    assert (tmp_path / "models.yaml").read_bytes() == before

@@ -16,8 +16,9 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from portico.kernel.catalog import normalize_model_id
 from portico.kernel.compaction import (
     CompactionPolicy,
     CompactionResult,
@@ -28,7 +29,7 @@ from portico.kernel.compaction import (
     truncate_oversized_items,
 )
 from portico.kernel.types import CanonicalRequest, ContentPart, Deployment, Item
-from portico.sdk import PluginBase
+from portico.sdk import PluginBase, UsageRecord
 
 LOGGER = logging.getLogger("portico.plugin.context.compaction")
 
@@ -88,6 +89,9 @@ class Config(BaseModel):
     enabled: bool = True
     #: 预估 token 超过窗口的这个比例就压。
     pressure_ratio: float = 0.75
+    #: 压力触发时压到窗口的这个比例。必须明显低于 `pressure_ratio`，否则压完还在
+    #: 阈值之上，下一轮立刻再压，prompt 前缀每轮都变、缓存全失效。
+    target_ratio: float = 0.6
     #: 给模型输出留的空间（按窗口比例）。
     output_reserve_ratio: float = 0.15
     #: 至少保留最近多少条消息。
@@ -100,10 +104,21 @@ class Config(BaseModel):
     overflow_shrink_ratio: float = 0.5
     #: 逐个型号覆盖上下文窗口（目录里查不到的型号在这里补）。
     context_windows: dict[str, int] = Field(default_factory=dict)
+    #: 同一个 turn 里允许再次压缩的阈值（占窗口比例）。低于它就复用上一轮的
+    #: checkpoint：压缩会改写 prompt 前缀，厂商的提示缓存会整个失效，很贵。
+    recompact_ratio: float = Field(default=0.95, gt=0.0, le=1.0)
     #: 优先用当前模型生成结构化 checkpoint；失败/无效时回退裁剪。
     summarize: bool = True
     #: 摘要输出上限（token）；0 表示用适配器默认。
     summary_max_tokens: int = 4096
+
+    @model_validator(mode="after")
+    def _check_ratios(self) -> Config:
+        if self.target_ratio >= self.pressure_ratio:
+            raise ValueError(
+                "target_ratio 必须小于 pressure_ratio：压完还停在阈值之上，下一轮会立刻再压"
+            )
+        return self
 
 
 
@@ -127,6 +142,10 @@ class ContextCompactor:
             return self._cfg.fallback_context_window
         key = f"{deployment.provider}/{deployment.model}"
         override = self._cfg.context_windows.get(key)
+        if override is None:
+            normalized = normalize_model_id(deployment.model)
+            if normalized != deployment.model:
+                override = self._cfg.context_windows.get(f"{deployment.provider}/{normalized}")
         if override:
             return override
         if deployment.caps and deployment.caps.context_window:
@@ -149,6 +168,14 @@ class ContextCompactor:
                 continue
             for model in vendor.models:
                 if model.model_id == deployment.model and model.context_window:
+                    return int(model.context_window)
+        # 型号带快照后缀（`-261017`）时目录里通常只登记了不带后缀的名字。
+        normalized = normalize_model_id(deployment.model)
+        for vendor in vendors:
+            if vendor.provider != deployment.provider or normalized == deployment.model:
+                continue
+            for model in vendor.models:
+                if model.model_id == normalized and model.context_window:
                     return int(model.context_window)
         return None
 
@@ -215,12 +242,45 @@ class ContextCompactor:
         except Exception as exc:  # noqa: BLE001 - 摘要失败不阻断主请求
             LOGGER.warning("生成压缩摘要失败，回退裁剪：%s", exc)
             return None
+        await self._record_summary_usage(req, deployment, response)
         text = self._response_text(response)
         if not self._valid_summary(text):
             LOGGER.warning("压缩摘要结构无效（chars=%d），回退裁剪", len(text))
             return None
         return text
 
+    async def _record_summary_usage(
+        self,
+        req: CanonicalRequest,
+        deployment: Deployment | None,
+        response: Any,
+    ) -> None:
+        """摘要也是一次真实的模型调用：不记账，成本就只出现在厂商账单里。
+
+        request_id 加后缀，避免和主请求的用量互相覆盖（meter 按 request_id 幂等）。
+        """
+        if self._ctx is None or deployment is None:
+            return
+        meter = self._ctx.capabilities.get("meter")
+        usage = getattr(response, "usage", None)
+        if meter is None or usage is None or not usage.input_tokens:
+            return
+        try:
+            await meter.record(
+                UsageRecord(
+                    request_id=f"{req.id}:compaction",
+                    trace_id=req.trace_id,
+                    conversation_id=req.conversation_id,
+                    client="compaction",
+                    endpoint="chat.complete",
+                    alias=req.model,
+                    provider=deployment.provider,
+                    model=deployment.model,
+                    usage=usage,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - 记账失败不能影响压缩
+            LOGGER.warning("记录压缩摘要用量失败：%s", exc)
     async def summarize_items(
         self,
         req: CanonicalRequest,
@@ -238,11 +298,16 @@ class ContextCompactor:
         *,
         deployment: Deployment | None = None,
         trigger: CompactionTrigger = "pressure",
+        previous: CompactionResult | None = None,
     ) -> CompactionResult:
         """按预算裁剪历史；不需要压时原样返回。
 
         `trigger` 决定激进程度：压力触发按阈值裁；溢出触发则不留缓冲，
         尽量裁到只剩最近几条——上游已经明说装不下了，这时候不能手软。
+
+        `previous` 是同一个 turn 里上一轮已经做过的压缩。只要请求还没逼近窗口，
+        就直接复用它、不再改写前缀：每压一次，厂商的提示缓存就得从头建立一次，
+        在工具循环里这是最贵的一笔钱。
         """
         if not self._cfg.enabled:
             return CompactionResult(request=req, trigger=trigger)
@@ -256,6 +321,21 @@ class ContextCompactor:
         )
         before = estimate_request_tokens(req)
         if trigger == "pressure" and not policy.should_compact(before, window):
+            return CompactionResult(
+                request=req,
+                kept_items=len(req.items),
+                estimated_tokens_before=before,
+                estimated_tokens_after=before,
+                context_window=window,
+                trigger=trigger,
+            )
+        if (
+            trigger == "pressure"
+            and previous is not None
+            and previous.compacted
+            and before < int(window * self._cfg.recompact_ratio)
+        ):
+            # 已经压过一次且还没逼近窗口：保持前缀不变，缓存才能继续命中。
             return CompactionResult(
                 request=req,
                 kept_items=len(req.items),
@@ -282,10 +362,16 @@ class ContextCompactor:
         # - 当前请求估算值的一半（按实际量收敛，不信可能失真的窗口）。
         # 两者取严，才能既救得回来又不至于比正常触发还松。
         budget = policy.budget_for(window)
+        if trigger == "pressure":
+            # 压到 target_ratio 而不是「窗口减输出预留」：后者（默认 85%）高于压力线
+            # （默认 75%），压完立刻又触发，等于每轮重写前缀。
+            budget = max(1, int(window * self._cfg.target_ratio))
         keep_recent = self._cfg.keep_recent_items
         min_kept = self._cfg.min_kept_items
         if trigger == "context-overflow":
+            # 溢出必须比压力触发更狠：同时受 target_ratio 与「当前量的一半」约束。
             budget = max(1, min(budget, int(before * self._cfg.overflow_shrink_ratio)))
+            budget = min(budget, max(1, int(window * self._cfg.target_ratio)))
             keep_recent = min(keep_recent, min_kept)
             min_kept = 1
 

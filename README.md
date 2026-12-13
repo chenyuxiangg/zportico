@@ -11,6 +11,7 @@
 - 自研 MVP 范围：[`docs/mvp-scope.md`](docs/mvp-scope.md)
 - zgraph（graph_framework）复用评估：[`docs/zgraph-assessment.md`](docs/zgraph-assessment.md)
 - zgraph 直接集成方案：[`docs/zgraph-integration.md`](docs/zgraph-integration.md)
+- Token 成本治理（窗口/压缩/单轮预算/定价）：[`docs/token-cost.md`](docs/token-cost.md)
 
 ## 部署（Docker / Linux）
 

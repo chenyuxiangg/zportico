@@ -22,6 +22,8 @@ export interface Usage {
   reasoning_tokens?: number
   cached_tokens?: number
   cost_usd?: number
+  /** cost_usd 的币种（USD / CNY）；缺省按 USD 显示。 */
+  cost_currency?: string
 }
 
 /** 一条消息。 */
@@ -174,7 +176,10 @@ export interface TurnUsage {
   output_tokens: number
   reasoning_tokens: number
   cached_tokens: number
-  cost_usd: number
+  /** 没配价格时为空：界面显示「—」，不是 0。 */
+  cost_usd: number | null
+  /** cost_usd 的币种；缺省按 USD。 */
+  cost_currency?: string
   steps: number
   created_at: string
 }
@@ -186,7 +191,8 @@ export interface UsageTurnsResponse {
     output_tokens: number
     reasoning_tokens: number
     cached_tokens: number
-    cost_usd: number
+    cost_usd: number | null
+    currency?: string
     turns: number
   }
 }
@@ -230,6 +236,8 @@ export interface Deployment {
   provider: string
   model: string
   priority: number
+  /** 部署声明的能力（含 context_window）；未声明时看目录或 models.yaml 的 context_windows。 */
+  caps?: { context_window?: number | null; [key: string]: unknown } | null
   [key: string]: unknown
 }
 
@@ -291,6 +299,10 @@ export interface AgentSettingsResponse {
   default_workspace: string
   worktrees_root: string
   max_rounds: number
+  /** 单轮输入 token 预算；0 = 不限制。 */
+  max_turn_input_tokens: number
+  /** 单轮费用预算（币种由计量配置决定）；0 = 不限制。 */
+  max_turn_cost: number
   command_timeout_s: number
   max_output_chars: number
   allow_bash_sandbox: boolean
@@ -332,6 +344,8 @@ export interface ModelsResponse {
   aliases: Record<string, Deployment[]>
   routing: { default?: string; [key: string]: unknown }
   default?: string
+  /** models.yaml 顶层按型号配的上下文窗口（provider/model → tokens）。 */
+  context_windows?: Record<string, number>
 }
 
 /** 插件信息（GET /api/v1/plugins、重载端点都返回这个形状）。 */
@@ -577,6 +591,7 @@ export interface UsageEvent {
   reasoning_tokens?: number
   cached_tokens?: number
   cost_usd?: number
+  cost_currency?: string
 }
 
 export interface ErrorEvent {

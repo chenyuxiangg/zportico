@@ -109,6 +109,7 @@ def client_frame(ev: StreamEvent, context: dict[str, Any]) -> tuple[str, dict[st
             "reasoning_tokens": usage.reasoning_tokens,
             "cached_tokens": usage.cached_tokens,
             "cost_usd": usage.cost_usd,
+            "cost_currency": usage.cost_currency,
         }
     if ev.type == "citation":
         return "citation", {**base, **(ev.citation or {})}

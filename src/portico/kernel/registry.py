@@ -12,8 +12,9 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, Field, ValidationError
 
+from .catalog import normalize_model_id
 from .errors import ConfigError
-from .types import Deployment
+from .types import Deployment, ModelCaps
 
 
 class FailoverConfig(BaseModel):
@@ -35,6 +36,8 @@ class ModelRegistry:
         self._aliases: dict[str, list[Deployment]] = {}
         self._routing = RoutingConfig()
         self._vendor_base_urls: dict[str, str] = {}
+        #: `provider/model` → 上下文窗口（models.yaml 顶层的 `context_windows`）。
+        self._context_windows: dict[str, int] = {}
 
     def set_vendors(self, vendors: list[Any]) -> None:
         """记下各厂商的端点。
@@ -51,7 +54,7 @@ class ModelRegistry:
         if path is not None:
             self._path = Path(path).expanduser()
         if self._path is None or not self._path.exists():
-            self._aliases, self._routing = {}, RoutingConfig()
+            self._aliases, self._routing, self._context_windows = {}, RoutingConfig(), {}
             return
         try:
             raw = yaml.safe_load(self._path.read_text(encoding="utf-8")) or {}
@@ -69,7 +72,18 @@ class ModelRegistry:
             routing = RoutingConfig.model_validate(raw.get("routing") or {})
         except ValidationError as exc:
             raise ConfigError(f"模型注册表：routing 段非法：{exc}") from exc
-        self._aliases, self._routing = aliases, routing
+        windows: dict[str, int] = {}
+        for key, value in (raw.get("context_windows") or {}).items():
+            try:
+                window = int(value)
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(
+                    f"模型注册表：context_windows[{key}] 必须是整数 token 数"
+                ) from exc
+            if window <= 0:
+                raise ConfigError(f"模型注册表：context_windows[{key}] 必须大于 0")
+            windows[str(key)] = window
+        self._aliases, self._routing, self._context_windows = aliases, routing, windows
 
     def reload(self) -> None:
         self.load()
@@ -83,6 +97,27 @@ class ModelRegistry:
     def all_deployments(self) -> list[Deployment]:
         return [d for alias in self.aliases() for d in self.deployments(alias)]
 
+    def context_windows(self) -> dict[str, int]:
+        return dict(self._context_windows)
+
+    def _with_window(self, deployment: Deployment) -> Deployment:
+        """给没有声明窗口的部署补上 `context_windows` 里的配置。
+
+        显式写在部署上的 `caps.context_window` 优先；这里只补空缺，这样既有
+        「按部署配」的写法，也有「按型号配一次、所有别名/直连都生效」的写法。
+        """
+        if deployment.caps is not None and deployment.caps.context_window:
+            return deployment
+        window = self._context_windows.get(deployment.key)
+        if window is None:
+            normalized = normalize_model_id(deployment.model)
+            if normalized != deployment.model:
+                window = self._context_windows.get(f"{deployment.provider}/{normalized}")
+        if not window:
+            return deployment
+        caps = (deployment.caps or ModelCaps()).model_copy(update={"context_window": int(window)})
+        return deployment.model_copy(update={"caps": caps})
+
     def routing(self) -> RoutingConfig:
         return self._routing
 
@@ -92,22 +127,24 @@ class ModelRegistry:
         if not name:
             return []
         if name in self._aliases:
-            return [d for d in self.deployments(name) if d.enabled]
+            return [self._with_window(d) for d in self.deployments(name) if d.enabled]
         if "/" in name:
             provider, model_name = name.split("/", 1)
             for deployment in self.all_deployments():
                 if deployment.key == name:
-                    return [deployment] if deployment.enabled else []
+                    return [self._with_window(deployment)] if deployment.enabled else []
             # 目录里发现、但没写进 models.yaml 的型号：按厂商表补上端点
             return [
-                Deployment(
-                    provider=provider,
-                    model=model_name,
-                    priority=0,
-                    base_url=self._vendor_base_urls.get(provider),
+                self._with_window(
+                    Deployment(
+                        provider=provider,
+                        model=model_name,
+                        priority=0,
+                        base_url=self._vendor_base_urls.get(provider),
+                    )
                 )
             ]
-        return [d for d in self.all_deployments() if d.model == name and d.enabled]
+        return [self._with_window(d) for d in self.all_deployments() if d.model == name and d.enabled]
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -115,4 +152,5 @@ class ModelRegistry:
                 alias: [d.model_dump() for d in self.deployments(alias)] for alias in self.aliases()
             },
             "routing": self._routing.model_dump(),
+            "context_windows": dict(self._context_windows),
         }
