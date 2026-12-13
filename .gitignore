@@ -13,6 +13,7 @@ dist/
 # Node
 node_modules/
 web/dist/
+node_modules
 
 # Runtime data & secrets
 data/
