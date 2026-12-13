@@ -78,6 +78,12 @@ class AgentConfig(BaseModel):
     worktrees_root: str = ".ade/worktrees"
     #: 0 = 不限制（DSH 风格）；正数 = 可选的硬上限（1–100）。
     max_rounds: int = 0
+    #: 单个 turn 的输入 token 预算（工具循环里每个模型回合累加）；0 = 不限制。
+    #: 超限时管线停下来把账单与进度讲清楚，等用户回复怎么继续，不自动续跑。
+    max_turn_input_tokens: int = 0
+    #: 单个 turn 的费用预算（币种由 meter 的 pricing.currency 决定）；0 = 不限制。
+    #: 需要配好价目表才有意义；算不出费用时按 token 预算兜底。
+    max_turn_cost: float = 0.0
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     #: zgraph-tool-exec 辅助二进制路径；留空走 PATH，找不到则 fail-closed。

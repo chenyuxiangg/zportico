@@ -1,5 +1,13 @@
 import type { Usage } from '../api/types'
 
+/** 币种符号；未知币种不猜，空串（数字仍然可读）。 */
+const CURRENCY_SYMBOLS: Record<string, string> = { USD: '$', CNY: '¥', EUR: '€' }
+
+export function currencySymbol(currency: string | undefined): string {
+  if (!currency) return '$'
+  return CURRENCY_SYMBOLS[currency.toUpperCase()] ?? ''
+}
+
 /** token 数：千以上用 k 缩写。 */
 export function formatTokens(value: number | undefined): string {
   if (!value) return '0'
@@ -7,12 +15,13 @@ export function formatTokens(value: number | undefined): string {
   return String(value)
 }
 
-/** 成本：小于 1 分钱时保留 4 位小数。 */
-export function formatCost(value: number | undefined): string {
+/** 成本：带币种符号；小于 1 分钱时保留 4 位小数。 */
+export function formatCost(value: number | null | undefined, currency?: string): string {
   if (value === undefined || value === null) return '—'
-  if (value === 0) return '$0.00'
-  if (value < 0.01) return `$${value.toFixed(4)}`
-  return `$${value.toFixed(2)}`
+  const symbol = currencySymbol(currency)
+  if (value === 0) return `${symbol}0.00`
+  if (value < 0.01) return `${symbol}${value.toFixed(4)}`
+  return `${symbol}${value.toFixed(2)}`
 }
 
 /** 计量条上的完整文案。 */
@@ -24,7 +33,7 @@ export function formatUsage(usage: Usage | null | undefined): string {
   ]
   if (usage.reasoning_tokens) parts.push(`推理 ${formatTokens(usage.reasoning_tokens)}`)
   if (usage.cached_tokens) parts.push(`缓存 ${formatTokens(usage.cached_tokens)}`)
-  parts.push(formatCost(usage.cost_usd))
+  parts.push(formatCost(usage.cost_usd, usage.cost_currency))
   return parts.join(' · ')
 }
 

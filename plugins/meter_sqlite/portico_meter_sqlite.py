@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -83,8 +83,10 @@ class Config(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    #: 价格表：键是 `provider/model`，值是 USD / 1M tokens
+    #: 价格表：键是 `provider/model`，值是「每 1M token」的单价，币种见 currency
     pricing: dict[str, dict[str, float]] = Field(default_factory=dict)
+    #: 价格与账单的币种（USD / CNY）。表里的数字按这个币种解释，界面按它显示符号。
+    currency: Literal["USD", "CNY"] = "USD"
     #: 价格版本：报表里记录它，改价后历史账单不失真
     price_version: str = "unknown"
     #: 落库文件名；缺省用内核的默认库
@@ -344,12 +346,14 @@ class SqliteMeter:
         pricing: dict[str, Price],
         price_version: str,
         *,
+        currency: str = "USD",
         estimate: bool = True,
         publish: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self._conn = conn
         self._pricing = pricing
         self._price_version = price_version
+        self._currency = (currency or "USD").upper()
         self._estimate = estimate
         self._publish = publish
         self._lock = asyncio.Lock()
@@ -364,6 +368,11 @@ class SqliteMeter:
     def price_for(self, provider: str, model: str) -> Price | None:
         """按 `provider/model` 查价格；没有配置就是 None。"""
         return self._pricing.get(f"{provider}/{model}")
+
+    @property
+    def currency(self) -> str:
+        """价格与 cost 字段的币种。"""
+        return self._currency
 
     async def _write(self, record: UsageRecord) -> bool:
         cost = record.cost_usd
@@ -594,6 +603,7 @@ class SqliteMeter:
                 "output_tokens": total["output_tokens"],
                 "cached_tokens": total["cached_tokens"],
                 "cost_usd": total["cost_usd"],
+                "currency": self._currency,
                 "errors": total["errors"],
                 "avg_ttft_ms": total["avg_ttft_ms"],
             },
@@ -653,6 +663,7 @@ class Plugin(PluginBase):
             conn,
             pricing,
             cfg.price_version,
+            currency=cfg.currency,
             estimate=cfg.estimate,
             publish=ctx.events.publish,
         )
@@ -680,6 +691,18 @@ class Plugin(PluginBase):
         if self._needs_estimate(resp):
             usage = await self._estimate(req, resp)
         deployment = req.deployment
+        # 把成本写回响应：api.v1 落库的 usage_json 与 turn 卡片上的费用都读它。
+        # （meter 的 cost 列保留同名，币种由 pricing.currency 决定。）
+        if usage.cost_usd is None:
+            price = meter.price_for(
+                resp.provider or (deployment.provider if deployment else "unknown"),
+                resp.model or (deployment.model if deployment else "unknown"),
+            )
+            if price is not None:
+                target = resp.usage if usage is resp.usage else usage
+                target.cost_usd = compute_cost(usage, price)
+                target.cost_currency = meter.currency
+                target.price_version = self._cfg.price_version if self._cfg is not None else None
         record = UsageRecord(
             request_id=request_id,
             ts=datetime.now(UTC),

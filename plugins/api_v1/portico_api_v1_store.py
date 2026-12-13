@@ -617,7 +617,8 @@ class SessionStore:
                     "output_tokens": 0,
                     "reasoning_tokens": 0,
                     "cached_tokens": 0,
-                    "cost_usd": 0.0,
+                    # 没配价目表时保持空：界面显示「—」，不能假装花了 0 元。
+                    "cost_usd": None,
                     "steps": 0,
                     "created_at": row["created_at"],
                 },
@@ -628,7 +629,9 @@ class SessionStore:
                 usage = {}
             for key in ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens"):
                 bucket[key] += int(usage.get(key) or 0)
-            bucket["cost_usd"] += float(usage.get("cost_usd") or 0)
+            cost = usage.get("cost_usd")
+            if cost is not None:
+                bucket["cost_usd"] = float(bucket["cost_usd"] or 0.0) + float(cost)
         if turns:
             step_rows = self._conn.execute(
                 "SELECT turn_id, COUNT(*) AS steps FROM session_events"

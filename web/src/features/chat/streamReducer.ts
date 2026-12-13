@@ -279,6 +279,7 @@ export function applyEvent(state: StreamState, event: StreamEvent): StreamState 
           reasoning_tokens: event.data.reasoning_tokens ?? 0,
           cached_tokens: event.data.cached_tokens ?? 0,
           cost_usd: event.data.cost_usd ?? 0,
+          cost_currency: event.data.cost_currency,
         },
       }
 

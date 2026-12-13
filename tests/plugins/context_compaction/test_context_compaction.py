@@ -636,3 +636,62 @@ async def test_pipeline_passes_through_when_no_compactor_installed(tmp_path):
         assert harness.fake_llm.requests[0].items == items
     finally:
         await harness.stop()
+
+
+# ---------- 一个 turn 只压一次：复用 checkpoint 才能保住提示缓存 ----------
+
+
+async def test_previous_compaction_is_reused_until_window_is_tight(tmp_path):
+    """带 previous 时，只有逼近窗口才允许改写前缀。"""
+    harness, compactor = await _boot(tmp_path, models=MODELS)
+    try:
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        # 50 × 25 token = 1250：超过 75% 压力线，第一次真的裁
+        heavy = make_request(items=[_msg("user", "a" * 100) for _ in range(50)], model="small")
+        first = await compactor.compact(heavy, deployment=deployment, trigger="pressure")
+        assert first.compacted
+
+        # 900 token：没有 previous 时会裁掉两条；带 previous 且没到 95% 就复用 checkpoint
+        reuse = make_request(items=[_msg("user", "a" * 100) for _ in range(36)], model="small")
+        alone = await compactor.compact(reuse, deployment=deployment, trigger="pressure")
+        assert alone.compacted
+        second = await compactor.compact(
+            reuse, deployment=deployment, trigger="pressure", previous=first
+        )
+        assert not second.compacted
+
+        # 1000 token：超过 95%，允许再压一次
+        tight = make_request(items=[_msg("user", "a" * 100) for _ in range(40)], model="small")
+        third = await compactor.compact(
+            tight, deployment=deployment, trigger="pressure", previous=first
+        )
+        assert third.compacted
+
+        # 上游已经报装不下时不要犹豫：溢出触发不看 previous
+        fourth = await compactor.compact(
+            reuse, deployment=deployment, trigger="context-overflow", previous=first
+        )
+        assert fourth.compacted
+    finally:
+        await harness.stop()
+
+
+async def test_recompact_ratio_is_configurable(tmp_path):
+    """recompact_ratio 调低后，第二次就会被允许重压（不想留太大余量时）。"""
+    harness, compactor = await _boot(tmp_path, models=MODELS, recompact_ratio=0.5)
+    try:
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        heavy = make_request(items=[_msg("user", "a" * 100) for _ in range(50)], model="small")
+        first = await compactor.compact(heavy, deployment=deployment, trigger="pressure")
+        assert first.compacted
+        reuse = make_request(items=[_msg("user", "a" * 100) for _ in range(36)], model="small")
+        second = await compactor.compact(
+            reuse, deployment=deployment, trigger="pressure", previous=first
+        )
+        assert second.compacted
+    finally:
+        await harness.stop()

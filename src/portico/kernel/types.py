@@ -65,6 +65,8 @@ class Usage(BaseModel):
     cache_write_tokens: int = 0
     source: Literal["provider", "estimated"] = "provider"
     cost_usd: float | None = None
+    #: `cost_usd` 的币种（meter 的 pricing.currency）；缺省按 USD 解释。
+    cost_currency: str | None = None
     price_version: str | None = None
     injected_memory_tokens: int = 0
     injected_kb_tokens: int = 0

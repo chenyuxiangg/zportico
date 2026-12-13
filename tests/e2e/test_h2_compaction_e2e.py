@@ -166,7 +166,7 @@ routing:
         await harness.load(SSE_DIR)
         await harness.load(API_DIR)
         await harness.load(LLM_DIR)
-        await harness.load(PLUGIN_DIR, config={"pressure_ratio": 0.5})
+        await harness.load(PLUGIN_DIR, config={"pressure_ratio": 0.5, "target_ratio": 0.3})
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
             yield http, harness
