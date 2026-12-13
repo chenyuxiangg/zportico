@@ -43,6 +43,12 @@ journalctl -u actions-runner-zportico.service -n 50 --no-pager
 4. `docker build --provenance=false` 构建 runtime（tag = Git tag + `latest`）
 5. 推送 `:dev`、`:TAG`、`:latest`，并 `docker manifest inspect` 回读
 
+`dev` 镜像在构建/测试阶段使用只存在于 runner 本地的
+`zportico-ci-dev:<run_id>` 标签，全部测试通过后才在推送步骤绑定到线上的 `:dev`。
+不能直接构建 `:dev`：构建完成到推送之间有两三分钟的测试窗口，此时人工 `update.sh`
+的 `docker compose pull` 会把 runner 本地 `:dev` 重定向到 registry 里的旧镜像，
+随后 CI 再把旧 `:dev` 推回去，线上会静默停在上一版本（v0.1.61 发布时踩过）。
+
 镜像 tag 规则：
 
 - 每个 Git tag 对应同名镜像 tag（含 `/` 的 tag 会替换成 `-`）
@@ -64,7 +70,7 @@ git tag v0.1.9
 git push origin v0.1.9
 ```
 
-Actions 成功后到 `ali_hy`：
+必须等 Actions 的 job **完成且镜像已推送**（不是 tag push 成功）再到 `ali_hy`，否则 `:dev` 还是上一版：
 
 ```bash
 cd /opt/zportico && ./update.sh

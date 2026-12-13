@@ -19,6 +19,10 @@ env:
   # 同地域 VPC 端点，不走公网
   REGISTRY: crpi-d990qy21vgojj2m7-vpc.cn-heyuan.personal.cr.aliyuncs.com
   IMAGE: crpi-d990qy21vgojj2m7-vpc.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zportico
+  # dev 镜像先用只存在于 runner 本地的标签构建/测试，最后一步才打线上 :dev。
+  # 若直接建 :dev，构建完到推送之间约 2 分钟的测试窗口里，人工 update.sh 的
+  # compose pull 会把本地 :dev 重定向到旧镜像，随后 CI 推回旧 :dev，线上静默停在旧版本。
+  DEV_IMAGE: zportico-ci-dev:${{ github.run_id }}
 
 jobs:
   build-and-push:
@@ -81,14 +85,15 @@ jobs:
         run: |
           set -eu
           cd "$GITHUB_WORKSPACE"
+          # 用 runner 本地的 run 级标签，避免人工 update.sh 的 pull 在测试窗口里改写 :dev
           docker build --provenance=false --target dev \
             --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
             --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
             --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
             --build-arg APP_VERSION="${APP_VERSION}" \
-            -t "${IMAGE}:dev" .
+            -t "${DEV_IMAGE}" .
           # pytest 与前端 tsc/vitest/E2E 互不依赖，并行跑缩短墙钟时间
-          docker run --rm -e CI=1 "${IMAGE}:dev" sh -c '
+          docker run --rm -e CI=1 "${DEV_IMAGE}" sh -c '
             set -u
             cd /app
             PYTHONPATH=src python -m pytest tests -q > /tmp/pytest.log 2>&1 & p1=$!
@@ -121,10 +126,13 @@ jobs:
       - name: Push image to ACR
         run: |
           set -eu
+          # 测试全部通过后才把 run 级标签绑定到线上 :dev，再推送
+          docker tag "${DEV_IMAGE}" "${IMAGE}:dev"
           docker push "${IMAGE}:dev"
           docker push "${IMAGE}:${TAG}"
           docker push "${IMAGE}:latest"
           docker manifest inspect "${IMAGE}:${TAG}" | sed -n '1,12p'
+          docker image rm "${DEV_IMAGE}" >/dev/null 2>&1 || true
 
       - name: Write job summary
         run: |
