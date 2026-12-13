@@ -218,11 +218,22 @@ export interface FileDiffResponse {
 
 /** 会话 goal（GET /sessions/{id}/goal）。 */
 export interface Goal {
+  id: string
+  revision: number
   objective: string
   phase: 'active' | 'paused' | 'complete' | 'blocked'
   rounds_started: number
-  max_rounds: number | null
+  max_rounds: number
+  blocked_code?: string | null
   blocked_reason: string | null
+  /** armed = 允许自动续行（进程本地状态，重载后需要人显式恢复）。 */
+  continuation?: 'armed' | 'disarmed'
+}
+
+export interface GoalResponse {
+  goal: Goal | null
+  /** 续行是否已授权（进程本地）。 */
+  armed: boolean
 }
 
 /** 游标分页的一页。 */
@@ -298,7 +309,6 @@ export interface AgentSettingsResponse {
   allowed_roots: string[]
   default_workspace: string
   worktrees_root: string
-  max_rounds: number
   /** 单轮输入 token 预算；0 = 不限制。 */
   max_turn_input_tokens: number
   /** 单轮费用预算（币种由计量配置决定）；0 = 不限制。 */

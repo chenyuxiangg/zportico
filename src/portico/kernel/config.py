@@ -6,15 +6,18 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .errors import ConfigError
+
+LOGGER = logging.getLogger("portico")
 
 _ENV_RE = re.compile(r"\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -76,8 +79,6 @@ class AgentConfig(BaseModel):
     default_workspace: str = "~/code"
     #: 每会话一个 worktree 的存放位置（相对各仓库根）。
     worktrees_root: str = ".ade/worktrees"
-    #: 0 = 不限制（DSH 风格）；正数 = 可选的硬上限（1–100）。
-    max_rounds: int = 0
     #: 单个 turn 的输入 token 预算（工具循环里每个模型回合累加）；0 = 不限制。
     #: 超限时管线停下来把账单与进度讲清楚，等用户回复怎么继续，不自动续跑。
     max_turn_input_tokens: int = 0
@@ -111,6 +112,15 @@ class AgentConfig(BaseModel):
     #: 每项形如 {name, command, timeout_s?}；留空表示不设门禁。
     quality_gate_commands: list[dict[str, Any]] = Field(default_factory=list)
     quality_gate_timeout_s: int = 900
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_removed_rounds(cls, data: Any) -> Any:
+        """兼容旧配置：max_rounds 已移除（不再有轮次硬上限），读到就忽略。"""
+        if isinstance(data, dict) and "max_rounds" in data:
+            LOGGER.warning("agent.max_rounds 已移除，配置里的这一项被忽略（改用单轮预算）")
+            return {key: value for key, value in data.items() if key != "max_rounds"}
+        return data
 
 
 class PluginConfig(BaseModel):

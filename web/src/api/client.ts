@@ -257,9 +257,14 @@ export const api = {
 
   /** 每轮用量（M4-c）：token / 费用 / step 数 + 会话总计。 */
   getGoal: (id: string) =>
-    request<{ goal: import('./types').Goal | null }>(
-      `/sessions/${encodeURIComponent(id)}/goal`,
-    ),
+    request<import('./types').GoalResponse>(`/sessions/${encodeURIComponent(id)}/goal`),
+
+  /** 人工控制 goal：resume / pause / clear。 */
+  goalAction: (id: string, action: 'resume' | 'pause' | 'clear') =>
+    request<import('./types').GoalResponse>(`/sessions/${encodeURIComponent(id)}/goal`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }),
 
   usageTurns: (id: string) =>
     request<UsageTurnsResponse>(`/sessions/${encodeURIComponent(id)}/usage/turns`),

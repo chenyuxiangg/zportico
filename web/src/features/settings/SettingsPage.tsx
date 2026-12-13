@@ -200,7 +200,6 @@ export function SettingsPage({
     rootsText: string
     defaultWorkspace: string
     worktreesRoot: string
-    maxRounds: string
     maxTurnTokens: string
     maxTurnCost: string
     allowBash: boolean
@@ -230,7 +229,6 @@ export function SettingsPage({
       rootsText: agent.allowed_roots.join('\n'),
       defaultWorkspace: agent.default_workspace,
       worktreesRoot: agent.worktrees_root,
-      maxRounds: String(agent.max_rounds),
       maxTurnTokens: String(agent.max_turn_input_tokens ?? 0),
       maxTurnCost: String(agent.max_turn_cost ?? 0),
       allowBash: agent.allow_bash_sandbox,
@@ -707,11 +705,6 @@ export function SettingsPage({
                           command: line.slice(index + 1).trim(),
                         })
                       }
-                      const rounds = Number(agentDraft.maxRounds)
-                      if (!Number.isInteger(rounds) || rounds < 0 || rounds > 100) {
-                        setError('工具循环上限必须是 0（不限制）或 1–100 的整数')
-                        return
-                      }
                       const turnTokens = Number(agentDraft.maxTurnTokens || 0)
                       if (!Number.isInteger(turnTokens) || turnTokens < 0) {
                         setError('单轮 token 预算必须是 0（不限制）或正整数')
@@ -730,7 +723,6 @@ export function SettingsPage({
                           allowed_roots: lines(agentDraft.rootsText),
                           default_workspace: agentDraft.defaultWorkspace.trim(),
                           worktrees_root: agentDraft.worktreesRoot.trim(),
-                          max_rounds: rounds,
                           max_turn_input_tokens: turnTokens,
                           max_turn_cost: turnCost,
                           allow_bash_sandbox: agentDraft.allowBash,
@@ -782,14 +774,6 @@ export function SettingsPage({
                       </div>
                     </div>
                     <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-3">
-                      <Field
-                        label="工具循环上限（0 = 不限制）"
-                        type="number"
-                        min={0}
-                        max={100}
-                        value={agentDraft.maxRounds}
-                        onChange={(value) => setAgentDraft({ ...agentDraft, maxRounds: value })}
-                      />
                       <Field
                         label="单轮 token 预算（0 = 不限制）"
                         type="number"

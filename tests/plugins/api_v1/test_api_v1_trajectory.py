@@ -258,34 +258,9 @@ async def test_usage_by_turn_aggregates_messages_and_steps(client):
     assert data["totals"]["cost_usd"] == pytest.approx(0.03)
 
 
-async def test_tool_loop_exhausted_does_not_write_visible_notice(client):
-    """显式硬上限耗尽时只留隐藏 tool result，不再给用户写可见提示。"""
-    http, harness = client
-    harness.kernel.config.agent.max_rounds = 1
-    harness.fake_llm.scripts = [tool_call_script("call_1", "echo", {"text": "hi"})]
-    result = await _run(http, harness)
-
-    turn_end = next(e for e in result["events"] if e["type"] == "turn.end")
-    assert turn_end["payload"]["limit_reached"] is True
-    assert turn_end["payload"]["rounds"] == 1
-
-    messages = (
-        await http.get(f"/api/v1/sessions/{result['session_id']}/messages?limit=50")
-    ).json()["items"]
-    assistant_texts = [
-        part.get("text", "")
-        for message in messages
-        if message.get("role") == "assistant"
-        for part in message.get("content", [])
-        if isinstance(part, dict)
-    ]
-    assert not any("工具调用达到上限" in text for text in assistant_texts)
-
-
 async def test_repeat_tool_calls_inject_model_reminder(client):
     """连续 3 次相同工具+参数后，下一请求给模型注入提醒（不阻断、不落用户消息）。"""
     http, harness = client
-    harness.kernel.config.agent.max_rounds = 0
     harness.fake_llm.scripts = [
         tool_call_script("call_1", "echo", {"text": "hi"}),
         tool_call_script("call_2", "echo", {"text": "hi"}),

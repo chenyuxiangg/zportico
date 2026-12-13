@@ -300,7 +300,7 @@ async def test_agent_settings_are_readable_and_read_only(client):
     assert data["bash_sandbox"] == "bwrap"
     assert data["sandbox_network"] is True
     assert data["worktrees_root"] == ".worktrees"
-    assert data["max_rounds"] == 0
+    assert data["max_turn_input_tokens"] == 0
 
 
 async def test_put_agent_writes_and_applies(client, tmp_path: Path):
@@ -310,7 +310,6 @@ async def test_put_agent_writes_and_applies(client, tmp_path: Path):
         "allowed_roots": [str(tmp_path)],
         "default_workspace": str(tmp_path),
         "worktrees_root": ".ade/worktrees",
-        "max_rounds": 8,
         "allow_bash_sandbox": False,
         "bash_sandbox": "none",
         "sandbox_network": False,
@@ -328,7 +327,6 @@ async def test_put_agent_writes_and_applies(client, tmp_path: Path):
 
     data = (await http.get("/api/v1/settings/agent")).json()
     assert data["allowed_roots"] == [str(tmp_path)]
-    assert data["max_rounds"] == 8
     assert data["allow_bash_sandbox"] is False
     assert data["bash_sandbox"] == "none"
     assert data["sandbox_network"] is False
@@ -337,7 +335,6 @@ async def test_put_agent_writes_and_applies(client, tmp_path: Path):
 
     text = config_path.read_text(encoding="utf-8")
     assert "agent:" in text
-    assert "max_rounds: 8" in text
 
 
 async def test_put_agent_invalid_keeps_file(client, tmp_path: Path):
@@ -373,7 +370,6 @@ async def test_put_agent_persists_turn_budget(client, tmp_path: Path):
     payload = {
         "allowed_roots": [str(tmp_path)],
         "default_workspace": str(tmp_path),
-        "max_rounds": 40,
         "max_turn_input_tokens": 1_500_000,
         "max_turn_cost": 2.5,
     }
