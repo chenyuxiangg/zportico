@@ -55,7 +55,7 @@ from portico.kernel.errors import (
 from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS, is_sensitive_path
 from portico.kernel.graph import GRAPH_ENGINE_CAPABILITY
 from portico.kernel.plugins import affected_plugin_ids
-from portico.kernel.prompt import ORDER_RUNTIME_CONTEXT, build_prompt_plan
+from portico.kernel.prompt import INSTRUCTION_MAX_BYTES, ORDER_RUNTIME_CONTEXT, build_prompt_plan
 from portico.kernel.settings import SettingsError
 from portico.kernel.storage import migrate
 from portico.kernel.tooling import (
@@ -500,6 +500,20 @@ class ProjectsOut(BaseModel):
 class ProjectSyncOut(BaseModel):
     project: ProjectOut
     head: str
+
+
+class ProjectInstructionsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    #: 整份 AGENTS.md 原文；空字符串 = 清空（回退到 worktree 里提交的版本）。
+    text: str
+
+
+class ProjectInstructionsOut(BaseModel):
+    project_id: str
+    path: str
+    exists: bool = False
+    text: str = ""
 
 
 class SessionPatch(BaseModel):
@@ -1140,6 +1154,22 @@ class Plugin(PluginBase):
             worktrees_root=getattr(agent_cfg, "worktrees_root", ".ade/worktrees") or ".ade/worktrees"
         )
 
+    def _instruction_root(self, session: dict[str, Any]) -> str | None:
+        """项目根 AGENTS.md 的目录：有 project 时以它为准（面板编辑的就是这份）。
+
+        没挂 project 但绑定了仓库的会话（直接按 repo 建 worktree）回退到仓库目录，
+        这样同一个仓库的项目级约定对两种会话都生效。
+        """
+        project_id = session.get("project_id")
+        if project_id:
+            project = self.store.get_project(project_id)
+            if project is not None:
+                workspace = str(project.get("workspace") or "").strip()
+                if workspace:
+                    return workspace
+        repo = str(session.get("repo") or "").strip()
+        return repo or None
+
     def _require_worktree_session(self, session_id: str) -> dict[str, Any]:
         """取一个 worktree 处于 active 状态的会话记录；否则给出明确错误。"""
         session = self.store.get_session(session_id)
@@ -1467,6 +1497,69 @@ class Plugin(PluginBase):
             head = await asyncio.to_thread(self.worktrees.head_sha, workspace)
             updated = self.store.touch_project(project_id) or project
             return ProjectSyncOut(project=ProjectOut(**updated), head=head)
+
+        def _project_instructions_path(project: dict[str, Any]) -> Path:
+            return Path(project["workspace"]) / "AGENTS.md"
+
+        def _read_project_instructions(
+            project: dict[str, Any],
+        ) -> ProjectInstructionsOut:
+            path = _project_instructions_path(project)
+            text = ""
+            exists = False
+            if path.is_file():
+                exists = True
+                text = path.read_bytes()[:INSTRUCTION_MAX_BYTES].decode("utf-8", errors="replace")
+            return ProjectInstructionsOut(
+                project_id=project["id"], path=str(path), exists=exists, text=text
+            )
+
+        @router.get(
+            "/projects/{project_id}/instructions",
+            response_model=ProjectInstructionsOut,
+            summary="读取项目根 AGENTS.md（面板配置入口）",
+            responses=ERROR_RESPONSES,
+        )
+        async def get_project_instructions(
+            request: Request, project_id: str
+        ) -> ProjectInstructionsOut:
+            del request
+            project = self.store.get_project(project_id)
+            if project is None:
+                raise NotFound(f"未知项目：{project_id}")
+            return await asyncio.to_thread(_read_project_instructions, project)
+
+        @router.put(
+            "/projects/{project_id}/instructions",
+            response_model=ProjectInstructionsOut,
+            summary="写入项目根 AGENTS.md（下一轮请求立即生效）",
+            responses=ERROR_RESPONSES,
+        )
+        async def put_project_instructions(
+            request: Request, project_id: str, body: ProjectInstructionsIn
+        ) -> ProjectInstructionsOut:
+            del request
+            project = self.store.get_project(project_id)
+            if project is None:
+                raise NotFound(f"未知项目：{project_id}")
+            workspace = Path(project["workspace"])
+            if not workspace.is_dir():
+                raise InvalidRequest(f"项目目录不存在：{workspace}")
+            encoded = body.text.encode("utf-8")
+            if len(encoded) > INSTRUCTION_MAX_BYTES:
+                raise InvalidRequest(
+                    f"AGENTS.md 超过 {INSTRUCTION_MAX_BYTES // 1024} KiB 上限"
+                )
+            path = _project_instructions_path(project)
+
+            def _write() -> None:
+                tmp = path.with_name(".AGENTS.md.tmp")
+                tmp.write_bytes(encoded)
+                os.replace(tmp, path)
+
+            await asyncio.to_thread(_write)
+            self.store.touch_project(project_id)
+            return await asyncio.to_thread(_read_project_instructions, project)
 
         @router.get(
             "/workspaces",
@@ -1922,6 +2015,7 @@ class Plugin(PluginBase):
             prompt_plan = build_prompt_plan(
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
                 tools=tool_names or None,
+                instruction_root=self._instruction_root(session),
             )
             meta: dict[str, Any] = {}
             if session.get("workspace"):
@@ -2539,6 +2633,7 @@ class Plugin(PluginBase):
             prompt_plan = build_prompt_plan(
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
                 tools=tool_names or None,
+                instruction_root=self._instruction_root(session),
             )
             registry = getattr(self._ctx.runtime, "system_prompt", None)
             if registry is not None:

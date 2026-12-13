@@ -66,6 +66,13 @@ export interface Session {
 }
 
 /** 项目：一组共享工作区/代码仓的对话。 */
+export interface ProjectInstructions {
+  project_id: string
+  path: string
+  exists: boolean
+  text: string
+}
+
 export interface ProjectSyncResponse {
   project: Project
   head: string
