@@ -71,13 +71,20 @@ class WorktreeService:
 
     # ---------- 底层 ----------
 
-    def _run(self, *args: str, cwd: Path | str | None = None, check: bool = True) -> str:
+    def _run(
+        self,
+        *args: str,
+        cwd: Path | str | None = None,
+        check: bool = True,
+        env: dict[str, str] | None = None,
+    ) -> str:
         proc = subprocess.run(
             [self._git, *args],
             cwd=str(cwd) if cwd else None,
             capture_output=True,
             text=True,
             timeout=GIT_TIMEOUT_S,
+            env=env,
         )
         if check and proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip()[:2000]
@@ -439,7 +446,20 @@ class WorktreeService:
 
     def next_release_tag(self, *, repo: Path, prefix: str = "v") -> str:
         """下一个 patch 版本号；先 fetch 远端 tag，避免基于陈旧列表重复打 tag。"""
-        self._run("fetch", "--tags", "--quiet", "origin", cwd=repo, check=False)
+        env = None
+        url = self._run("remote", "get-url", "origin", cwd=repo, check=False).strip()
+        token = os.environ.get("PORTICO_GIT_TOKEN", "").strip()
+        if url.startswith("https://github.com/") and token:
+            auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            env = {
+                **os.environ,
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_ASKPASS": "/bin/false",
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "http.extraHeader",
+                "GIT_CONFIG_VALUE_0": f"Authorization: Basic {auth}",
+            }
+        self._run("fetch", "--tags", "--quiet", "origin", cwd=repo, check=False, env=env)
         out = self._run("tag", "--list", f"{prefix}*", "--sort=-v:refname", cwd=repo, check=False)
         best = (0, 0, 0)
         for line in out.splitlines():
