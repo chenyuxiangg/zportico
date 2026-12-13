@@ -237,7 +237,7 @@ async def test_end_to_end_tool_is_executed_and_fed_back(gateway):
     """模型要调工具 → 网关真的执行 → 结果回灌 → 模型接着说。"""
     http, _ = gateway
     tools = (await http.get("/api/v1/tools")).json()["items"]
-    assert [t["name"] for t in tools] == ["echo", "now", "read_text_file"]
+    assert [t["name"] for t in tools] == ["echo", "now", "read_text_file", "ship"]
 
     session = (await http.post("/api/v1/sessions", json={})).json()
     response = await http.post(

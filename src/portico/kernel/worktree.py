@@ -12,6 +12,9 @@ diff 统计并经用户确认。
 
 from __future__ import annotations
 
+import base64
+import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -320,6 +323,9 @@ class WorktreeService:
                     capture_output=True,
                     text=True,
                     timeout=timeout,
+                    # 质量门是「测试命令」，不是服务进程：绝不能继承网关的鉴权密码/
+                    # 发布令牌（否则 pytest 会认为 auth 开启，全部 API 测试 401）。
+                    env=_gate_env(),
                 )
                 exit_code: int | None = proc.returncode
                 output = (proc.stdout or "") + (proc.stderr or "")
@@ -347,6 +353,12 @@ class WorktreeService:
                 }
             )
         return {"passed": all(item["passed"] for item in results), "results": results}
+
+    def worktree_is_dirty(self, worktree: Path) -> bool:
+        """工作树是否有未提交改动（含未跟踪、非 ignore）。"""
+        return bool(
+            self._run("status", "--porcelain", cwd=worktree, check=False).strip()
+        )
 
     def _merge_base(self, repo: Path, base_ref: str, branch: str) -> str:
         out = self._run("merge-base", base_ref, branch, cwd=repo, check=False).strip()
@@ -380,6 +392,80 @@ class WorktreeService:
         )
         summary = self._run("show", "--stat", "--oneline", "HEAD", cwd=repo, check=False)
         return {"target": target, "branch": branch, "summary": summary.strip()[:2000]}
+
+    # ---------- 发布：push / tag ----------
+
+    def push(self, *, repo: Path, refspec: str, remote: str = "origin") -> dict[str, Any]:
+        """把 refspec 推到远端；GitHub HTTPS 用 PORTICO_GIT_TOKEN 鉴权。
+
+        与 agent 的 `git_push` 工具同一条约束：令牌只发给 github.com，
+        remote 被改成别的域名时拒绝推送，避免 PAT 泄露。
+        """
+        self._validate_repo(repo)
+        url = self._run("remote", "get-url", remote, cwd=repo, check=False).strip()
+        if not url:
+            raise WorktreeError(f"没有配置远端 {remote}，无法推送")
+        env = {
+            **os.environ,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": "/bin/false",
+        }
+        if url.startswith(("http://", "https://")):
+            if not re.fullmatch(r"https://github\.com/[^/]+/[^/]+(?:\.git)?", url):
+                raise WorktreeError("只支持 github.com 的 HTTPS remote 推送")
+            token = os.environ.get("PORTICO_GIT_TOKEN", "").strip()
+            if not token:
+                raise WorktreeError("未配置 PORTICO_GIT_TOKEN，无法推送；请在部署端 .env 中设置")
+            auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            env["GIT_CONFIG_COUNT"] = "1"
+            env["GIT_CONFIG_KEY_0"] = "http.extraHeader"
+            env["GIT_CONFIG_VALUE_0"] = f"Authorization: Basic {auth}"
+        proc = subprocess.run(
+            [self._git, "push", remote, refspec],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            timeout=180,
+            env=env,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:1000]
+            raise WorktreeError(f"git push 失败：{detail}")
+        return {
+            "remote": remote,
+            "refspec": refspec,
+            "output": ((proc.stdout or "") + (proc.stderr or "")).strip()[:2000],
+        }
+
+    def next_release_tag(self, *, repo: Path, prefix: str = "v") -> str:
+        """下一个 patch 版本号；先 fetch 远端 tag，避免基于陈旧列表重复打 tag。"""
+        self._run("fetch", "--tags", "--quiet", "origin", cwd=repo, check=False)
+        out = self._run("tag", "--list", f"{prefix}*", "--sort=-v:refname", cwd=repo, check=False)
+        best = (0, 0, 0)
+        for line in out.splitlines():
+            matched = re.fullmatch(
+                rf"{re.escape(prefix)}(\d+)\.(\d+)\.(\d+)", line.strip()
+            )
+            if matched:
+                best = max(best, tuple(int(part) for part in matched.groups()))
+        major, minor, patch = best
+        return f"{prefix}{major}.{minor}.{patch + 1}"
+
+    def create_tag(self, *, repo: Path, tag: str, message: str) -> None:
+        """在 HEAD 上创建 annotated tag（发布镜像的 CI 由 tag 触发）。"""
+        self._run("tag", "-a", tag, "-m", message, "HEAD", cwd=repo)
+
+
+#: 质量门命令不该继承的网关运行态变量：鉴权密码会让测试全部 401，
+#: 发布令牌也不该出现在任意测试命令的环境里。
+_GATE_ENV_DENY = ("PORTICO_AUTH_PASSWORD", "PORTICO_GIT_TOKEN")
+
+
+def _gate_env() -> dict[str, str]:
+    """给质量门命令的干净环境：去掉鉴权密码与发布令牌。"""
+    env = {key: value for key, value in os.environ.items() if key not in _GATE_ENV_DENY}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
 
 
 def _tail(text: str, limit: int) -> str:

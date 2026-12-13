@@ -156,6 +156,15 @@ export interface MergeResponse {
   warnings: string[]
 }
 
+/** 发布结果：合并 + push main + tag。 */
+export interface ShipResponse {
+  merge: MergeResponse
+  pushed: boolean
+  push_output: string
+  tag: string | null
+  push_error: string | null
+}
+
 /** 工作区目录里的一个条目。 */
 export interface FileEntry {
   name: string

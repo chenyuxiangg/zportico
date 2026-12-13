@@ -56,6 +56,11 @@ TOOL_GUIDANCE: dict[str, str] = {
     "git_sync": "## git_sync\nSync the worktree from the project's main branch before making changes when the branch is stale.",
     "git_commit": "## git_commit\nCommit the current workspace changes on the host side after reviewing the diff; write a concise message.",
     "git_push": "## git_push\nPush after local changes are verified; explain the target branch and any risks first.",
+    "ship": (
+        "## ship\n"
+        "Release only when the user explicitly asks to ship/publish: it runs the quality gate, "
+        "merges the session branch into main, pushes origin, and pushes the next version tag."
+    ),
     "self_check": (
         "## self_check\n"
         "Run the configured quality gates and inspect structured failures before claiming completion. "

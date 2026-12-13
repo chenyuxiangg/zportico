@@ -119,7 +119,7 @@ async def client_without_tools(make_harness):
 async def test_tools_endpoint_lists_registered_tools(client):
     http, _ = client
     body = (await http.get("/api/v1/tools")).json()
-    assert [t["name"] for t in body["items"]] == ["echo", "now", "read_text_file"]
+    assert [t["name"] for t in body["items"]] == ["echo", "now", "read_text_file", "ship"]
     gated = next(t for t in body["items"] if t["name"] == "read_text_file")
     assert gated["requires_approval"] is True
     assert gated["parameters"]["required"] == ["path"]
