@@ -15,7 +15,7 @@ import pytest
 
 from portico.kernel.app import create_app
 from portico.kernel.harness import FakeLLMProvider
-from portico.kernel.types import StreamEvent
+from portico.kernel.types import StreamEvent, Usage
 from portico.sdk import CanonicalRequest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -24,18 +24,21 @@ SSE_DIR = REPO_ROOT / "plugins" / "stream_sse"
 
 
 class HangingLLM(FakeLLMProvider):
-    """一直挂着，方便在「正在生成」状态下操作收件箱。"""
+    """`hang=True` 时挂着（模拟长轮），`hang=False` 时正常回一段。"""
 
     def __init__(self) -> None:
         super().__init__()
         self.started = asyncio.Event()
+        self.hang = True
 
     async def stream(self, req):  # type: ignore[override]
         self.requests.append(req)
         yield StreamEvent(type="start", model="fake-model", provider="fake")
         yield StreamEvent(type="text.delta", index=0, text="开始")
         self.started.set()
-        await asyncio.Event().wait()
+        if self.hang:
+            await asyncio.Event().wait()
+        yield StreamEvent(type="usage", usage=Usage(input_tokens=3, output_tokens=1))
         yield StreamEvent(type="end", finish_reason="stop")
 
 
@@ -149,3 +152,89 @@ async def test_steering_capability_feeds_pipeline(client):
     injected = harness.kernel.pipeline._take_steering(request)  # noqa: SLF001 - 断言注入结果
     assert [item.role for item in injected] == ["user"]
     assert [item.content[0].text for item in injected] == ["插一句"]
+
+
+async def test_runner_dispatches_queue_without_client(client):
+    """入队后由网关自己开下一轮：不需要前端再发任何请求。"""
+    http, slow, harness = client
+    slow.hang = False
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    base = f"/api/v1/sessions/{session['id']}/inbox"
+
+    await http.post(base, json={"text": "后台跑这一条"})
+    # 给 runner 一点时间：它自己 claim + 跑一轮 + 落库
+    for _ in range(60):
+        await asyncio.sleep(0.1)
+        items = (await http.get(base)).json()["items"]
+        rows = (await http.get(f"/api/v1/sessions/{session['id']}/messages")).json()["items"]
+        if not items and any(row["role"] == "assistant" for row in rows):
+            break
+
+    rows = (await http.get(f"/api/v1/sessions/{session['id']}/messages")).json()["items"]
+    assert [row["role"] for row in rows] == ["user", "assistant"]
+    assert rows[0]["content"][0]["text"] == "后台跑这一条"
+    assert (await http.get(base)).json()["items"] == []
+
+
+async def test_stop_pauses_runner_until_next_user_action(client):
+    """停止后队列保住且不再自动派发；下一次入队才重新唤醒。"""
+    http, slow, harness = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    base = f"/api/v1/sessions/{session['id']}/inbox"
+    task = await _start_turn(http, slow, session["id"])
+
+    await http.post(base, json={"text": "停止后应该保留"})
+    await http.post("/api/v1/chat/stop", json={"session_id": session["id"]})
+    await asyncio.wait_for(task, timeout=10)
+    await asyncio.sleep(0.5)
+    slow.hang = False  # 之后排队的消息要能真的跑完
+
+    # 队列还在，且没有被 runner 悄悄跑掉
+    assert [item["text"] for item in (await http.get(base)).json()["items"]] == [
+        "停止后应该保留"
+    ]
+    rows = (await http.get(f"/api/v1/sessions/{session['id']}/messages")).json()["items"]
+    assert len(rows) == 2  # 只有被停掉的那一轮（user + cancelled assistant）
+
+    # 新的入队 = 用户动作：runner 继续把队列跑完
+    await http.post(base, json={"text": "再来一条"})
+    for _ in range(80):
+        await asyncio.sleep(0.1)
+        if (await http.get(base)).json()["items"] == []:
+            break
+    assert (await http.get(base)).json()["items"] == []
+
+
+async def test_busy_session_queues_instead_of_conflict(client):
+    """会话正忙时 /chat/stream 不再 409：消息进收件箱，回 queued 事件。"""
+    http, slow, _ = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    task = await _start_turn(http, slow, session["id"])
+
+    response = await http.post(
+        "/api/v1/chat/stream",
+        json={
+            "session_id": session["id"],
+            "items": [
+                {"type": "message", "role": "user", "content": [{"type": "text", "text": "忙时发的"}]}
+            ],
+        },
+    )
+    assert response.status_code == 200
+    assert b"event: queued" in response.content
+    assert b'"finish_reason":"queued"' in response.content
+    items = (await http.get(f"/api/v1/sessions/{session['id']}/inbox")).json()["items"]
+    assert [item["text"] for item in items] == ["忙时发的"]
+
+    slow.hang = False
+    await http.post("/api/v1/chat/stop", json={"session_id": session["id"]})
+    await asyncio.wait_for(task, timeout=10)
+    # 停止会让 runner 暂停；再来一条新入队（用户动作）把它唤醒，队列被跑完
+    await http.post(
+        f"/api/v1/sessions/{session['id']}/inbox", json={"text": "唤醒"}
+    )
+    for _ in range(80):
+        await asyncio.sleep(0.1)
+        if (await http.get(f"/api/v1/sessions/{session['id']}/inbox")).json()["items"] == []:
+            break
+    assert (await http.get(f"/api/v1/sessions/{session['id']}/inbox")).json()["items"] == []

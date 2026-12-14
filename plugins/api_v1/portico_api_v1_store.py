@@ -617,6 +617,22 @@ class SessionStore:
                 return item
         return None
 
+    def message_stats(self, session_id: str) -> tuple[int, str | None]:
+        """消息条数与最后一轮的 turn_id（前端据此判断有没有新内容）。"""
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS total, MAX(seq) AS last_seq FROM messages WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        total = int(row["total"] or 0) if row is not None else 0
+        last_turn = None
+        if row is not None and row["last_seq"] is not None:
+            last = self._conn.execute(
+                "SELECT turn_id FROM messages WHERE session_id = ? ORDER BY seq DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            last_turn = last["turn_id"] if last is not None else None
+        return total, last_turn
+
     def last_message_id(self, session_id: str) -> str | None:
         row = self._conn.execute(
             "SELECT id FROM messages WHERE session_id = ? ORDER BY seq DESC, id DESC LIMIT 1",
