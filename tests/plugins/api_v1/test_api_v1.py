@@ -898,3 +898,48 @@ async def test_usage_maps_meter_groups_to_items(client):
         }
     ]
     assert body["totals"]["requests"] == 1
+
+
+async def test_messages_default_returns_latest_page(client):
+    """默认返回最新一页：会话超过一页时不能停在最老的一页（历史里看不到本轮回答）。"""
+    http, _ = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    for index in range(5):
+        await http.post(
+            "/api/v1/chat/stream",
+            json={
+                "session_id": session["id"],
+                "items": [
+                    {"type": "message", "role": "user", "content": [{"type": "text", "text": f"第{index}问"}]}
+                ],
+            },
+        )
+
+    latest = (await http.get(f"/api/v1/sessions/{session['id']}/messages", params={"limit": 4})).json()
+    assert [item["content"][0]["text"] for item in latest["items"] if item["role"] == "user"] == [
+        "第3问",
+        "第4问",
+    ]
+    assert latest["next_cursor"]
+
+    older = (
+        await http.get(
+            f"/api/v1/sessions/{session['id']}/messages",
+            params={"limit": 4, "before": latest["next_cursor"]},
+        )
+    ).json()
+    assert [item["content"][0]["text"] for item in older["items"] if item["role"] == "user"] == [
+        "第1问",
+        "第2问",
+    ]
+
+    oldest = (
+        await http.get(
+            f"/api/v1/sessions/{session['id']}/messages",
+            params={"limit": 4, "before": older["next_cursor"]},
+        )
+    ).json()
+    assert [item["content"][0]["text"] for item in oldest["items"] if item["role"] == "user"] == [
+        "第0问",
+    ]
+    assert oldest["next_cursor"] is None

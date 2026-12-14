@@ -2,7 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
-import type { ApprovalDecision, GraphSnapshot, Project, RequestOverrides } from '../../api/types'
+import type {
+  ApprovalDecision,
+  GraphSnapshot,
+  Message,
+  Project,
+  RequestOverrides,
+} from '../../api/types'
 import { draftKey, useUiStore } from '../../lib/uiStore'
 import { useMediaQuery, MOBILE_QUERY } from '../../lib/useMediaQuery'
 import {
@@ -22,6 +28,7 @@ import { Composer } from './Composer'
 import { GraphPanel } from './GraphPanel'
 import { TrajectoryView } from './TrajectoryView'
 import { MessageList } from './MessageList'
+import { mergeEarlierMessages } from './messagePaging'
 import { ModelMenu } from './ModelMenu'
 import { messageText } from './MessageBubble'
 import { RightPanel } from './RightPanel'
@@ -55,6 +62,9 @@ import { GraphModelsDialog } from '../graph/GraphModelsDialog'
  * ADE 主界面（v2）：左会话 / 中对话·轨迹·用量 / 右文件·Worktree。
  * 设置是独立整页（顶栏齿轮或侧栏页脚进入）。
  */
+/** 一页消息条数：默认取最新一页，更早的用「加载更早」向前翻。 */
+const MESSAGE_PAGE_SIZE = 200
+
 export function ChatPage() {
   const queryClient = useQueryClient()
 
@@ -163,9 +173,13 @@ export function ChatPage() {
   })
   const messagesQuery = useQuery({
     queryKey: ['messages', activeSessionId],
-    queryFn: () => api.listMessages(activeSessionId ?? '', { limit: 200 }),
+    queryFn: () => api.listMessages(activeSessionId ?? '', { limit: MESSAGE_PAGE_SIZE }),
     enabled: Boolean(activeSessionId),
   })
+  // 更早的消息单独攒着（不放进 query 缓存：翻页只在用户点「加载更早」时发生）。
+  const [earlierMessages, setEarlierMessages] = useState<Message[]>([])
+  const [earlierCursor, setEarlierCursor] = useState<string | null>(null)
+  const [loadingEarlier, setLoadingEarlier] = useState(false)
   // 没装 tool.runtime 插件时这个接口返回 501：不当错误处理，只是没有工具可用。
   const toolsQuery = useQuery({
     queryKey: ['tools'],
@@ -233,7 +247,11 @@ export function ChatPage() {
 
   const sessions = sessionsQuery.data?.items ?? []
   const projects = projectsQuery.data?.items ?? []
-  const messages = messagesQuery.data?.items ?? []
+  const latestMessages = messagesQuery.data?.items ?? []
+  const messages = useMemo(
+    () => mergeEarlierMessages(earlierMessages, latestMessages),
+    [earlierMessages, latestMessages],
+  )
   const tools = toolsQuery.data?.items ?? []
   const activeTools = toolsOn ? tools : []
   const activeSession = useMemo(
@@ -244,6 +262,33 @@ export function ChatPage() {
     () => new Set((approvalsQuery.data?.items ?? []).map((item) => item.call_id)),
     [approvalsQuery.data],
   )
+
+  // 切会话/刷新最新一页时丢掉已加载的更早页（游标属于上一页数据）
+  useEffect(() => {
+    setEarlierMessages([])
+    setEarlierCursor(null)
+  }, [activeSessionId])
+
+  const handleLoadEarlier = useCallback(async () => {
+    const cursor = earlierCursor ?? messagesQuery.data?.next_cursor ?? null
+    if (!activeSessionId || !cursor || loadingEarlier) return
+    setLoadingEarlier(true)
+    try {
+      const page = await api.listMessages(activeSessionId, {
+        before: cursor,
+        limit: MESSAGE_PAGE_SIZE,
+      })
+      setEarlierMessages((prev) => {
+        const seen = new Set(page.items.map((message) => message.id))
+        return [...page.items, ...prev.filter((message) => !seen.has(message.id))]
+      })
+      setEarlierCursor(page.next_cursor ?? null)
+    } catch (err) {
+      setRestError(err instanceof Error ? err.message : '加载更早的消息失败')
+    } finally {
+      setLoadingEarlier(false)
+    }
+  }, [activeSessionId, earlierCursor, messagesQuery.data?.next_cursor, loadingEarlier])
 
   // ---- 轮次导航 ----
   const turns = useMemo(
@@ -884,7 +929,9 @@ export function ChatPage() {
                     onJumpTurn={jumpToTurn}
                     onJumpLatest={jumpToLatest}
                     mobile={isMobile}
-                    truncated={(messagesQuery.data?.next_cursor ?? null) !== null}
+                    truncated={
+                      (earlierCursor ?? messagesQuery.data?.next_cursor ?? null) !== null
+                    }
                   />
                 ) : null
               }
@@ -972,6 +1019,9 @@ export function ChatPage() {
               <MessageList
                 sessionId={activeSessionId}
                 messages={messages}
+                hasEarlier={(earlierCursor ?? messagesQuery.data?.next_cursor ?? null) !== null}
+                loadingEarlier={loadingEarlier}
+                onLoadEarlier={() => void handleLoadEarlier()}
                 pendingUser={pendingUser}
                 stream={state}
                 onRetry={handleRetry}

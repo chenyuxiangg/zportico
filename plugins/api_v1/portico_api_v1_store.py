@@ -406,27 +406,52 @@ class SessionStore:
         )
 
     def list_messages(
-        self, *, session_id: str, cursor: str | None = None, limit: int = 100
+        self,
+        *,
+        session_id: str,
+        cursor: str | None = None,
+        before: str | None = None,
+        limit: int = 100,
     ) -> tuple[list[dict[str, Any]], str | None]:
-        """按会话内序号升序返回消息，游标分页。"""
-        sql = "SELECT * FROM messages WHERE session_id = ?"
-        params: list[Any] = [session_id]
-        if cursor:
-            last_seq, ident = decode_cursor(cursor)
+        """返回一页消息（始终按 seq 升序返回）。
+
+        - 不带游标：返回**最新**一页——聊天界面的默认行为。会话超过一页时，
+          `next_cursor` 指向更早的一页（向前翻页）。
+        - `before=<cursor>`：返回该游标之前（更早）的一页，同样返回新的 `next_cursor`。
+        - `cursor=<cursor>`：旧的向后分页（从最早一条往后走），保留给脚本/兼容用。
+
+        之前的实现「不带游标就从最早一条开始」，导致超过 limit 条的会话永远看不到
+        最新消息（包括本轮回答），界面停在最老的一页。
+        """
+        page_cursor = before or cursor
+        backwards = True
+        if page_cursor:
             try:
-                seq_value = int(last_seq)
+                seq_value = int(decode_cursor(page_cursor)[0])
             except ValueError as exc:
-                raise InvalidRequest(f"游标非法：{cursor}") from exc
-            sql += " AND (seq > ? OR (seq = ? AND id > ?))"
-            params += [seq_value, seq_value, ident]
-        sql += " ORDER BY seq ASC, id ASC LIMIT ?"
+                raise InvalidRequest(f"游标非法：{page_cursor}") from exc
+            last_seq, ident = decode_cursor(page_cursor)
+            sql = "SELECT * FROM messages WHERE session_id = ? AND (seq < ? OR (seq = ? AND id < ?))"
+            params: list[Any] = [session_id, seq_value, seq_value, ident]
+            if cursor is not None and before is None:
+                # 旧语义：cursor 表示「这条之后」，用于从旧到新翻。
+                sql = "SELECT * FROM messages WHERE session_id = ? AND (seq > ? OR (seq = ? AND id > ?))"
+                backwards = False
+        else:
+            sql = "SELECT * FROM messages WHERE session_id = ?"
+            params = [session_id]
+        direction = "DESC" if backwards else "ASC"
+        sql += f" ORDER BY seq {direction}, id {direction} LIMIT ?"
         params.append(limit + 1)
         rows = self._conn.execute(sql, params).fetchall()
-        items = [_message_dict(row) for row in rows[:limit]]
+        page = rows[:limit]
+        if backwards:
+            page = list(reversed(page))
+        items = [_message_dict(row) for row in page]
         next_cursor = None
-        if len(rows) > limit and items:
-            last = rows[limit - 1]
-            next_cursor = encode_cursor(str(last["seq"]), last["id"])
+        if len(rows) > limit and page:
+            edge = page[0] if backwards else page[-1]
+            next_cursor = encode_cursor(str(edge["seq"]), edge["id"])
         return items, next_cursor
 
     def last_message_id(self, session_id: str) -> str | None:
