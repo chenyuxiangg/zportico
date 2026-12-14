@@ -31,7 +31,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from portico_api_v1_graph import register_graph_routes
 from portico_api_v1_store import SessionStore, new_id
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from starlette.exceptions import HTTPException
 
 from portico import __version__
@@ -67,7 +67,7 @@ from portico.kernel.tooling import (
     ToolSpec,
     close_dangling_calls,
 )
-from portico.kernel.types import SystemBlock
+from portico.kernel.types import StreamEvent, SystemBlock
 from portico.kernel.worktree import WorktreeConflict, WorktreeError, WorktreeService
 from portico.sdk import (
     CanonicalRequest,
@@ -98,6 +98,49 @@ COMPACTION_PREAMBLE = (
 LATE_EVENT_SEQ_BASE = 1_000_000
 #: 轨迹事件（turn/step/tool）在轮末统一落库，seq 从这里往上排，避免与请求留痕撞号。
 TRAJECTORY_SEQ_BASE = LATE_EVENT_SEQ_BASE + 1_000
+#: 会话同步流的空闲心跳间隔（与 stream.sse 的 heartbeat_s 对齐）。
+SYNC_HEARTBEAT_S = 15.0
+#: 同步流每次从库里读的行数。
+SYNC_CATCHUP_LIMIT = 500
+#: `after` 落后超过这么多行就拒绝接流，让客户端先走分页补齐。
+SYNC_LAG_THRESHOLD = 20_000
+#: 同步通道默认只推「对话可见」的事件；轨迹事件体量大且轮末才落库，
+#: 历史缺口一律走 `/events` 分页补。
+SYNC_DEFAULT_TYPES = (
+    "start",
+    "text.delta",
+    "text.done",
+    "reasoning.delta",
+    "reasoning.done",
+    "tool_call.delta",
+    "tool_call.done",
+    "tool.approval_required",
+    "tool.start",
+    "tool_result",
+    "usage",
+    "citation",
+    "error",
+    "end",
+    "message.appended",
+    "turn.cancelled",
+    "approval.decided",
+    "resume.claimed",
+    "session.updated",
+    "goal.updated",
+    "compaction.applied",
+)
+#: 这些不是内核语义事件（`StreamEvent.type` 是 Literal），载荷原样透传。
+SYNC_RAW_TYPES = frozenset(
+    {
+        "message.appended",
+        "turn.cancelled",
+        "approval.decided",
+        "resume.claimed",
+        "session.updated",
+        "goal.updated",
+        "compaction.applied",
+    }
+)
 #: 总线事件名 → 事件流类型（tool.completed 在轨迹里叫 tool.result）。
 TURN_EVENT_TYPES = {
     "turn.start": "turn.start",
@@ -615,6 +658,24 @@ class InboxListOut(BaseModel):
 
 class StopRequest(BaseModel):
     session_id: str | None = None
+    #: 谁点的停止：用于多端提示「已停止（来自 iPhone）」。
+    requested_by: str | None = None
+
+
+class ResumeClaimRequest(BaseModel):
+    """抢占一次挂起轮的恢复权（同一 call_id 只允许一台设备发 resume）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str
+    call_id: str
+    requested_by: str | None = None
+
+
+class ResumeClaimOut(BaseModel):
+    call_id: str
+    turn_id: str
+    claim_token: str
 
 
 class GoalActionRequest(BaseModel):
@@ -951,6 +1012,8 @@ class MessageOut(BaseModel):
     meta: dict[str, Any] = Field(default_factory=dict)
     #: 这一条属于哪一轮（与 session_events.turn_id 同源）。
     turn_id: str | None = None
+    #: 会话内单调的条目序号：客户端拿它当增量拉取的游标。
+    seq: int = 0
 
 
 class TurnIndexItemOut(BaseModel):
@@ -980,6 +1043,8 @@ class EventOut(BaseModel):
     session_id: str
     turn_id: str
     seq: int
+    #: 会话级单调游标（迁移 010 之前落库的老行为 0）。
+    stream_seq: int = 0
     type: str
     payload: dict[str, Any] = Field(default_factory=dict)
     created_at: str
@@ -1212,6 +1277,11 @@ class Plugin(PluginBase):
         self._running: dict[str, dict[str, Any]] = {}
         #: 收件箱派发器：会话空闲时由网关自己开下一轮。
         self._runner = SessionRunner(self)
+        #: 会话同步流的等待器：写入后 set 全部，订阅者自己从库里读增量。
+        #: 用 Event 而不是 per-client 队列——慢客户端只会变慢，不会丢帧。
+        self._waiters: dict[str, set[asyncio.Event]] = {}
+        #: resume 抢占：call_id → 抢到的设备标识（内存即可，进程重启后挂起轮本就要重新审批）。
+        self._resume_claims: dict[str, str] = {}
 
     # ---------- 生命周期 ----------
 
@@ -1232,6 +1302,8 @@ class Plugin(PluginBase):
             raise
         self._conn = conn
         self._store = SessionStore(conn)
+        # 所有写入路径（事件、消息）都从这里广播，不需要逐个改调用点。
+        self._store.on_append = self._notify_session
         agent_cfg = getattr(ctx.runtime.config, "agent", None)
         self._worktrees = WorktreeService(
             worktrees_root=getattr(agent_cfg, "worktrees_root", ".ade/worktrees")
@@ -1254,6 +1326,13 @@ class Plugin(PluginBase):
 
     async def teardown(self) -> None:
         self._pending.clear()
+        self._resume_claims.clear()
+        for events in self._waiters.values():
+            for waiter in events:
+                waiter.set()
+        self._waiters.clear()
+        if self._store is not None:
+            self._store.on_append = None
         if self._conn is not None:
             with contextlib.suppress(Exception):
                 self._conn.close()
@@ -2013,6 +2092,89 @@ class Plugin(PluginBase):
             return FileResponse(path=target, filename=target.name)
 
         @router.get(
+            "/sessions/{session_id}/stream",
+            summary="会话实时流（多端同步：按 stream_seq 追日志）",
+            responses=ERROR_RESPONSES,
+        )
+        async def session_stream(
+            request: Request,
+            session_id: str,
+            after: int = Query(default=0, ge=0, description="从该 stream_seq 之后开始"),
+            types: str | None = Query(default=None, description="只推这些事件类型（逗号分隔）"),
+            once: bool = Query(default=False, description="补齐当前积压就结束（不挂长连）"),
+        ) -> StreamingResponse:
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            latest = self.store.latest_stream_seq(session_id)
+            if latest - after > SYNC_LAG_THRESHOLD:
+                raise GatewayError(
+                    "落后太多，请先用 /events 与 /messages 分页补齐再接入",
+                    code="stream_lagging",
+                    status=409,
+                )
+            wanted: list[str] | None = None
+            if types:
+                parsed = [item.strip() for item in types.split(",") if item.strip()]
+                wanted = parsed or None
+            else:
+                wanted = list(SYNC_DEFAULT_TYPES)
+            # Last-Event-ID 与 after 等价：两者都带时取更大的
+            header_last = request.headers.get("last-event-id", "").strip()
+            if header_last.isdigit():
+                after = max(after, int(header_last))
+
+            waiter = self._register_waiter(session_id)
+            request_id = new_request_id()
+
+            async def body() -> AsyncIterator[bytes]:
+                cursor = after
+                try:
+                    yield _sse_frame(
+                        "stream.ready",
+                        {
+                            "session_id": session_id,
+                            "stream_seq": cursor,
+                            "latest_stream_seq": self.store.latest_stream_seq(session_id),
+                        },
+                        event_id=cursor,
+                    )
+                    while True:
+                        rows = self.store.events_after(
+                            session_id, after=cursor, limit=SYNC_CATCHUP_LIMIT, types=wanted
+                        )
+                        for row in rows:
+                            cursor = int(row["stream_seq"])
+                            yield _sse_frame(
+                                row["type"], self._sync_payload(row), event_id=cursor
+                            )
+                        if rows:
+                            continue  # 还有积压就接着读，不睡
+                        if once:
+                            return
+                        if await request.is_disconnected():
+                            return
+                        # 先 clear 再查库再等：避免「查空 → 写入 → 再等待」漏唤醒
+                        waiter.clear()
+                        if self.store.latest_stream_seq(session_id) > cursor:
+                            continue
+                        try:
+                            await asyncio.wait_for(waiter.wait(), timeout=SYNC_HEARTBEAT_S)
+                        except TimeoutError:
+                            # 心跳顺便判活：会话被删时日志也一起没了，只能这样发现
+                            if self.store.get_session(session_id) is None:
+                                yield _sse_frame(
+                                    "session.deleted",
+                                    {"session_id": session_id},
+                                    event_id=cursor,
+                                )
+                                return
+                            yield b": ping\n\n"
+                finally:
+                    self._unregister_waiter(session_id, waiter)
+
+            return StreamingResponse(body(), headers=_sse_headers(request_id))
+
+        @router.get(
             "/sessions/{session_id}/worktree",
             response_model=WorktreeStatusOut,
             summary="会话的 worktree 状态（分支 / 脏标记 / diff 统计）",
@@ -2382,10 +2544,14 @@ class Plugin(PluginBase):
             session_id: str,
             cursor: str | None = Query(default=None, description="旧语义：取该游标之后的消息"),
             before: str | None = Query(default=None, description="取该游标之前（更早）的一页"),
+            after_seq: int | None = Query(default=None, ge=0, description="增量：取 seq 更大的消息"),
             limit: int = Query(default=cfg.default_message_limit, ge=1, le=cfg.max_page_size),
         ) -> MessageListOut:
             if self.store.get_session(session_id) is None:
                 raise NotFound(f"未知会话：{session_id}")
+            if after_seq is not None:
+                rows = self.store.message_after_seq(session_id, after_seq=after_seq, limit=limit)
+                return MessageListOut(items=rows, next_cursor=None)
             items, next_cursor = self.store.list_messages(
                 session_id=session_id, cursor=cursor, before=before, limit=limit
             )
@@ -2443,6 +2609,16 @@ class Plugin(PluginBase):
             task.cancel()
             # 对齐 DSH 的 keepInbox：停止只取消当前轮，剩下的排队消息等下一次用户动作
             self._runner.pause(session_id)
+            # 多端：其他设备靠这条状态事件把本地流状态收起来
+            with contextlib.suppress(Exception):
+                self.store.append_state_event(
+                    session_id=session_id,
+                    type="turn.cancelled",
+                    payload={
+                        "request_id": request_id,
+                        "requested_by": body.requested_by or "device",
+                    },
+                )
             return {"stopped": True, "session_id": session_id, "request_id": request_id}
 
         @router.get(
@@ -2467,7 +2643,42 @@ class Plugin(PluginBase):
                 "request_id": (running or {}).get("request_id") if active else None,
                 "message_count": count,
                 "last_turn_id": last_turn,
+                # 同步通道的起点：首次订阅用它跳过历史（历史由消息接口补齐）
+                "latest_stream_seq": self.store.latest_stream_seq(session_id),
             }
+
+        @router.post(
+            "/chat/resume-claim",
+            response_model=ResumeClaimOut,
+            summary="抢占一次挂起轮的恢复权（同一 call_id 只允许一台设备 resume）",
+            responses=ERROR_RESPONSES,
+        )
+        async def resume_claim(request: Request, body: ResumeClaimRequest) -> ResumeClaimOut:
+            """多端下「批准」会各自触发一次 resume；这里做原子占位，避免工具被执行两次。"""
+            del request
+            session_id = (body.session_id or "").strip()
+            if not session_id:
+                raise InvalidRequest("session_id 不能为空")
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            call_id = body.call_id.strip()
+            if not call_id:
+                raise InvalidRequest("call_id 不能为空")
+            claimed_by = body.requested_by or "device"
+            existing = self._resume_claims.get(call_id)
+            if existing is not None:
+                raise Conflict(
+                    f"这次挂起已由另一台设备恢复（{existing}）",
+                    details={"call_id": call_id, "claimed_by": existing},
+                )
+            self._resume_claims[call_id] = claimed_by
+            token = f"{call_id}:{claimed_by}"
+            self.store.append_state_event(
+                session_id=session_id,
+                type="resume.claimed",
+                payload={"call_id": call_id, "claimed_by": claimed_by, "turn_id": None},
+            )
+            return ResumeClaimOut(call_id=call_id, turn_id="", claim_token=token)
 
         @router.get("/plugins", response_model=PluginListOut, summary="插件列表")
         async def list_plugins(request: Request) -> PluginListOut:
@@ -2865,6 +3076,58 @@ class Plugin(PluginBase):
                 raise InvalidRequest(f"密钥 {secret_name} 未配置，先在设置页写入")
             credentials[name] = SecretStr(value)
         return _ResolvedOverrides(deployment, credentials, timeout_s, dict(overrides.vendor))
+
+    # ---------- 会话同步流（对齐 docs/session-sync-plan.md §6） ----------
+
+    def _notify_session(self, session_id: str) -> None:
+        """写入后叫醒该会话的所有订阅者（同步调用，只 set，不 await）。"""
+        for waiter in self._waiters.get(session_id, ()):  # pragma: no branch
+            waiter.set()
+
+    def _register_waiter(self, session_id: str) -> asyncio.Event:
+        waiter = asyncio.Event()
+        self._waiters.setdefault(session_id, set()).add(waiter)
+        return waiter
+
+    def _unregister_waiter(self, session_id: str, waiter: asyncio.Event) -> None:
+        events = self._waiters.get(session_id)
+        if events is None:
+            return
+        events.discard(waiter)
+        if not events:
+            self._waiters.pop(session_id, None)
+
+    def _sync_payload(self, row: dict[str, Any]) -> dict[str, Any]:
+        """把库里的事件还原成客户端帧载荷。
+
+        正文/工具字段名在两条通道上必须完全一致，所以状态事件原样透传，其余
+        走现成的 `client_frame(ev, context)`——别在这里手写第二套映射。
+        """
+        if row["type"] in SYNC_RAW_TYPES:
+            return dict(row["payload"])
+        # 编码器是插件，client_frame 是模块级纯函数：从它所在的模块取，保证两条
+        # 通道的字段名永远一致（别在这里手写第二套映射）。
+        encoder = self._ctx.capabilities.require("stream_encoder")
+        client_frame = getattr(encoder, "client_frame", None) or (lambda ev, ctx: (
+            ev.type.replace("_", "."),
+            ev.model_dump(exclude_none=True),
+        ))
+        context: dict[str, Any] = {"session_id": row["session_id"]}
+        turn_context = self.store.turn_context(row["session_id"], row["turn_id"] or "")
+        if turn_context:
+            context.update(
+                {
+                    "message_id": turn_context.get("message_id"),
+                    "generation_id": turn_context.get("turn_id"),
+                    "alias": turn_context.get("alias"),
+                }
+            )
+        try:
+            event = StreamEvent(**row["payload"])
+        except ValidationError:
+            return dict(row["payload"])
+        _name, data = client_frame(event, context)
+        return data
 
     def _session_busy(self, session_id: str) -> bool:
         """这一会话是否已有轮次在跑（前台 SSE 或后台 runner 都算）。"""

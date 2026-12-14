@@ -7,6 +7,7 @@ import type {
   ApprovalDecision,
   ChatStreamRequest,
   RequestOverrides,
+  StreamEvent,
   ToolSpec,
 } from '../../api/types'
 import { scheduleFrame } from '../../lib/schedule'
@@ -214,12 +215,18 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     controllerRef.current?.abort()
   }, [])
 
+  /** 外部事件入口：同步通道把「另一台设备/后台轮次」的帧喂进同一个 reducer。 */
+  const dispatchEvent = useCallback((event: StreamEvent) => {
+    dispatch({ type: 'event', event })
+  }, [])
+
   return {
     state,
     send,
     decideTool,
     stop,
     reset,
+    dispatchEvent,
     isStreaming: state.status === 'streaming',
   }
 }

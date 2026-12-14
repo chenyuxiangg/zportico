@@ -10,14 +10,22 @@ import base64
 import binascii
 import hashlib
 import json
+import logging
 import sqlite3
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
 from portico.kernel.errors import InvalidRequest
 
 ROLES = ("system", "user", "assistant", "tool")
+
+#: 状态事件（改名、审批、压缩、停止…）不属于任何一轮生成，统一落在这个合成轮次里。
+#: 轨迹页按类型过滤看不到它们；同步通道照常按 stream_seq 推给客户端。
+STATE_TURN = "state"
+
+LOGGER = logging.getLogger("portico.api_v1.store")
 
 
 def new_id(prefix: str) -> str:
@@ -89,6 +97,7 @@ def _message_dict(row: sqlite3.Row) -> dict[str, Any]:
         "item_type": row["item_type"] if "item_type" in keys else "message",
         "meta": json.loads(row["meta_json"] or "{}") if "meta_json" in keys else {},
         "turn_id": row["turn_id"] if "turn_id" in keys else None,
+        "seq": int(row["seq"]) if "seq" in keys else 0,
     }
 
 
@@ -112,11 +121,15 @@ def _item_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _event_dict(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
+    raw_stream = row["stream_seq"] if "stream_seq" in keys else None
     return {
         "id": row["id"],
         "session_id": row["session_id"],
         "turn_id": row["turn_id"],
         "seq": int(row["seq"]),
+        # 会话级游标：迁移 010 之前落库的老行可能为空，按 0 处理（只会多读一遍）
+        "stream_seq": int(raw_stream) if raw_stream is not None else 0,
         "type": row["type"],
         "payload": json.loads(row["payload_json"] or "{}"),
         "created_at": row["created_at"],
@@ -148,6 +161,19 @@ class SessionStore:
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
+        #: 写入后的通知钩子 `on_append(session_id)`：同步调用，实现方只许 `set()`
+        #: 若干 `asyncio.Event`，绝不能 await（本类所有方法都在事务里同步执行）。
+        self.on_append: Callable[[str], None] | None = None
+
+    def _notify(self, session_id: str) -> None:
+        """写入后叫醒订阅者；钩子出错不能影响写入。"""
+        hook = self.on_append
+        if hook is None:
+            return
+        try:
+            hook(session_id)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("会话写入通知失败：%s", exc)
 
     # ---------- 会话 ----------
 
@@ -375,7 +401,7 @@ class SessionStore:
                     turn_id,
                 ),
             )
-        return {
+        entry = {
             "id": ident,
             "session_id": session_id,
             "parent_id": parent_id,
@@ -388,6 +414,8 @@ class SessionStore:
             "seq": seq,
             "turn_id": turn_id,
         }
+        self._notify(session_id)
+        return entry
 
     def add_message(
         self,
@@ -633,6 +661,69 @@ class SessionStore:
             last_turn = last["turn_id"] if last is not None else None
         return total, last_turn
 
+    def append_state_event(
+        self, *, session_id: str, type: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """追加一条状态事件（改名、审批、压缩、停止…）。
+
+        这类事件不属于某轮生成，落在合成轮次 `STATE_TURN`；同步通道一视同仁地
+        按 stream_seq 推给客户端，轨迹页因为按类型过滤看不到它们。
+        """
+        return self.append_event(
+            session_id=session_id, turn_id=STATE_TURN, seq=None, type=type, payload=payload
+        )
+
+    def latest_stream_seq(self, session_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(stream_seq), 0) FROM session_events WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return int(row[0])
+
+    def events_after(
+        self,
+        session_id: str,
+        *,
+        after: int,
+        limit: int = 500,
+        types: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """按 stream_seq 升序取游标之后的事件。
+
+        注意 payload **原样**返回：`list_events` 的瘦身（`_brief_value`）会把
+        `text.delta` 的正文截成半句，同步通道不能复用。
+        """
+        sql = "SELECT * FROM session_events WHERE session_id = ? AND stream_seq > ?"
+        params: list[Any] = [session_id, after]
+        if types:
+            placeholders = ",".join("?" for _ in types)
+            sql += f" AND type IN ({placeholders})"
+            params.extend(types)
+        sql += " ORDER BY stream_seq ASC LIMIT ?"
+        params.append(limit)
+        return [_event_dict(row) for row in self._conn.execute(sql, params).fetchall()]
+
+    def turn_context(self, session_id: str, turn_id: str) -> dict[str, Any] | None:
+        """取该轮的 turn.context（seq=0），供同步通道还原 alias/message_id。"""
+        row = self._conn.execute(
+            "SELECT * FROM session_events"
+            " WHERE session_id = ? AND turn_id = ? AND type = 'turn.context'"
+            " ORDER BY stream_seq ASC LIMIT 1",
+            (session_id, turn_id),
+        ).fetchone()
+        return None if row is None else _event_dict(row)["payload"]
+
+    def message_after_seq(
+        self, session_id: str, *, after_seq: int, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """取会话内 seq > after_seq 的消息（升序），供增量同步消息表。"""
+        rows = self._conn.execute(
+            "SELECT * FROM messages WHERE session_id = ? AND seq > ?"
+            " ORDER BY seq ASC, id ASC LIMIT ?",
+            (session_id, after_seq, limit),
+        ).fetchall()
+        return [_message_dict(row) for row in rows]
+
     def last_message_id(self, session_id: str) -> str | None:
         row = self._conn.execute(
             "SELECT id FROM messages WHERE session_id = ? ORDER BY seq DESC, id DESC LIMIT 1",
@@ -825,33 +916,48 @@ class SessionStore:
         *,
         session_id: str,
         turn_id: str,
-        seq: int,
+        seq: int | None,
         type: str,
         payload: dict[str, Any],
     ) -> dict[str, Any]:
-        """追加一条事件。事件流只追加，不改写。"""
+        """追加一条事件。事件流只追加，不改写。
+
+        `stream_seq` 在同一个事务里取号（`MAX + 1`）：单写者前提下足够，唯一索引
+        兜住异常并发。`seq` 传 `None` 表示状态事件（不属于任何一轮生成），此时用
+        负的 `stream_seq` 当轮内序号。写完调一次通知钩子，订阅者从库里读增量。
+        """
         ident = new_id("evt")
         now = utcnow_iso()
         with self._conn:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(stream_seq), 0) + 1 FROM session_events WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            stream_seq = int(row[0])
+            if seq is None:
+                seq = -stream_seq
             self._conn.execute(
                 "INSERT INTO session_events"
-                " (id, session_id, turn_id, seq, type, payload_json, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                " (id, session_id, turn_id, seq, stream_seq, type, payload_json, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     ident,
                     session_id,
                     turn_id,
                     seq,
+                    stream_seq,
                     type,
                     json.dumps(payload, ensure_ascii=False, default=str),
                     now,
                 ),
             )
+        self._notify(session_id)
         return {
             "id": ident,
             "session_id": session_id,
             "turn_id": turn_id,
             "seq": seq,
+            "stream_seq": stream_seq,
             "type": type,
             "payload": payload,
             "created_at": now,

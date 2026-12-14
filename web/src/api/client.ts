@@ -294,6 +294,7 @@ export const api = {
       request_id: string | null
       message_count?: number
       last_turn_id?: string | null
+      latest_stream_seq?: number
     }>(`/sessions/${encodeURIComponent(sessionId)}/status`),
 
   /** 会话的 worktree 状态：分支、脏标记、领先提交与变更文件。 */
