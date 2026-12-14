@@ -7,8 +7,9 @@ import { Button } from '../../components/Button'
 
 /** provider → 展示名与需要的密钥（secrets.yaml 里的名字）。 */
 const PROVIDERS: { id: string; label: string; hint: string }[] = [
-  { id: 'auto', label: '自动（按可用密钥挑）', hint: 'SearXNG → Tavily → Brave → Serper → DuckDuckGo' },
+  { id: 'auto', label: '自动（按可用密钥挑）', hint: 'SearXNG → Tavily → DeepSeek → Brave → Serper → DuckDuckGo' },
   { id: 'tavily', label: 'Tavily', hint: '需要 tavily_api_key；结果质量最好，境外计费' },
+  { id: 'deepseek', label: 'DeepSeek Search API（同 DSH）', hint: '需要 deepseek_api_key；国内延迟最低，按 DeepSeek 账号计费' },
   { id: 'serper', label: 'Serper（Google）', hint: '需要 serper_api_key；按次计费' },
   { id: 'brave', label: 'Brave Search', hint: '需要 brave_api_key' },
   { id: 'searxng', label: 'SearXNG（自建）', hint: '需要填 searxng_url；必须开 format=json 且关 limiter' },
@@ -16,6 +17,7 @@ const PROVIDERS: { id: string; label: string; hint: string }[] = [
 ]
 
 const KEYS = [
+  { provider: 'deepseek', label: 'DeepSeek API key（Search API 用）', secret: 'deepseek_api_key' },
   { provider: 'tavily', label: 'Tavily API key', secret: 'tavily_api_key' },
   { provider: 'serper', label: 'Serper API key', secret: 'serper_api_key' },
   { provider: 'brave', label: 'Brave API key', secret: 'brave_api_key' },
@@ -42,6 +44,7 @@ export function WebSearchSettings({ busy, run, describe }: Props) {
   const [draft, setDraft] = useState<null | {
     provider: string
     searxngUrl: string
+    deepseekBaseUrl: string
     maxResults: string
     timeout: string
   }>(null)
@@ -52,6 +55,7 @@ export function WebSearchSettings({ busy, run, describe }: Props) {
     setDraft({
       provider: state.data.config.search_provider,
       searxngUrl: state.data.config.searxng_url,
+      deepseekBaseUrl: state.data.config.deepseek_base_url ?? '',
       maxResults: String(state.data.config.max_results),
       timeout: String(state.data.config.timeout_s),
     })
@@ -104,6 +108,15 @@ export function WebSearchSettings({ busy, run, describe }: Props) {
             value={draft.searxngUrl}
             onChange={(event) => setDraft({ ...draft, searxngUrl: event.target.value })}
             placeholder="http://127.0.0.1:8888"
+            className={`${INPUT} font-mono`}
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+          DeepSeek Search 基址（留空用官方 /v1/tools）
+          <input
+            value={draft.deepseekBaseUrl}
+            onChange={(event) => setDraft({ ...draft, deepseekBaseUrl: event.target.value })}
+            placeholder="https://api.deepseek.com/v1/tools"
             className={`${INPUT} font-mono`}
           />
         </label>
@@ -176,6 +189,7 @@ export function WebSearchSettings({ busy, run, describe }: Props) {
                 ...state.data!.config,
                 search_provider: draft.provider as WebSettings['config']['search_provider'],
                 searxng_url: draft.searxngUrl.trim(),
+                deepseek_base_url: draft.deepseekBaseUrl.trim(),
                 max_results: Number(draft.maxResults),
                 timeout_s: Number(draft.timeout),
               })

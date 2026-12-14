@@ -59,7 +59,12 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"[ \t\f\v]+")
 _NL_RE = re.compile(r"\n{3,}")
 
-SearchProvider = Literal["auto", "duckduckgo", "tavily", "brave", "serper", "searxng"]
+#: DeepSeek Search API 默认基址（与 DSH 的 DEEPSEEK_WEB_API_BASE_URL 一致）。
+DEEPSEEK_SEARCH_DEFAULT_BASE = "https://api.deepseek.com/v1/tools"
+
+SearchProvider = Literal[
+    "auto", "duckduckgo", "tavily", "brave", "serper", "searxng", "deepseek"
+]
 
 
 class Config(BaseModel):
@@ -67,9 +72,11 @@ class Config(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    #: auto：SearXNG → Tavily → Brave → Serper → DuckDuckGo。
+    #: auto：SearXNG → Tavily → DeepSeek → Brave → Serper → DuckDuckGo。
     search_provider: SearchProvider = "auto"
     searxng_url: str = ""
+    #: DeepSeek Search API 的基址（`/search` 会拼在后面），默认官方端点。
+    deepseek_base_url: str = "https://api.deepseek.com/v1/tools"
     #: 单次 web_search 返回的来源上限（多查询合并后仍受限）。
     max_results: int = Field(default=8, ge=1, le=20)
     max_queries: int = Field(default=10, ge=1, le=10)
@@ -439,6 +446,8 @@ class WebTools:
             return "searxng"
         if self._key("tavily_api_key", "TAVILY_API_KEY"):
             return "tavily"
+        if self._key("deepseek_api_key", "DEEPSEEK_API_KEY"):
+            return "deepseek"
         if self._key("brave_api_key", "BRAVE_API_KEY"):
             return "brave"
         if self._key("serper_api_key", "SERPER_API_KEY"):
@@ -463,6 +472,7 @@ class WebTools:
     async def _search_one(self, provider: str, query: str, limit: int) -> list[SearchSource]:
         handlers = {
             "searxng": self._searxng,
+            "deepseek": self._deepseek_api,
             "tavily": self._tavily,
             "brave": self._brave,
             "serper": self._serper,
@@ -481,6 +491,46 @@ class WebTools:
             f"{base}/search", params={"q": query, "format": "json"}
         )
         return _sources_from_mapping(data.get("results"), "url", "title", "content")[:limit]
+
+    async def _deepseek_api(self, query: str, limit: int) -> list[SearchSource]:
+        """DeepSeek Search API：`POST {base}/search`，与 DSH 的 deepseek-search-api 同一端点。
+
+        请求体与 DSH 一致：`{query, count, need_content: false}`；响应是
+        `{results: [{url, title, snippet, summary?, date?}]}`。
+        """
+        key = self._key("deepseek_api_key", "DEEPSEEK_API_KEY")
+        if not key:
+            raise ValueError(
+                "[web_search_unconfigured] DeepSeek Search API 需要密钥："
+                "data/secrets.yaml 写 deepseek_api_key（或 DEEPSEEK_API_KEY），"
+                "或在设置页 Web 搜索里填 DeepSeek API key"
+            )
+        base = (self._cfg.deepseek_base_url or DEEPSEEK_SEARCH_DEFAULT_BASE).strip().rstrip("/")
+        data = await self._post_json(
+            f"{base}/search",
+            json={"query": query, "count": max(1, min(limit, 50)), "need_content": False},
+            headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+        )
+        results = data.get("results")
+        if not isinstance(results, list):
+            raise ValueError("[web_provider_error] DeepSeek Search API 返回里没有 results 列表")
+        sources: list[SearchSource] = []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            if not url:
+                continue
+            sources.append(
+                SearchSource(
+                    url=url,
+                    title=str(item.get("title") or ""),
+                    snippet=str(item.get("summary") or item.get("snippet") or ""),
+                )
+            )
+            if len(sources) >= limit:
+                break
+        return sources
 
     async def _tavily(self, query: str, limit: int) -> list[SearchSource]:
         key = self._require_key("tavily_api_key", "TAVILY_API_KEY", "Tavily")
