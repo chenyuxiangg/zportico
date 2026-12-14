@@ -12,4 +12,4 @@ isolation = "inproc"
 # web_fetch 需要访问任意公网 URL；目标地址由工具内部做 SSRF/协议/大小校验。
 permissions = ["network:egress", "secrets:read"]
 egress = ["*"]
-secrets = ["tavily_api_key", "brave_api_key", "serper_api_key"]
+secrets = ["tavily_api_key", "brave_api_key", "serper_api_key", "TAVILY_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY"]

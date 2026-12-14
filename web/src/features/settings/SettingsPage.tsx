@@ -3,6 +3,7 @@
  *
  *   设置
  *   ├─ 模型            ← 服务商列表 + 单张编辑器卡片；路由别名单独一页
+ *   ├─ Web 搜索        ← 搜索后端、SearXNG 地址、Tavily/Serper/Brave 密钥
  *   ├─ 沙箱与 agent
  *   ├─ 技能
  *   ├─ 外观
@@ -20,12 +21,14 @@ import type { SettingsRaw, SettingsWriteResponse, VendorSetting } from '../../ap
 import { useThemeStore } from '../../lib/theme'
 import { Button } from '../../components/Button'
 import { ChevronIcon } from '../../components/icons'
+import { WebSearchSettings } from './WebSearchSettings'
 import { draftsFromSnapshot, emptyVendorDraft, vendorsPayload, type VendorDraft } from './settingsDraft'
 
-type Tab = 'models' | 'sandbox' | 'skills' | 'appearance' | 'advanced'
+type Tab = 'models' | 'search' | 'sandbox' | 'skills' | 'appearance' | 'advanced'
 
 const TABS: { key: Tab; label: string }[] = [
   { key: 'models', label: '模型' },
+  { key: 'search', label: 'Web 搜索' },
   { key: 'sandbox', label: '沙箱与 agent' },
   { key: 'skills', label: '技能' },
   { key: 'appearance', label: '外观' },
@@ -672,6 +675,10 @@ export function SettingsPage({
             ) : null}
 
             {tab === 'models' && vendors ? renderProvidersPage() : null}
+
+            {tab === 'search' ? (
+              <WebSearchSettings busy={busy} run={run} describe={describe} />
+            ) : null}
 
             {tab === 'sandbox' ? (
               <section className="flex flex-col gap-3">

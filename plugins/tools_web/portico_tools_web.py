@@ -446,14 +446,19 @@ class WebTools:
         return "duckduckgo"
 
     def _key(self, secret_name: str, env_name: str) -> str:
-        if self._secrets is not None:
-            try:
-                value = self._secrets.get(secret_name)
-            except Exception:
-                value = None
+        """密钥来源：secrets.yaml（小写声明名或大写环境名都认）→ 进程环境变量。"""
+        for name in (secret_name, env_name):
+            if self._secrets is not None:
+                try:
+                    value = self._secrets.get(name)
+                except Exception:
+                    value = None
+                if value:
+                    return value
+            value = os.environ.get(name, "").strip()
             if value:
                 return value
-        return os.environ.get(env_name, "").strip()
+        return ""
 
     async def _search_one(self, provider: str, query: str, limit: int) -> list[SearchSource]:
         handlers = {
