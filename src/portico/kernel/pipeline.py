@@ -537,6 +537,32 @@ class ChatPipeline:
 
     # ---------- goal round 续行（对齐 DSH 的 goal-round driver） ----------
 
+    def _take_steering(self, req: CanonicalRequest) -> list[Item]:
+        """step 边界取走收件箱里的「插话」，作为 user 消息插进当前轮。
+
+        对齐 DSH 的 next-step 队列：运行中补充的话不必等下一轮，下一次模型
+        请求就能看到；策略（什么时候算一步、要不要合并）在 api.v1 的收件箱里。
+        """
+        session_id = req.conversation_id or ""
+        inbox = self._k.capabilities.get("session_inbox")
+        take = getattr(inbox, "take_steering", None)
+        if not session_id or not callable(take):
+            return []
+        try:
+            texts = take(session_id)
+        except Exception as exc:  # noqa: BLE001 - 插话失败不该打断主流程
+            self._k.logger.warning("读取插话失败：%s", exc)
+            return []
+        return [
+            Item(
+                type="message",
+                role="user",
+                content=[ContentPart(type="text", text=str(text))],
+            )
+            for text in texts or []
+            if str(text).strip()
+        ]
+
     def _goal_round(
         self,
         turn: _Turn,
@@ -1108,6 +1134,11 @@ class ChatPipeline:
             # 下一轮模型要看到「助手这轮的正文与工具调用 + 工具结果」，用新请求承载，
             # 不就地改已经交给厂商的那个对象。重复调用只在下一请求里提醒，不落用户消息。
             bound = _append_items(bound, [*round_items, *phase.outputs])
+            steering = self._take_steering(req)
+            if steering:
+                turn.items.extend(steering)
+                bound = _append_items(bound, steering)
+                turn.bound = bound
             reminders = _repeat_reminders(turn, calls)
             if reminders:
                 bound = _append_items(

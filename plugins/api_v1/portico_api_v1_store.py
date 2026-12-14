@@ -516,6 +516,107 @@ class SessionStore:
             )
         return items
 
+    # ---------- 收件箱（对齐 DSH inbox） ----------
+
+    def enqueue_inbox(
+        self, *, session_id: str, target: str, text: str
+    ) -> dict[str, Any]:
+        """把一条消息放进会话收件箱；返回落库后的条目。"""
+        if target not in ("next_turn", "next_step"):
+            raise InvalidRequest(f"未知的收件箱类别：{target}")
+        now = utcnow_iso()
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM session_inbox WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        item_id = new_id("inbox")
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO session_inbox (id, session_id, target, text, seq, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (item_id, session_id, target, text, int(row["next"]), now),
+            )
+        return {"id": item_id, "session_id": session_id, "target": target, "text": text,
+                "seq": int(row["next"]), "created_at": now}
+
+    def list_inbox(self, session_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM session_inbox WHERE session_id = ? ORDER BY seq ASC",
+            (session_id,),
+        ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "session_id": row["session_id"],
+                "target": row["target"],
+                "text": row["text"],
+                "seq": int(row["seq"]),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def claim_inbox(self, session_id: str, *, target: str = "next_turn") -> dict[str, Any] | None:
+        """原子取走最早的一条（默认下一轮）；没有则返回 None。"""
+        row = self._conn.execute(
+            "SELECT * FROM session_inbox WHERE session_id = ? AND target = ?"
+            " ORDER BY seq ASC LIMIT 1",
+            (session_id, target),
+        ).fetchone()
+        if row is None:
+            return None
+        with self._conn:
+            self._conn.execute("DELETE FROM session_inbox WHERE id = ?", (row["id"],))
+        return {
+            "id": row["id"],
+            "session_id": session_id,
+            "target": target,
+            "text": row["text"],
+            "seq": int(row["seq"]),
+            "created_at": row["created_at"],
+        }
+
+    def claim_all(self, session_id: str, *, target: str = "next_step") -> list[dict[str, Any]]:
+        """取走某一类的全部条目（steering 用）：先读出、再删除。"""
+        rows = self._conn.execute(
+            "SELECT * FROM session_inbox WHERE session_id = ? AND target = ? ORDER BY seq ASC",
+            (session_id, target),
+        ).fetchall()
+        if not rows:
+            return []
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM session_inbox WHERE session_id = ? AND target = ?",
+                (session_id, target),
+            )
+        return [
+            {"id": row["id"], "session_id": session_id, "target": target,
+             "text": row["text"], "seq": int(row["seq"]), "created_at": row["created_at"]}
+            for row in rows
+        ]
+
+    def remove_inbox(self, session_id: str, item_id: str) -> bool:
+        with self._conn:
+            cursor = self._conn.execute(
+                "DELETE FROM session_inbox WHERE id = ? AND session_id = ?",
+                (item_id, session_id),
+            )
+        return cursor.rowcount > 0
+
+    def promote_inbox(self, session_id: str, item_id: str) -> dict[str, Any] | None:
+        """把一条 next_turn 提升为 next_step（插话）。"""
+        with self._conn:
+            cursor = self._conn.execute(
+                "UPDATE session_inbox SET target = 'next_step' WHERE id = ? AND session_id = ?",
+                (item_id, session_id),
+            )
+        if cursor.rowcount == 0:
+            return None
+        for item in self.list_inbox(session_id):
+            if item["id"] == item_id:
+                return item
+        return None
+
     def last_message_id(self, session_id: str) -> str | None:
         row = self._conn.execute(
             "SELECT id FROM messages WHERE session_id = ? ORDER BY seq DESC, id DESC LIMIT 1",
