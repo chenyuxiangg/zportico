@@ -248,6 +248,19 @@ export const api = {
   listTurns: (id: string) =>
     request<TurnIndexResponse>(`/sessions/${encodeURIComponent(id)}/turns`),
 
+  /** 服务端停止这一轮生成（取消执行，不只是断开连接）。 */
+  stopChat: (sessionId: string) =>
+    request<{ stopped: boolean; session_id: string; request_id: string | null }>('/chat/stop', {
+      method: 'POST',
+      body: JSON.stringify({ session_id: sessionId }),
+    }),
+
+  /** 会话运行状态：服务端是否仍在生成（刷新/换标签页后仍然准确）。 */
+  getSessionStatus: (sessionId: string) =>
+    request<{ session_id: string; running: boolean; request_id: string | null }>(
+      `/sessions/${encodeURIComponent(sessionId)}/status`,
+    ),
+
   /** 会话的 worktree 状态：分支、脏标记、领先提交与变更文件。 */
   getWorktree: (id: string) =>
     request<WorktreeStatusResponse>(`/sessions/${encodeURIComponent(id)}/worktree`),

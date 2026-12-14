@@ -188,8 +188,20 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     [run],
   )
 
-  /** 停止：断开 fetch，网关会取消上游请求。 */
-  const stop = useCallback(() => {
+  /**
+   * 停止：先让服务端真正取消这一轮，再断开本地 fetch。
+   *
+   * 只 abort 本地请求是不够的：网关仍在跑模型与工具，刷新过页面后本地连
+   * controller 都没有。服务端 `/chat/stop` 才是真正的取消入口。
+   */
+  const stop = useCallback(async (sessionId?: string | null) => {
+    if (sessionId) {
+      try {
+        await api.stopChat(sessionId)
+      } catch {
+        /* 服务端没在跑（或已结束）时不用打扰用户，继续本地 abort */
+      }
+    }
     controllerRef.current?.abort()
   }, [])
 

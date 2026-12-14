@@ -834,15 +834,6 @@ async def test_idempotency_key_is_accepted(client):
     assert response.json()["title"] == "带幂等键"
 
 
-async def test_chat_stop_is_not_implemented(client):
-    http, _ = client
-    response = await http.post("/api/v1/chat/stop", json={"session_id": "sess_x"})
-    assert response.status_code == 501
-    body = response.json()
-    assert body["error"]["code"] == "not_implemented"
-    assert body["error"]["request_id"]
-
-
 class GroupsMeter:
     """与 meter.sqlite 一致的 summary 形状：groups[{key, ...}] + totals。"""
 
@@ -970,3 +961,5 @@ async def test_turn_index_covers_whole_session(client):
     latest = (await http.get(f"/api/v1/sessions/{session['id']}/messages", params={"limit": 2})).json()
     assert len(latest["items"]) == 2
     assert turns[-1]["turn_id"] == latest["items"][0]["turn_id"]
+
+
