@@ -288,9 +288,13 @@ export const api = {
 
   /** 会话运行状态：服务端是否仍在生成（刷新/换标签页后仍然准确）。 */
   getSessionStatus: (sessionId: string) =>
-    request<{ session_id: string; running: boolean; request_id: string | null }>(
-      `/sessions/${encodeURIComponent(sessionId)}/status`,
-    ),
+    request<{
+      session_id: string
+      running: boolean
+      request_id: string | null
+      message_count?: number
+      last_turn_id?: string | null
+    }>(`/sessions/${encodeURIComponent(sessionId)}/status`),
 
   /** 会话的 worktree 状态：分支、脏标记、领先提交与变更文件。 */
   getWorktree: (id: string) =>

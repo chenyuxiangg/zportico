@@ -85,8 +85,7 @@ export function ChatPage() {
 
   const [restError, setRestError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  // 生成期间用户发的消息进服务端收件箱（落库、刷新不丢），本轮结束后自动派出。
-  const [dispatching, setDispatching] = useState(false)
+  // 生成期间用户发的消息进服务端收件箱（落库、刷新不丢），由网关自己派出。
   const [syncNotice, setSyncNotice] = useState<string | null>(null)
   const [pendingUser, setPendingUser] = useState<string | null>(null)
   const [view, setView] = useState<MainView>(() => {
@@ -143,7 +142,7 @@ export function ChatPage() {
     queryKey: ['session-status', activeSessionId],
     queryFn: () => api.getSessionStatus(activeSessionId ?? ''),
     enabled: Boolean(activeSessionId),
-    refetchInterval: 3000,
+    refetchInterval: 2000,
     retry: false,
   })
   const goalQuery = useQuery({
@@ -233,6 +232,7 @@ export function ChatPage() {
         ['all-tool-approvals'],
         ['worktree'],
         ['goal'],
+        ['inbox'],
         ['trajectory'],
         ['usage-turns'],
         ['files'],
@@ -728,22 +728,6 @@ export function ChatPage() {
   const handleSend = useCallback(async () => {
     const text = draft.trim()
     if (!text) return
-    const serverRunning = sessionStatusQuery.data?.running ?? false
-    if (isStreaming || serverRunning) {
-      if (!activeSessionId) {
-        setRestError('先选择一个会话再排队')
-        return
-      }
-      try {
-        await api.postInbox(activeSessionId, text)
-        setDraft(activeSessionId, '')
-        await queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] })
-        setNotice('正在生成，已排队；本轮结束后自动发送')
-      } catch (err) {
-        setRestError(err instanceof Error ? err.message : '排队失败')
-      }
-      return
-    }
     setNotice(null)
     if (text === '/compact') {
       setDraft(activeSessionId, '')
@@ -773,7 +757,6 @@ export function ChatPage() {
   }, [
     draft,
     isStreaming,
-    sessionStatusQuery.data?.running,
     activeSessionId,
     selectedModel,
     activeTools,
@@ -783,45 +766,54 @@ export function ChatPage() {
     queryClient,
   ])
 
-  // 一轮结束（且没有待审批的工具、服务端也空闲）时，领取并发出最早排队的消息。
+  // 排队消息由网关自己派发（收件箱 runner），前端只负责刷新消息与状态。
+  // 注意：后台一轮可能在两次状态轮询之间就跑完，所以「队列非空」也要持续刷新，
+  // 队列清空时再补一次，否则界面会一直停在旧消息上。
+  // 服务端的「新内容」信号：后台轮次可能在两次轮询之间结束，靠消息计数/最后一轮
+  // 变化来触发刷新（不依赖前端是否真的看到过 running=true）。
+  const servedSnapshotRef = useRef<string | null>(null)
   useEffect(() => {
-    if (!activeSessionId || isStreaming || dispatching) return
-    if (sessionStatusQuery.data?.running) return
-    if (state.tools.some((tool) => tool.awaitingApproval)) return
-    const queued = (inboxQuery.data?.items ?? []).filter((item) => item.target === 'next_turn')
-    if (queued.length === 0) return
-    setDispatching(true)
-    void (async () => {
-      try {
-        const claimed = await api.claimInbox(activeSessionId)
-        await queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] })
-        if (!claimed) return
-        setNotice(null)
-        await send({
-          text: claimed.text,
-          sessionId: activeSessionId,
-          model: selectedModel,
-          tools: activeTools,
-          overrides: activeOverride,
-        })
-      } catch (err) {
-        setRestError(err instanceof Error ? err.message : '发送排队消息失败')
-      } finally {
-        setDispatching(false)
+    const status = sessionStatusQuery.data
+    if (!activeSessionId || !status) return
+    const snapshot = `${status.message_count ?? 0}:${status.last_turn_id ?? ''}`
+    const previous = servedSnapshotRef.current
+    servedSnapshotRef.current = snapshot
+    if (previous === null || previous === snapshot) return
+    void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
+    void queryClient.invalidateQueries({ queryKey: ['sessions'] })
+    void queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] })
+  }, [activeSessionId, sessionStatusQuery.data, queryClient])
+
+  // 队列非空或服务端在跑时，把轮询频率提高到 2 秒，排队的那一轮结束后尽快刷新。
+  const inboxHadItemsRef = useRef(false)
+  useEffect(() => {
+    if (!activeSessionId) return
+    const running = sessionStatusQuery.data?.running ?? false
+    const hasInbox = inboxItems.length > 0
+    const wasActive = inboxHadItemsRef.current
+    inboxHadItemsRef.current = hasInbox
+    if (!running && !hasInbox) {
+      if (wasActive) {
+        void queryClient.invalidateQueries({ queryKey: ['messages'] })
+        void queryClient.invalidateQueries({ queryKey: ['sessions'] })
       }
-    })()
+      return
+    }
+    if (isStreaming) return
+    const tick = () => {
+      void queryClient.invalidateQueries({ queryKey: ['messages'] })
+      void queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      void queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] })
+      void queryClient.invalidateQueries({ queryKey: ['session-status', activeSessionId] })
+    }
+    const timer = window.setInterval(tick, 2000)
+    return () => window.clearInterval(timer)
   }, [
     activeSessionId,
-    isStreaming,
-    dispatching,
     sessionStatusQuery.data?.running,
-    state.tools,
-    inboxQuery.data?.items,
-    send,
+    inboxItems.length,
+    isStreaming,
     queryClient,
-    selectedModel,
-    activeTools,
-    activeOverride,
   ])
 
   const handleStop = useCallback(() => {

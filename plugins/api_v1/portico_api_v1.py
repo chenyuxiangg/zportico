@@ -1070,6 +1070,60 @@ class Config(BaseModel):
     default_message_limit: int = 100
 
 
+class SessionRunner:
+    """收件箱派发器：会话空闲时由网关自己开下一轮（对齐 DSH 的 host 侧 loop）。
+
+    - 每个会话最多一个派发任务；
+    - 一次只 claim 一条 next_turn，跑完再取下一条；
+    - `pause()`（停止按钮）之后不再自动派发，直到用户再次触发（入队或直接发消息）。
+    """
+
+    def __init__(self, plugin: Plugin) -> None:
+        self._plugin = plugin
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._paused: set[str] = set()
+
+    def kick(self, session_id: str) -> None:
+        """有活就派发；被暂停的会话不自动开跑。"""
+        if not session_id or session_id in self._paused:
+            return
+        task = self._tasks.get(session_id)
+        if task is not None and not task.done():
+            return
+        self._tasks[session_id] = asyncio.create_task(self._loop(session_id))
+
+    def resume(self, session_id: str) -> None:
+        self._paused.discard(session_id)
+
+    def pause(self, session_id: str) -> None:
+        self._paused.add(session_id)
+
+    def busy(self, session_id: str) -> bool:
+        task = self._tasks.get(session_id)
+        return task is not None and not task.done()
+
+    async def _loop(self, session_id: str) -> None:
+        plugin = self._plugin
+        try:
+            while True:
+                running = plugin._running.get(session_id)
+                holder = (running or {}).get("task")
+                if holder is not None and not holder.done():
+                    return  # 有前台轮在跑：等它结束前不再抢
+                item = plugin.store.claim_inbox(session_id) if plugin.store else None
+                if item is None:
+                    return
+                try:
+                    await plugin._run_inbox_turn(session_id, item["text"])
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - 一轮失败不该卡住队列
+                    LOGGER.warning("收件箱派发失败（%s）：%s", session_id, exc, exc_info=True)
+                    return
+        finally:
+            self._tasks.pop(session_id, None)
+
+
 class SessionInboxService:
     """收件箱能力：管线在 step 边界来取「插话」（对齐 DSH 的 next-step 队列）。"""
 
@@ -1156,6 +1210,8 @@ class Plugin(PluginBase):
         self._pending: dict[str, dict[str, Any]] = {}
         #: 会话 → 正在跑的请求（request_id 与承载它的 asyncio.Task），供 /chat/stop 用。
         self._running: dict[str, dict[str, Any]] = {}
+        #: 收件箱派发器：会话空闲时由网关自己开下一轮。
+        self._runner = SessionRunner(self)
 
     # ---------- 生命周期 ----------
 
@@ -2160,6 +2216,9 @@ class Plugin(PluginBase):
             if len(text) > 200_000:
                 raise InvalidRequest("消息过长（上限 200000 字符）")
             item = self.store.enqueue_inbox(session_id=session_id, target=body.target, text=text)
+            # 新入队 = 用户动作：解除暂停并让网关自己派发（不需要前端再点发送）
+            self._runner.resume(session_id)
+            self._runner.kick(session_id)
             return InboxItemOut(**item)
 
         @router.delete(
@@ -2382,6 +2441,8 @@ class Plugin(PluginBase):
                 self._running.pop(session_id, None)
                 return {"stopped": False, "session_id": session_id, "request_id": request_id}
             task.cancel()
+            # 对齐 DSH 的 keepInbox：停止只取消当前轮，剩下的排队消息等下一次用户动作
+            self._runner.pause(session_id)
             return {"stopped": True, "session_id": session_id, "request_id": request_id}
 
         @router.get(
@@ -2397,10 +2458,15 @@ class Plugin(PluginBase):
             active = running is not None and task is not None and not task.done()
             if not active:
                 self._running.pop(session_id, None)
+            # 消息计数与最后一轮 id：后台跑的轮次可能在两次轮询之间就结束，
+            # 前端靠这两个值判断「有新内容」，避免界面停在旧消息上。
+            count, last_turn = self.store.message_stats(session_id)
             return {
                 "session_id": session_id,
                 "running": active,
                 "request_id": (running or {}).get("request_id") if active else None,
+                "message_count": count,
+                "last_turn_id": last_turn,
             }
 
         @router.get("/plugins", response_model=PluginListOut, summary="插件列表")
@@ -2800,44 +2866,82 @@ class Plugin(PluginBase):
             credentials[name] = SecretStr(value)
         return _ResolvedOverrides(deployment, credentials, timeout_s, dict(overrides.vendor))
 
-    async def _chat_stream(self, request: Request, body: ChatRequest) -> Response:
+    def _session_busy(self, session_id: str) -> bool:
+        """这一会话是否已有轮次在跑（前台 SSE 或后台 runner 都算）。"""
+        entry = self._running.get(session_id)
+        task = (entry or {}).get("task")
+        return bool(entry and task is not None and not task.done())
+
+    async def _run_inbox_turn(self, session_id: str, text: str) -> None:
+        """后台跑一轮（收件箱派发）：与 HTTP 入口共用 _prepare_turn 与事件落库。"""
         runtime = self._ctx.runtime
-        request_id = getattr(request.state, "portico_request_id", None) or new_request_id()
-        encoder = self._ctx.capabilities.require("stream_encoder")
-
-        # 带请求级配置与凭证的请求等于「用某把钥匙调某个部署」，跟写设置一样只允许本机界面发起：
-        # 别的网站拿不到密钥明文，但能借用户的额度发请求。
-        if body.overrides is not None:
-            _require_local_origin(request)
-        resolved = self._resolve_overrides(body.overrides)
-
-        session_id = (body.session_id or "").strip()
-        if session_id:
-            session = self.store.get_session(session_id)
-            if session is None:
-                raise NotFound(f"未知会话：{session_id}")
-        else:
-            session = self.store.create_session(title="", model=body.model)
-            session_id = str(session["id"])
-
-        generation_id = body.generation_id or f"{session_id}:{request_id}"
-
-        if body.resume:
-            return self._resume(request, encoder, generation_id, body, request_id)
-
-        resuming = bool(body.tool_decisions)
-        if resuming and body.items:
-            raise InvalidRequest("带 tool_decisions 的恢复请求不能再带新的 items")
-
-        if resuming:
-            tool_runtime = self._tool_runtime()
-            for call_id, decision in body.tool_decisions.items():
-                tool_runtime.decide_approval(
-                    call_id,
-                    session_id=session_id,
-                    decision=decision,  # type: ignore[arg-type]
+        request_id = new_request_id()
+        session = self.store.get_session(session_id)
+        if session is None:
+            return
+        body = ChatRequest(
+            session_id=session_id,
+            items=[
+                Item(
+                    type="message",
+                    role="user",
+                    content=[ContentPart(type="text", text=text)],
                 )
+            ],
+        )
+        (
+            session,
+            session_id,
+            generation_id,
+            request_id,
+            req,
+            rc,
+            context,
+        ) = await self._prepare_turn(
+            session=session,
+            session_id=session_id,
+            body=body,
+            request_id=request_id,
+            client="runner",
+            path="/api/v1/sessions/{session_id}/inbox",
+        )
+        task = asyncio.current_task()
+        self._running[session_id] = {"request_id": request_id, "task": task}
+        try:
+            events = runtime.stream_chat(req, rc)
+            recorded = self._record_events(
+                events,
+                session_id=session_id,
+                turn_id=generation_id,
+                context=context,
+                request_id=request_id,
+            )
+            async for _chunk in recorded:
+                pass
+        finally:
+            entry = self._running.get(session_id)
+            if entry is not None and entry.get("request_id") == request_id:
+                self._running.pop(session_id, None)
 
+    async def _prepare_turn(
+        self,
+        *,
+        session: dict[str, Any],
+        session_id: str,
+        body: ChatRequest,
+        request_id: str,
+        client: str,
+        path: str,
+        resuming: bool = False,
+        generation_id: str | None = None,
+    ) -> tuple[dict[str, Any], str, str, str, CanonicalRequest, RequestContext, dict[str, Any]]:
+        """把一次请求准备成管线可以直接跑的 (req, rc)。
+
+        HTTP 入口（SSE）与后台 runner（收件箱派发）共用这一段：历史、压缩、
+        用户消息落库、标题、system blocks、durable context、metadata 都在这里。
+        """
+        resolved = self._resolve_overrides(body.overrides)
+        generation_id = generation_id or body.generation_id or f"{session_id}:{request_id}"
         # 历史条目（本次请求之前落库的部分）+ 本次条目。
         # 手动 /compact 的 cutoff 之前不再发送，由 summary 代表。
         compaction = self.store.get_compaction(session_id)
@@ -2985,6 +3089,13 @@ class Plugin(PluginBase):
             items = [*context_items, *items]
         if compaction_item is not None:
             items = [compaction_item, *items]
+        message_id = new_message_id()
+        self._pending[request_id] = {
+            "session_id": session_id,
+            "message_id": message_id,
+            "parent_id": parent_id,
+            "turn_id": generation_id,
+        }
         trace_id = new_trace_id()
         req = CanonicalRequest(
             id=request_id,
@@ -3006,28 +3117,108 @@ class Plugin(PluginBase):
         rc = RequestContext(
             request_id=request_id,
             trace_id=trace_id,
-            client=request.headers.get("X-Portico-Client") or "web",
+            client=client,
             endpoint="chat.stream",
             method="POST",
-            path=request.url.path,
+            path=path,
             conversation_id=session_id,
         )
 
-        message_id = new_message_id()
-        self._pending[request_id] = {
-            "session_id": session_id,
-            "message_id": message_id,
-            "parent_id": parent_id,
-            "turn_id": generation_id,
-        }
-
-        events = runtime.stream_chat(req, rc)
         context = {
             "session_id": session_id,
-            "message_id": message_id,
+            "message_id": self._pending[request_id]["message_id"],
             "generation_id": generation_id,
             "alias": alias or None,
         }
+        return session, session_id, generation_id, request_id, req, rc, context
+
+    async def _chat_stream(self, request: Request, body: ChatRequest) -> Response:
+        runtime = self._ctx.runtime
+        request_id = getattr(request.state, "portico_request_id", None) or new_request_id()
+        encoder = self._ctx.capabilities.require("stream_encoder")
+
+        # 带请求级配置与凭证的请求等于「用某把钥匙调某个部署」，跟写设置一样只允许本机界面发起：
+        # 别的网站拿不到密钥明文，但能借用户的额度发请求。
+        if body.overrides is not None:
+            _require_local_origin(request)
+
+        session_id = (body.session_id or "").strip()
+        if session_id:
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise NotFound(f"未知会话：{session_id}")
+        else:
+            session = self.store.create_session(title="", model=body.model)
+            session_id = str(session["id"])
+
+        generation_id = body.generation_id or f"{session_id}:{request_id}"
+        self._runner.resume(session_id)
+
+        if body.resume:
+            return self._resume(request, encoder, generation_id, body, request_id)
+
+        resuming = bool(body.tool_decisions)
+        if resuming and body.items:
+            raise InvalidRequest("带 tool_decisions 的恢复请求不能再带新的 items")
+
+        if resuming:
+            tool_runtime = self._tool_runtime()
+            for call_id, decision in body.tool_decisions.items():
+                tool_runtime.decide_approval(
+                    call_id,
+                    session_id=session_id,
+                    decision=decision,  # type: ignore[arg-type]
+                )
+
+        # 会话正忙：不拒绝，把这条消息放进收件箱排队（对齐 DSH 的 inbox 语义），
+        # 回一个极短的 SSE 让前端正常收尾；真正的执行由 runner 在本轮结束后接管。
+        if not resuming and not body.resume and self._session_busy(session_id):
+            queued_text = "\n".join(
+                item.text().strip()
+                for item in body.items
+                if item.type == "message" and item.role == "user" and item.text().strip()
+            )
+            if queued_text:
+                item = self.store.enqueue_inbox(
+                    session_id=session_id, target="next_turn", text=queued_text
+                )
+                self._runner.resume(session_id)
+                self._runner.kick(session_id)
+
+                async def queued_body() -> AsyncIterator[bytes]:
+                    yield _sse_frame(
+                        "session.started",
+                        {"session_id": session_id, "generation_id": generation_id},
+                    )
+                    yield _sse_frame(
+                        "queued",
+                        {
+                            "session_id": session_id,
+                            "inbox_id": item["id"],
+                            "text": queued_text[:200],
+                        },
+                    )
+                    yield _sse_frame(
+                        "done", {"finish_reason": "queued", "session_id": session_id}
+                    )
+
+                return StreamingResponse(
+                    queued_body(),
+                    status_code=200,
+                    headers=_sse_headers(request_id, generation_id),
+                )
+
+        session, session_id, generation_id, request_id, req, rc, context = await self._prepare_turn(
+            session=session,
+            session_id=session_id,
+            body=body,
+            request_id=request_id,
+            client=request.headers.get("X-Portico-Client") or "web",
+            path=request.url.path,
+            resuming=resuming,
+        )
+        runtime = self._ctx.runtime
+        events = runtime.stream_chat(req, rc)
         recorded = self._record_events(
             events,
             session_id=session_id,
@@ -3054,6 +3245,8 @@ class Plugin(PluginBase):
                 entry = self._running.get(session_id)
                 if entry is not None and entry.get("request_id") == request_id:
                     self._running.pop(session_id, None)
+                # 本轮结束后看看收件箱里有没有排队的：有就由网关直接开下一轮
+                self._runner.kick(session_id)
 
         return StreamingResponse(
             body(),
