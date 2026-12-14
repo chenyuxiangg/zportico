@@ -147,6 +147,16 @@ export interface WebSettings {
   secret_names: Record<string, string>
 }
 
+/** 收件箱里排队的消息（对齐 DSH inbox）。 */
+export interface InboxItem {
+  id: string
+  session_id: string
+  target: 'next_turn' | 'next_step'
+  text: string
+  seq: number
+  created_at: string
+}
+
 /** 整会话的一个轮次（编号是全会话的 1-based 序号）。 */
 export interface TurnIndexItem {
   turn_id: string

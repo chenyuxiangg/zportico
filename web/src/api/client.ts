@@ -39,6 +39,7 @@ import type {
   ToolApproval,
   ToolApprovalListResponse,
   ToolListResponse,
+  InboxItem,
   TurnIndexResponse,
   TurnResponse,
   VendorSetting,
@@ -247,6 +248,36 @@ export const api = {
   /** 整会话轮次索引（轮次导航用；不依赖已加载的消息页）。 */
   listTurns: (id: string) =>
     request<TurnIndexResponse>(`/sessions/${encodeURIComponent(id)}/turns`),
+
+  /** 会话收件箱：正在生成时排队的消息（落库，刷新不丢）。 */
+  listInbox: (sessionId: string) =>
+    request<{ items: InboxItem[] }>(`/sessions/${encodeURIComponent(sessionId)}/inbox`),
+
+  /** 把一条消息排进收件箱（next_turn 下一轮 / next_step 插话）。 */
+  postInbox: (sessionId: string, text: string, target: 'next_turn' | 'next_step' = 'next_turn') =>
+    request<InboxItem>(`/sessions/${encodeURIComponent(sessionId)}/inbox`, {
+      method: 'POST',
+      body: JSON.stringify({ text, target }),
+    }),
+
+  deleteInbox: (sessionId: string, itemId: string) =>
+    request<void>(
+      `/sessions/${encodeURIComponent(sessionId)}/inbox/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' },
+    ),
+
+  /** 把排队的下一轮消息提升为插话。 */
+  steerInbox: (sessionId: string, itemId: string) =>
+    request<InboxItem>(
+      `/sessions/${encodeURIComponent(sessionId)}/inbox/${encodeURIComponent(itemId)}/steer`,
+      { method: 'POST' },
+    ),
+
+  /** 原子取走最早的一条下一轮消息（派发前领取，避免重复发送）。 */
+  claimInbox: (sessionId: string) =>
+    request<InboxItem | null>(`/sessions/${encodeURIComponent(sessionId)}/inbox/claim`, {
+      method: 'POST',
+    }),
 
   /** 服务端停止这一轮生成（取消执行，不只是断开连接）。 */
   stopChat: (sessionId: string) =>

@@ -1,0 +1,151 @@
+"""契约测试：会话收件箱（对齐 DSH inbox）。
+
+- 生成中发消息进收件箱而不是 409；条目有序、可删、可提升为插话；
+- `claim` 原子取走最早一条（派发前先领取，避免重复发送）；
+- 停掉当前轮后队列仍在（对应 DSH 的 keepInbox）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import httpx
+import pytest
+
+from portico.kernel.app import create_app
+from portico.kernel.harness import FakeLLMProvider
+from portico.kernel.types import StreamEvent
+from portico.sdk import CanonicalRequest
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+PLUGIN_DIR = REPO_ROOT / "plugins" / "api_v1"
+SSE_DIR = REPO_ROOT / "plugins" / "stream_sse"
+
+
+class HangingLLM(FakeLLMProvider):
+    """一直挂着，方便在「正在生成」状态下操作收件箱。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+
+    async def stream(self, req):  # type: ignore[override]
+        self.requests.append(req)
+        yield StreamEvent(type="start", model="fake-model", provider="fake")
+        yield StreamEvent(type="text.delta", index=0, text="开始")
+        self.started.set()
+        await asyncio.Event().wait()
+        yield StreamEvent(type="end", finish_reason="stop")
+
+
+@pytest.fixture
+async def client(make_harness):
+    harness = make_harness()
+    slow = HangingLLM()
+    harness.fake_llm = slow
+    harness.register_fakes()
+    app = create_app(kernel=harness.kernel)
+    async with app.router.lifespan_context(app):
+        await harness.load(SSE_DIR)
+        await harness.load(PLUGIN_DIR)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            yield http, slow, harness
+    await harness.stop()
+
+
+USER_ITEMS = [{"type": "message", "role": "user", "content": [{"type": "text", "text": "开始"}]}]
+
+
+async def _start_turn(http: httpx.AsyncClient, slow: HangingLLM, session_id: str):
+    async def consume() -> None:
+        try:
+            response = await http.post(
+                "/api/v1/chat/stream", json={"session_id": session_id, "items": USER_ITEMS}
+            )
+            await response.aread()
+        except Exception:  # noqa: BLE001
+            pass
+
+    task = asyncio.create_task(consume())
+    await asyncio.wait_for(slow.started.wait(), timeout=10)
+    return task
+
+
+async def test_inbox_accepts_messages_while_running(client):
+    http, slow, _ = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    task = await _start_turn(http, slow, session["id"])
+
+    assert (await http.get(f"/api/v1/sessions/{session['id']}/status")).json()["running"] is True
+
+    first = await http.post(
+        f"/api/v1/sessions/{session['id']}/inbox", json={"text": "第二个问题"}
+    )
+    assert first.status_code == 201, first.text
+    assert first.json()["target"] == "next_turn"
+    await http.post(f"/api/v1/sessions/{session['id']}/inbox", json={"text": "第三个问题"})
+
+    items = (await http.get(f"/api/v1/sessions/{session['id']}/inbox")).json()["items"]
+    assert [item["text"] for item in items] == ["第二个问题", "第三个问题"]
+
+    # 插话：提升为 next_step
+    steered = await http.post(
+        f"/api/v1/sessions/{session['id']}/inbox/{items[1]['id']}/steer"
+    )
+    assert steered.status_code == 200
+    assert steered.json()["target"] == "next_step"
+
+    # 停止当前轮后队列还在
+    await http.post("/api/v1/chat/stop", json={"session_id": session["id"]})
+    await asyncio.wait_for(task, timeout=10)
+    remaining = (await http.get(f"/api/v1/sessions/{session['id']}/inbox")).json()["items"]
+    assert [item["text"] for item in remaining] == ["第二个问题", "第三个问题"]
+
+
+async def test_inbox_claim_remove_and_validation(client):
+    http, _, __ = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    base = f"/api/v1/sessions/{session['id']}/inbox"
+
+    assert (await http.post(base, json={"text": " "})).status_code == 400
+    assert (await http.post(base, json={"text": "x" * 200_001})).status_code == 400
+    assert (await http.post("/api/v1/sessions/sess_missing/inbox", json={"text": "x"})).status_code == 404
+
+    await http.post(base, json={"text": "a"})
+    await http.post(base, json={"text": "b"})
+    claimed = (await http.post(f"{base}/claim")).json()
+    assert claimed["text"] == "a"
+    # 取走后不会重复取到
+    second = (await http.post(f"{base}/claim")).json()
+    assert second["text"] == "b"
+    assert (await http.post(f"{base}/claim")).json() is None
+
+    item = (await http.post(base, json={"text": "c"})).json()
+    assert (await http.delete(f"{base}/{item['id']}")).status_code == 204
+    assert (await http.delete(f"{base}/{item['id']}")).status_code == 404
+    assert (await http.get(base)).json()["items"] == []
+
+
+async def test_steering_capability_feeds_pipeline(client):
+    """next_step 由 api.v1 能力交给管线，管线把它转成 user 条目插进当前轮。"""
+    http, _, harness = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    base = f"/api/v1/sessions/{session['id']}/inbox"
+    await http.post(base, json={"text": "顺便看一下 README", "target": "next_step"})
+    await http.post(base, json={"text": "下一轮再问"})
+
+    inbox = harness.kernel.capabilities.require("session_inbox")
+    assert inbox.take_steering(session["id"]) == ["顺便看一下 README"]
+    # 取走 next_step 后，next_turn 原样保留
+    items = (await http.get(base)).json()["items"]
+    assert [item["text"] for item in items] == ["下一轮再问"]
+
+    await http.post(base, json={"text": "插一句", "target": "next_step"})
+    request = CanonicalRequest(
+        id="req_steer", trace_id="trace_steer", conversation_id=session["id"], model="fake", items=[]
+    )
+    injected = harness.kernel.pipeline._take_steering(request)  # noqa: SLF001 - 断言注入结果
+    assert [item.role for item in injected] == ["user"]
+    assert [item.content[0].text for item in injected] == ["插一句"]

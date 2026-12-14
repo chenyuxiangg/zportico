@@ -54,7 +54,7 @@ import { buildTurnIndex, type TurnEntry } from './turnIndex'
 import { readScrollAnchor, useScrollAnchorStore } from './scrollAnchorStore'
 import type { TurnJumpRequest } from './useTurnNav'
 import { UsageView } from './UsageView'
-import { useChatStream, type SendOptions } from './useChatStream'
+import { useChatStream } from './useChatStream'
 import { SettingsPage } from '../settings/SettingsPage'
 import { GraphModelsDialog } from '../graph/GraphModelsDialog'
 
@@ -85,9 +85,8 @@ export function ChatPage() {
 
   const [restError, setRestError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  // 生成期间用户发的消息先排队，本轮结束后按会话顺序自动发出（不再静默丢弃）。
-  const queuedSendsRef = useRef<SendOptions[]>([])
-  const [queuedCount, setQueuedCount] = useState(0)
+  // 生成期间用户发的消息进服务端收件箱（落库、刷新不丢），本轮结束后自动派出。
+  const [dispatching, setDispatching] = useState(false)
   const [syncNotice, setSyncNotice] = useState<string | null>(null)
   const [pendingUser, setPendingUser] = useState<string | null>(null)
   const [view, setView] = useState<MainView>(() => {
@@ -132,6 +131,13 @@ export function ChatPage() {
   const projectsQuery = useQuery({
     queryKey: ['projects'],
     queryFn: api.listProjects,
+  })
+  const inboxQuery = useQuery({
+    queryKey: ['inbox', activeSessionId],
+    queryFn: () => api.listInbox(activeSessionId ?? ''),
+    enabled: Boolean(activeSessionId),
+    refetchInterval: 4000,
+    retry: false,
   })
   const sessionStatusQuery = useQuery({
     queryKey: ['session-status', activeSessionId],
@@ -255,6 +261,7 @@ export function ChatPage() {
   const sessions = sessionsQuery.data?.items ?? []
   const projects = projectsQuery.data?.items ?? []
   const latestMessages = messagesQuery.data?.items ?? []
+  const inboxItems = activeSessionId ? (inboxQuery.data?.items ?? []) : []
   const messages = useMemo(
     () => mergeEarlierMessages(earlierMessages, latestMessages),
     [earlierMessages, latestMessages],
@@ -721,19 +728,20 @@ export function ChatPage() {
   const handleSend = useCallback(async () => {
     const text = draft.trim()
     if (!text) return
-    if (isStreaming) {
-      queuedSendsRef.current.push({
-        text,
-        sessionId: activeSessionId,
-        model: selectedModel,
-        tools: activeTools,
-        overrides: activeOverride,
-      })
-      setDraft(activeSessionId, '')
-      setQueuedCount(queuedSendsRef.current.length)
-      setNotice(
-        `正在生成，已排队 ${queuedSendsRef.current.length} 条；本轮结束后自动发送`,
-      )
+    const serverRunning = sessionStatusQuery.data?.running ?? false
+    if (isStreaming || serverRunning) {
+      if (!activeSessionId) {
+        setRestError('先选择一个会话再排队')
+        return
+      }
+      try {
+        await api.postInbox(activeSessionId, text)
+        setDraft(activeSessionId, '')
+        await queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] })
+        setNotice('正在生成，已排队；本轮结束后自动发送')
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '排队失败')
+      }
       return
     }
     setNotice(null)
@@ -765,6 +773,7 @@ export function ChatPage() {
   }, [
     draft,
     isStreaming,
+    sessionStatusQuery.data?.running,
     activeSessionId,
     selectedModel,
     activeTools,
@@ -774,19 +783,46 @@ export function ChatPage() {
     queryClient,
   ])
 
-  // 一轮结束（且没有待审批的工具）时，把当前会话排在最前面的消息发出去。
+  // 一轮结束（且没有待审批的工具、服务端也空闲）时，领取并发出最早排队的消息。
   useEffect(() => {
-    if (isStreaming) return
+    if (!activeSessionId || isStreaming || dispatching) return
+    if (sessionStatusQuery.data?.running) return
     if (state.tools.some((tool) => tool.awaitingApproval)) return
-    const index = queuedSendsRef.current.findIndex(
-      (item) => (item.sessionId ?? null) === (activeSessionId ?? null),
-    )
-    if (index < 0) return
-    const [next] = queuedSendsRef.current.splice(index, 1)
-    setQueuedCount(queuedSendsRef.current.length)
-    setNotice(null)
-    void send(next)
-  }, [isStreaming, state.tools, activeSessionId, send])
+    const queued = (inboxQuery.data?.items ?? []).filter((item) => item.target === 'next_turn')
+    if (queued.length === 0) return
+    setDispatching(true)
+    void (async () => {
+      try {
+        const claimed = await api.claimInbox(activeSessionId)
+        await queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] })
+        if (!claimed) return
+        setNotice(null)
+        await send({
+          text: claimed.text,
+          sessionId: activeSessionId,
+          model: selectedModel,
+          tools: activeTools,
+          overrides: activeOverride,
+        })
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '发送排队消息失败')
+      } finally {
+        setDispatching(false)
+      }
+    })()
+  }, [
+    activeSessionId,
+    isStreaming,
+    dispatching,
+    sessionStatusQuery.data?.running,
+    state.tools,
+    inboxQuery.data?.items,
+    send,
+    queryClient,
+    selectedModel,
+    activeTools,
+    activeOverride,
+  ])
 
   const handleStop = useCallback(() => {
     void stop(activeSessionId)
@@ -1046,9 +1082,56 @@ export function ChatPage() {
                 {notice}
               </div>
             ) : null}
-            {queuedCount > 0 ? (
-              <div role="status" className="border-b border-line bg-surface-2 px-4 py-1.5 text-12 text-ink-2">
-                已排队 {queuedCount} 条消息，本轮结束后自动发送
+            {inboxItems.length > 0 ? (
+              <div
+                role="status"
+                className="flex flex-col gap-1 border-b border-line bg-surface-2 px-4 py-1.5 text-12 text-ink-2"
+              >
+                <span className="text-[11px] text-ink-3">
+                  收件箱 · {inboxItems.length} 条排队（本轮结束后自动发送）
+                </span>
+                {inboxItems.map((item) => (
+                  <div key={item.id} className="flex items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate" title={item.text}>
+                      {item.target === 'next_step' ? '插话：' : ''}
+                      {item.text}
+                    </span>
+                    {item.target === 'next_turn' ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void api
+                            .steerInbox(item.session_id, item.id)
+                            .then(() =>
+                              queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] }),
+                            )
+                            .catch((err: unknown) =>
+                              setRestError(err instanceof Error ? err.message : '插话失败'),
+                            )
+                        }
+                        className="shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[11px] text-ink-3 hover:bg-surface"
+                      >
+                        改为插话
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void api
+                          .deleteInbox(item.session_id, item.id)
+                          .then(() =>
+                            queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] }),
+                          )
+                          .catch((err: unknown) =>
+                            setRestError(err instanceof Error ? err.message : '移除失败'),
+                          )
+                      }
+                      className="shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[11px] text-ink-3 hover:bg-surface"
+                    >
+                      移除
+                    </button>
+                  </div>
+                ))}
               </div>
             ) : null}
             {sessionStatusQuery.data?.running && !isStreaming ? (

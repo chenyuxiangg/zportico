@@ -592,6 +592,27 @@ class ApprovalListOut(BaseModel):
     items: list[ApprovalOut] = Field(default_factory=list)
 
 
+class InboxPostRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    #: next_turn：排到下一轮（默认）；next_step：下一次 step 边界插进当前轮。
+    target: Literal["next_turn", "next_step"] = "next_turn"
+
+
+class InboxItemOut(BaseModel):
+    id: str
+    session_id: str
+    target: str
+    text: str
+    seq: int
+    created_at: str
+
+
+class InboxListOut(BaseModel):
+    items: list[InboxItemOut] = Field(default_factory=list)
+
+
 class StopRequest(BaseModel):
     session_id: str | None = None
 
@@ -1049,6 +1070,23 @@ class Config(BaseModel):
     default_message_limit: int = 100
 
 
+class SessionInboxService:
+    """收件箱能力：管线在 step 边界来取「插话」（对齐 DSH 的 next-step 队列）。"""
+
+    def __init__(self, plugin: Plugin) -> None:
+        self._plugin = plugin
+
+    def take_steering(self, session_id: str) -> list[str]:
+        store = self._plugin.store
+        if store is None or not session_id:
+            return []
+        try:
+            return [item["text"] for item in store.claim_all(session_id, target="next_step")]
+        except Exception:  # noqa: BLE001 - 取插话失败不该打断这一轮
+            LOGGER.warning("读取收件箱插话失败：%s", session_id, exc_info=True)
+            return []
+
+
 class ReleaseToolProvider:
     """agent 侧发布工具：人工审批后走「合并 main → push → tag」。"""
 
@@ -1145,6 +1183,8 @@ class Plugin(PluginBase):
         )
 
         ctx.capabilities.provide("endpoint", self)
+        # 收件箱：正在生成时排队的消息 + step 边界的插话
+        ctx.capabilities.provide("session_inbox", SessionInboxService(self), priority=50)
         # agent 侧发布工具（需要人工审批）：让自开发流程能自己走到 push + tag。
         ctx.capabilities.provide("tool_provider", ReleaseToolProvider(self), priority=60)
         ctx.events.subscribe("llm.completed", self._on_llm_completed)
@@ -2086,6 +2126,79 @@ class Plugin(PluginBase):
                 "through_seq": cutoff,
                 "dropped_items": len(old_rows),
             }
+
+        # ---------- 收件箱（对齐 DSH inbox） ----------
+
+        @router.get(
+            "/sessions/{session_id}/inbox",
+            response_model=InboxListOut,
+            summary="会话收件箱（正在生成时排队的消息）",
+            responses=ERROR_RESPONSES,
+        )
+        async def list_inbox(request: Request, session_id: str) -> InboxListOut:
+            del request
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            return InboxListOut(items=[InboxItemOut(**item) for item in self.store.list_inbox(session_id)])
+
+        @router.post(
+            "/sessions/{session_id}/inbox",
+            response_model=InboxItemOut,
+            status_code=201,
+            summary="把一条消息排进收件箱（生成中不再 409）",
+            responses=ERROR_RESPONSES,
+        )
+        async def post_inbox(
+            request: Request, session_id: str, body: InboxPostRequest
+        ) -> InboxItemOut:
+            del request
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            text = body.text.strip()
+            if not text:
+                raise InvalidRequest("消息内容不能为空")
+            if len(text) > 200_000:
+                raise InvalidRequest("消息过长（上限 200000 字符）")
+            item = self.store.enqueue_inbox(session_id=session_id, target=body.target, text=text)
+            return InboxItemOut(**item)
+
+        @router.delete(
+            "/sessions/{session_id}/inbox/{item_id}",
+            status_code=204,
+            summary="从收件箱移除一条",
+            responses=ERROR_RESPONSES,
+        )
+        async def delete_inbox(request: Request, session_id: str, item_id: str) -> Response:
+            del request
+            if not self.store.remove_inbox(session_id, item_id):
+                raise NotFound(f"收件箱里没有这一条：{item_id}")
+            return Response(status_code=204)
+
+        @router.post(
+            "/sessions/{session_id}/inbox/{item_id}/steer",
+            response_model=InboxItemOut,
+            summary="把排队的下一轮消息提升为插话（下一个 step 边界生效）",
+            responses=ERROR_RESPONSES,
+        )
+        async def steer_inbox(request: Request, session_id: str, item_id: str) -> InboxItemOut:
+            del request
+            item = self.store.promote_inbox(session_id, item_id)
+            if item is None:
+                raise NotFound(f"收件箱里没有这一条：{item_id}")
+            return InboxItemOut(**item)
+
+        @router.post(
+            "/sessions/{session_id}/inbox/claim",
+            response_model=InboxItemOut | None,
+            summary="取走最早的一条下一轮消息（派发前先原子领取）",
+            responses=ERROR_RESPONSES,
+        )
+        async def claim_inbox(request: Request, session_id: str) -> InboxItemOut | None:
+            del request
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            item = self.store.claim_inbox(session_id)
+            return InboxItemOut(**item) if item is not None else None
 
         @router.get(
             "/sessions/{session_id}/goal",
