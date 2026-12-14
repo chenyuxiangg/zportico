@@ -281,9 +281,14 @@ export const api = {
       `/sessions/${encodeURIComponent(id)}/diff?path=${encodeURIComponent(path)}`,
     ),
 
-  listMessages: (id: string, opts: { cursor?: string; limit?: number } = {}) =>
+  /** 不带游标返回最新一页；`before` 取更早的一页（next_cursor 即更早页游标）。 */
+  listMessages: (id: string, opts: { before?: string; cursor?: string; limit?: number } = {}) =>
     request<Page<Message>>(
-      `/sessions/${encodeURIComponent(id)}/messages${query({ cursor: opts.cursor, limit: opts.limit })}`,
+      `/sessions/${encodeURIComponent(id)}/messages${query({
+        before: opts.before,
+        cursor: opts.cursor,
+        limit: opts.limit,
+      })}`,
     ),
 
   /** 重读模型注册表：改完 models.yaml 不用重启网关。 */

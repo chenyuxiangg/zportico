@@ -2173,13 +2173,14 @@ class Plugin(PluginBase):
         async def list_messages(
             request: Request,
             session_id: str,
-            cursor: str | None = Query(default=None, description="游标"),
+            cursor: str | None = Query(default=None, description="旧语义：取该游标之后的消息"),
+            before: str | None = Query(default=None, description="取该游标之前（更早）的一页"),
             limit: int = Query(default=cfg.default_message_limit, ge=1, le=cfg.max_page_size),
         ) -> MessageListOut:
             if self.store.get_session(session_id) is None:
                 raise NotFound(f"未知会话：{session_id}")
             items, next_cursor = self.store.list_messages(
-                session_id=session_id, cursor=cursor, limit=limit
+                session_id=session_id, cursor=cursor, before=before, limit=limit
             )
             return MessageListOut(items=items, next_cursor=next_cursor)
 

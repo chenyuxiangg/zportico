@@ -46,6 +46,11 @@ interface MessageListProps {
   onFollowChange?: (stick: boolean) => void
   /** 该会话上次读到的位置。 */
   restoreAnchor?: ReadingAnchor | null
+  /** 还有更早的消息没取回（服务端 next_cursor 非空）。 */
+  hasEarlier?: boolean
+  /** 正在取更早的一页。 */
+  loadingEarlier?: boolean
+  onLoadEarlier?: () => void
 }
 
 const TOOL_ACTIVITY: Record<string, string> = {
@@ -106,6 +111,9 @@ export function MessageList({
   onReadingAnchor,
   onFollowChange,
   restoreAnchor,
+  hasEarlier = false,
+  loadingEarlier = false,
+  onLoadEarlier,
 }: MessageListProps) {
   const startedAtRef = useRef<number | null>(null)
   const [elapsed, setElapsed] = useState(0)
@@ -152,6 +160,16 @@ export function MessageList({
     restoreAnchor,
   })
 
+  // 「加载更早」：插入更早的消息后把滚动位置下移同样的高度，视线不跳。
+  const earlierRestoreRef = useRef<{ height: number } | null>(null)
+  useEffect(() => {
+    const pending = earlierRestoreRef.current
+    const scroller = scrollRef.current
+    if (!pending || !scroller) return
+    earlierRestoreRef.current = null
+    scroller.scrollTop += scroller.scrollHeight - pending.height
+  }, [messages, scrollRef])
+
   const empty = messages.length === 0 && !pendingUser && stream.status === 'idle'
   // 调用与结果在库里是两条记录：结果并进调用卡片，单独的结果条目不再重复渲染
   const { outputs, merged } = pairToolResults(messages)
@@ -195,6 +213,22 @@ export function MessageList({
       onScroll={handleScroll}
       className="mx-auto flex w-full min-w-0 max-w-3xl flex-1 flex-col gap-5 overflow-y-auto px-3 py-4 md:px-5 md:py-6"
     >
+      {hasEarlier || loadingEarlier ? (
+        <div className="flex shrink-0 justify-center">
+          <button
+            type="button"
+            disabled={loadingEarlier}
+            onClick={() => {
+              if (!scrollRef.current || loadingEarlier) return
+              earlierRestoreRef.current = { height: scrollRef.current.scrollHeight }
+              onLoadEarlier?.()
+            }}
+            className="h-7 rounded-[7px] border border-line-strong px-3 text-[11.5px] text-ink-2 hover:bg-surface-2 disabled:opacity-50"
+          >
+            {loadingEarlier ? '加载中…' : '加载更早的消息'}
+          </button>
+        </div>
+      ) : null}
       {empty ? (
         <div className="mx-auto mt-16 max-w-md text-center">
           <p className="text-15 font-medium text-ink">开始一段对话</p>
