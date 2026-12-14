@@ -133,6 +133,13 @@ export function ChatPage() {
     queryKey: ['projects'],
     queryFn: api.listProjects,
   })
+  const sessionStatusQuery = useQuery({
+    queryKey: ['session-status', activeSessionId],
+    queryFn: () => api.getSessionStatus(activeSessionId ?? ''),
+    enabled: Boolean(activeSessionId),
+    refetchInterval: 3000,
+    retry: false,
+  })
   const goalQuery = useQuery({
     queryKey: ['goal', activeSessionId],
     queryFn: () => api.getGoal(activeSessionId ?? ''),
@@ -698,15 +705,18 @@ export function ChatPage() {
   ])
 
   const handleToggleGoal = useCallback(async () => {
-    if (!activeSessionId || isStreaming) return
+    if (!activeSessionId) return
     const armed = goalQuery.data?.armed ?? false
     try {
       await api.goalAction(activeSessionId, armed ? 'pause' : 'resume')
+      // 续行开关只影响「本轮结束后是否自动续」，跟当前是否在生成无关，
+      // 所以这里不再因为 isStreaming 直接 return（以前会静默无反应）。
+      setNotice(armed ? '已暂停续行' : '已恢复续行')
       await queryClient.invalidateQueries({ queryKey: ['goal', activeSessionId] })
     } catch (err) {
       setRestError(err instanceof Error ? err.message : '切换 goal 续行失败')
     }
-  }, [activeSessionId, isStreaming, goalQuery.data?.armed, queryClient])
+  }, [activeSessionId, goalQuery.data?.armed, queryClient])
 
   const handleSend = useCallback(async () => {
     const text = draft.trim()
@@ -779,8 +789,9 @@ export function ChatPage() {
   }, [isStreaming, state.tools, activeSessionId, send])
 
   const handleStop = useCallback(() => {
-    stop()
-  }, [stop])
+    void stop(activeSessionId)
+    setNotice('已请求停止')
+  }, [stop, activeSessionId])
 
   const handleRetry = useCallback(() => {
     const text = draft.trim() || messages.slice(-1)[0]?.content?.[0]?.text || ''
@@ -1038,6 +1049,23 @@ export function ChatPage() {
             {queuedCount > 0 ? (
               <div role="status" className="border-b border-line bg-surface-2 px-4 py-1.5 text-12 text-ink-2">
                 已排队 {queuedCount} 条消息，本轮结束后自动发送
+              </div>
+            ) : null}
+            {sessionStatusQuery.data?.running && !isStreaming ? (
+              <div
+                role="status"
+                className="flex items-center gap-2 border-b border-line bg-surface-2 px-4 py-1.5 text-12 text-ink-2"
+              >
+                <span className="min-w-0 flex-1 truncate">
+                  服务端仍在生成这一轮（可能来自其他标签页，或在刷新前就已开始）
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleStop()}
+                  className="shrink-0 rounded-[6px] border border-line-strong px-2 py-0.5 text-[11px] text-ink-2 hover:bg-surface"
+                >
+                  停止
+                </button>
               </div>
             ) : null}
             {goalQuery.data?.goal?.phase === 'active' ? (

@@ -1116,6 +1116,8 @@ class Plugin(PluginBase):
         self._store: SessionStore | None = None
         self._conn: sqlite3.Connection | None = None
         self._pending: dict[str, dict[str, Any]] = {}
+        #: 会话 → 正在跑的请求（request_id 与承载它的 asyncio.Task），供 /chat/stop 用。
+        self._running: dict[str, dict[str, Any]] = {}
 
     # ---------- 生命周期 ----------
 
@@ -2247,9 +2249,46 @@ class Plugin(PluginBase):
             summary="停止生成",
             responses=ERROR_RESPONSES,
         )
-        async def chat_stop(request: Request, body: StopRequest) -> Response:
-            del body
-            raise GatewayError("停止生成将在 M1 实现", code="not_implemented", status=501)
+        async def chat_stop(request: Request, body: StopRequest) -> dict[str, Any]:
+            """停止某一轮生成：取消承载这一轮的 asyncio 任务。
+
+            客户端断开（点停止后前端也会 abort）只是让响应停止写入，服务端仍会
+            把整轮跑完；刷新过页面时前端连 abort 都没有。所以停止必须由服务端
+            真正 cancel 掉那次执行，管线会把它记为 cancelled 并落库。
+            """
+            del request
+            session_id = (body.session_id or "").strip()
+            if not session_id:
+                raise InvalidRequest("session_id 不能为空")
+            running = self._running.get(session_id)
+            if running is None:
+                return {"stopped": False, "session_id": session_id, "request_id": None}
+            task = running.get("task")
+            request_id = running.get("request_id")
+            if task is None or task.done():
+                self._running.pop(session_id, None)
+                return {"stopped": False, "session_id": session_id, "request_id": request_id}
+            task.cancel()
+            return {"stopped": True, "session_id": session_id, "request_id": request_id}
+
+        @router.get(
+            "/sessions/{session_id}/status",
+            summary="会话运行状态（是否正在生成、属于哪个请求）",
+            responses=ERROR_RESPONSES,
+        )
+        async def session_status(session_id: str) -> dict[str, Any]:
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            running = self._running.get(session_id)
+            task = (running or {}).get("task")
+            active = running is not None and task is not None and not task.done()
+            if not active:
+                self._running.pop(session_id, None)
+            return {
+                "session_id": session_id,
+                "running": active,
+                "request_id": (running or {}).get("request_id") if active else None,
+            }
 
         @router.get("/plugins", response_model=PluginListOut, summary="插件列表")
         async def list_plugins(request: Request) -> PluginListOut:
@@ -2888,8 +2927,23 @@ class Plugin(PluginBase):
         except TypeError:  # 兼容不认 context 的编码器实现
             frames = encoder.encode(recorded, generation_id=generation_id)
 
+        async def body() -> AsyncIterator[bytes]:
+            """把这一轮登记为「正在跑」，供 /chat/stop 定位并取消。
+
+            真正的执行就在这个 task 里：取消它 = 取消上游模型流与工具循环。
+            """
+            task = asyncio.current_task()
+            self._running[session_id] = {"request_id": request_id, "task": task}
+            try:
+                async for chunk in self._sse_body(frames, recorded):
+                    yield chunk
+            finally:
+                entry = self._running.get(session_id)
+                if entry is not None and entry.get("request_id") == request_id:
+                    self._running.pop(session_id, None)
+
         return StreamingResponse(
-            self._sse_body(frames, recorded),
+            body(),
             status_code=200,
             headers=_sse_headers(request_id, generation_id),
         )
