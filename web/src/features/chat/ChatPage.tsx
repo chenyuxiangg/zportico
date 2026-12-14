@@ -50,7 +50,7 @@ import { SessionSidebar } from './SessionSidebar'
 import { TopBar, type MainView } from './TopBar'
 import { TurnNav } from './TurnNav'
 import { TurnRail } from './TurnRail'
-import { buildTurnIndex } from './turnIndex'
+import { buildTurnIndex, type TurnEntry } from './turnIndex'
 import { readScrollAnchor, useScrollAnchorStore } from './scrollAnchorStore'
 import type { TurnJumpRequest } from './useTurnNav'
 import { UsageView } from './UsageView'
@@ -291,14 +291,52 @@ export function ChatPage() {
   }, [activeSessionId, earlierCursor, messagesQuery.data?.next_cursor, loadingEarlier])
 
   // ---- 轮次导航 ----
-  const turns = useMemo(
-    () =>
-      buildTurnIndex(messages, {
+  // 序号与列表来自服务端整会话索引：只加载最新一页时，编号不会从 1 重新开始，
+  // 更早的轮次也仍然出现在列表里（点击时会按需把那一页取回来）。
+  const turnsQuery = useQuery({
+    queryKey: ['turns', activeSessionId],
+    queryFn: () => api.listTurns(activeSessionId ?? ''),
+    enabled: Boolean(activeSessionId),
+    refetchInterval: isStreaming ? 5_000 : false,
+  })
+  const turns = useMemo(() => {
+    const items = turnsQuery.data?.items ?? []
+    if (items.length === 0) {
+      // 会话刚建立、还没有落库消息：退回本地推断，保证「第 1 轮」当场可见。
+      return buildTurnIndex(messages, {
         liveTurnId: isStreaming ? state.generationId : null,
         liveStatus: state.status,
-      }),
-    [messages, state.generationId, state.status, isStreaming],
-  )
+      })
+    }
+    const server: TurnEntry[] = items.map((item) => ({
+      turnId: item.turn_id,
+      index: item.index,
+      anchorMessageId: null,
+      firstUserText: item.first_user_text,
+      createdAt: item.created_at,
+      status: item.status,
+      live: false,
+    }))
+    const liveTurnId = isStreaming ? state.generationId : null
+    if (liveTurnId && !server.some((turn) => turn.turnId === liveTurnId)) {
+      server.push({
+        turnId: liveTurnId,
+        index: server.length + 1,
+        anchorMessageId: null,
+        firstUserText: '',
+        createdAt: '',
+        status: 'streaming',
+        live: true,
+      })
+    } else if (liveTurnId) {
+      const existing = server.find((turn) => turn.turnId === liveTurnId)
+      if (existing) {
+        existing.live = true
+        existing.status = 'streaming'
+      }
+    }
+    return server
+  }, [turnsQuery.data, messages, state.generationId, state.status, isStreaming])
   const [activeTurnId, setActiveTurnId] = useState<string | null>(null)
   const [jumpRequest, setJumpRequest] = useState<TurnJumpRequest | null>(null)
   /** 列表是否离开底部（决定「回到最新」是否出现）。 */
@@ -306,9 +344,59 @@ export function ChatPage() {
   const setScrollAnchor = useScrollAnchorStore((store) => store.setAnchor)
   const getScrollAnchor = readScrollAnchor
 
-  const jumpToTurn = useCallback((turnId: string) => {
-    setJumpRequest((previous) => ({ turnId, nonce: (previous?.nonce ?? 0) + 1 }))
-  }, [])
+  /** 已加载的消息里有没有这一轮（决定跳转前要不要先取更早的页）。 */
+  const hasTurnLoaded = useCallback(
+    (turnId: string) => messages.some((message) => message.turn_id === turnId),
+    [messages],
+  )
+
+  /** 按需向前翻页，直到目标轮次进入已加载消息（有界，避免一次点穿整段历史）。 */
+  const ensureTurnLoaded = useCallback(
+    async (turnId: string): Promise<boolean> => {
+      if (!activeSessionId || hasTurnLoaded(turnId)) return true
+      let cursor = earlierCursor ?? messagesQuery.data?.next_cursor ?? null
+      let pages = 0
+      setLoadingEarlier(true)
+      try {
+        while (cursor && pages < 30) {
+          const page = await api.listMessages(activeSessionId, {
+            before: cursor,
+            limit: MESSAGE_PAGE_SIZE,
+          })
+          setEarlierMessages((prev) => {
+            const seen = new Set(page.items.map((message) => message.id))
+            return [...page.items, ...prev.filter((message) => !seen.has(message.id))]
+          })
+          cursor = page.next_cursor ?? null
+          setEarlierCursor(cursor)
+          pages += 1
+          if (page.items.some((message) => message.turn_id === turnId)) return true
+        }
+        return false
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '加载更早的轮次失败')
+        return false
+      } finally {
+        setLoadingEarlier(false)
+      }
+    },
+    [activeSessionId, earlierCursor, hasTurnLoaded, messagesQuery.data?.next_cursor],
+  )
+
+  const jumpToTurn = useCallback(
+    (turnId: string) => {
+      if (hasTurnLoaded(turnId)) {
+        setJumpRequest((previous) => ({ turnId, nonce: (previous?.nonce ?? 0) + 1 }))
+        return
+      }
+      setNotice('正在加载该轮次…')
+      void ensureTurnLoaded(turnId).then((found) => {
+        setNotice(found ? null : '没有找到这一轮的消息')
+        if (found) setJumpRequest((previous) => ({ turnId, nonce: (previous?.nonce ?? 0) + 1 }))
+      })
+    },
+    [ensureTurnLoaded, hasTurnLoaded],
+  )
   const jumpToLatest = useCallback(() => {
     const last = turns[turns.length - 1]
     if (!last) return

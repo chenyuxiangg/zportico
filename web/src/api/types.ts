@@ -128,6 +128,22 @@ export interface WorktreeStatusResponse {
   files: WorktreeFile[]
 }
 
+/** 整会话的一个轮次（编号是全会话的 1-based 序号）。 */
+export interface TurnIndexItem {
+  turn_id: string
+  index: number
+  first_seq: number
+  last_seq: number
+  message_count: number
+  status: string
+  first_user_text: string
+  created_at: string
+}
+
+export interface TurnIndexResponse {
+  items: TurnIndexItem[]
+}
+
 /** 工作区目录里的一个条目。 */
 export interface FileEntry {
   name: string
