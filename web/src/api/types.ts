@@ -133,6 +133,7 @@ export interface WebSettings {
   config: {
     search_provider: string
     searxng_url: string
+    deepseek_base_url: string
     max_results: number
     max_queries: number
     timeout_s: number

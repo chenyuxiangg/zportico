@@ -2357,6 +2357,7 @@ class Plugin(PluginBase):
             defaults: dict[str, Any] = {
                 "search_provider": "auto",
                 "searxng_url": "",
+                "deepseek_base_url": "",
                 "max_results": 8,
                 "max_queries": 10,
                 "timeout_s": 15.0,
@@ -2369,6 +2370,7 @@ class Plugin(PluginBase):
             store = getattr(runtime, "secrets", None)
             names = {
                 "tavily": "tavily_api_key",
+                "deepseek": "deepseek_api_key",
                 "brave": "brave_api_key",
                 "serper": "serper_api_key",
             }
@@ -2387,6 +2389,8 @@ class Plugin(PluginBase):
                     provider = "searxng"
                 elif configured["tavily"]:
                     provider = "tavily"
+                elif configured["deepseek"]:
+                    provider = "deepseek"
                 elif configured["brave"]:
                     provider = "brave"
                 elif configured["serper"]:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 
@@ -251,3 +253,63 @@ async def test_search_fails_fast_after_backend_timeout() -> None:
     assert calls["n"] == 1
     # 错误里要给出替代方案，模型才不会反复重试
     assert "web_fetch" in str(second.value)
+
+
+async def test_search_deepseek_api_matches_dsh_contract() -> None:
+    """DeepSeek Search API：POST {base}/search，body 与 DSH 一致，Bearer 鉴权。"""
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers.get("authorization")
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {"url": "https://a.example/1", "title": "A", "snippet": "s1"},
+                    {"url": "https://b.example/2", "title": "B", "snippet": "s2", "summary": "sum"},
+                ]
+            },
+        )
+
+    tools = WebTools(
+        Config(search_provider="deepseek", max_results=2),
+        http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        secrets=_Secrets({"deepseek_api_key": "sk-test"}),
+    )
+    result = await tools.execute("web_search", {"queries": ["火山方舟 价格"]})
+
+    assert seen["url"] == "https://api.deepseek.com/v1/tools/search"
+    assert seen["auth"] == "Bearer sk-test"
+    # 每次查询至少取 3 条（合并后再按 max_results 截断），与其它后端同一规则
+    assert seen["body"] == {"query": "火山方舟 价格", "count": 3, "need_content": False}
+    assert result.meta["provider"] == "deepseek"
+    assert "https://a.example/1" in result.value
+    assert "sum" in result.value  # summary 优先当摘要
+
+
+async def test_search_deepseek_requires_key() -> None:
+    tools = WebTools(
+        Config(search_provider="deepseek"),
+        http=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={}))),
+    )
+    with pytest.raises(ValueError) as excinfo:
+        await tools.execute("web_search", {"queries": ["x"]})
+    assert "web_search_unconfigured" in str(excinfo.value)
+    assert "deepseek_api_key" in str(excinfo.value)
+
+
+async def test_auto_prefers_deepseek_when_key_present(monkeypatch) -> None:
+    """auto 顺序：SearXNG → Tavily → DeepSeek → Brave → Serper → DuckDuckGo。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    tools = WebTools(
+        Config(search_provider="auto"),
+        http=httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(200, json={"results": [{"url": "https://x.example", "title": "T", "snippet": "s"}]})
+            )
+        ),
+    )
+    result = await tools.execute("web_search", {"queries": ["x"]})
+    assert result.meta["provider"] == "deepseek"

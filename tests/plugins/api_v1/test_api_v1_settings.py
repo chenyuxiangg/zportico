@@ -440,7 +440,12 @@ async def test_web_settings_round_trip_and_effective_provider(client):
     assert state["config"]["search_provider"] == "auto"
     assert state["config"]["searxng_url"] == ""
     assert state["effective_provider"] == "duckduckgo"  # 没有 key 时的兜底
-    assert state["key_configured"] == {"tavily": False, "brave": False, "serper": False}
+    assert state["key_configured"] == {
+        "tavily": False,
+        "deepseek": False,
+        "brave": False,
+        "serper": False,
+    }
 
     resp = await http.put(
         "/api/v1/settings/web",
@@ -486,3 +491,27 @@ async def test_web_settings_rejects_bad_values(client):
         resp = await http.put("/api/v1/settings/web", json={"web": payload})
         assert resp.status_code == 400, (payload, resp.text)
     assert config_path.read_text(encoding="utf-8") == before
+
+
+async def test_web_settings_deepseek_provider(client):
+    """DeepSeek Search API 进白名单；有 deepseek_api_key 时 auto 会选它。"""
+    http, harness, _ = client
+    resp = await http.put("/api/v1/settings/web", json={"web": {"search_provider": "deepseek"}})
+    assert resp.status_code == 200, resp.text
+    state = (await http.get("/api/v1/settings/web")).json()
+    assert state["config"]["search_provider"] == "deepseek"
+    assert state["config"]["deepseek_base_url"] == ""
+    assert state["effective_provider"] == "deepseek"
+
+    # 切回 auto：有 deepseek 密钥就自动选 deepseek（Tavily 没配时）
+    await http.put("/api/v1/settings/web", json={"web": {"search_provider": "auto"}})
+    harness.kernel.secrets.set("deepseek_api_key", "sk-test")
+    state = (await http.get("/api/v1/settings/web")).json()
+    assert state["effective_provider"] == "deepseek"
+    assert state["key_configured"]["deepseek"] is True
+
+    # 自定义基址要校验
+    resp = await http.put(
+        "/api/v1/settings/web", json={"web": {"deepseek_base_url": "not-a-url"}}
+    )
+    assert resp.status_code == 400

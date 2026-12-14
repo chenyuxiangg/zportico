@@ -309,7 +309,7 @@ class SettingsWriter:
     # ---------- 写：plugins.tools.web.config（Web 搜索） ----------
 
     #: tools.web 允许的搜索后端（与插件 Config 的 Literal 保持一致）。
-    WEB_PROVIDERS = ("auto", "searxng", "tavily", "brave", "serper", "duckduckgo")
+    WEB_PROVIDERS = ("auto", "searxng", "tavily", "deepseek", "brave", "serper", "duckduckgo")
 
     def write_web(self, web: dict[str, Any]) -> WriteResult:
         """整体替换 `plugins.tools.web.config`。
@@ -323,6 +323,7 @@ class SettingsWriter:
         allowed = {
             "search_provider",
             "searxng_url",
+            "deepseek_base_url",
             "max_results",
             "max_queries",
             "timeout_s",
@@ -349,6 +350,13 @@ class SettingsWriter:
             if parsed.scheme not in ("http", "https") or not parsed.netloc:
                 raise SettingsError("searxng_url 必须是 http(s):// 开头的地址")
         cleaned["searxng_url"] = searxng_url
+
+        deepseek_base_url = str(web.get("deepseek_base_url") or "").strip()
+        if deepseek_base_url:
+            parsed = urlparse(deepseek_base_url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise SettingsError("deepseek_base_url 必须是 http(s):// 开头的地址")
+        cleaned["deepseek_base_url"] = deepseek_base_url
 
         def bounded_int(name: str, low: int, high: int, default: int) -> int:
             try:
