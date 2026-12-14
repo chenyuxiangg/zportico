@@ -638,6 +638,24 @@ class SettingsWriteOut(BaseModel):
     applied: dict[str, Any] = Field(default_factory=dict)
 
 
+class WebSettingsOut(BaseModel):
+    """Web 搜索/抓取配置 + 生效判定（密钥只报「是否已配置」）。"""
+
+    config: dict[str, Any]
+    #: 按现在的配置与密钥，下一次 web_search 实际会用哪个后端。
+    effective_provider: str
+    #: 各后端密钥是否已配置（tavily / brave / serper）。
+    key_configured: dict[str, bool] = Field(default_factory=dict)
+    #: 密钥名（写进 data/secrets.yaml 的名字），给界面提示用。
+    secret_names: dict[str, str] = Field(default_factory=dict)
+
+
+class WebSettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    web: dict[str, Any]
+
+
 class SettingsRawOut(BaseModel):
     """配置文件原文（已脱敏）。`redacted` 是被盖掉的疑似密钥处数。"""
 
@@ -2330,6 +2348,75 @@ class Plugin(PluginBase):
         async def put_agent_settings(request: Request, body: AgentUpdate) -> SettingsWriteOut:
             _require_local_origin(request)
             return await _write_settings(runtime, lambda writer: writer.write_agent(body.agent))
+
+        def _web_state() -> WebSettingsOut:
+            """读 plugins.tools.web.config（缺省补默认值）+ 生效后端判定。"""
+            agent_cfg = runtime.config
+            entry = (agent_cfg.plugins or {}).get("tools.web")
+            raw = dict(getattr(entry, "config", None) or {}) if entry is not None else {}
+            defaults: dict[str, Any] = {
+                "search_provider": "auto",
+                "searxng_url": "",
+                "max_results": 8,
+                "max_queries": 10,
+                "timeout_s": 15.0,
+                "max_fetch_bytes": 2_000_000,
+                "max_fetch_chars": 100_000,
+                "max_redirects": 5,
+                "allow_private_hosts": False,
+            }
+            config = {**defaults, **raw}
+            store = getattr(runtime, "secrets", None)
+            names = {
+                "tavily": "tavily_api_key",
+                "brave": "brave_api_key",
+                "serper": "serper_api_key",
+            }
+            configured: dict[str, bool] = {}
+            for provider, secret in names.items():
+                value = None
+                for candidate in (secret, secret.upper()):
+                    if store is not None:
+                        with contextlib.suppress(Exception):
+                            value = value or store.get(candidate)
+                    value = value or os.environ.get(candidate, "").strip() or value
+                configured[provider] = bool(value)
+            provider = str(config.get("search_provider") or "auto")
+            if provider == "auto":
+                if str(config.get("searxng_url") or "").strip():
+                    provider = "searxng"
+                elif configured["tavily"]:
+                    provider = "tavily"
+                elif configured["brave"]:
+                    provider = "brave"
+                elif configured["serper"]:
+                    provider = "serper"
+                else:
+                    provider = "duckduckgo"
+            return WebSettingsOut(
+                config=config,
+                effective_provider=provider,
+                key_configured=configured,
+                secret_names=names,
+            )
+
+        @router.get(
+            "/settings/web",
+            response_model=WebSettingsOut,
+            summary="Web 搜索/抓取配置与当前生效后端",
+        )
+        async def get_web_settings(request: Request) -> WebSettingsOut:
+            return _web_state()
+
+        @router.put(
+            "/settings/web",
+            response_model=SettingsWriteOut,
+            summary="写入 plugins.tools.web.config 并重载 tools.web",
+            responses=ERROR_RESPONSES,
+        )
+        async def put_web_settings(request: Request, body: WebSettingsUpdate) -> SettingsWriteOut:
+            _require_local_origin(request)
+            return await _write_settings(runtime, lambda writer: writer.write_web(body.web))
 
         @router.get(
             "/settings/raw",

@@ -21,6 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import yaml
 from pydantic import ValidationError
@@ -303,6 +304,88 @@ class SettingsWriter:
 
         raw = self._read_yaml(self._config_path)
         raw["agent"] = cleaned
+        return self._commit_yaml(self._config_path, raw, verify=self._verify_config)
+
+    # ---------- 写：plugins.tools.web.config（Web 搜索） ----------
+
+    #: tools.web 允许的搜索后端（与插件 Config 的 Literal 保持一致）。
+    WEB_PROVIDERS = ("auto", "searxng", "tavily", "brave", "serper", "duckduckgo")
+
+    def write_web(self, web: dict[str, Any]) -> WriteResult:
+        """整体替换 `plugins.tools.web.config`。
+
+        校验是保守的白名单：多一个键、类型不对都会拒绝。写坏的配置只会在
+        下一次 web 工具调用时才炸，那里离用户太远。
+        """
+        if not isinstance(web, dict):
+            raise SettingsError("web 配置必须是映射")
+
+        allowed = {
+            "search_provider",
+            "searxng_url",
+            "max_results",
+            "max_queries",
+            "timeout_s",
+            "max_fetch_bytes",
+            "max_fetch_chars",
+            "max_redirects",
+            "allow_private_hosts",
+        }
+        unknown = sorted(set(web) - allowed)
+        if unknown:
+            raise SettingsError(f"web 配置里有不认识的字段：{', '.join(unknown)}")
+
+        cleaned: dict[str, Any] = {}
+        provider = str(web.get("search_provider") or "auto").strip()
+        if provider not in self.WEB_PROVIDERS:
+            raise SettingsError(
+                f"search_provider 只能是 {' / '.join(self.WEB_PROVIDERS)}：{provider}"
+            )
+        cleaned["search_provider"] = provider
+
+        searxng_url = str(web.get("searxng_url") or "").strip()
+        if searxng_url:
+            parsed = urlparse(searxng_url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise SettingsError("searxng_url 必须是 http(s):// 开头的地址")
+        cleaned["searxng_url"] = searxng_url
+
+        def bounded_int(name: str, low: int, high: int, default: int) -> int:
+            try:
+                value = int(web.get(name, default))
+            except (TypeError, ValueError) as exc:
+                raise SettingsError(f"{name} 必须是整数") from exc
+            if not low <= value <= high:
+                raise SettingsError(f"{name} 必须在 {low}–{high} 之间")
+            return value
+
+        cleaned["max_results"] = bounded_int("max_results", 1, 20, 8)
+        cleaned["max_queries"] = bounded_int("max_queries", 1, 10, 10)
+        cleaned["max_redirects"] = bounded_int("max_redirects", 0, 10, 5)
+        cleaned["max_fetch_bytes"] = bounded_int("max_fetch_bytes", 16_384, 20_000_000, 2_000_000)
+        cleaned["max_fetch_chars"] = bounded_int("max_fetch_chars", 1_000, 500_000, 100_000)
+
+        try:
+            timeout_s = float(web.get("timeout_s", 15.0))
+        except (TypeError, ValueError) as exc:
+            raise SettingsError("timeout_s 必须是数字") from exc
+        if not 1.0 <= timeout_s <= 120.0:
+            raise SettingsError("timeout_s 必须在 1–120 秒之间")
+        cleaned["timeout_s"] = timeout_s
+
+        cleaned["allow_private_hosts"] = bool(web.get("allow_private_hosts", False))
+
+        raw = self._read_yaml(self._config_path)
+        plugins = raw.get("plugins")
+        if not isinstance(plugins, dict):
+            plugins = {}
+        entry = plugins.get("tools.web")
+        if not isinstance(entry, dict):
+            entry = {}
+        entry["config"] = cleaned
+        entry.setdefault("enabled", True)
+        plugins["tools.web"] = entry
+        raw["plugins"] = plugins
         return self._commit_yaml(self._config_path, raw, verify=self._verify_config)
 
     # ---------- 写：模型注册表 ----------

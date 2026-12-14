@@ -42,6 +42,7 @@ import type {
   TurnIndexResponse,
   TurnResponse,
   VendorSetting,
+  WebSettings,
 } from './types'
 
 const BASE = '/api/v1'
@@ -196,6 +197,16 @@ export const api = {
 
   createProject: (body: { name?: string; workspace: string; repo_url: string }) =>
     request<Project>('/projects', { method: 'POST', body: JSON.stringify(body) }),
+
+  /** Web 搜索配置（含当前生效后端与密钥是否已配置）。 */
+  getWebSettings: () => request<WebSettings>('/settings/web'),
+
+  /** 写入 Web 搜索配置并重载 tools.web。 */
+  putWebSettings: (web: WebSettings['config']) =>
+    request<SettingsWriteResponse>('/settings/web', {
+      method: 'PUT',
+      body: JSON.stringify({ web }),
+    }),
 
   /** 项目根 AGENTS.md 原文（面板「项目 Agent 配置」）。 */
   getProjectInstructions: (id: string) =>

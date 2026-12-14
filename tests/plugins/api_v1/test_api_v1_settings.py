@@ -430,3 +430,59 @@ async def test_context_windows_can_be_written_per_model(client, tmp_path: Path):
     )
     assert bad.status_code == 400
     assert (tmp_path / "models.yaml").read_bytes() == before
+
+
+async def test_web_settings_round_trip_and_effective_provider(client):
+    """Web 搜索：读默认值、写配置落盘并重载 tools.web、密钥只报是否已配置。"""
+    http, harness, config_path = client
+
+    state = (await http.get("/api/v1/settings/web")).json()
+    assert state["config"]["search_provider"] == "auto"
+    assert state["config"]["searxng_url"] == ""
+    assert state["effective_provider"] == "duckduckgo"  # 没有 key 时的兜底
+    assert state["key_configured"] == {"tavily": False, "brave": False, "serper": False}
+
+    resp = await http.put(
+        "/api/v1/settings/web",
+        json={
+            "web": {
+                "search_provider": "tavily",
+                "searxng_url": "",
+                "max_results": 6,
+                "timeout_s": 12,
+            }
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["write"]["path"] == str(config_path)
+    text = config_path.read_text(encoding="utf-8")
+    assert "tools.web" in text
+    assert "search_provider: tavily" in text
+
+    state = (await http.get("/api/v1/settings/web")).json()
+    assert state["config"]["search_provider"] == "tavily"
+    assert state["config"]["max_results"] == 6
+    assert state["effective_provider"] == "tavily"
+
+    # auto + 有 Tavily 密钥 → 自动选中 tavily
+    await http.put("/api/v1/settings/web", json={"web": {"search_provider": "auto"}})
+    harness.kernel.secrets.set("tavily_api_key", "tvly-test")
+    state = (await http.get("/api/v1/settings/web")).json()
+    assert state["effective_provider"] == "tavily"
+    assert state["key_configured"]["tavily"] is True
+
+
+async def test_web_settings_rejects_bad_values(client):
+    http, _, config_path = client
+    before = config_path.read_text(encoding="utf-8")
+    for payload in (
+        {"search_provider": "google"},
+        {"searxng_url": "ftp://x"},
+        {"max_results": 0},
+        {"timeout_s": 999},
+        {"unknown_field": 1},
+    ):
+        resp = await http.put("/api/v1/settings/web", json={"web": payload})
+        assert resp.status_code == 400, (payload, resp.text)
+    assert config_path.read_text(encoding="utf-8") == before

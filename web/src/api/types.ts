@@ -128,6 +128,24 @@ export interface WorktreeStatusResponse {
   files: WorktreeFile[]
 }
 
+/** Web 搜索/抓取配置（密钥只报是否已配置）。 */
+export interface WebSettings {
+  config: {
+    search_provider: string
+    searxng_url: string
+    max_results: number
+    max_queries: number
+    timeout_s: number
+    max_fetch_bytes: number
+    max_fetch_chars: number
+    max_redirects: number
+    allow_private_hosts: boolean
+  }
+  effective_provider: string
+  key_configured: Record<string, boolean>
+  secret_names: Record<string, string>
+}
+
 /** 整会话的一个轮次（编号是全会话的 1-based 序号）。 */
 export interface TurnIndexItem {
   turn_id: string
