@@ -914,6 +914,21 @@ class MessageOut(BaseModel):
     turn_id: str | None = None
 
 
+class TurnIndexItemOut(BaseModel):
+    turn_id: str
+    index: int
+    first_seq: int
+    last_seq: int
+    message_count: int
+    status: str = "completed"
+    first_user_text: str = ""
+    created_at: str
+
+
+class TurnIndexOut(BaseModel):
+    items: list[TurnIndexItemOut]
+
+
 class MessageListOut(BaseModel):
     items: list[MessageOut] = Field(default_factory=list)
     next_cursor: str | None = None
@@ -2183,6 +2198,22 @@ class Plugin(PluginBase):
                 session_id=session_id, cursor=cursor, before=before, limit=limit
             )
             return MessageListOut(items=items, next_cursor=next_cursor)
+
+        @router.get(
+            "/sessions/{session_id}/turns",
+            response_model=TurnIndexOut,
+            summary="整会话的轮次索引（轮次导航用，不依赖消息分页）",
+            responses=ERROR_RESPONSES,
+        )
+        async def list_turns(
+            request: Request,
+            session_id: str,
+            limit: int = Query(default=500, ge=1, le=2000),
+        ) -> TurnIndexOut:
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            items = self.store.list_turns(session_id=session_id, limit=limit)
+            return TurnIndexOut(items=[TurnIndexItemOut(**item) for item in items])
 
         @router.post(
             "/chat/stream",

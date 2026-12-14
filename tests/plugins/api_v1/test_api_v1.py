@@ -943,3 +943,30 @@ async def test_messages_default_returns_latest_page(client):
         "第0问",
     ]
     assert oldest["next_cursor"] is None
+
+
+async def test_turn_index_covers_whole_session(client):
+    """轮次索引来自整会话：即使消息只取最新一页，编号与列表也不该丢前面的轮次。"""
+    http, _ = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    for index in range(3):
+        await http.post(
+            "/api/v1/chat/stream",
+            json={
+                "session_id": session["id"],
+                "items": [
+                    {"type": "message", "role": "user", "content": [{"type": "text", "text": f"第{index}问"}]}
+                ],
+            },
+        )
+
+    turns = (await http.get(f"/api/v1/sessions/{session['id']}/turns")).json()["items"]
+    assert [item["index"] for item in turns] == [1, 2, 3]
+    assert [item["first_user_text"] for item in turns] == ["第0问", "第1问", "第2问"]
+    assert all(item["status"] == "completed" for item in turns)
+    assert all(item["message_count"] == 2 for item in turns)
+
+    # 最新一页即使只够一轮，索引仍然是 3 条、序号从 1 开始连续
+    latest = (await http.get(f"/api/v1/sessions/{session['id']}/messages", params={"limit": 2})).json()
+    assert len(latest["items"]) == 2
+    assert turns[-1]["turn_id"] == latest["items"][0]["turn_id"]

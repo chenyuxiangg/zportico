@@ -92,6 +92,14 @@ def _message_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _first_text(content: list[Any]) -> str:
+    """取条目里第一段正文（用户消息摘要用）。"""
+    for part in content or []:
+        if isinstance(part, dict) and part.get("type") == "text" and part.get("text"):
+            return str(part["text"]).replace("\n", " ").strip()
+    return ""
+
+
 def _item_dict(row: sqlite3.Row) -> dict[str, Any]:
     """一行 → 规范条目的字典（`Item(**d)` 能直接吃）。"""
     meta = json.loads(row["meta_json"] or "{}") if "meta_json" in row.keys() else {}
@@ -453,6 +461,60 @@ class SessionStore:
             edge = page[0] if backwards else page[-1]
             next_cursor = encode_cursor(str(edge["seq"]), edge["id"])
         return items, next_cursor
+
+    def list_turns(self, *, session_id: str, limit: int = 500) -> list[dict[str, Any]]:
+        """整会话的轮次索引（不依赖消息分页）。
+
+        之前的轮次列表由前端从「已加载的消息」里推出来：一旦只加载了最新一页，
+        更早的轮次就不存在，既无法跳转、编号也会从 1 重新开始。这里直接从库里
+        按 turn_id 聚合，index 是全会话的 1-based 序号。
+        """
+        groups = self._conn.execute(
+            "SELECT turn_id, MIN(seq) AS first_seq, MAX(seq) AS last_seq,"
+            " COUNT(*) AS message_count, MIN(created_at) AS created_at"
+            " FROM messages WHERE session_id = ? AND turn_id IS NOT NULL AND turn_id != ''"
+            " GROUP BY turn_id ORDER BY first_seq ASC LIMIT ?",
+            (session_id, limit),
+        ).fetchall()
+        if not groups:
+            return []
+        texts: dict[str, str] = {}
+        users = self._conn.execute(
+            "SELECT turn_id, content_json FROM messages"
+            " WHERE session_id = ? AND role = 'user' ORDER BY seq ASC",
+            (session_id,),
+        ).fetchall()
+        for row in users:
+            turn_id = row["turn_id"] or ""
+            if turn_id and turn_id not in texts:
+                texts[turn_id] = _first_text(json.loads(row["content_json"] or "[]"))
+        statuses: dict[str, str] = {}
+        assistants = self._conn.execute(
+            "SELECT turn_id, status FROM messages"
+            " WHERE session_id = ? AND role = 'assistant' ORDER BY seq ASC",
+            (session_id,),
+        ).fetchall()
+        for row in assistants:
+            turn_id = row["turn_id"] or ""
+            if turn_id:
+                statuses[turn_id] = str(row["status"] or "completed")
+        items: list[dict[str, Any]] = []
+        for index, row in enumerate(groups, start=1):
+            turn_id = row["turn_id"]
+            summary = texts.get(turn_id, "")
+            items.append(
+                {
+                    "turn_id": turn_id,
+                    "index": index,
+                    "first_seq": int(row["first_seq"]),
+                    "last_seq": int(row["last_seq"]),
+                    "message_count": int(row["message_count"]),
+                    "status": statuses.get(turn_id, "completed"),
+                    "first_user_text": (summary[:80] + "…") if len(summary) > 80 else summary,
+                    "created_at": row["created_at"],
+                }
+            )
+        return items
 
     def last_message_id(self, session_id: str) -> str | None:
         row = self._conn.execute(

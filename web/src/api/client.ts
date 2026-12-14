@@ -39,6 +39,7 @@ import type {
   ToolApproval,
   ToolApprovalListResponse,
   ToolListResponse,
+  TurnIndexResponse,
   TurnResponse,
   VendorSetting,
 } from './types'
@@ -231,6 +232,10 @@ export const api = {
       `/sessions/${encodeURIComponent(id)}${opts.confirm ? '?confirm=true' : ''}`,
       { method: 'DELETE' },
     ),
+
+  /** 整会话轮次索引（轮次导航用；不依赖已加载的消息页）。 */
+  listTurns: (id: string) =>
+    request<TurnIndexResponse>(`/sessions/${encodeURIComponent(id)}/turns`),
 
   /** 会话的 worktree 状态：分支、脏标记、领先提交与变更文件。 */
   getWorktree: (id: string) =>

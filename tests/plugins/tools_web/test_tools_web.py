@@ -215,3 +215,39 @@ async def test_plugin_registers_and_blocks_loopback(tmp_path) -> None:
         assert "web_blocked_url" in result.output
     finally:
         await harness.stop()
+
+
+async def test_fetch_follows_same_site_redirect() -> None:
+    """裸域 → www / http→https 这类同站跳转要放行（volcengine.com → www.volcengine.com）。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://volcengine.com/pricing":
+            return httpx.Response(301, headers={"location": "https://www.volcengine.com/pricing?product=ark"})
+        return httpx.Response(200, headers={"content-type": "text/plain"}, text="price")
+
+    tools = _tools(handler, allow_private_hosts=True)
+    result = await tools.execute("web_fetch", {"url": "https://volcengine.com/pricing"})
+    assert "price" in result.value
+    assert result.meta["url"] == "https://www.volcengine.com/pricing?product=ark"
+
+
+async def test_search_fails_fast_after_backend_timeout() -> None:
+    """同一后端超时后，短时间内再调用直接报错，不再每次等满超时。"""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        raise httpx.ConnectTimeout("boom", request=request)
+
+    tools = _tools(handler, allow_private_hosts=True, timeout_s=0.5)
+    with pytest.raises(ValueError) as first:
+        await tools.execute("web_search", {"queries": ["hello"]})
+    assert "web_search_unavailable" in str(first.value)
+
+    with pytest.raises(ValueError) as second:
+        await tools.execute("web_search", {"queries": ["hello again"]})
+    assert "web_search_unavailable" in str(second.value)
+    # 第二次没有再打网络：只有第一次真正请求过
+    assert calls["n"] == 1
+    # 错误里要给出替代方案，模型才不会反复重试
+    assert "web_fetch" in str(second.value)
