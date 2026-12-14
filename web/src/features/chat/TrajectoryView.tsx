@@ -369,6 +369,7 @@ function statusLabel(status: string): string {
   if (status === 'completed') return '完成'
   if (status === 'failed') return '失败'
   if (status === 'cancelled') return '已取消'
+  if (status === 'interrupted') return '已中断'
   return status
 }
 
@@ -387,4 +388,3 @@ function primaryArg(arguments_: Record<string, unknown>): string {
   }
   return ''
 }
-

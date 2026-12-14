@@ -301,6 +301,13 @@ class SettingsWriter:
         if turn_cost < 0:
             raise SettingsError("max_turn_cost 必须是 0（不限制）或正数")
 
+        detached_tokens = int(cleaned.get("detached_max_turn_input_tokens") or 0)
+        if detached_tokens < 0:
+            raise SettingsError("detached_max_turn_input_tokens 必须是 0（不额外限制）或正整数")
+        detached_cost = float(cleaned.get("detached_max_turn_cost") or 0.0)
+        if detached_cost < 0:
+            raise SettingsError("detached_max_turn_cost 必须是 0（不额外限制）或正数")
+
 
         raw = self._read_yaml(self._config_path)
         raw["agent"] = cleaned

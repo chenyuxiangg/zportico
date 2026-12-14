@@ -30,7 +30,9 @@ const SEARCH_THRESHOLD = 8
 /** 状态点：只有异常状态才用颜色，正常轮保持中性。 */
 function statusTone(status: string): string {
   if (status === 'failed') return 'text-bad'
-  if (status === 'stopped' || status === 'cancelled') return 'text-warn'
+  if (status === 'stopped' || status === 'cancelled' || status === 'interrupted') {
+    return 'text-warn'
+  }
   if (status === 'streaming') return 'text-accent'
   return 'text-ink-3'
 }

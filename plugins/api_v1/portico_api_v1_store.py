@@ -1005,6 +1005,66 @@ class SessionStore:
         ).fetchall()
         return [_event_dict(row) for row in rows]
 
+    def turn_start_stream_seq(self, session_id: str, turn_id: str) -> int | None:
+        """该轮在同步流里的起点（最小的 stream_seq）；没有事件时返回 None。
+
+        前端恢复连接时要从这一轮的**开头**重放，而不是从当前游标往后——
+        中间掉线期间的帧不会再补发，只能按轮重放。
+        """
+        row = self._conn.execute(
+            "SELECT MIN(stream_seq) FROM session_events WHERE session_id = ? AND turn_id = ?",
+            (session_id, turn_id),
+        ).fetchone()
+        value = row[0] if row is not None else None
+        return int(value) if value is not None else None
+
+    def turn_max_seq(self, session_id: str, turn_id: str) -> int:
+        """该轮已有事件的最大 seq（没有则 0）；对账补行时接在它后面。"""
+        row = self._conn.execute(
+            "SELECT MAX(seq) FROM session_events WHERE session_id = ? AND turn_id = ?",
+            (session_id, turn_id),
+        ).fetchone()
+        value = row[0] if row is not None else None
+        return int(value) if value is not None else 0
+
+    def unfinished_turns(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        """有 `turn.context` 但没有 `turn.end` 的轮次：进程重启留下的半轮。
+
+        轨迹事件是轮末批量落库的，进程半路挂掉时通常连 `turn.start` 都没有，
+        只有逐条落库的 `turn.context`/增量事件，所以对账锚点选 `turn.context`。
+        """
+        rows = self._conn.execute(
+            "SELECT c.session_id AS session_id, c.turn_id AS turn_id,"
+            " MAX(c.created_at) AS created_at"
+            " FROM session_events c"
+            " WHERE c.type = 'turn.context'"
+            "   AND NOT EXISTS ("
+            "       SELECT 1 FROM session_events e"
+            "       WHERE e.session_id = c.session_id AND e.turn_id = c.turn_id"
+            "         AND e.type = 'turn.end'"
+            "   )"
+            " GROUP BY c.session_id, c.turn_id"
+            " ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                "session_id": row["session_id"],
+                "turn_id": row["turn_id"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def turn_has_assistant(self, session_id: str, turn_id: str) -> bool:
+        """这一轮是否已经有助手条目（哪怕是 cancelled）。"""
+        row = self._conn.execute(
+            "SELECT 1 FROM messages WHERE session_id = ? AND turn_id = ?"
+            " AND role = 'assistant' LIMIT 1",
+            (session_id, turn_id),
+        ).fetchone()
+        return row is not None
+
     def turn_ids(self, session_id: str) -> list[str]:
         """会话里出现过的生成轮次，按时间升序。"""
         rows = self._conn.execute(

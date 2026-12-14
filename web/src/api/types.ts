@@ -330,6 +330,10 @@ export interface AgentSettingsResponse {
   max_turn_input_tokens: number
   /** 单轮费用预算（币种由计量配置决定）；0 = 不限制。 */
   max_turn_cost: number
+  /** 掉线（页面挂起/断网）后的输入 token 预算；0 = 不额外限制。 */
+  detached_max_turn_input_tokens: number
+  /** 掉线后的费用预算；0 = 不额外限制。与全局预算取更严的那个。 */
+  detached_max_turn_cost: number
   command_timeout_s: number
   max_output_chars: number
   allow_bash_sandbox: boolean

@@ -22,6 +22,8 @@ import signal
 import sqlite3
 import time
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from dataclasses import field as dc_field
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
@@ -104,6 +106,11 @@ SYNC_HEARTBEAT_S = 15.0
 SYNC_CATCHUP_LIMIT = 500
 #: `after` 落后超过这么多行就拒绝接流，让客户端先走分页补齐。
 SYNC_LAG_THRESHOLD = 20_000
+#: 一个附着读者的待发帧上限。超过说明客户端读得太慢：断开它（从同步流补齐），
+#: 而不是把生成卡在一条写不动的连接上。
+READER_QUEUE_LIMIT = 1_024
+#: 启动对账补的助手条目正文。
+INTERRUPTED_NOTICE = "（服务端重启，这一轮被中断。已完成的改动与工具结果都已保留；需要的话回复「继续」。）"
 #: 同步通道默认只推「对话可见」的事件；轨迹事件体量大且轮末才落库，
 #: 历史缺口一律走 `/events` 分页补。
 SYNC_DEFAULT_TYPES = (
@@ -150,6 +157,86 @@ TURN_EVENT_TYPES = {
     "tool.completed": "tool.result",
     "turn.end": "turn.end",
 }
+
+@dataclass(eq=False)
+class _TurnReader:
+    """一个正在读这一轮的 HTTP 连接。"""
+
+    queue: asyncio.Queue[bytes | None]
+    overflow: bool = False
+
+
+@dataclass
+class _TurnStream:
+    """一轮生成的「生成者」与「读者」分离后的运行态。
+
+    生成跑在后台 task 里，HTTP 响应体只是读者；断连只减少读者，不取消生成。
+    没有读者时**不缓冲任何帧**（只落盘），恢复走同步流按轮重放。
+    """
+
+    request_id: str
+    session_id: str
+    generation_id: str
+    readers: set[_TurnReader] = dc_field(default_factory=set)
+    finished: bool = False
+    task: asyncio.Task[None] | None = None
+
+    @property
+    def detached(self) -> bool:
+        """还在跑但一个读者都没有。"""
+        return not self.finished and not self.readers
+
+    def attach(self) -> _TurnReader:
+        reader = _TurnReader(queue=asyncio.Queue())
+        self.readers.add(reader)
+        return reader
+
+    def detach(self, reader: _TurnReader) -> None:
+        self.readers.discard(reader)
+        with contextlib.suppress(asyncio.QueueFull):
+            reader.queue.put_nowait(None)
+
+    def fanout(self, chunk: bytes) -> None:
+        """把编码后的帧发给读者；没人看就直接丢（只落盘，不占内存）。"""
+        for reader in list(self.readers):
+            if reader.queue.qsize() >= READER_QUEUE_LIMIT:
+                # 读得太慢：断开它，让客户端走同步流补齐，生成不背这个包袱。
+                reader.overflow = True
+                self.readers.discard(reader)
+                with contextlib.suppress(asyncio.QueueFull):
+                    reader.queue.put_nowait(None)
+                continue
+            reader.queue.put_nowait(chunk)
+
+    def close(self) -> None:
+        self.finished = True
+        for reader in list(self.readers):
+            with contextlib.suppress(asyncio.QueueFull):
+                reader.queue.put_nowait(None)
+        self.readers.clear()
+
+
+class DetachedBudget:
+    """`turn_budget` 能力：管线在每轮模型调用前问一句「这一轮还有人看吗」。
+
+    没有读者（页面挂起/断网）时返回掉线预算；有读者时返回 None，用全局预算。
+    掉线预算为 0 表示不额外收紧（用户自己决定，见设置页）。
+    """
+
+    def __init__(self, plugin: Any) -> None:
+        self._plugin = plugin
+
+    def detached_limits(self, req: CanonicalRequest) -> tuple[int, float] | None:
+        run = self._plugin._runs_by_request.get(req.id)
+        if run is None or not run.detached:
+            return None
+        agent = getattr(self._plugin._ctx.runtime.config, "agent", None)
+        tokens = int(getattr(agent, "detached_max_turn_input_tokens", 0) or 0)
+        cost = float(getattr(agent, "detached_max_turn_cost", 0.0) or 0.0)
+        if tokens <= 0 and cost <= 0:
+            return None
+        return tokens, cost
+
 
 # ---------- 通用小工具 ----------
 
@@ -827,6 +914,10 @@ class AgentSettingsOut(BaseModel):
     max_turn_input_tokens: int = 0
     #: 单轮费用预算（币种由 meter 的 pricing.currency 决定）；0 = 不限制。
     max_turn_cost: float = 0.0
+    #: 掉线（页面挂起/断网、没有读者）后的输入 token 预算；0 = 不额外限制。
+    detached_max_turn_input_tokens: int = 0
+    #: 掉线后的费用预算；0 = 不额外限制。与全局预算取更严的那个。
+    detached_max_turn_cost: float = 0.0
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     allow_bash_sandbox: bool = True
@@ -1275,8 +1366,13 @@ class Plugin(PluginBase):
         self._pending: dict[str, dict[str, Any]] = {}
         #: 会话 → 正在跑的请求（request_id 与承载它的 asyncio.Task），供 /chat/stop 用。
         self._running: dict[str, dict[str, Any]] = {}
+        #: 生成轮 → 运行态（读者集合）。断连后仍留在这里，供 resume/status 查。
+        self._streams: dict[str, _TurnStream] = {}
+        #: request_id → 运行态；管线预算门用它判断「这一轮还有没有读者」。
+        self._runs_by_request: dict[str, _TurnStream] = {}
         #: 收件箱派发器：会话空闲时由网关自己开下一轮。
         self._runner = SessionRunner(self)
+        self._stopping = False
         #: 会话同步流的等待器：写入后 set 全部，订阅者自己从库里读增量。
         #: 用 Event 而不是 per-client 队列——慢客户端只会变慢，不会丢帧。
         self._waiters: dict[str, set[asyncio.Event]] = {}
@@ -1287,6 +1383,7 @@ class Plugin(PluginBase):
 
     async def setup(self, ctx: Any) -> None:
         self._ctx = ctx
+        self._stopping = False
         self._router = self._build_router()
         # 先挂载：内核在 startup(app) 里先绑定应用再启动插件，这里拿不到应用就明确失败
         try:
@@ -1313,6 +1410,8 @@ class Plugin(PluginBase):
         ctx.capabilities.provide("endpoint", self)
         # 收件箱：正在生成时排队的消息 + step 边界的插话
         ctx.capabilities.provide("session_inbox", SessionInboxService(self), priority=50)
+        # 单轮预算：掉线后自动收紧（0 = 用户不额外限制）
+        ctx.capabilities.provide("turn_budget", DetachedBudget(self), priority=50)
         # agent 侧发布工具（需要人工审批）：让自开发流程能自己走到 push + tag。
         ctx.capabilities.provide("tool_provider", ReleaseToolProvider(self), priority=60)
         ctx.events.subscribe("llm.completed", self._on_llm_completed)
@@ -1323,8 +1422,24 @@ class Plugin(PluginBase):
             ctx.events.subscribe(event_name, self._on_turn_event)
         # 压缩留痕：被裁掉的内容模型这一轮没看到，但要能查到
         ctx.events.subscribe("context.compacted", self._on_context_compacted)
+        # 进程重启对账：有 turn.context 没有 turn.end 的轮次补 interrupted
+        self._reconcile_interrupted()
 
     async def teardown(self) -> None:
+        self._stopping = True
+        tasks = [
+            entry["task"]
+            for entry in list(self._running.values())
+            if entry.get("task") is not None and not entry["task"].done()
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(*tasks, return_exceptions=True)
+        self._running.clear()
+        self._streams.clear()
+        self._runs_by_request.clear()
         self._pending.clear()
         self._resume_claims.clear()
         for events in self._waiters.values():
@@ -1339,6 +1454,50 @@ class Plugin(PluginBase):
             self._conn = None
         self._store = None
         self._router = None
+
+    def _reconcile_interrupted(self) -> None:
+        """启动对账：进程重启丢掉的内存轮次，在库里补成 `interrupted`。
+
+        崩溃时 `_record_events` 的 finally 没跑，轨迹事件（含 turn.end）整批丢失；
+        但 turn.context 与增量事件是逐条落库的，所以用它当锚点。只补一次：
+        补过 turn.end 的轮次下次不会再被查出来。
+        """
+        try:
+            rows = self.store.unfinished_turns(limit=200)
+        except Exception as exc:  # noqa: BLE001 - 对账失败不能挡住服务启动
+            LOGGER.warning("启动对账查询失败：%s", exc)
+            return
+        for row in rows:
+            session_id = str(row["session_id"])
+            turn_id = str(row["turn_id"])
+            if self.store.get_session(session_id) is None:
+                continue
+            try:
+                if not self.store.turn_has_assistant(session_id, turn_id):
+                    self.store.add_message(
+                        session_id=session_id,
+                        role="assistant",
+                        content=[{"type": "text", "text": INTERRUPTED_NOTICE}],
+                        parent_id=self.store.last_message_id(session_id),
+                        status="interrupted",
+                        turn_id=turn_id,
+                    )
+                self.store.append_event(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    seq=self.store.turn_max_seq(session_id, turn_id) + 1,
+                    type="turn.end",
+                    payload={
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "status": "interrupted",
+                        "synthesized": True,
+                        "reason": "startup_reconcile",
+                    },
+                )
+                LOGGER.info("启动对账：%s/%s 标记为 interrupted", session_id, turn_id)
+            except Exception as exc:  # noqa: BLE001 - 单轮失败不影响其他轮
+                LOGGER.warning("启动对账写入失败 %s/%s：%s", session_id, turn_id, exc)
 
     def routes(self) -> list[tuple[str, Any]]:
         """endpoint 能力的接口：返回 [(prefix, router)]。"""
@@ -2634,6 +2793,8 @@ class Plugin(PluginBase):
             active = running is not None and task is not None and not task.done()
             if not active:
                 self._running.pop(session_id, None)
+            run = (running or {}).get("run") if active else None
+            generation_id = run.generation_id if run is not None else None
             # 消息计数与最后一轮 id：后台跑的轮次可能在两次轮询之间就结束，
             # 前端靠这两个值判断「有新内容」，避免界面停在旧消息上。
             count, last_turn = self.store.message_stats(session_id)
@@ -2641,6 +2802,15 @@ class Plugin(PluginBase):
                 "session_id": session_id,
                 "running": active,
                 "request_id": (running or {}).get("request_id") if active else None,
+                "running_generation_id": generation_id,
+                # 无人附着（页面挂起/断网）：生成仍在跑，前端恢复时按轮重放。
+                "detached": bool(run.detached) if run is not None else False,
+                # 这一轮在同步流里的起点：恢复时从它前一条开始订阅，整轮重放。
+                "running_turn_start_seq": (
+                    self.store.turn_start_stream_seq(session_id, generation_id)
+                    if generation_id
+                    else None
+                ),
                 "message_count": count,
                 "last_turn_id": last_turn,
                 # 同步通道的起点：首次订阅用它跳过历史（历史由消息接口补齐）
@@ -2756,6 +2926,8 @@ class Plugin(PluginBase):
                 worktrees_root=agent.worktrees_root,
                 max_turn_input_tokens=agent.max_turn_input_tokens,
                 max_turn_cost=agent.max_turn_cost,
+                detached_max_turn_input_tokens=agent.detached_max_turn_input_tokens,
+                detached_max_turn_cost=agent.detached_max_turn_cost,
                 command_timeout_s=agent.command_timeout_s,
                 max_output_chars=agent.max_output_chars,
                 allow_bash_sandbox=agent.allow_bash_sandbox,
@@ -3288,7 +3460,16 @@ class Plugin(PluginBase):
                         "workspace": session.get("workspace"),
                     },
                 )
-                default_blocks = assembly.sections
+                # 注册表只管它自己注册的 section；`build_prompt_plan` 生成的 per-tool
+                # guidance 不能丢——否则模型看不到「用 read 而不是 cat/sed」这类规则。
+                default_blocks = list(assembly.sections)
+                known = {block.name for block in default_blocks}
+                default_blocks.extend(
+                    block
+                    for block in prompt_plan.system_blocks
+                    if block.name.startswith("tool:") and block.name not in known
+                )
+                default_blocks.sort(key=lambda block: (block.order, block.name))
                 if request_tools:
                     request_tools = registry.order_tools(request_tools)
             else:
@@ -3494,28 +3675,72 @@ class Plugin(PluginBase):
         except TypeError:  # 兼容不认 context 的编码器实现
             frames = encoder.encode(recorded, generation_id=generation_id)
 
-        async def body() -> AsyncIterator[bytes]:
-            """把这一轮登记为「正在跑」，供 /chat/stop 定位并取消。
+        # 生成搬进后台 task：HTTP 响应体只是读者。客户端断开（iOS 切后台、
+        # 锁屏、断网）只减少读者，/chat/stop 才是唯一的取消入口。
+        run = _TurnStream(
+            request_id=request_id,
+            session_id=session_id,
+            generation_id=generation_id,
+        )
+        self._streams[generation_id] = run
+        self._runs_by_request[request_id] = run
+        self._running[session_id] = {"request_id": request_id, "task": None, "run": run}
+        task = asyncio.create_task(self._pump(run, frames))
+        run.task = task
+        self._running[session_id]["task"] = task
+        # 先把首个读者挂上，再让泵开跑：否则 session.started 可能在被迭代前就被丢掉。
+        reader = run.attach()
+        self._set_replay_buffering(run, True)
 
-            真正的执行就在这个 task 里：取消它 = 取消上游模型流与工具循环。
-            """
-            task = asyncio.current_task()
-            self._running[session_id] = {"request_id": request_id, "task": task}
+        async def body() -> AsyncIterator[bytes]:
+            """读者：从后台 task 的帧队列里取数据；断开只 detach，不取消生成。"""
             try:
-                async for chunk in self._sse_body(frames, recorded):
+                while True:
+                    chunk = await reader.queue.get()
+                    if chunk is None:
+                        break
                     yield chunk
             finally:
-                entry = self._running.get(session_id)
-                if entry is not None and entry.get("request_id") == request_id:
-                    self._running.pop(session_id, None)
-                # 本轮结束后看看收件箱里有没有排队的：有就由网关直接开下一轮
-                self._runner.kick(session_id)
+                run.detach(reader)
+                # 正常结束不关缓冲（保留轮末回放）；只有断连才关，掉线后只落盘。
+                if not run.finished and not run.readers:
+                    self._set_replay_buffering(run, False)
 
         return StreamingResponse(
             body(),
             status_code=200,
             headers=_sse_headers(request_id, generation_id),
         )
+
+    async def _pump(self, run: _TurnStream, frames: Any) -> None:
+        """后台消费编码器：读者在就发，没人看就丢；落库与生成不受连接影响。"""
+        try:
+            async for chunk in frames:
+                run.fanout(chunk)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - 生成失败已在事件流里体现，这里只记日志
+            LOGGER.exception("生成轮异常退出：%s", run.generation_id)
+        finally:
+            run.close()
+            if self._streams.get(run.generation_id) is run:
+                self._streams.pop(run.generation_id, None)
+            if self._runs_by_request.get(run.request_id) is run:
+                self._runs_by_request.pop(run.request_id, None)
+            entry = self._running.get(run.session_id)
+            if entry is not None and entry.get("request_id") == run.request_id:
+                self._running.pop(run.session_id, None)
+            # 本轮结束后看看收件箱里有没有排队的：有就由网关直接开下一轮
+            if not self._stopping:
+                self._runner.kick(run.session_id)
+
+    def _set_replay_buffering(self, run: _TurnStream, enabled: bool) -> None:
+        """有读者才留回放帧；掉线后只落盘（会话同步流按轮重放）。"""
+        encoder = self._ctx.capabilities.get("stream_encoder") if self._ctx else None
+        setter = getattr(encoder, "set_buffering", None)
+        if callable(setter):
+            with contextlib.suppress(Exception):
+                setter(run.generation_id, enabled)
 
     async def _record_events(
         self,
@@ -3697,24 +3922,47 @@ class Plugin(PluginBase):
                     last_event_id = int(raw.strip())
                 except ValueError as exc:
                     raise InvalidRequest(f"Last-Event-ID 非法：{raw}") from exc
+        run = self._streams.get(generation_id)
+        if run is not None and not run.finished:
+            # 生成还在跑：接回活流，而不是回一次性快照（快照永远补不出 done）。
+            replay = (
+                encoder.replay(generation_id, last_event_id)
+                if last_event_id is not None
+                else None
+            )
+            if replay is None:
+                return self._stream_expired(
+                    request_id, generation_id, last_event_id, retryable=True
+                )
+            reader = run.attach()
+            self._set_replay_buffering(run, True)
+
+            async def resumed_body() -> AsyncIterator[bytes]:
+                try:
+                    for frame in replay:
+                        yield frame
+                    while True:
+                        chunk = await reader.queue.get()
+                        if chunk is None:
+                            break
+                        yield chunk
+                finally:
+                    run.detach(reader)
+                    if not run.finished and not run.readers:
+                        self._set_replay_buffering(run, False)
+
+            return StreamingResponse(
+                resumed_body(),
+                status_code=200,
+                headers=_sse_headers(request_id, generation_id),
+            )
         replay = getattr(encoder, "replay", None)
         frames = None
         if replay is not None and last_event_id is not None:
             frames = replay(generation_id, last_event_id)
         if frames is None:
-            frame = _sse_frame(
-                "error",
-                {
-                    "code": "stream_expired",
-                    "message": "流缓冲已过期或生成不存在，请重新生成",
-                    "retryable": False,
-                },
-                event_id=(last_event_id or 0) + 1,
-            )
-            return Response(
-                content=frame,
-                status_code=200,
-                headers=_sse_headers(request_id, generation_id),
+            return self._stream_expired(
+                request_id, generation_id, last_event_id, retryable=False
             )
         return Response(
             content=b"".join(frames),
@@ -3722,18 +3970,32 @@ class Plugin(PluginBase):
             headers=_sse_headers(request_id, generation_id),
         )
 
-    async def _sse_body(self, frames: Any, events: Any) -> AsyncIterator[bytes]:
-        """把编码器输出成响应体；客户端断开时务必关闭编码器与上游生成器。"""
-        try:
-            async for chunk in frames:
-                yield chunk
-        finally:
-            with contextlib.suppress(BaseException):
-                await frames.aclose()
-            close = getattr(events, "aclose", None)
-            if close is not None:
-                with contextlib.suppress(BaseException):
-                    await close()
+    def _stream_expired(
+        self,
+        request_id: str,
+        generation_id: str,
+        last_event_id: int | None,
+        *,
+        retryable: bool,
+    ) -> Response:
+        frame = _sse_frame(
+            "error",
+            {
+                "code": "stream_expired",
+                "message": (
+                    "流缓冲已过期或生成不存在；这一轮仍在跑的话，请改用会话同步流补齐"
+                    if retryable
+                    else "流缓冲已过期或生成不存在，请重新生成"
+                ),
+                "retryable": retryable,
+            },
+            event_id=(last_event_id or 0) + 1,
+        )
+        return Response(
+            content=frame,
+            status_code=200,
+            headers=_sse_headers(request_id, generation_id),
+        )
 
     # ---------- 用量 ----------
 

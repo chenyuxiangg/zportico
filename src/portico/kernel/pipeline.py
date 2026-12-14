@@ -451,6 +451,29 @@ class ChatPipeline:
         agent = getattr(self._k.config, "agent", None)
         max_tokens = int(getattr(agent, "max_turn_input_tokens", 0) or 0)
         max_cost = float(getattr(agent, "max_turn_cost", 0.0) or 0.0)
+        detached_budget = False
+        # 掉线（这一轮没有读者）时，由 api.v1 给出更紧的预算；只能收紧不能放宽。
+        resolver = getattr(self._k.capabilities.get("turn_budget"), "detached_limits", None)
+        if callable(resolver):
+            try:
+                override = resolver(req)
+            except Exception as exc:  # noqa: BLE001 - 预算查询失败不该打断生成
+                self._k.logger.warning("读取掉线预算失败：%s", exc)
+                override = None
+            if isinstance(override, tuple) and len(override) == 2:
+                with contextlib.suppress(TypeError, ValueError):
+                    tokens_override = int(override[0] or 0)
+                    cost_override = float(override[1] or 0.0)
+                    if tokens_override > 0:
+                        max_tokens = (
+                            min(max_tokens, tokens_override) if max_tokens > 0 else tokens_override
+                        )
+                        detached_budget = True
+                    if cost_override > 0:
+                        max_cost = (
+                            min(max_cost, cost_override) if max_cost > 0 else cost_override
+                        )
+                        detached_budget = True
         if max_tokens <= 0 and max_cost <= 0:
             return None
         usage = turn.usage
@@ -481,6 +504,12 @@ class ChatPipeline:
             limits.append(f"输入 {max_tokens:,} token")
         if max_cost > 0:
             limits.append(self._money(max_cost, currency))
+        if detached_budget:
+            lines.append("")
+            lines.append(
+                "这一轮没有页面在连接（挂起/断网），已按**掉线预算**收紧；"
+                "回到前台继续时可恢复原来的上限。"
+            )
         lines.append(
             f"**这一轮花了**：{rounds} 轮模型调用 / {elapsed_s // 60} 分 {elapsed_s % 60} 秒；"
             f"输入 {usage.input_tokens:,} token（其中缓存命中 {usage.cached_tokens:,}）、"
@@ -529,6 +558,7 @@ class ChatPipeline:
             "cost": cost,
             "currency": currency,
             "limits": {"max_input_tokens": max_tokens, "max_cost": max_cost},
+            "detached": detached_budget,
             "files": files,
             "steps": steps,
             "report": report,

@@ -12,6 +12,7 @@
 - zgraph（graph_framework）复用评估：[`docs/zgraph-assessment.md`](docs/zgraph-assessment.md)
 - zgraph 直接集成方案：[`docs/zgraph-integration.md`](docs/zgraph-integration.md)
 - Token 成本治理（窗口/压缩/单轮预算/定价）：[`docs/token-cost.md`](docs/token-cost.md)
+- 线上「只思考不写代码」复盘与生成解耦方案：[`docs/postmortem-2026-12-15-stalled-turn.md`](docs/postmortem-2026-12-15-stalled-turn.md)
 
 ## 部署（Docker / Linux）
 

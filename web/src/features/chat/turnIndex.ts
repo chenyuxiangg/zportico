@@ -144,6 +144,8 @@ export function turnStatusLabel(status: string): string {
       return '已停止'
     case 'streaming':
       return '生成中'
+    case 'interrupted':
+      return '已中断'
     default:
       return status || '完成'
   }

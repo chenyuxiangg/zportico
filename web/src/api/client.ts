@@ -292,6 +292,12 @@ export const api = {
       session_id: string
       running: boolean
       request_id: string | null
+      /** 正在跑的这一轮的 generation_id；恢复时按轮重放。 */
+      running_generation_id?: string | null
+      /** 无人附着（页面挂起/断网）但仍继续生成。 */
+      detached?: boolean
+      /** 这一轮在同步流里的起点；重放从它前一条开始。 */
+      running_turn_start_seq?: number | null
       message_count?: number
       last_turn_id?: string | null
       latest_stream_seq?: number

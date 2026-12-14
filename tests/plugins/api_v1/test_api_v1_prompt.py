@@ -153,6 +153,8 @@ async def test_workspace_session_gets_system_sections_and_context_items(client, 
     assert "deployment:persona-prefix" in names
     assert "agent:behavior" in names
     assert "runtime:context" in names
+    # 注册表装配不能吞掉 per-tool guidance（线上事故里模型没看到 read/bash 规则）
+    assert any(name.startswith("tool:") for name in names)
     # AGENTS.md 不再是 system block，而是 user 消息
     assert "instructions" not in names
     runtime_text = "\n".join(b.text for b in req.system_blocks if b.name == "runtime:context")

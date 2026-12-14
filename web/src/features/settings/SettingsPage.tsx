@@ -205,6 +205,8 @@ export function SettingsPage({
     worktreesRoot: string
     maxTurnTokens: string
     maxTurnCost: string
+    detachedTurnTokens: string
+    detachedTurnCost: string
     allowBash: boolean
     bashSandbox: 'auto' | 'bwrap' | 'none'
     sandboxNetwork: boolean
@@ -231,6 +233,8 @@ export function SettingsPage({
       worktreesRoot: agent.worktrees_root,
       maxTurnTokens: String(agent.max_turn_input_tokens ?? 0),
       maxTurnCost: String(agent.max_turn_cost ?? 0),
+      detachedTurnTokens: String(agent.detached_max_turn_input_tokens ?? 0),
+      detachedTurnCost: String(agent.detached_max_turn_cost ?? 0),
       allowBash: agent.allow_bash_sandbox,
       bashSandbox: agent.bash_sandbox ?? 'auto',
       sandboxNetwork: agent.sandbox_network ?? true,
@@ -704,6 +708,16 @@ export function SettingsPage({
                         setError('单轮费用预算必须是 0（不限制）或正数')
                         return
                       }
+                      const detachedTokens = Number(agentDraft.detachedTurnTokens || 0)
+                      if (!Number.isInteger(detachedTokens) || detachedTokens < 0) {
+                        setError('掉线 token 预算必须是 0（不额外限制）或正整数')
+                        return
+                      }
+                      const detachedCost = Number(agentDraft.detachedTurnCost || 0)
+                      if (!Number.isFinite(detachedCost) || detachedCost < 0) {
+                        setError('掉线费用预算必须是 0（不额外限制）或正数')
+                        return
+                      }
                       const base = agentQuery.data
                       if (!base) return
                       void run(async () => {
@@ -714,6 +728,8 @@ export function SettingsPage({
                           worktrees_root: agentDraft.worktreesRoot.trim(),
                           max_turn_input_tokens: turnTokens,
                           max_turn_cost: turnCost,
+                          detached_max_turn_input_tokens: detachedTokens,
+                          detached_max_turn_cost: detachedCost,
                           allow_bash_sandbox: agentDraft.allowBash,
                           bash_sandbox: agentDraft.bashSandbox,
                           sandbox_network: agentDraft.sandboxNetwork,
@@ -759,7 +775,7 @@ export function SettingsPage({
                         />
                       </div>
                     </div>
-                    <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-3">
+                    <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2 lg:grid-cols-3">
                       <Field
                         label="单轮 token 预算（0 = 不限制）"
                         type="number"
@@ -776,6 +792,25 @@ export function SettingsPage({
                         step="0.01"
                         value={agentDraft.maxTurnCost}
                         onChange={(value) => setAgentDraft({ ...agentDraft, maxTurnCost: value })}
+                      />
+                      <Field
+                        label="掉线 token 预算（0 = 不额外限制）"
+                        type="number"
+                        min={0}
+                        value={agentDraft.detachedTurnTokens}
+                        onChange={(value) =>
+                          setAgentDraft({ ...agentDraft, detachedTurnTokens: value })
+                        }
+                      />
+                      <Field
+                        label="掉线费用预算（0 = 不额外限制）"
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={agentDraft.detachedTurnCost}
+                        onChange={(value) =>
+                          setAgentDraft({ ...agentDraft, detachedTurnCost: value })
+                        }
                       />
                       <label className="flex h-8 items-center gap-2 text-13 text-ink-2">
                         <input

@@ -49,6 +49,18 @@ export interface UseSessionSyncOptions {
   /** 是否暂停订阅（例如本端正在流式生成，帧已由 POST 通道提供）。 */
   enabled?: boolean
   /**
+   * 强制重订阅的序号。页面从后台回来、需要从某一轮开头重放时 +1：
+   * 订阅会按 localStorage 游标重新连（调用方先把游标改成该轮起点）。
+   */
+  resyncKey?: number
+  /** 这一轮在同步流里结束（done / turn.cancelled）时调用。 */
+  onFinished?: () => void
+  /**
+   * 忽略 localRequestId 的去重。页面从后台回来时，这一轮本来就是「自己的」，
+   * 但正文必须靠同步流整轮重放，不能因为 request_id 相同就跳过。
+   */
+  ignoreLocalRequestId?: boolean
+  /**
    * 服务端是否真的在生成。只有为真时才把帧折叠成界面状态：
    * 否则接入时的历史回放会把旧轮次重放成「正在生成」。
    */
@@ -63,6 +75,9 @@ export function useSessionSync(options: UseSessionSyncOptions): void {
     localRequestId,
     latestStreamSeq,
     enabled = true,
+    resyncKey = 0,
+    onFinished,
+    ignoreLocalRequestId = false,
     remoteRunning = false,
   } = options
   const onRefreshRef = useRef(onRefresh)
@@ -73,6 +88,10 @@ export function useSessionSync(options: UseSessionSyncOptions): void {
   localRequestIdRef.current = localRequestId
   const remoteRunningRef = useRef(remoteRunning)
   remoteRunningRef.current = remoteRunning
+  const onFinishedRef = useRef(onFinished)
+  onFinishedRef.current = onFinished
+  const ignoreLocalRef = useRef(ignoreLocalRequestId)
+  ignoreLocalRef.current = ignoreLocalRequestId
 
   useEffect(() => {
     if (!sessionId || !enabled) return undefined
@@ -82,8 +101,11 @@ export function useSessionSync(options: UseSessionSyncOptions): void {
     const handle = (frame: SSEFrame) => {
       const id = Number(frame.id)
       if (Number.isFinite(id)) saveCursor(sessionId, id)
-      const decision = decideSyncFrame(frame, { localRequestId: localRequestIdRef.current })
+      const decision = decideSyncFrame(frame, {
+        localRequestId: ignoreLocalRef.current ? null : localRequestIdRef.current,
+      })
       if (decision.refresh) onRefreshRef.current()
+      if (decision.finished && remoteRunningRef.current) onFinishedRef.current?.()
       // 只有服务端确实在生成时才折叠；历史回放（补游标）只刷新，不重放成实时状态
       if (!decision.fold || !remoteRunningRef.current) return
       const event = decodeFrame(frame)
@@ -98,5 +120,5 @@ export function useSessionSync(options: UseSessionSyncOptions): void {
     return () => controller.abort()
     // latestStreamSeq 只用于「第一次订阅」的起点，变化不重连
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, enabled])
+  }, [sessionId, enabled, resyncKey])
 }
