@@ -55,6 +55,7 @@ import { readScrollAnchor, useScrollAnchorStore } from './scrollAnchorStore'
 import type { TurnJumpRequest } from './useTurnNav'
 import { UsageView } from './UsageView'
 import { useChatStream } from './useChatStream'
+import { useSessionSync } from './useSessionSync'
 import { SettingsPage } from '../settings/SettingsPage'
 import { GraphModelsDialog } from '../graph/GraphModelsDialog'
 
@@ -220,7 +221,7 @@ export function ChatPage() {
   const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.settings })
   const secretNames = (settingsQuery.data?.secrets ?? []).map((secret) => secret.name)
 
-  const { state, send, decideTool, stop, reset, isStreaming } = useChatStream({
+  const { state, send, decideTool, stop, reset, dispatchEvent, isStreaming } = useChatStream({
     onSettled: () => {
       // 一轮结束后所有会被这一轮改动的服务端视图都要失效：
       // 轨迹/用量按 turn 聚合，文件树与 Worktree 会被工具写入改掉。
@@ -243,6 +244,31 @@ export function ChatPage() {
       }
     },
   })
+  // 会话同步：另一台设备或后台 runner 在生成时，本端也实时收到正文与状态事件。
+  // 本端正在流式生成时仍以 POST 通道为准（同一段正文不折两次）。
+  const localRequestId = state.generationId
+    ? state.generationId.slice(state.generationId.lastIndexOf(':') + 1)
+    : null
+  useSessionSync({
+    sessionId: activeSessionId,
+    dispatchEvent,
+    localRequestId,
+    latestStreamSeq: sessionStatusQuery.data?.latest_stream_seq,
+    remoteRunning: sessionStatusQuery.data?.running ?? false,
+    // 状态还没拿到就先不订阅：否则会从 0 回放整段历史，把旧轮次重放成「正在生成」
+    enabled:
+      Boolean(activeSessionId) &&
+      !isStreaming &&
+      sessionStatusQuery.data?.latest_stream_seq !== undefined,
+    onRefresh: () => {
+      void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
+      void queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      void queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] })
+      void queryClient.invalidateQueries({ queryKey: ['goal', activeSessionId] })
+      void queryClient.invalidateQueries({ queryKey: ['session-status', activeSessionId] })
+    },
+  })
+
 
   // 图工具结果携带最新快照（meta.graph）：直接写入查询缓存，避免等轮询间隔。
   const latestGraph = useMemo(() => {
@@ -806,7 +832,7 @@ export function ChatPage() {
       void queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] })
       void queryClient.invalidateQueries({ queryKey: ['session-status', activeSessionId] })
     }
-    const timer = window.setInterval(tick, 2000)
+    const timer = window.setInterval(tick, 30_000)
     return () => window.clearInterval(timer)
   }, [
     activeSessionId,

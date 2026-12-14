@@ -1,0 +1,1255 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>会话消息实时多端同步方案（iOS ↔ 桌面端） · ZPortico</title>
+<style>
+  /* ===== ADE 设计 token（与 web/src/styles/index.css 同源） ===== */
+  :root {
+    --bg: #f5f6f7;
+    --surface: #ffffff;
+    --surface-2: #fafbfc;
+    --line: rgb(0 0 0 / 0.07);
+    --line-strong: #dfe2e6;
+    --ink: #1a1b1e;
+    --ink-2: #5b6168;
+    --ink-3: #71767f;
+    --accent: #4176e6;
+    --accent-soft: #eef4ff;
+    --ok: #1a7f4b;
+    --warn: #a05c00;
+    --warn-soft: #fdf3dd;
+    --bad: #c03434;
+    --radius-card: 12px;
+    --radius-control: 8px;
+    --shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 2px 8px rgb(16 24 40 / 0.03);
+    --shadow-pop: 0 8px 24px rgb(16 24 40 / 0.12);
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115;
+      --surface: #15181d;
+      --surface-2: #1b1f25;
+      --line: rgb(255 255 255 / 0.08);
+      --line-strong: #2a2f37;
+      --ink: #e8eaed;
+      --ink-2: #a9b0b8;
+      --ink-3: #7b828b;
+      --accent: #7aaaff;
+      --accent-soft: #16233d;
+      --ok: #3ba36d;
+      --warn: #e5a63b;
+      --warn-soft: #2c2416;
+      --bad: #e06c6c;
+      --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 2px 8px rgb(0 0 0 / 0.25);
+      --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.45);
+      color-scheme: dark;
+    }
+  }
+
+  * { box-sizing: border-box; }
+
+  html { -webkit-text-size-adjust: 100%; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .page {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 40px 24px 80px;
+  }
+
+  /* ===== 页头 ===== */
+  .doc-head { margin-bottom: 32px; }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    color: var(--ink-3);
+    margin-bottom: 12px;
+  }
+  .eyebrow .dot {
+    width: 6px; height: 6px; border-radius: 999px;
+    background: var(--accent);
+  }
+
+  h1 {
+    font-size: 27px;
+    line-height: 1.3;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    margin: 0 0 12px;
+  }
+
+  .lede {
+    font-size: 15px;
+    color: var(--ink-2);
+    max-width: 70ch;
+    margin: 0 0 20px;
+  }
+
+  .meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--ink-3);
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    padding: 2px 10px;
+    background: var(--surface);
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .chip.accent {
+    border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  /* ===== 目录 ===== */
+  .toc {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    box-shadow: var(--shadow-card);
+    padding: 16px 20px;
+    margin-bottom: 40px;
+  }
+  .toc h2 {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink-3);
+    margin: 0 0 10px;
+    letter-spacing: 0.02em;
+  }
+  .toc ol {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px 24px;
+  }
+  .toc a {
+    display: flex;
+    gap: 8px;
+    padding: 5px 0;
+    color: var(--ink-2);
+    text-decoration: none;
+    font-size: 13px;
+    border-radius: 6px;
+  }
+  .toc a .n {
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
+    min-width: 18px;
+  }
+  .toc a:hover { color: var(--accent); }
+
+  /* ===== 章节 ===== */
+  section { margin-bottom: 44px; scroll-margin-top: 24px; }
+
+  h2.sec {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    font-size: 19px;
+    font-weight: 650;
+    margin: 0 0 6px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+  }
+  h2.sec .n {
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  h3 {
+    font-size: 15px;
+    font-weight: 600;
+    margin: 28px 0 10px;
+  }
+
+  p { margin: 0 0 12px; max-width: 76ch; }
+
+  strong { font-weight: 650; }
+
+  code {
+    font-family: var(--mono);
+    font-size: 0.86em;
+    /* 长路径 / 长标识符要能断行，否则窄屏整页横向溢出 */
+    overflow-wrap: anywhere;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 0.05em 0.32em;
+    /* 不锁 nowrap：正文里的长路径/长签名要能换行 */
+    white-space: normal;
+    word-break: break-word;
+  }
+
+  a { color: var(--accent); }
+
+  /* ===== 表格 ===== */
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    margin: 14px 0 18px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    min-width: 560px;
+  }
+  thead th {
+    text-align: left;
+    font-weight: 600;
+    color: var(--ink-2);
+    background: var(--surface-2);
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  tbody td {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+    color: var(--ink-2);
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody td:first-child { color: var(--ink); }
+  td code, th code { white-space: normal; }
+
+  /* ===== 列表 ===== */
+  ul.plain, ol.plain {
+    margin: 0 0 14px;
+    padding-left: 20px;
+    max-width: 76ch;
+  }
+  ul.plain li, ol.plain li { margin: 5px 0; color: var(--ink-2); }
+  ul.plain li > strong, ol.plain li > strong { color: var(--ink); }
+  ul.plain li::marker, ol.plain li::marker { color: var(--ink-3); }
+
+  /* ===== 提示块 ===== */
+  .callout {
+    display: flex;
+    gap: 10px;
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--ink-3);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+    padding: 12px 16px;
+    margin: 16px 0;
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+  .callout .mark { font-weight: 700; color: var(--ink-3); flex: 0 0 auto; }
+  .callout.accent { border-left-color: var(--accent); background: var(--accent-soft); }
+  .callout.accent .mark { color: var(--accent); }
+  .callout.warn { border-left-color: var(--warn); background: var(--warn-soft); }
+  .callout.warn .mark { color: var(--warn); }
+  .callout strong { color: var(--ink); }
+
+  /* ===== 代码块 ===== */
+  pre {
+    margin: 14px 0;
+    padding: 14px 16px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: var(--ink);
+    -webkit-overflow-scrolling: touch;
+  }
+  pre code {
+    background: none;
+    border: none;
+    padding: 0;
+    white-space: pre;
+    font-size: inherit;
+  }
+  .cmt { color: var(--ink-3); }
+  .kw { color: var(--accent); }
+
+  /* ===== 轮次轨示意图 ===== */
+  .mock {
+    position: relative;
+    display: grid;
+    grid-template-columns: 1fr 120px;
+    gap: 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    overflow: hidden;
+    margin: 18px 0;
+    min-height: 200px;
+  }
+  .mock-chat {
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    justify-content: center;
+  }
+  .mock-line {
+    height: 8px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+  }
+  .mock-line.w80 { width: 80%; }
+  .mock-line.w60 { width: 60%; }
+  .mock-line.w45 { width: 45%; }
+  .mock-line.w90 { width: 90%; }
+  .mock-rail {
+    border-left: 1px solid var(--line);
+    background: var(--surface-2);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    padding: 16px 0;
+    position: relative;
+  }
+  .tick {
+    width: 2px;
+    height: 14px;
+    border-radius: 999px;
+    background: var(--line-strong);
+  }
+  .tick.active {
+    width: 6px;
+    height: 18px;
+    background: var(--accent);
+  }
+  .tick.failed { background: var(--warn); opacity: 0.7; }
+  .mock-pop {
+    position: absolute;
+    right: 58px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 200px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    box-shadow: var(--shadow-pop);
+    padding: 10px 12px;
+    text-align: left;
+  }
+  .mock-pop .r1 {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 11px;
+    color: var(--ink-3);
+    margin-bottom: 4px;
+  }
+  .mock-pop .r1 b { font-size: 13px; color: var(--ink); font-variant-numeric: tabular-nums; }
+  .mock-pop .r2 {
+    font-size: 13px;
+    color: var(--ink);
+    margin-bottom: 6px;
+    line-height: 1.45;
+  }
+  .mock-pop .r3 {
+    font-size: 11px;
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .mock-cap {
+    font-size: 11px;
+    color: var(--ink-3);
+    text-align: center;
+    padding: 0 0 12px;
+    grid-column: 1 / -1;
+    border-top: 1px solid var(--line);
+    padding-top: 10px;
+    background: var(--surface);
+  }
+
+  /* ===== 顶栏胶囊示意 ===== */
+  .bar-mock {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    padding: 10px 12px;
+    margin: 16px 0;
+    flex-wrap: wrap;
+  }
+  .bar-mock .ttl {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 200px;
+  }
+  .bar-mock .spacer { flex: 1 1 auto; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface-2);
+    font-size: 13px;
+    color: var(--ink-2);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .pill.is-active {
+    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .pill .caret { font-size: 10px; opacity: 0.7; }
+  .tab-mock {
+    height: 26px;
+    padding: 0 9px;
+    display: inline-flex;
+    align-items: center;
+    border-radius: 7px;
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+  .tab-mock.on {
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .mock-note {
+    font-size: 11px;
+    color: var(--ink-3);
+    margin: -6px 0 18px;
+  }
+
+  /* ===== 阶段表里的徽章 ===== */
+  .stage {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 650;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface-2);
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .stage.p0 { border-color: color-mix(in srgb, var(--accent) 30%, transparent); background: var(--accent-soft); color: var(--accent); }
+  .stage.p2 { border-color: color-mix(in srgb, var(--warn) 30%, transparent); background: var(--warn-soft); color: var(--warn); }
+  .est { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+  /* ===== 页脚 ===== */
+  footer {
+    margin-top: 56px;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+    font-size: 12px;
+    color: var(--ink-3);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 18px;
+  }
+
+  /* ===== 窄屏 ===== */
+  @media (max-width: 767px) {
+    .page { padding: 24px 16px 64px; }
+    /* 窄屏：长 chip（如“参照 docs/…”）必须能换行，否则整页横向溢出 */
+    .chip { white-space: normal; word-break: break-word; }
+    h1 { font-size: 22px; }
+    .lede { font-size: 14px; }
+    .toc ol { grid-template-columns: 1fr; }
+    .mock { grid-template-columns: 1fr 76px; }
+    .mock-pop { display: none; }
+    table { min-width: 520px; }
+    h2.sec { font-size: 17px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+  }
+
+  @media print {
+    body { background: #fff; }
+    .page { max-width: none; padding: 0; }
+    .toc { display: none; }
+    section { break-inside: avoid-page; }
+    pre, .table-wrap, .mock, .bar-mock { box-shadow: none; }
+    a { color: inherit; text-decoration: none; }
+  }
+
+  /* ===== 本文档新增：三级标题编号 / 标签段 / 语言标记 ===== */
+  h3 .n3 {
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
+    font-weight: 600;
+    margin-right: 8px;
+  }
+  p.label {
+    font-size: 13px;
+    color: var(--ink-3);
+    letter-spacing: 0.02em;
+    margin: 20px 0 6px;
+  }
+  p.label strong { color: var(--ink-2); font-weight: 600; }
+  p.note {
+    font-size: 12px;
+    color: var(--ink-3);
+    margin: 14px 0 0;
+  }
+  .callout > div { min-width: 0; }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="doc-head">
+    <div class="eyebrow"><span class="dot"></span>ZPortico · 技术方案</div>
+    <h1>会话消息实时多端同步方案（iOS ↔ 桌面端）</h1>
+    <p class="lede">
+      同一会话在手机（iOS）与电脑（浏览器）之间实时同步：一端在生成，另一端能看到同样的增量与工具进度；切换设备、断线、后台挂起之后都能接着看，不漏、不乱、不重复。
+    </p>
+    <div class="meta">
+      <span class="chip accent">方案 v1</span>
+      <span class="chip">2026-12-14</span>
+      <span class="chip">状态：待评审，未实现</span>
+      <span class="chip">参照 docs/turn-navigation-plan.md、docs/auth.md</span>
+    </div>
+    <p class="note">文中「现状」一节的每条结论都按当前代码核对，行号为核对时的实际位置。</p>
+  </header>
+
+  <nav class="toc" aria-label="目录">
+    <h2>目录</h2>
+    <ol>
+        <li><a href="#s1"><span class="n">1</span>结论先行</a></li>
+        <li><a href="#s2"><span class="n">2</span>现状盘点（已核对代码）</a></li>
+        <li><a href="#s3"><span class="n">3</span>设计目标与非目标</a></li>
+        <li><a href="#s4"><span class="n">4</span>总体架构</a></li>
+        <li><a href="#s5"><span class="n">5</span>数据模型与游标</a></li>
+        <li><a href="#s6"><span class="n">6</span>服务端改造</a></li>
+        <li><a href="#s7"><span class="n">7</span>客户端</a></li>
+        <li><a href="#s8"><span class="n">8</span>鉴权与接入</a></li>
+        <li><a href="#s9"><span class="n">9</span>一致性与容错清单</a></li>
+        <li><a href="#s10"><span class="n">10</span>里程碑与工作量</a></li>
+        <li><a href="#s11"><span class="n">11</span>测试计划</a></li>
+        <li><a href="#s12"><span class="n">12</span>风险与取舍</a></li>
+        <li><a href="#s13"><span class="n">13</span>与现有文档的关系</a></li>
+        <li><a href="#s14"><span class="n">14</span>未做事项与待确认问题</a></li>
+        <li><a href="#s0"><span class="n">0</span>实现进度（2026-12-14）</a></li>
+    </ol>
+  </nav>
+
+  <!-- ================= 1 ================= -->
+  <section id="s1">
+    <h2 class="sec"><span class="n">1</span>结论先行</h2>
+
+    <p>现在的链路是<strong>「单请求、单订阅者、内存缓冲」</strong>：<code>POST /api/v1/chat/stream</code> 的一次 SSE 响应把一轮生成推给<strong>发起它的那一个客户端</strong>，回放靠 <code>stream.sse</code> 的进程内环形缓冲（512 帧 / 5 分钟 TTL）。这个模型无法支撑多端：第二个客户端<strong>根本没有通道</strong>，断线超过 5 分钟或进程重启就彻底丢失增量。</p>
+    <p>正确做法不是"再加一个 WebSocket"，而是<strong>把已经落库的 <code>session_events</code> 当成唯一的会话日志（append-only log），让所有客户端都按序游标去追这个日志</strong>：</p>
+    <ul class="plain">
+      <li><strong>写入侧保持单写者</strong>：只有发起生成的那个请求往日志里追加（现有 <code>_record_events</code> 已经在逐事件落库，<code>plugins/api_v1/portico_api_v1.py:2897</code>）。</li>
+      <li><strong>读取侧改成多订阅者</strong>：新增 <code>GET /api/v1/sessions/{id}/stream?after=&lt;cursor&gt;</code>，每个设备带自己的游标，服务端按游标从 SQLite 读新行推出去。</li>
+      <li><strong>通知靠回调、数据靠库</strong>（notify + pull）：追加时 <code>SessionStore</code> 触发一次进程内唤醒，订阅者再从库里读；因此<strong>不依赖内存缓冲、进程重启不丢、慢客户端不阻塞快客户端</strong>。</li>
+      <li><strong>控制面要显式</strong>：停止生成、审批、并发写必须定"谁说了算"，否则两端会各自为政。<code>POST /chat/stop</code> 现在是 501（<code>portico_api_v1.py:2250</code>），必须先实现。</li>
+    </ul>
+  </section>
+
+
+  <!-- ================= 2 ================= -->
+  <section id="s2">
+    <h2 class="sec"><span class="n">2</span>现状盘点（已核对代码）</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>事实</th><th>位置</th><th>对同步的影响</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>唯一同步通道是一轮生成一条 SSE 响应</td><td><code>portico_api_v1.py:2242</code>（路由）、<code>:2651</code>（<code>_chat_stream</code>）、<code>:2891</code>（<code>StreamingResponse</code>）</td><td>通道与"这一轮生成"绑定，第二个客户端没有入口</td></tr>
+          <tr><td>客户端用 <code>fetch</code> + <code>ReadableStream</code> 手写 SSE 解析（不用 <code>EventSource</code>）</td><td><code>web/src/api/stream.ts:39</code>、<code>web/src/api/sse.ts:40</code></td><td>能带 <code>last-event-id</code> 头与自定义头，是好事；但只服务"发起者"</td></tr>
+          <tr><td>断线续传：<code>Last-Event-ID</code> + <code>resume=true</code> 重连<strong>一次</strong></td><td><code>web/src/api/stream.ts:105</code>；服务端 <code>_resume</code>（<code>portico_api_v1.py:3061</code>）</td><td>只续一次；缓冲过期直接返回 <code>stream_expired</code></td></tr>
+          <tr><td>回放是进程内环形缓冲：<code>buffer_size=512</code>、<code>heartbeat_s=15</code>、<code>replay_ttl_s=300</code></td><td><code>plugins/stream_sse/portico_stream_sse.py:28</code>、<code>:144</code>、<code>:208</code>、<code>:221</code></td><td>生成结束 5 分钟后无法回放；重启即失效；且<strong>只能回放同一个 generation</strong></td></tr>
+          <tr><td>每个语义事件在推送前就先落库</td><td><code>_record_events</code>（<code>portico_api_v1.py:2897</code>，<code>append_event</code> 在 <code>:2932/:2946/:2978</code>）</td><td>这是本方案成立的关键前提：<strong>库里比推送更全</strong></td></tr>
+          <tr><td>事件表 <code>session_events(id, session_id, turn_id, seq, type, payload_json, created_at)</code>，<code>(turn_id, seq)</code> 唯一</td><td><code>plugins/api_v1/migrations/002_session_events.sql</code></td><td><code>seq</code> 是<strong>轮内</strong>序号，还混用负数与大偏移基数（<code>LATE_EVENT_SEQ_BASE=1_000_000</code>、<code>TRAJECTORY_SEQ_BASE=1_001_000</code>，<code>portico_api_v1.py:98-100</code>），<strong>不能当会话级游标</strong></td></tr>
+          <tr><td>事件分页游标是 <code>(created_at, id)</code> 的不透明串，排序 <code>created_at, seq, id</code></td><td><code>portico_api_v1_store.py:743</code>（<code>list_events</code>）、<code>:31</code>（<code>encode_cursor</code>）</td><td>可用但不单调、不可比较大小，做 <code>Last-Event-ID</code> 很难受</td></tr>
+          <tr><td>消息表有会话内单调 <code>seq</code>、<code>turn_id</code>、<code>item_type</code>、<code>meta_json</code></td><td><code>migrations/002_tool_items.sql</code>、<code>004_messages_turn.sql</code>；<code>add_item</code>（<code>portico_api_v1_store.py:339</code>）</td><td>天然的消息游标；工具调用/结果靠 <code>meta.call_id</code> 配对</td></tr>
+          <tr><td>同一会话同时只允许一个生成，第二次请求直接 409</td><td><code>src/portico/kernel/pipeline.py:108</code>（<code>ConcurrencyGate</code>）、<code>:116</code></td><td>单写者已被强制；同步层只需把它讲给用户听</td></tr>
+          <tr><td>停止生成未实现</td><td><code>portico_api_v1.py:2250</code>（<code>not_implemented</code> / 501）</td><td>多端必须定"谁能停、怎么广播"</td></tr>
+          <tr><td>客户端断开 → 服务端取消上游并落库 <code>cancelled</code></td><td><code>_sse_body</code>（<code>portico_api_v1.py:3102</code>）+ <code>pipeline.py:1201</code>；有测试 <code>tests/plugins/api_v1/test_api_v1.py:556</code></td><td>移动端后台被系统杀掉 ≈ 用户主动取消，<strong>这条语义必须改</strong>（见 §7.3）</td></tr>
+          <tr><td>审批持久化在 <code>tool_approvals</code>，同决定幂等、不同决定 409</td><td><code>plugins/tool_runtime/portico_tool_runtime.py:520</code></td><td>冲突语义已具备，缺"通知另一端"</td></tr>
+          <tr><td>鉴权是单密码 + HMAC Cookie，中间件只读 Cookie</td><td><code>src/portico/kernel/auth.py:19/68/111</code></td><td>原生 iOS 不方便用 Cookie；需要设备令牌（见 §8）</td></tr>
+          <tr><td>只跑单进程单 worker</td><td><code>src/portico/cli.py:52</code>（<code>workers=1</code>）、<code>kernel/config.py:49</code></td><td>允许"进程内通知 + 库内日志"，无需引入 Redis/MQ</td></tr>
+          <tr><td>前端靠轮询兜底：审批 5s、goal 5s、生成中的轮次索引 5s（消息列表无轮询，靠流结束 <code>onSettled</code> 失效重取）</td><td><code>web/src/features/chat/ChatPage.tsx:140</code>、<code>:195</code>、<code>:202</code>、<code>:300</code></td><td>现有"伪实时"：另一端的消息要等下一次轮询/手动刷新；新通道到位后可退化为兜底</td></tr>
+          <tr><td>消息只取一页 200 条</td><td><code>ChatPage.tsx:66</code>（<code>MESSAGE_PAGE_SIZE</code>）</td><td>新端加入时若只靠消息接口，早期轮次看不到——事件回放能补上</td></tr>
+          <tr><td>SPA 同源托管，无 CORS</td><td><code>plugins/web_static/portico_web_static.py</code></td><td>浏览器端零配置；iOS 直连需自己处理 TLS/反代</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p><strong>一句话结论</strong>：持久化那一半已经做好了（事件逐条落库、消息有 <code>seq</code>、生成有单写者约束），缺的是<strong>会话级单调游标</strong>和<strong>读侧的扇出通道</strong>，以及<strong>控制面（停止/审批/接管）的仲裁规则</strong>。</p>
+  </section>
+
+
+  <!-- ================= 3 ================= -->
+  <section id="s3">
+    <h2 class="sec"><span class="n">3</span>设计目标与非目标</h2>
+
+    <p class="label"><strong>目标</strong></p>
+    <ol class="plain">
+      <li>同一会话任意多个客户端，实时看到相同的增量（正文、推理、工具进度、审批请求、用量、结束状态）。</li>
+      <li>断线/切后台/杀进程后，按游标<strong>补齐</strong>，不重复、不乱序、不丢终止状态。</li>
+      <li>写操作（提问、审批、停止、改名、压缩）全局只有一处生效，其他端得到明确反馈而不是静默失败。</li>
+      <li>不改变现有 <code>/chat/stream</code> 的对外行为（桌面端可灰度）。</li>
+      <li>单进程 SQLite 部署即可工作，不引入新中间件。</li>
+    </ol>
+    <p class="label"><strong>非目标</strong></p>
+    <ul class="plain">
+      <li>不做多人协作（单用户网关，<code>docs/auth.md</code>）。</li>
+      <li>不做消息编辑/删除的协同合并（会话是 append-only）。</li>
+      <li>不做跨会话的全局推送（本期只同步"当前打开的会话"；会话列表靠已有的 <code>refetchInterval</code>）。</li>
+      <li>不做 APNs 离线推送（作为 P4 备选，见 §10）。</li>
+    </ul>
+  </section>
+
+
+  <!-- ================= 4 ================= -->
+  <section id="s4">
+    <h2 class="sec"><span class="n">4</span>总体架构</h2>
+
+    <pre><code>                     写入侧（单写者，已有约束）
+  desktop ──POST /chat/stream──► _chat_stream ──► pipeline.stream
+                                      │
+                                      └─ _record_events ──append_event──┐
+  approval / rename / goal / compact ─────────────────────────────────┤
+                                                                       ▼
+                                                     SQLite session_events (+ stream_seq)
+                                                                       │
+                               notify：store.on_append → 会话级 asyncio.Event（进程内）
+                                                                       │
+                     读取侧（多订阅者，新增）                           ▼
+  desktop ──GET /sessions/{id}/stream?after=N──► SessionStream ──按游标拉新行──► SSE 帧
+  iPhone  ──GET /sessions/{id}/stream?after=N──►      ▲
+                                                      └─ 无新行则 15s 心跳</code></pre>
+    <p>三条原则：</p>
+    <ol class="plain">
+      <li><strong>日志是唯一真相</strong>：客户端渲染状态 = <code>session_events</code> 从 0 到游标的折叠结果（正文 = <code>text.delta</code> 拼接，工具 = <code>tool_call.*</code>/<code>tool_result</code>）。</li>
+      <li><strong>notify + pull</strong>：通知只是"可能有新行了，去读"，不携带数据；通知丢了最多多等一个心跳周期，不会丢数据。通知走 <code>SessionStore</code> 的回调（§6.2），不走 <code>EventBus</code>——后者是插件总线，语义是"某个插件发生了什么事"，不该承载每行日志的扇出。</li>
+      <li><strong>at-least-once + 幂等</strong>：客户端按 <code>stream_seq</code> 去重，重复投递无副作用。</li>
+    </ol>
+    <h3><span class="n3">4.1</span>为什么仍然是 SSE，不换 WebSocket</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>方案</th><th>优点</th><th>为什么不选 / 为什么选</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>继续 SSE（本方案）</td><td>复用现有 <code>_sse_frame</code>/<code>_sse_headers</code>/<code>SSEParser</code>；经得起 nginx 与手机网络；一行文本协议好调试；断了重连语义天然</td><td><strong>选它</strong>。本方案的数据流本来就是单向的（服务端 → 客户端），双向需求只有"停止/审批"两个低频动作，走普通 POST 更简单可审计</td></tr>
+          <tr><td>WebSocket</td><td>双向、低延迟</td><td>要新增依赖（<code>websockets</code>）、新增鉴权路径（<code>AuthMiddleware</code> 对非 <code>http</code> scope 直接放行，<code>auth.py:118</code>；Bearer 也只从 <code>cookie</code> 头里取，<code>_cookie_value</code> 在 <code>:90</code>）、要处理 ping/pong 与半开连接、nginx 要 <code>Upgrade</code> 配置；收益只是省掉两个 POST</td></tr>
+          <tr><td>长轮询</td><td>最兼容</td><td>每次拉取都有请求开销，延迟受轮询间隔限制，且会把"实时"退化成"准实时"；SSE 已经够用</td></tr>
+          <tr><td>推送服务（APNs/FCM）</td><td>手机锁屏也能收到</td><td>只能做通知，不能传正文流；且需要 Apple 开发者账号与证书，作为 P4 的补充（§10）</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="callout accent"><span class="mark">›</span><div>如果将来真需要双向（例如语音、协同编辑），再评估升级到 WebSocket；届时日志层（<code>stream_seq</code> + <code>session_events</code>）不用动，只换传输层。</div></div>
+  </section>
+
+
+  <!-- ================= 5 ================= -->
+  <section id="s5">
+    <h2 class="sec"><span class="n">5</span>数据模型与游标</h2>
+
+    <h3><span class="n3">5.1</span>迁移 009：会话级单调序号</h3>
+    <pre><code class="lang-sql">-- plugins/api_v1/migrations/009_session_stream_seq.sql
+ALTER TABLE session_events ADD COLUMN stream_seq INTEGER;
+
+-- 回填：按"落库时间 → 轮内 seq → id"排序，保证历史会话也有确定的顺序
+WITH ordered AS (
+  SELECT id, ROW_NUMBER() OVER (
+           PARTITION BY session_id ORDER BY created_at ASC, seq ASC, id ASC
+         ) AS rn
+  FROM session_events
+)
+UPDATE session_events
+   SET stream_seq = (SELECT rn FROM ordered WHERE ordered.id = session_events.id)
+ WHERE stream_seq IS NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_session_events_stream
+    ON session_events(session_id, stream_seq);</code></pre>
+    <p>写入时在同一事务里取下一号：</p>
+    <pre><code class="lang-python"># portico_api_v1_store.py:706 的 append_event 里加两处，其余不动
+def append_event(self, *, session_id, turn_id, seq, type, payload) -&gt; dict[str, Any]:
+    ident, now = new_id("evt"), utcnow_iso()
+    with self._conn:                      # 已有的写法，取号与插入同一事务
+        stream_seq = self._conn.execute(
+            "SELECT COALESCE(MAX(stream_seq), 0) + 1 FROM session_events WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()[0]
+        self._conn.execute(
+            "INSERT INTO session_events"
+            " (id, session_id, turn_id, seq, stream_seq, type, payload_json, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (ident, session_id, turn_id, seq, stream_seq, type,
+             json.dumps(payload, ensure_ascii=False, default=str), now),
+        )
+    entry = {"id": ident, "session_id": session_id, "turn_id": turn_id, "seq": seq,
+             "stream_seq": stream_seq, "type": type, "payload": payload, "created_at": now}
+    self._notify(session_id)              # 见 §6.2；内部自己 try/except
+    return entry</code></pre>
+    <p><strong>为什么不用现有 <code>seq</code></strong>：它是轮内序号，工具循环留痕用了负数与 <code>1_000_000</code> / <code>1_001_000</code> 两套偏移（<code>portico_api_v1.py:98-100</code>），跨轮不可比较；<code>created_at</code> 同毫秒会撞。新增一列不动历史语义，风险最小。</p>
+    <p><strong>为什么不用 AUTOINCREMENT 主键</strong>：<code>session_events.id</code> 是 <code>evt_xxx</code> 字符串主键（<code>portico_api_v1_store.py:706</code>），改动太大；会话内 <code>MAX+1</code> 在单写者下足够，且索引唯一约束能兜住并发写。</p>
+    <h3><span class="n3">5.2</span>游标格式</h3>
+    <pre><code class="lang-json">{ "session_id": "sess_x", "stream_seq": 812, "message_seq": 40 }</code></pre>
+    <ul class="plain">
+      <li><code>stream_seq</code>：事件日志游标（主游标）。</li>
+      <li><code>message_seq</code>：消息表游标，用于 <code>GET /sessions/{id}/messages?after_seq=</code> 增量补消息（新增参数，见 §6.4）。</li>
+      <li>客户端<strong>持久化本地</strong>（Web：<code>localStorage</code> key <code>portico:sync:&lt;session_id&gt;</code>；iOS：<code>UserDefaults</code>/文件），按会话分开。</li>
+    </ul>
+    <h3><span class="n3">5.3</span>事件类型约定（新增部分）</h3>
+    <p>现有类型不变（<code>turn.context</code>、<code>text.delta</code>、<code>tool_call.*</code>、<code>tool.*</code>、<code>usage</code>、<code>done</code>、<code>turn.start/step.*/turn.end</code>…）。同步通道额外需要几类<strong>状态型事件</strong>（它们现在只存在于其他表或进程内存里）：</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>事件</th><th>产生点</th><th>载荷</th><th>客户端动作</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>message.appended</code></td><td><code>add_item</code> 之后</td><td><code>{message_seq, message_id, item_type, role, turn_id}</code></td><td>拉增量消息或占位</td></tr>
+          <tr><td><code>turn.cancelled</code></td><td>停止生成 / 上游取消</td><td><code>{turn_id, requested_by, reason}</code></td><td>终止本地流状态</td></tr>
+          <tr><td><code>approval.requested</code></td><td>已有 <code>tool.approval_required</code> 复用它</td><td><code>{call_id, name, arguments}</code></td><td>弹审批卡</td></tr>
+          <tr><td><code>approval.decided</code></td><td><code>decide_approval</code> 成功之后</td><td><code>{call_id, decision, decided_by}</code></td><td>关闭审批卡</td></tr>
+          <tr><td><code>resume.claimed</code></td><td><code>POST /chat/resume-claim</code> 成功之后</td><td><code>{call_id, turn_id, claimed_by}</code></td><td>其余设备关卡片、只观察</td></tr>
+          <tr><td><code>session.updated</code></td><td><code>update_session</code> / <code>set_worktree</code></td><td><code>{title?, model?, workspace?, branch?}</code></td><td>刷新会话头</td></tr>
+          <tr><td><code>session.deleted</code></td><td>订阅端判活时<strong>合成</strong>（不落库，见下方注意）</td><td><code>{session_id}</code></td><td>关闭/移出列表</td></tr>
+          <tr><td><code>goal.updated</code></td><td>goal 变化</td><td><code>{phase, rounds_started, max_rounds}</code></td><td>替代 5s 轮询</td></tr>
+          <tr><td><code>compaction.applied</code></td><td><code>/compact</code> 成功</td><td><code>{through_seq, summary_chars}</code></td><td>提示上下文已压缩</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="callout accent"><span class="mark">›</span><div>取舍：<code>approval.requested</code> 直接用现成的 <code>tool.approval_required</code>（已在 <code>pipeline.py:818</code> 发出并落库），不新增类型，避免两套语义。</div></div>
+    <div class="callout warn"><span class="mark">⚠</span><div><strong>轨迹事件是轮末批量写的，不在实时流里逐条出现。</strong> 现有 <code>_on_turn_event</code> 只把 <code>turn.start/step.*/tool.*</code> 排进 <code>_pending[request_id]["turn_events"]</code>，到 <code>_record_events</code> 的 <code>finally</code> 才一次性落库，<code>seq</code> 从 <code>TRAJECTORY_SEQ_BASE</code> 起排（<code>_on_turn_event</code> <code>:2992</code>、轨迹落库循环 <code>:2978</code>）。因此：</div></div>
+    <ul class="plain">
+      <li>实时订阅者看到的顺序是「<code>turn.context</code> → 各 SSE 行 → （轮末）一批轨迹事件」，<strong><code>turn.end</code> 往往排在 <code>done</code> 之后</strong>。客户端<strong>不能</strong>等 <code>turn.end</code> 才收起"正在输入"，要以 <code>done</code> 为准。</li>
+      <li>轨迹那批的 <code>created_at</code> 几乎相同，这正是不用 <code>created_at</code> 当游标的理由（§5.1）。</li>
+      <li>若希望实时看到步骤进度，只能在 <code>_on_turn_event</code> 里也落一条轻量事件（<code>step.tick</code>）；本期不做，保持"轮末补齐"。</li>
+    </ul>
+    <div class="callout warn"><span class="mark">⚠</span><div><strong>删除会话会连日志一起删掉。</strong> <code>delete_session</code> 在同一个事务里 <code>DELETE FROM session_events WHERE session_id = ?</code>（<code>portico_api_v1_store.py:282-288</code>），所以：</div></div>
+    <ul class="plain">
+      <li>不能靠"往 <code>session_events</code> 里补一条 <code>session.deleted</code>"来通知——它会被同一次删除抹掉。</li>
+      <li>正确做法是<strong>订阅端自己判活</strong>：每 N 次心跳（或每个心跳）调一次 <code>store.get_session(session_id)</code>，返回 <code>None</code> 就结束循环并推一条 <code>session.deleted</code>（这一步是服务器合成的事件，不落库，<code>stream_seq</code> 沿用当前游标）。</li>
+      <li>或者更省事：删除时先往一个<strong>独立的</strong>进程内广播通道（不是 <code>session_events</code>）发通知，订阅者收到后自行退出。两种都行，但别写"删完再 append"，那是自欺欺人。</li>
+    </ul>
+  </section>
+
+
+  <!-- ================= 6 ================= -->
+  <section id="s6">
+    <h2 class="sec"><span class="n">6</span>服务端改造</h2>
+
+    <h3><span class="n3">6.1</span>新端点：会话实时流</h3>
+    <pre><code>GET /api/v1/sessions/{session_id}/stream?after=&lt;stream_seq&gt;&amp;types=&lt;csv&gt;
+Header: Last-Event-ID: &lt;stream_seq&gt;   （等价于 after，二者都带时以更大的为准）
+Accept: text/event-stream</code></pre>
+    <ul class="plain">
+      <li><strong>GET 而非 POST</strong>：iOS 的 <code>URLSession</code>/<code>EventSource</code> 都能直接流式读；浏览器里 <code>EventSource</code> 也能用（同源 Cookie 自动带），需要 Bearer 时仍可用 <code>fetch</code> 流读取（复用 <code>SSEParser</code>）。</li>
+      <li>帧格式与现有完全一致（<code>id: &lt;stream_seq&gt;</code> / <code>event:</code> / <code>data:</code>），复用一个 <code>_sse_frame</code>（<code>portico_api_v1.py:126</code>）与 <code>_sse_headers</code>（<code>:132</code>）。</li>
+      <li>首帧发一条 <code>stream.ready {session_id, stream_seq, latest_stream_seq}</code>，让客户端知道起点与"还差多少"。</li>
+      <li>空闲 <code>: ping</code> 心跳 15s（与 <code>stream.sse</code> 的 <code>heartbeat_s</code> 对齐）。</li>
+      <li><strong>一个 <code>stream_seq</code> 都没有时</strong>（新会话）从 0 开始，历史靠同端点回放，不需要额外快照接口。</li>
+      <li>保护：<code>after</code> 落后太多（比如 &gt; 20000 行）返回 <code>409 stream_lagging</code>，让客户端改走 <code>GET /events</code> 分页 + <code>GET /messages</code> 补齐后再接流（避免一次拉几十万行）。错误体沿用现有 <code>{error: {code, message, request_id}}</code>（<code>src/portico/kernel/errors.py:10</code>），直接 <code>raise GatewayError("落后太多", code="stream_lagging", status=409)</code>，不需要新增异常类。</li>
+    </ul>
+    <p>实现骨架（放在 <code>plugins/api_v1/portico_api_v1.py</code> 内，与 <code>_chat_stream</code> 平级）：</p>
+    <pre><code class="lang-python">HEARTBEAT_S = 15.0          # 与 stream.sse 的 heartbeat_s 对齐
+CATCHUP_LIMIT = 500         # 每次从库里读的行数
+LAG_THRESHOLD = 20_000      # 落后超过这么多行就让客户端改走分页
+
+async def _session_stream(self, request, session_id, after, types) -&gt; StreamingResponse:
+    if self.store.get_session(session_id) is None:
+        raise NotFound(f"未知会话：{session_id}")
+    latest = self.store.latest_stream_seq(session_id)
+    if latest - after &gt; LAG_THRESHOLD:
+        raise GatewayError("落后太多，请先分页补齐", code="stream_lagging", status=409)
+
+    waiter = self._register_waiter(session_id)   # asyncio.Event
+    request_id = new_request_id()
+
+    async def body() -&gt; AsyncIterator[bytes]:
+        cursor = after
+        try:
+            yield _sse_frame(
+                "stream.ready",
+                {"session_id": session_id, "stream_seq": cursor, "latest_stream_seq": latest},
+                event_id=cursor,
+            )
+            while True:
+                rows = self.store.events_after(session_id, after=cursor, limit=CATCHUP_LIMIT, types=types)
+                for row in rows:
+                    cursor = row["stream_seq"]
+                    yield _sse_frame(row["type"], _client_payload(row), event_id=cursor)
+                if rows:
+                    continue                      # 还有积压就接着读，不睡
+                if await request.is_disconnected():
+                    return
+                # 先注册再查一次：避免「查空 → 通知已发 → 再等待」丢唤醒
+                waiter.clear()
+                if self.store.latest_stream_seq(session_id) &gt; cursor:
+                    continue
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=HEARTBEAT_S)
+                except TimeoutError:
+                    # 心跳顺便判活：会话被删时日志也一起没了，只能这样发现
+                    if self.store.get_session(session_id) is None:
+                        yield _sse_frame("session.deleted", {"session_id": session_id}, event_id=cursor)
+                        return
+                    yield b": ping\n\n"
+        finally:
+            self._unregister_waiter(session_id, waiter)
+
+    return StreamingResponse(body(), headers=_sse_headers(request_id))</code></pre>
+    <p>要点与坑：</p>
+    <ul class="plain">
+      <li><strong>等待器按会话注册</strong>（<code>dict[str, set[asyncio.Event]]</code>），<code>append_event</code> 之后 set 全部；超时发心跳。</li>
+      <li><strong>wait 顺序必须是「clear → 查库 → wait」</strong>：先查空再 clear 会漏掉这中间的写入。上面骨架已经按这个顺序写，实现时别为了"优雅"改回去。</li>
+      <li><strong>绝不把增量事件塞进 per-client 队列</strong>：订阅者永远从库里读，慢客户端只会变慢，不会丢；队列方案在慢客户端上必然积压或丢帧。</li>
+      <li>断开即退出（<code>request.is_disconnected()</code> + <code>finally</code> 注销等待器），否则 <code>set</code> 一堆死 Event 会拖慢每次写入。</li>
+      <li><code>Content-Type</code> 由 <code>_sse_headers</code> 统一给（<code>portico_api_v1.py:132</code> 的字典里已经有 <code>Content-Type: text/event-stream</code>），新端点直接复用它即可；不要在 <code>StreamingResponse</code> 上再传 <code>media_type</code>（Starlette 会补成 <code>text/event-stream; charset=utf-8</code>，与现有响应不一致）。</li>
+      <li>反向代理要关缓冲（§8），否则 nginx 会攒满一个 buffer 才吐，心跳也救不了。</li>
+    </ul>
+    <p>线上长这样（<code>id</code> 就是 <code>stream_seq</code>，客户端直接回填到 <code>after</code>）：</p>
+    <pre><code>GET /api/v1/sessions/sess_abc/stream?after=812
+
+id: 812
+event: stream.ready
+data: {"session_id":"sess_abc","seq":812,"latest":814}
+
+id: 813
+event: text.delta
+data: {"request_id":"req_1","index":0,"text":"同步"}
+
+id: 814
+event: done
+data: {"request_id":"req_1","finish_reason":"stop"}
+
+: ping</code></pre>
+    <p><code>_client_payload(row)</code> 怎么做：库里的 <code>payload_json</code> 是 <code>StreamEvent.model_dump(exclude_none=True)</code>（<code>portico_api_v1.py:2951</code>），字段名与客户端无关（比如 <code>tool_call.delta</code> 里叫 <code>text</code>，而客户端帧叫 <code>arguments</code>）。<strong>别手写第二套映射</strong>——把 payload 还原成 <code>StreamEvent</code> 再走一遍现成的 <code>client_frame(ev, context)</code>（<code>plugins/stream_sse/portico_stream_sse.py:52</code>），保证两条通道的字段名永远一致。<code>context</code> 里的 <code>session_id/message_id/generation_id/alias</code> 从 <code>turn.context</code> 那一行取（同一 <code>turn_id</code> 的第 0 行）。</p>
+    <h3><span class="n3">6.2</span>通知源</h3>
+    <p>在 <code>api.v1</code> 插件里设一个回调，写入后广播：</p>
+    <pre><code class="lang-python"># api.v1 setup() 里
+self.store.on_append = lambda session_id: self._notify_session(session_id)</code></pre>
+    <p><code>SessionStore</code> 增加可选属性（默认 <code>None</code>），在 <code>append_event</code>（<code>portico_api_v1_store.py:706</code>）与 <code>add_item</code>（<code>:339</code>）末尾各调一次。这样<strong>所有</strong>写入路径（<code>_record_events</code>、<code>_on_llm_completed</code> 落消息、审批、改名、goal、压缩）自动有通知，不需要逐个改调用点。</p>
+    <p>并发注意：<code>_notify_session</code> 是同步函数，只 <code>set()</code> 若干个 <code>asyncio.Event</code>（<code>loop.call_soon_threadsafe</code> 不需要，因为写入都发生在事件循环线程里）；<strong>不要在回调里 <code>await</code></strong>，<code>append_event</code> 是同步 API（<code>portico_api_v1_store.py:147</code> 的注释明确要求调用点不得在事务中 await）。</p>
+    <h3><span class="n3">6.3</span>停止生成：补齐 <code>/chat/stop</code></h3>
+    <pre><code class="lang-python">POST /api/v1/chat/stop  {"session_id": "sess_x", "request_id": "req_y"?}
+→ 200 {"stopped": true, "turn_id": "...", "requested_by": "device-abc"}
+→ 404 没有进行中的生成</code></pre>
+    <p>请求体已经有壳子（<code>StopRequest{ session_id }</code>，<code>portico_api_v1.py:595</code>），只需加可选的 <code>request_id</code> 与 <code>requested_by</code>（或从设备令牌/UA 推断）。</p>
+    <p>机制：</p>
+    <ol class="plain">
+      <li><code>_pending[request_id]</code> 里加一个 <code>stop_event: asyncio.Event</code>（现在放的是 <code>session_id/message_id/parent_id/turn_id</code>，<code>portico_api_v1.py:2865</code>）。</li>
+      <li><code>_chat_stream</code> 用 <code>asyncio.wait([anext_task, stop_task], return_when=FIRST_COMPLETED)</code> 交替推进：<code>anext</code> 完成就照旧落库 + yield；<code>stop_event</code> 先就绪就 <code>await events.aclose()</code>（<code>_sse_body</code> 的 <code>finally</code> 已有这套关闭逻辑，<code>:3102</code>），补一条 <code>turn.cancelled</code> 事件，再让管线自己走完 <code>finally</code>（<code>pipeline.py:1200</code> 起的收尾会写 <code>status=cancelled</code>、发 <code>turn.end</code>、触发 <code>_finalize</code> 记账）。
+        <ul class="plain">
+          <li>注意 <code>anext_task</code> 被取消时要把异常吞掉并 <code>aclose()</code>，否则上游 HTTP 连接会泄漏；这正是现有 <code>_sse_body</code> 在做的事，改成显式 stop 时别丢掉。</li>
+        </ul>
+      </li>
+      <li><code>/chat/stop</code> 只做两件事：在 <code>_pending</code> 里按 <code>session_id</code> 找到进行中的 <code>request_id</code> → <code>set()</code> 那个 Event → 返回 200。<strong>不要跨请求 <code>task.cancel()</code></strong>：那会绕过 <code>finally</code> 里的 <code>_finalize</code>（<code>pipeline.py:1200</code> 之后用 <code>kernel.track(asyncio.create_task(...))</code> 收尾）导致 token 没记账、消息状态不对。</li>
+      <li>所有订阅者通过 <code>turn.cancelled</code> + <code>done(finish_reason=cancelled)</code> 得知结束；发起端 UI 显示"已停止（来自 iPhone）"，靠事件里的 <code>requested_by</code> 区分是谁点的。</li>
+    </ol>
+    <p>同时把 <code>pipeline.py:1201</code> 的"取消即 <code>pause_on_cancel</code>"语义保留：真正的中断（HTTP 断开）仍按取消处理，主动 <code>/chat/stop</code> 走 event 路径，二者都以 <code>finish_reason="cancelled"</code> 落库。</p>
+    <h3><span class="n3">6.4</span>增量读接口</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>接口</th><th>改动</th><th>用途</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>GET /sessions/{id}/events</code></td><td>新增 <code>after</code>（stream_seq 数值）与 <code>after_seq</code> 兼容分支</td><td>追赶积压、轨迹页</td></tr>
+          <tr><td><code>GET /sessions/{id}/messages</code></td><td>新增 <code>after_seq=&lt;int&gt;</code>（升序取新消息），与现有 <code>cursor</code>/<code>before</code> 并存</td><td>同步新消息，不改存量语义</td></tr>
+          <tr><td><code>GET /sessions/{id}/turns</code></td><td>不变</td><td>轮次索引</td></tr>
+          <tr><td><code>GET /tool-approvals?status=pending</code></td><td>不变</td><td>兜底（流断了也能看到待审批）</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p><code>list_events</code> 现在按 <code>created_at, seq, id</code> 排序（<code>portico_api_v1_store.py:763</code>）；加了 <code>stream_seq</code> 之后<strong>同步通道一律按 <code>stream_seq</code> 排序</strong>，旧接口保持原样以免影响轨迹页（<code>TrajectoryView.tsx</code> 依赖当前顺序）。</p>
+    <div class="callout warn"><span class="mark">⚠</span><div>还有一个容易踩的坑：<code>list_events</code> 返回前会把 <code>payload</code> 过一遍 <code>_brief_value(...)</code> 截断（<code>portico_api_v1_store.py:769</code>，轨迹页只需要摘要）。<strong>同步通道不能复用它</strong>，必须走新的 <code>events_after()</code> 拿原样 <code>payload</code>，否则 <code>text.delta</code> 的正文会被截断成半句话。</div></div>
+    <p>新增的三个 store 方法（都很薄，纯 SELECT）：</p>
+    <pre><code class="lang-python">def latest_stream_seq(self, session_id: str) -&gt; int:
+    row = self._conn.execute(
+        "SELECT COALESCE(MAX(stream_seq), 0) FROM session_events WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    return int(row[0])
+
+def events_after(self, session_id: str, *, after: int, limit: int = 500,
+                 types: list[str] | None = None) -&gt; list[dict[str, Any]]:
+    """按 stream_seq 升序取游标之后的事件；payload 原样返回（不要 _brief_value）。"""
+    sql = "SELECT * FROM session_events WHERE session_id = ? AND stream_seq &gt; ?"
+    params: list[Any] = [session_id, after]
+    if types:
+        sql += f" AND type IN ({','.join('?' for _ in types)})"
+        params.extend(types)
+    sql += " ORDER BY stream_seq ASC LIMIT ?"
+    params.append(limit)
+    return [_event_dict(row) for row in self._conn.execute(sql, params).fetchall()]
+
+def turn_context(self, session_id: str, turn_id: str) -&gt; dict[str, Any]:
+    """取该轮的 turn.context（seq=0），供 client_frame 还原 alias/message_id。"""</code></pre>
+    <p><code>_event_dict</code>（<code>portico_api_v1_store.py:114</code>）现在没有 <code>stream_seq</code>，<strong>要顺手补一行</strong>（<code>"stream_seq": int(row["stream_seq"])</code>），否则 <code>events_after</code> 返回的行里没有游标可推进。查询走新建的 <code>idx_session_events_stream(session_id, stream_seq)</code>，天然覆盖 <code>WHERE session_id=? AND stream_seq&gt;? ORDER BY stream_seq</code>。</p>
+    <h3><span class="n3">6.5</span>单写者与控制权</h3>
+    <ul class="plain">
+      <li>已有 <code>ConcurrencyGate</code>（<code>pipeline.py:108</code>）对同会话第二次生成返回 409「同一会话同时只允许一个生成」→ 同步层把它翻译成 UI 文案：「桌面端正在生成，先停止或等它结束」。</li>
+      <li><strong>接管（takeover）</strong>：<code>POST /chat/stop</code> 成功后客户端可立即发新请求；不做"抢占即自动停"，避免误杀。</li>
+      <li>审批：<code>decide_approval</code> 已经是「同决定幂等、不同决定 409」（<code>portico_tool_runtime.py:520</code>）。同步层只需在成功后落一条 <code>approval.decided</code> 事件，其他端收到即关闭卡片；409 直接展示「已被另一台设备处理」。</li>
+      <li>改名/模型切换：后写者胜（LWW），靠 <code>session.updated</code> 广播；不做冲突合并。</li>
+    </ul>
+    <h3><span class="n3">6.6</span>审批与"挂起轮"的归属（最容易翻车的地方）</h3>
+    <p>现状链路（必须原样理解，别自己发明）：</p>
+    <ol class="plain">
+      <li>工具需要确认时，管线发出 <code>tool.approval_required</code> 并把这一轮停在 <code>phase.suspended</code>（<code>pipeline.py:818</code> 发事件、<code>:842</code> 置 <code>phase.suspended</code>），本轮以 <code>finish_reason="tool_calls"</code> 结束（<code>pipeline.py:1212</code>）——<strong>SSE 流到这里就断了，连接正常关闭</strong>。</li>
+      <li>用户批准后，客户端<strong>重新 POST <code>/api/v1/chat/stream</code></strong>，body 里带 <code>tool_decisions: {call_id: "approve"}</code> 且<strong>不能再带 <code>items</code></strong>（否则 <code>InvalidRequest</code>，<code>portico_api_v1.py:2677</code>）。服务端先 <code>decide_approval(...)</code>（<code>:2683</code>），再跳过首轮模型调用直接执行工具（<code>metadata["tool_resume"]=True</code>，<code>:2743</code>）。</li>
+      <li>因此"批准"这个动作<strong>不是一个幂等的状态更新，而是一次新的生成请求</strong>，它有自己的 <code>request_id</code> 与 <code>generation_id</code>。</li>
+    </ol>
+    <p>多端下必须遵守的规则：</p>
+    <ul class="plain">
+      <li><strong>只有一台设备执行 resume POST</strong>。这是本方案最需要写清楚的一条，因为现有接口<strong>没有</strong>天然的仲裁点：
+        <ul class="plain">
+          <li>审批端点 <code>POST /sessions/{id}/tool-approvals/{call_id}</code>（<code>portico_api_v1.py:2543</code>）对<strong>相同决定是幂等的</strong>（<code>tool_runtime.py:534-535</code>：<code>approval.decision == decision</code> 直接返回原记录），所以两端同时点「批准」都会拿到 200——它<strong>不能</strong>用来抢锁。</li>
+          <li>真正的仲裁靠 resume POST 撞上 <code>ConcurrencyGate</code>（<code>pipeline.py:108</code>）：第一个请求占住会话锁跑工具，第二个立刻 409「同一会话同时只允许一个生成」。<strong>但这个窗口很窄</strong>，两端几乎同时发仍可能都进到管线（先到者可能已经跑完并释放锁，然后第二个又跑一遍工具——同一个 <code>bash</code> 执行两次是真事故）。</li>
+          <li>因此<strong>新增一个显式的抢占语义</strong>（推荐做法，成本很低）：resume 前先 <code>POST /chat/resume-claim {session_id, call_id}</code>，服务端在 <code>_pending</code>/一张小表里做「同一 <code>call_id</code> 只允许一次 resume」的原子占位，成功者拿到 <code>claim_token</code> 并随 resume 请求带回；失败者返回 <code>409 already_claimed</code>，客户端直接关卡片。没有这一步就依赖 ConcurrencyGate，属于"大概率对"而不是"保证对"。</li>
+        </ul>
+      </li>
+      <li><strong>未声明决定就发 resume 是禁止的</strong>：resume 请求里虽然也带 <code>tool_decisions</code>，但它同样只调用幂等的 <code>decide_approval</code>，不是仲裁点。</li>
+      <li>另一端只<strong>观察</strong> <code>approval.decided</code> 事件（§5.3）关闭卡片，并<strong>等待</strong>后续 <code>message.appended</code> / 新一轮 <code>session.started</code> 出现，不要自己发 resume。</li>
+      <li><code>decide_approval</code> 对"不同决定"才 409（<code>tool_runtime.py:536</code>）；两端一个点批一个点拒时，先到者赢，后到者展示「已被另一台设备处理」。</li>
+      <li>现有 Web 端已经是「先审批、再 resume」两步（<code>web/src/features/chat/useChatStream.ts:158</code> 的 <code>decideTool</code>），并用 <code>controllerRef.current</code> 做了<strong>单标签页</strong>的 single-flight；这个守卫跨设备无效，正是上面要补 <code>claim</code> 的原因。多端场景下 <code>claim</code> 抢不到时只关卡片、不重置流状态（另一端还会继续推事件过来）。</li>
+      <li><code>tool.approval_required</code> 必须广播（现在它已经落库了，<code>session_events</code> 里能读到），否则另一台设备不知道有卡在等确认。</li>
+      <li><code>approval.decided</code> 只在<strong>状态真的从 <code>pending</code> 变过去</strong>时落一条：<code>decide_approval</code> 的幂等分支（同决定重复提交）直接返回、不改状态（<code>tool_runtime.py:534-535</code>），那里不该再发事件，否则同一张卡片会被"关闭"两次。</li>
+      <li>超时/放弃：<code>close_approval</code>（<code>tool_runtime.py:542</code>）已有，用于会话结束或用户取消时清理悬挂记录；同步层在 <code>turn.cancelled</code> 之后调用它，避免另一端永远看到一张点不动的卡片。</li>
+    </ul>
+  </section>
+
+
+  <!-- ================= 7 ================= -->
+  <section id="s7">
+    <h2 class="sec"><span class="n">7</span>客户端</h2>
+
+    <h3><span class="n3">7.1</span>Web（<code>web/src</code>）</h3>
+    <p>新增文件：</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>文件</th><th>内容</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>web/src/api/sessionStream.ts</code></td><td><code>subscribeSession({sessionId, cursor, signal, onEvent})</code>：<code>fetch</code> + <code>SSEParser</code>（复用 <code>web/src/api/sse.ts:40</code>），自动带 <code>after</code>/<code>Last-Event-ID</code>，指数退避 + 抖动（1s→30s 上限），<code>document.visibilityState === 'hidden'</code> 时主动断开</td></tr>
+          <tr><td><code>web/src/features/chat/useSessionSync.ts</code></td><td>React hook：管理游标持久化（<code>localStorage</code>）、把事件折叠进 <code>streamReducer</code>、把 <code>message.appended</code> 转成 <code>queryClient.invalidateQueries(['messages', sid])</code> 或直接 <code>setQueryData</code> 追加</td></tr>
+          <tr><td><code>web/src/features/chat/syncFold.ts</code></td><td>纯函数：<code>foldSyncEvent(state, event)</code>，与现有 <code>streamReducer.ts</code> 同风格，便于单测</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>接入点（<code>ChatPage.tsx</code>）：</p>
+    <ul class="plain">
+      <li>打开会话即订阅（<code>enabled: Boolean(activeSessionId)</code>）。</li>
+      <li>生成中的客户端：<strong>渲染仍然只吃自己 <code>/chat/stream</code> 的帧</strong>，同步通道对它<strong>只用来补消息与状态</strong>（避免同一段正文被折叠两次）。判据用 <code>payload.request_id</code>：等于本地这一轮的 <code>request_id</code> 就跳过正文/工具增量，只处理 <code>message.appended</code>、审批、会话级事件。注意 <code>generation_id</code> 是 <code>${session_id}:${request_id}</code> 拼的（<code>portico_api_v1.py:2671</code>），不是纯 <code>request_id</code>，别拿错字段比较。</li>
+      <li>P3 之后可翻转：所有端（含发起端）只吃同步通道，<code>/chat/stream</code> 退化为"提交 + 回执"，这样只有一条渲染路径（这一步依赖生成与连接解耦，见 §7.3 阶段二）。</li>
+      <li>现有 3–5s 轮询保留为兜底（<code>ChatPage.tsx:195/300</code>），但间隔放宽到 30s，等新通道稳定后逐个删。</li>
+    </ul>
+    <p>移动 Web（iPhone Safari）注意：</p>
+    <ul class="plain">
+      <li>后台约 5s 即被系统挂起、TCP 被丢；<strong>不能假设连接存活</strong>，靠 <code>visibilitychange</code> 回前台 + 游标补齐。</li>
+      <li>不要在 <code>Service Worker</code> 里消费流（Safari 跨 <code>postMessage</code> 传递 <code>ReadableStream</code> 有坑）。</li>
+      <li>若用 <code>EventSource</code>，无法带自定义头 → 依赖同源 Cookie；需要 Bearer 时改用 <code>fetch</code> 流。</li>
+    </ul>
+    <h3><span class="n3">7.2</span>iOS 原生</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>主题</th><th>做法</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>传输</td><td><code>URLSession.bytes(for:)</code> 读 SSE（可带 <code>Authorization</code>），<strong>不要</strong>把 token 放查询串（会进访问日志）</td></tr>
+          <tr><td>解析</td><td>自己实现增量行解析：<code>\n\n</code> 分帧、忽略 <code>:</code> 注释、多行 <code>data:</code> 拼接（与 <code>web/src/api/sse.ts</code> 同规范）</td></tr>
+          <tr><td>游标</td><td><code>UserDefaults</code> 存 <code>{session_id: stream_seq}</code>；进入会话先 <code>GET /stream?after=N</code></td></tr>
+          <tr><td>后台</td><td><code>applicationDidEnterBackground</code> → 断开并记录游标；回前台重连补齐。<code>BGAppRefreshTask</code> 仅用于"生成结束时刷新角标"，不保活长连接</td></tr>
+          <tr><td>终止语义</td><td>客户端断开 ≠ 用户取消（见 §7.3）</td></tr>
+          <tr><td>审批</td><td>收到 <code>tool.approval_required</code> 发本地通知；点通知进会话卡片</td></tr>
+          <tr><td>折叠</td><td>迁移 <code>text.delta</code> 拼接时要按 <code>stream_seq</code> 去重、按序应用；<code>done</code>/<code>turn.end</code> 之后丢弃迟到增量</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="label"><strong>iOS 上必须承认的平台事实（外部资料，非本项目结论）</strong></p>
+    <ul class="plain">
+      <li>后台标签页/锁屏时 WebKit 会挂起页面并掐掉 TCP，长连接几乎必然失效；因此"后台实时"不存在，只有"回前台补齐"。参考：<a href="https://www.server-sent-events.com/frontend-consumption-client-patterns/mobile-background-tab-handling" target="_blank" rel="noreferrer">server-sent-events.com 的移动端后台处理</a>。</li>
+      <li>Safari 的 <code>ReadableStream</code> 不支持 <code>for await</code> 异步迭代，且流可能"干净地结束"而不报错——把断流当成正常结束而不是异常，是 iOS 上必须的写法。参考：<a href="https://www.linkedin.com/posts/zhang-zeyu_fyi-safari-doesnt-support-async-iteration-activity-7471333769854181376-5hXP" target="_blank" rel="noreferrer">开发者笔记</a>、<a href="https://github.com/anomalyco/opencode/issues/10721" target="_blank" rel="noreferrer">opencode #10721</a>、<a href="http://stackoverflow.com/questions/79929979/javascript-fetch-stream-not-working-on-ios" target="_blank" rel="noreferrer">Stack Overflow</a>。</li>
+      <li>结论：<strong>重连 + 游标补齐必须是主路径</strong>，不是异常处理分支。现有 Web 端 <code>streamChatWithResume</code> 只重连一次（<code>web/src/api/stream.ts:105</code>），在 iOS 上不够。</li>
+    </ul>
+    <h3><span class="n3">7.3</span>必须改的一个语义：断线不取消</h3>
+    <p>现在客户端断开 → 服务端取消上游并落库 <code>cancelled</code>（<code>_sse_body</code> <code>:3102</code> + 测试 <code>test_client_disconnect_cancels_upstream</code>）。在单端时代这是对的（省 token），<strong>多端时代是致命的</strong>：手机切后台 5 秒，桌面端的生成就被整轮掐死。</p>
+    <p>改法（分阶段，避免一次性翻车）：</p>
+    <ol class="plain">
+      <li><strong>阶段一</strong>：只有当会话存在活跃同步订阅者（或显式 <code>X-Portico-Keepalive: 1</code>）时，断开<strong>不</strong>取消，改为"继续生成，事件照常落库，等订阅者回来看"。判定：<code>self._session_subscribers.get(session_id)</code> 非空。</li>
+      <li><strong>阶段二</strong>：生成的生命周期与 HTTP 连接解耦——<code>_chat_stream</code> 把管线跑在后台任务里写日志，HTTP 响应只是"订阅同一个日志"的一个读者。这一步较大，放到 P3。</li>
+      <li>显式取消统一走 <code>/chat/stop</code>（§6.3），语义清晰可审计（带 <code>requested_by</code>）。</li>
+    </ol>
+  </section>
+
+
+  <!-- ================= 8 ================= -->
+  <section id="s8">
+    <h2 class="sec"><span class="n">8</span>鉴权与接入</h2>
+
+    <ul class="plain">
+      <li>现状：<code>AuthMiddleware</code> 只认 Cookie（<code>src/portico/kernel/auth.py:111</code>，取 Cookie 的 <code>_cookie_value</code> 在 <code>:90</code>），<code>/api/</code> 全部拦截，白名单是 <code>/health</code>、<code>/auth/*</code>（<code>:23</code>）。</li>
+      <li>原生客户端用 Cookie 也可以（<code>HTTPCookieStorage</code> 存登录返回的 Cookie），但更干净的是<strong>设备令牌</strong>：
+        <ul class="plain">
+          <li><code>POST /api/v1/auth/device-token</code>（要求已登录或本机回环）→ <code>{token, expires_at}</code>，签名复用 <code>issue_session</code> 的 HMAC 方案（<code>:60</code>），载荷加 <code>device_id</code>；</li>
+          <li><code>AuthMiddleware</code> 增加分支：读取 <code>Authorization: Bearer &lt;token&gt;</code>，与 Cookie 等价校验（不新增密码学，只是多一个入口）；</li>
+          <li>令牌可单独吊销：把 <code>device_id + expiry</code> 写进 <code>data/</code> 下的小表（或复用 settings 文件），改密码时整体失效（现有行为）。</li>
+        </ul>
+      </li>
+      <li><code>_require_local_origin</code>（<code>portico_api_v1.py:187</code>）只管"写设置/带凭证的请求"；<strong>同步流与 <code>/chat/stop</code> 不调用它</strong>，但要求已登录。已登录时该函数本来也放行（<code>auth_enabled() and is_authenticated</code>），iOS 无影响。</li>
+      <li>反向代理（公网部署）必须：</li>
+    </ul>
+    <pre><code class="lang-nginx">location /api/v1/sessions/ {
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_buffering off;          # 关键：否则 SSE 被攒着不发
+    proxy_cache off;
+    proxy_read_timeout 3600s;
+    chunked_transfer_encoding on;
+}</code></pre>
+    <ul class="plain">
+      <li>HTTPS 必须（<code>PORTICO_AUTH_COOKIE_SECURE=1</code>；Bearer 走明文等于泄露）。</li>
+    </ul>
+  </section>
+
+
+  <!-- ================= 9 ================= -->
+  <section id="s9">
+    <h2 class="sec"><span class="n">9</span>一致性与容错清单</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>场景</th><th>期望行为</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>两端同时发消息</td><td>后到者 409「另一台设备正在生成」，UI 提供「停止并发送」</td></tr>
+          <tr><td>一端断网 10 分钟后回来</td><td>带旧游标重连，从库补齐；若落后过多 → <code>409 stream_lagging</code> → 分页补齐后接流</td></tr>
+          <tr><td>服务重启</td><td>内存缓冲丢失但库在，游标照常工作；<code>stream.ready</code> 里 <code>latest_stream_seq</code> 让客户端自检</td></tr>
+          <tr><td>同一事件重复投递</td><td>客户端按 <code>stream_seq &lt;= cursor</code> 丢弃</td></tr>
+          <tr><td>事件乱序</td><td>服务端按 <code>stream_seq</code> 升序发送，客户端仍做单调校验（防御）</td></tr>
+          <tr><td>两端同时点审批</td><td>一方成功、另一方 409；<code>approval.decided</code> 广播让卡片同步关闭</td></tr>
+          <tr><td>一端停止生成</td><td><code>turn.cancelled</code> + <code>done(finish_reason=cancelled)</code>；会话库里那条助手消息 <code>status=cancelled</code></td></tr>
+          <tr><td>会话被删</td><td>订阅者靠判活（<code>get_session</code> 返回 <code>None</code>）合成 <code>session.deleted</code> 退出；客户端回列表（后续请求 <code>404</code> 兜底）</td></tr>
+          <tr><td>慢客户端</td><td>只影响自己（读库有 limit），不影响生成</td></tr>
+          <tr><td>心跳丢失被中间设备掐断</td><td>客户端 <code>stream.ready</code> 缺失/超时 → 重连（3 次内不提示，之后显示「连接不稳定」）</td></tr>
+          <tr><td><code>tool_call</code> 与 <code>tool_result</code> 配对</td><td>同步只追加、不重排；客户端合并时按 <code>call_id</code> 归位，绝不拆对</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+
+  <!-- ================= 10 ================= -->
+  <section id="s10">
+    <h2 class="sec"><span class="n">10</span>里程碑与工作量</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>阶段</th><th>内容</th><th>交付物</th><th>估时</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>P0</strong> 日志游标</td><td>迁移 009 + <code>append_event</code> 取号 + <code>events_after</code> + 单测</td><td><code>portico_api_v1_store.py</code>、<code>migrations/009_*.sql</code></td><td>1 天</td></tr>
+          <tr><td><strong>P0</strong> 扇出通道</td><td><code>GET /sessions/{id}/stream</code>、notify/pull、心跳、<code>stream.ready</code>、<code>stream_lagging</code></td><td><code>portico_api_v1.py</code> 新方法 + <code>tests/plugins/api_v1/test_api_v1_sync.py</code></td><td>2 天</td></tr>
+          <tr><td><strong>P0</strong> 停止生成</td><td><code>/chat/stop</code> + <code>stop_event</code> + <code>turn.cancelled</code></td><td>同上</td><td>1.5 天</td></tr>
+          <tr><td><strong>P0</strong> resume 仲裁</td><td><code>POST /chat/resume-claim</code>（同 <code>call_id</code> 只允许一次 resume）+ <code>resume.claimed</code> 事件</td><td>同上</td><td>1 天</td></tr>
+          <tr><td><strong>P0</strong> 状态事件</td><td><code>message.appended</code> / <code>session.updated</code> / <code>approval.decided</code> / <code>session.deleted</code> / <code>goal.updated</code></td><td>各写入点 + 单测</td><td>1.5 天</td></tr>
+          <tr><td><strong>P1</strong> Web 跟读</td><td><code>sessionStream.ts</code>、<code>useSessionSync.ts</code>、<code>syncFold.ts</code>、ChatPage 接入、后台/断线策略</td><td><code>web/src/api</code>、<code>web/src/features/chat</code></td><td>2.5 天</td></tr>
+          <tr><td><strong>P1</strong> 断线不取消</td><td>阶段一（有订阅者则保活）</td><td><code>_sse_body</code> + <code>_record_events</code></td><td>1 天</td></tr>
+          <tr><td><strong>P2</strong> iOS 客户端</td><td>设备令牌 + SSE 客户端 + 游标持久化 + 前后台</td><td>独立 app 工程（仓库外）</td><td>4–6 天</td></tr>
+          <tr><td><strong>P3</strong> 解耦生成与连接</td><td>生成跑后台任务、HTTP 只是读者；<code>format=snapshot</code>（服务端折叠当前轮）</td><td><code>_chat_stream</code> 重构</td><td>3 天</td></tr>
+          <tr><td><strong>P4</strong> 可选</td><td>在线状态（presence）、APNs 离线提醒、会话列表全局流</td><td>—</td><td>按需</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p><strong>合计</strong>：后端 P0 ≈ 7 天，Web P1 ≈ 3.5 天。</p>
+  </section>
+
+
+  <!-- ================= 11 ================= -->
+  <section id="s11">
+    <h2 class="sec"><span class="n">11</span>测试计划</h2>
+
+    <p class="label"><strong>pytest（<code>tests/plugins/api_v1/test_api_v1_sync.py</code> 新增）</strong></p>
+    <ol class="plain">
+      <li><code>stream_seq</code> 单调且连续：同一会话两次生成 + 审批事件后，<code>stream_seq</code> 严格递增无空洞。</li>
+      <li>两个订阅者同时连 <code>GET /stream</code>：都能收到同一批帧，<code>id</code> 完全一致。</li>
+      <li>订阅者中途断开再按 <code>after</code> 重连：只收到缺失的那一段（无重复、无遗漏）。</li>
+      <li>订阅慢（人为 sleep）不影响生成：另一会话生成照常完成，<code>session_events</code> 行数正确。</li>
+      <li><code>/chat/stop</code> 停止后：收到 <code>turn.cancelled</code> + <code>done(cancelled)</code>，库里助手消息 <code>status=cancelled</code>，上游生成器被关闭（假 LLM 客户端 <code>closed</code> 为真）。</li>
+      <li>停止后另一端仍能按游标补齐到 <code>turn.cancelled</code>。</li>
+      <li><code>stream_lagging</code>：<code>after</code> 落后超过阈值时返回 409 且带 <code>latest_stream_seq</code>。</li>
+      <li>审批幂等：同一 <code>call_id</code> 连续两次 <code>approve</code> → 都返回 200，但 <code>approval.decided</code> 只落一条（客户端不会重复关卡片）。</li>
+      <li>有订阅者时客户端断开，生成<strong>不</strong>被取消（阶段一语义），落库 <code>status=completed</code>。</li>
+      <li>会话删除后订阅者<strong>在一个心跳周期内</strong>收到合成的 <code>session.deleted</code> 并退出（<code>get_session</code> 判活），不留死连接。</li>
+      <li>resume 仲裁：同一 <code>call_id</code> 两次 <code>POST /chat/resume-claim</code> → 一次 200、一次 <code>409 already_claimed</code>；假 LLM 的工具执行计数只 +1（防"同一个 bash 跑两次"）。</li>
+      <li>两端同时点审批（一个 approve 一个 deny）：先到者 200、后到者 409，<code>approval.decided</code> 只出现一次。</li>
+    </ol>
+    <p class="label"><strong>vitest</strong></p>
+    <ul class="plain">
+      <li><code>syncFold.test.ts</code>：乱序/重复 <code>stream_seq</code> 幂等；<code>text.delta</code> 拼接；<code>done</code> 后丢弃迟到增量。</li>
+      <li><code>sessionStream.test.ts</code>：SSE 分帧（复用 <code>sse.test.ts</code> 用例）、退避节奏、<code>visibilitychange</code> 断开。</li>
+    </ul>
+    <p class="label"><strong>Playwright（<code>web/e2e/session-sync.spec.ts</code>）</strong></p>
+    <ul class="plain">
+      <li>两个 context 打开同一会话：A 发问 → B 无需刷新看到流式正文与工具卡。</li>
+      <li>B 点审批 → A 的卡片同步关闭并继续流。</li>
+      <li>A 停止 → B 显示「已停止」。</li>
+      <li>B 断网（<code>context.setOffline(true)</code>）30s 后恢复 → 消息补齐、无重复气泡。</li>
+    </ul>
+    <p><strong>真机</strong>：iPhone 15 Safari 与 iOS app：切后台 30s / 锁屏 / 网络从 Wi-Fi 切 4G，回来后正文完整、无重影。</p>
+  </section>
+
+
+  <!-- ================= 12 ================= -->
+  <section id="s12">
+    <h2 class="sec"><span class="n">12</span>风险与取舍</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>风险</th><th>影响</th><th>缓解</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>stream_seq</code> 取号在事务内 <code>MAX+1</code></td><td>多进程部署会撞唯一索引</td><td>当前 <code>workers=1</code>（<code>cli.py:52</code>）；若将来多 worker，改为 <code>BEGIN IMMEDIATE</code> + 冲突重试，或换 <code>session_log</code> 表用 SQLite 自增列</td></tr>
+          <tr><td>每次追加都做一次 <code>MAX()</code> 查询</td><td>写入放大</td><td><code>(session_id, stream_seq)</code> 唯一索引可直接走索引；本地实测 2 万行会话上单次取号均值 0.011ms（Python <code>sqlite3</code>，2000 次采样），相对一次 SSE 帧的网络开销可忽略</td></tr>
+          <tr><td>回放大轮次成本高（数千 <code>text.delta</code>）</td><td>新端首屏慢</td><td>P3 加 <code>format=snapshot</code>（服务端折叠当前轮正文）；本期先用 limit 500 分页</td></tr>
+          <tr><td>两条通道并存（<code>/chat/stream</code> + <code>/stream</code>）</td><td>客户端可能双写</td><td>发起端按 <code>request_id</code> 丢弃同步通道里属于自己那一轮的事件；P3 后统一到单通道</td></tr>
+          <tr><td>改"断线不取消"</td><td>忘记关的标签页会一直烧 token</td><td>保活仅在有同步订阅者时生效，且会话级并发锁仍为 1；加"最长生成时长"上限</td></tr>
+          <tr><td>Bearer 令牌被窃</td><td>全权访问</td><td>短期令牌 + 改密码整体失效 + 仅 HTTPS；不做 refresh 链</td></tr>
+          <tr><td>iOS 后台无长连接</td><td>不能"实时"收到审批</td><td>用本地通知 + 前台补齐；真正离线推送留 P4</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+
+  <!-- ================= 13 ================= -->
+  <section id="s13">
+    <h2 class="sec"><span class="n">13</span>与现有文档的关系</h2>
+
+    <ul class="plain">
+      <li>设计基线：<code>docs/design/portico-design-v2.0.html</code>（传输层与事件模型）</li>
+      <li>会话数据与轮次：<code>docs/turn-navigation-plan.md</code>（<code>turn_id</code> 同源投影）</li>
+      <li>登录：<code>docs/auth.md</code>（本方案 §8 在其上扩展设备令牌）</li>
+      <li>部署与反代：<code>docs/docker.md</code>（本方案 §8 补 SSE 相关 <code>proxy_*</code> 项）</li>
+      <li>成本治理：<code>docs/token-cost.md</code>（保活策略会影响单轮预算的观察口径）</li>
+    </ul>
+  </section>
+
+
+  <!-- ================= 14 ================= -->
+  <section id="s14">
+    <h2 class="sec"><span class="n">14</span>未做事项与待确认问题</h2>
+
+    <p class="label"><strong>本期不做（明确划界）</strong></p>
+    <ul class="plain">
+      <li>消息编辑/删除/重生成的多端一致性（会话 append-only，没有"撤回"语义）。</li>
+      <li>跨会话的全局事件流（会话列表仍靠 30s 轮询，<code>ChatPage.tsx:171</code> 的 health、<code>:140</code> 的 goal 同）。</li>
+      <li>服务端折叠快照（<code>format=snapshot</code>）：P3 才做，本期新端首屏靠分页 + 折叠本地完成。</li>
+      <li>离线推送（APNs）：需要开发者账号，且只能做"有结果了"的提醒，不传正文。</li>
+      <li>iOS 原生 App 本体：本仓库只有 Web（<code>plugins/web_static</code>），App 是独立工程，本方案只定协议。</li>
+    </ul>
+    <p class="label"><strong>需要产品决策</strong></p>
+    <ol class="plain">
+      <li><strong>保活默认开还是关？</strong> 阶段一"有订阅者则不取消"会让忘记关的标签页继续烧 token。建议默认开，但加"单轮最长时长"上限（例如 30 分钟），到点按 <code>budget</code> 语义收尾而不是当失败。</li>
+      <li><strong><code>/chat/stop</code> 的权限</strong>：任意已登录设备都能停，还是只有发起端能停？建议任意能停（多端场景下"手机发现发错了想撤"是真实需求），但事件里带 <code>requested_by</code> 便于追责。</li>
+      <li><strong>iOS 是否接受"后台不实时"？</strong> 锁屏后只能靠通知 + 回前台补齐，如果有"必须实时看进度"的需求才需要 P4。</li>
+      <li><strong><code>stream_seq</code> 落后阈值</strong>取多少（草案 20000 行）：按最坏情况（一轮 3000 个 delta × 6 轮）估算，20000 大约覆盖 1–2 个长会话的积压。</li>
+    </ol>
+    <p class="label"><strong>已知的技术债（与本方案相关）</strong></p>
+    <ul class="plain">
+      <li><code>_sse_headers</code> 给的 <code>Content-Type</code> 是 <code>text/event-stream</code>（无 <code>charset</code>），而 Starlette 的 <code>media_type=</code> 会补成 <code>text/event-stream; charset=utf-8</code>；两处混用会让代理/客户端缓存规则不一致，实现时统一走 <code>_sse_headers</code>。</li>
+      <li>轮询兜底逻辑分散在 <code>ChatPage.tsx</code> 的 5 处 <code>refetchInterval</code>（<code>:140/:171/:195/:202/:300</code>，其中 4 处是 5s 级），新通道落地后需要逐个收敛，否则会出现"流 + 轮询"双重刷新。</li>
+      <li>事件总线的 <code>publish</code> 是异常隔离的（<code>src/portico/kernel/events.py:45</code>），但本方案的通知走 store 回调，<strong>没有</strong>隔离层——<code>_notify_session</code> 里必须自己 try/except，否则一次唤醒失败会让整轮生成抛错落库失败。</li>
+    </ul>
+  </section>
+
+
+  <!-- ================= 0 ================= -->
+  <section id="s0">
+    <h2 class="sec"><span class="n">0</span>实现进度（2026-12-14）</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>项</th><th>状态</th><th>位置</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>迁移 010：<code>session_events.stream_seq</code> + 回填 + 唯一索引</td><td>✅</td><td><code>plugins/api_v1/migrations/010_session_stream_seq.sql</code></td></tr>
+          <tr><td><code>append_event</code> 事务内取号 + 写入后通知（<code>store.on_append</code>）</td><td>✅</td><td><code>portico_api_v1_store.py</code> <code>append_event</code> / <code>_notify</code></td></tr>
+          <tr><td>状态事件（<code>turn.cancelled</code> / <code>resume.claimed</code> …）落在合成轮次 <code>state</code></td><td>✅</td><td><code>store.append_state_event</code></td></tr>
+          <tr><td><code>GET /sessions/{id}/stream?after=&amp;types=&amp;once=</code></td><td>✅</td><td>多端订阅；<code>Last-Event-ID</code> 与 <code>after</code> 等价取大；落后超 2 万行返回 <code>stream_lagging</code>；15s 心跳并顺带判活（<code>session.deleted</code>）</td></tr>
+          <tr><td><code>GET /sessions/{id}/messages?after_seq=</code></td><td>✅</td><td>增量补消息</td></tr>
+          <tr><td><code>GET /sessions/{id}/status</code> 带 <code>latest_stream_seq</code> / <code>message_count</code> / <code>last_turn_id</code></td><td>✅</td><td>客户端订阅起点与「后台轮次已结束」的判据</td></tr>
+          <tr><td><code>POST /chat/stop</code>（真取消 + <code>turn.cancelled</code> 状态事件 + <code>requested_by</code>）</td><td>✅</td><td>取消承载那一轮的 task；订阅端据此收尾</td></tr>
+          <tr><td><code>POST /chat/resume-claim</code>（同一 <code>call_id</code> 只允许一台设备 resume）</td><td>✅</td><td>抢不到返回 409 <code>already_claimed</code> 语义</td></tr>
+          <tr><td>Web：<code>sessionStream.ts</code> / <code>useSessionSync.ts</code> / <code>syncFold.ts</code>，ChatPage 订阅 + 30s 兜底轮询</td><td>✅</td><td>另一台设备的正文实时折叠进同一个 reducer</td></tr>
+          <tr><td>收件箱（DSH inbox）：忙时排队 + 网关自己派发</td><td>✅</td><td>见 v0.1.75 / v0.1.76</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p><strong>仍未做（后续）</strong>：</p>
+    <ol class="plain">
+      <li>iOS 原生客户端（§7.2）：传输/解析/游标规则已经由服务端与 Web 端验证，剩下是 <code>URLSession.bytes(for:)</code> 的实现与后台挂起处理。</li>
+      <li>实时推送轨迹事件（<code>step.tick</code>）：现在轨迹仍是轮末批量落库，订阅端看不到步骤级进度。</li>
+      <li><code>resume</code> 请求强制携带 <code>claim_token</code>：目前抢占是「先到先得登记」，resume 本身还没校验 token（下一版收紧）。</li>
+      <li>APNs 离线推送（§10）。</li>
+    </ol>
+  </section>
+
+
+  <footer>
+    <span>会话消息实时多端同步方案（iOS ↔ 桌面端） · v1</span>
+    <span>2026-12-14</span>
+    <span>状态：待评审，未实现</span>
+    <span>由 <code>docs/session-sync-plan.md</code> 生成，单文件自包含：无外链样式、无脚本，可离线打开 / 直接打印</span>
+  </footer>
+
+</div>
+</body>
+</html>
