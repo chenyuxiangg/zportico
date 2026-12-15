@@ -19,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 VERSION_FILE = ROOT / "src" / "portico" / "version.py"
-PATTERN = re.compile(r'^__version__\s*=\s*["\']([^"\']+)["\']\s*$', re.MULTILINE)
+PATTERN = re.compile(r'^__version__[ \t]*=[ \t]*["\']([^"\']+)["\'][ \t]*$', re.MULTILINE)
 SEMVER = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
 

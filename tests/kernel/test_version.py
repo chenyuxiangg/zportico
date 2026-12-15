@@ -90,6 +90,28 @@ def test_bump_script_reports_consistent_state():
     assert module.check() == 0
 
 
+def test_bump_script_rewrite_keeps_trailing_newline():
+    """改版本时只替换版本字面量，不能把文件尾的换行吃掉。
+
+    旧实现的正则用 `\\s*$` 收尾，`\\s` 会匹配到行尾换行符，替换后文件末尾少一个
+    `\\n`，于是每次 bump 都在 diff 里多出「\\ No newline at end of file」。
+    """
+    import importlib.util
+
+    path = ROOT / "scripts" / "bump-version.py"
+    spec = importlib.util.spec_from_file_location("bump_version_nl", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    text = VERSION_FILE.read_text(encoding="utf-8")
+    assert text.endswith("\n"), "version.py 应以换行结尾"
+    rewritten = module.PATTERN.sub('__version__ = "9.9.9"', text, count=1)
+    assert rewritten.endswith("\n"), "替换版本号后不应吃掉文件尾换行"
+    assert '9.9.9' in rewritten
+    assert rewritten.count("\n") == text.count("\n")
+
+
 def test_dev_image_ships_files_the_version_tests_read():
     """dev 镜像必须带上本文件读的那几个文件，否则 CI 里的 pytest 会 FileNotFoundError。
 
