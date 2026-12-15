@@ -89,6 +89,15 @@
 
 **一句话**：DSH 也会在「只读不写」上打转，但它把「生成」放在连接之外、把「步骤」持久化、把「中断轮」在下次打开时补齐；ZPortico 三件事都没做，所以同样的循环在 iOS 上直接变成「整轮被杀死 + 从头再来」。
 
+### 4.1 本分支按 DSH 补齐的四件事
+
+| DSH 机制 | ZPortico 对应实现 |
+|---|---|
+| `assistant/message` 内嵌 compact stream（`text-chunks`/`reasoning-chunks`/`tool-call-chunks` 数组） | `reasoning.delta` 按轮合并成 `reasoning.done`；`tool_call.delta` 不落库，靠 `tool_call.done` 带完整参数 |
+| `turn/step/tool` 边界事件按发生提交 | `_on_turn_event` 改为逐条 `append_event`，`/events` 生成中可见步骤 |
+| `interruptedTurnClosers`：补 error tool result、`step/end`、`turn/end{interrupted}` | 启动对账补 `function_call_output`（已开始→结果未知；未开始→未开始）、`step.end`、`turn.end` |
+| `session-auto-resume`：marker + 策略 + 续跑消息（不重放半截流/工具） | `agent.auto_resume=off/ask/resume`：对账后按策略排一条续跑 user 消息，由 runner 开新轮 |
+
 ## 5. 改进方案与计划
 
 ### P0（本分支已实现，对应线上用户已拍板的决策）
@@ -105,15 +114,15 @@
 ### P1（停滞看门狗已实现；其余建议本迭代内做）
 
 1. ~~**停滞看门狗（真正解决「空转」）**~~ ✅ **已实现（2026-12-15）**：连续 12 个工具回合没有「写文件 / todo 真正变化 / 新建文件」就注入 `[停滞提醒]`；再连续 12 个回合无进展，按 `finish_reason=stalled` 收尾并输出进度报告（`stall_reminder_rounds` / `stall_stop_rounds`，0 = 关闭/只提醒）。写文件、`git_commit`、todo 指纹变化、bash 写命令都会清零计数；原地重写 todo 不算推进。
-2. ~~**把「只读」变成可见指标**~~ ✅ **已实现（轻量版）**：管线每轮发 `turn.progress`（不落库，避免加剧事件膨胀），`/status.progress` 暴露 `round/tool_calls/written_files/created_files/stall_rounds/elapsed_ms`；前端顶部实时显示「第 n 回合 · 工具 m 次 · 已改 x 个文件 · 连续无进展 k 回合」。**逐 step 的轨迹事件仍轮末落库**，没有改成逐条持久化——那会直接放大已经 1.8 GB 的事件表。
-3. **步骤事件实时落库**：`turn.start/step.start/tool.call` 改为逐条落库（或每 500ms 批量），不再等轮末；轨迹页生成中就能看。
+2. ~~**把「只读」变成可见指标**~~ ✅ **已实现**：管线每轮发 `turn.progress`（不落库，避免加剧事件膨胀），`/status.progress` 暴露 `round/tool_calls/written_files/created_files/stall_rounds/elapsed_ms`；前端顶部实时显示「第 n 回合 · 工具 m 次 · 已改 x 个文件 · 连续无进展 k 回合」。
+3. ~~**步骤事件实时落库**~~ ✅ **已实现**：`turn.start/step.start/tool.call/tool.result` 改为逐条落库，生成中 `/events` 就能看到步骤；token 分片走 compact，不再一 token 一行。
 4. ~~**系统提示词补两条硬规则**~~ ✅ **已随 P0 下发**：`tool:bash` 的「不要用 cat/sed/head/tail 打印整文件」与 `tool:read` 的「同一文件不要反复整读」已经进入实际请求。
-5. **事件保留策略**：`reasoning.delta` 按轮合并/抽样落库（或单独文件 spill），`request.bound` 只留摘要；给 `session_events` 加保留天数/大小上限。
+5. ~~**事件保留策略**~~ ✅ **已实现 compact-on-write（对齐 DSH）**：`reasoning.delta` 按轮合并成一条 `reasoning.done`（保留全文与首帧 seq，`coalesced: true`）；`tool_call.delta` 只走实时通道，落库靠带完整参数的 `tool_call.done`；`turn/step/tool` 轨迹事件改为逐条落库（生成中可见）。`text.delta` 仍逐条（这个会话只有 3k 行/2MB，暂不动）。旧库不会自动缩，需要一次迁移/VACUUM。
 6. ~~**bash heredoc / 脚本写文件无法识别**~~ ✅ **已识别（2026-12-15）**：bash 执行前后各拍一次工作区快照（size/mtime），diff 出修改/新增/删除并写进 `meta`；写文件、新建文件都会计入停滞看门狗的「进度」，命令文本启发式只作为快照不可用时的兜底。提示词也明确要求「不要用重定向/heredoc 改工作区文件，改用 write/edit」。真正「禁止」写入需要 overlayfs/文件审计，未做。
 
 ### P2（后续）
 
-1. **持久化 job**：进程重启后能续跑未完成轮（DSH 的 `session-auto-resume` 同类能力，当前 desktop profile 也未启用，属于业界都还在探索的部分）。
+1. ~~**持久化 job**~~ ✅ **已实现 turn 级自动续跑（对齐 DSH 的 session-auto-resume）**：`agent.auto_resume = off | ask | resume`；重启对账时先补未完成工具调用的 error result（已开始 → outcome unknown，未开始 → not started），再按策略排一条「服务端在上一轮执行中被重启，请检查工具结果后继续」的新 user 消息，由 runner 开新轮。**不重放半截流、不重放已执行工具**；默认 `ask`，只处理 `auto_resume_max_age_s`（默认 24h）内的中断轮，最多 3 个。
 2. **跨端恢复**：iOS 原生客户端复用 `/status` + 同步流 + `running_turn_start_seq`，不再各自实现一套。
 3. **成本可视化**：`/status` 带当前轮已花 token/费用，掉线时在通知里提示「后台仍在跑，按掉线预算」。
 
@@ -127,12 +136,15 @@
 - 请求留痕的 `system_blocks` 里出现 `tool:*`（至少 `tool:bash`），包含「不要用 cat/sed 打印整文件」规则。
 - 连续 12 个工具回合无「写文件 / todo 推进 / 新建文件」→ 下一次模型请求出现 `[停滞提醒]`；再连续 12 个回合无进展 → `finish_reason=stalled`，助手报告含回合数、文件数、最后几步与 todo；写文件或 todo 真正变化会清零。
 - bash 用 heredoc 新建/修改文件时，工具结果 `meta.created_files/changed_files` 能识别，并计入进度（不依赖命令文本）。
-- 生成中 `/status.progress` 有 `round/tool_calls/written_files/stall_rounds`，前端顶部实时显示；事件流仍保持原来的推理审计（不做逐 step 持久化）。
+- 生成中 `/status.progress` 有 `round/tool_calls/written_files/stall_rounds`，前端顶部实时显示；事件流保留推理审计（按轮合并），step 边界逐条落库。
+- 生成中 `GET /events` 已能看到 `turn.start/step.start`（不再等轮末）。
+- 推理分片按轮合并成一条 `reasoning.done`，`tool_call.delta` 不再落库；`tool_call.done` 仍保留完整参数。
+- 重启后：悬空工具调用补 `function_call_output`（已开始→结果未知、未开始→未开始），并有 `step.end`/`turn.end{interrupted}`；`auto_resume=resume` 时自动排一条续跑消息开新轮。
 - 全量 `pytest`、`ruff`、`tsc`、`vitest`、`build` 通过；Playwright 按 AGENTS.md 跑（无浏览器则注明未跑）。
 
 ## 7. 本次实现的边界与遗留
 
 - 掉线不设 TTL 是用户明确选择；停滞看门狗会在连续 24 个无进展回合（第 12 回合先提醒）后停下，但**这 24 个回合本身仍会消耗 token**；阈值可调，`stall_reminder_rounds=0` 可关闭。
-- 进程崩溃仍会丢内存中的轮次；P0 只做「事后对账为 interrupted」。**重启续跑没做**：需要把每步的 request/工具调用/结果/用量持久化成 job，启动后 claim 并保证工具副作用幂等（已执行的工具不能重放），还要处理审批 answerer 只在进程内的问题；这是 P4 量级，当前先保证「能查账、不假装完成」。
+- 进程崩溃仍会丢内存中的轮次与半截流；现在做的是 **turn 级**自动续跑：补工具 error result、关轮、再排一条续跑消息，不重放已执行的工具。真正的「从第 N 步精确续跑」仍需持久化 job + 工具幂等，未做。
 - 慢读者会被踢掉（>1024 帧积压），需要靠同步流补齐；这是用「不阻塞生成」换「极端慢网可能丢一段 POST 流」。
-- `reasoning.delta` 的落库量没有变；**1.8 GB 的单会话库没有自动缩**。原因是这属于保留策略的产品决策：逐 token 的推理是审计数据还是可丢弃数据，会决定「按轮合并成一条 reasoning.done」「保留 N 天后删除」「完全不落库」三种方案；代码层不应单方面删用户数据。现有库还需要一次 `VACUUM` 才能回收文件空间。
+- 新写入已按 compact 方式落库（推理按轮合并、工具参数分片不落库），但**已有的 1.8 GB 不会自动缩**：旧行还在，SQLite 删行也只回收页；需要一次迁移 + `VACUUM` 才能降文件大小。

@@ -166,10 +166,11 @@ async def test_events_are_recorded_for_each_turn(client):
     assert types[0] == "turn.context"
     assert "text.delta" in types
     assert "usage" in types
-    # seq 与 SSE 帧 id 一一对应（turn.context 是 0；轨迹事件从 1e6 起排，不参与）
+    # 落库事件的 seq 仍来自 SSE 帧 id（推理/工具参数分片会按轮合并，所以是子集；
+    # turn.context 是 0；轨迹事件从 1e6 起排，不参与）
     frame_ids = sorted(frame["id"] for frame in frames if "id" in frame)
     event_seqs = sorted(event["seq"] for event in events if 0 < event["seq"] < 1_000_000)
-    assert event_seqs == frame_ids
+    assert set(event_seqs) <= set(frame_ids)
     # 轨迹事件：一轮有 start/end 与至少一个 step
     assert "turn.start" in types and "turn.end" in types
     assert "step.start" in types and "step.end" in types
@@ -181,7 +182,7 @@ async def test_events_are_recorded_for_each_turn(client):
 
 
 async def test_event_stream_keeps_reasoning_that_messages_drop(client):
-    """推理内容只在事件流里留痕：消息表只存正文。"""
+    """推理内容只在事件流里留痕：按轮合并成 reasoning.done，消息表只存正文。"""
     http, harness = client
     harness.fake_llm.script = [
         StreamEvent(type="start", model="fake-model", provider="fake"),
@@ -193,9 +194,10 @@ async def test_event_stream_keeps_reasoning_that_messages_drop(client):
     await http.post("/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS})
 
     events = (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()["items"]
-    reasoning = [event for event in events if event["type"] == "reasoning.delta"]
+    reasoning = [event for event in events if event["type"] == "reasoning.done"]
     assert reasoning
     assert reasoning[0]["payload"]["text"] == "先想想"
+    assert reasoning[0]["payload"]["coalesced"] is True
 
     messages = (await http.get(f"/api/v1/sessions/{session['id']}/messages")).json()["items"]
     assert all("先想想" not in str(message["content"]) for message in messages)
@@ -631,6 +633,38 @@ async def test_client_disconnect_detaches_and_upstream_continues(make_harness):
     await harness.stop()
 
 
+async def test_trajectory_events_are_visible_while_running(make_harness):
+    """turn/step 轨迹事件不再等轮末：生成中就能从 /events 查到。"""
+    harness = make_harness()
+    held = HeldLLM()
+    harness.fake_llm = held
+    harness.register_fakes()
+    app = create_app(kernel=harness.kernel)
+    async with app.router.lifespan_context(app):
+        await harness.load(SSE_DIR)
+        await harness.load(PLUGIN_DIR)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            session_id = (await http.post("/api/v1/sessions", json={})).json()["id"]
+            task = asyncio.create_task(
+                http.post(
+                    "/api/v1/chat/stream",
+                    json={"session_id": session_id, "items": USER_ITEMS},
+                )
+            )
+            await asyncio.wait_for(held.started.wait(), timeout=10)
+
+            events = (await http.get(f"/api/v1/sessions/{session_id}/events")).json()["items"]
+            types = [event["type"] for event in events]
+            assert "turn.start" in types
+            assert "step.start" in types
+
+            held.release.set()
+            response = await task
+            assert response.status_code == 200
+    await harness.stop()
+
+
 async def test_resume_replays_buffered_frames(client):
     http, _ = client
     response = await http.post("/api/v1/chat/stream", json={"items": USER_ITEMS})
@@ -788,19 +822,121 @@ async def test_startup_reconcile_marks_interrupted_turn(make_harness):
                 type="text.delta",
                 payload={"type": "text.delta", "seq": 1, "text": "半句话"},
             )
+            for call_id, name, started in (
+                ("call_started", "bash", True),
+                ("call_not_started", "read", False),
+            ):
+                plugin.store.add_item(
+                    session_id=session_id,
+                    item_type="function_call",
+                    role="assistant",
+                    content=[],
+                    meta={"call_id": call_id, "name": name, "arguments": {}},
+                    status="completed",
+                    turn_id=turn_id,
+                )
+                if started:
+                    plugin.store.append_event(
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        seq=2,
+                        type="tool.start",
+                        payload={
+                            "type": "tool.start",
+                            "call_id": call_id,
+                            "name": name,
+                            "status": "running",
+                        },
+                    )
 
             await harness.kernel.reload_plugin("api.v1")
 
             items = (await http.get(f"/api/v1/sessions/{session_id}/messages")).json()["items"]
-            assistant = [item for item in items if item["role"] == "assistant"]
+            assistant = [
+                item
+                for item in items
+                if item["role"] == "assistant" and item["item_type"] == "message"
+            ]
             assert len(assistant) == 1
             assert assistant[0]["status"] == "interrupted"
             assert "服务端重启" in assistant[0]["content"][0]["text"]
+            tools = [item for item in items if item["role"] == "tool"]
+            assert len(tools) == 2
+            by_call = {item["meta"]["call_id"]: item for item in tools}
+            assert by_call["call_started"]["meta"]["reason"] == "tool_outcome_unknown"
+            assert "结果未知" in by_call["call_started"]["content"][0]["text"]
+            assert by_call["call_not_started"]["meta"]["reason"] == "tool_not_started"
+            assert "还没有开始执行" in by_call["call_not_started"]["content"][0]["text"]
 
             turn = (await http.get(f"/api/v1/sessions/{session_id}/turns/{turn_id}")).json()
             ends = [event for event in turn["events"] if event["type"] == "turn.end"]
             assert ends and ends[-1]["payload"]["status"] == "interrupted"
             assert ends[-1]["payload"]["reason"] == "startup_reconcile"
+            assert any(
+                event["type"] == "tool_result" and event["payload"]["call_id"] == "call_started"
+                for event in turn["events"]
+            )
+    await harness.stop()
+
+
+async def test_auto_resume_enqueues_continuation_after_restart(make_harness):
+    """auto_resume=resume：重启后不重放半截流，而是排一条续跑消息开新轮。"""
+    harness = make_harness()
+    harness.kernel.config.agent.auto_resume = "resume"
+    harness.register_fakes()
+    app = create_app(kernel=harness.kernel)
+    async with app.router.lifespan_context(app):
+        await harness.load(SSE_DIR)
+        await harness.load(PLUGIN_DIR)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            session_id = (await http.post("/api/v1/sessions", json={})).json()["id"]
+            turn_id = f"{session_id}:req_restart"
+            plugin = harness.kernel.plugins.get("api.v1").instance
+            plugin.store.add_message(
+                session_id=session_id,
+                role="user",
+                content=[{"type": "text", "text": "做到一半"}],
+                status="completed",
+                turn_id=turn_id,
+            )
+            plugin.store.append_event(
+                session_id=session_id,
+                turn_id=turn_id,
+                seq=0,
+                type="turn.context",
+                payload={"session_id": session_id, "turn_id": turn_id},
+            )
+
+            await harness.kernel.reload_plugin("api.v1")
+
+            items: list[dict[str, Any]] = []
+            for _ in range(300):
+                items = (
+                    await http.get(f"/api/v1/sessions/{session_id}/messages")
+                ).json()["items"]
+                texts = [
+                    "".join(
+                        str(part.get("text") or "") for part in item.get("content") or []
+                    )
+                    for item in items
+                ]
+                if any("服务端在上一轮执行中被重启" in text for text in texts):
+                    break
+                await asyncio.sleep(0.02)
+            texts = [
+                "".join(str(part.get("text") or "") for part in item.get("content") or [])
+                for item in items
+            ]
+            assert any("服务端在上一轮执行中被重启" in text for text in texts)
+            assert any(
+                item["role"] == "user" and "不要重复" in text
+                for item, text in zip(items, texts, strict=False)
+            )
+            assert any(
+                item["role"] == "assistant" and "你好" in text
+                for item, text in zip(items, texts, strict=False)
+            )
     await harness.stop()
 
 

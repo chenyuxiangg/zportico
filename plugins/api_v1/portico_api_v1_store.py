@@ -748,6 +748,15 @@ class SessionStore:
         rows = self._conn.execute(sql, params).fetchall()
         return [_item_dict(row) for row in rows]
 
+    def turn_items(self, session_id: str, turn_id: str) -> list[dict[str, Any]]:
+        """某一轮落库的消息条目（按 seq 升序；对账用）。"""
+        rows = self._conn.execute(
+            "SELECT * FROM messages WHERE session_id = ? AND turn_id = ?"
+            " ORDER BY seq ASC, id ASC",
+            (session_id, turn_id),
+        ).fetchall()
+        return [_item_dict(row) for row in rows]
+
     def message_rows(self, session_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT seq, id, item_type, role FROM messages WHERE session_id = ? ORDER BY seq ASC, id ASC",
@@ -1057,10 +1066,10 @@ class SessionStore:
         ]
 
     def turn_has_assistant(self, session_id: str, turn_id: str) -> bool:
-        """这一轮是否已经有助手条目（哪怕是 cancelled）。"""
+        """这一轮是否已经有助手消息（只认 message，不认工具调用/结果条目）。"""
         row = self._conn.execute(
             "SELECT 1 FROM messages WHERE session_id = ? AND turn_id = ?"
-            " AND role = 'assistant' LIMIT 1",
+            " AND role = 'assistant' AND item_type = 'message' LIMIT 1",
             (session_id, turn_id),
         ).fetchone()
         return row is not None

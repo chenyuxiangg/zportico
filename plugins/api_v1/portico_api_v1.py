@@ -24,6 +24,7 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from dataclasses import field as dc_field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
@@ -68,6 +69,7 @@ from portico.kernel.tooling import (
     ToolResult,
     ToolSpec,
     close_dangling_calls,
+    pending_calls,
 )
 from portico.kernel.types import StreamEvent, SystemBlock
 from portico.kernel.worktree import WorktreeConflict, WorktreeError, WorktreeService
@@ -111,6 +113,12 @@ SYNC_LAG_THRESHOLD = 20_000
 READER_QUEUE_LIMIT = 1_024
 #: 启动对账补的助手条目正文。
 INTERRUPTED_NOTICE = "（服务端重启，这一轮被中断。已完成的改动与工具结果都已保留；需要的话回复「继续」。）"
+#: auto_resume=resume 时排给模型/会话的续跑消息（对齐 DSH 的 session-auto-resume）。
+RESUME_NOTICE = (
+    "服务端在上一轮执行中被重启。请继续之前的工作：先检查对话与工作区，"
+    "确认哪些工具已经执行、哪些没有结果；不要重复已经完成的工具调用，"
+    "从中断处接着做。"
+)
 #: 同步通道默认只推「对话可见」的事件；轨迹事件体量大且轮末才落库，
 #: 历史缺口一律走 `/events` 分页补。
 SYNC_DEFAULT_TYPES = (
@@ -245,6 +253,19 @@ class DetachedBudget:
 
 def new_request_id() -> str:
     return new_id("req")
+
+
+def _recent_enough(created_at: str, max_age_s: int) -> bool:
+    """中断轮是否在自动续跑的时间窗内；解析失败时按「不过滤」处理。"""
+    if max_age_s <= 0 or not created_at:
+        return True
+    try:
+        value = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - value).total_seconds() <= max_age_s
 
 
 def new_trace_id() -> str:
@@ -924,6 +945,10 @@ class AgentSettingsOut(BaseModel):
     stall_reminder_rounds: int = 12
     #: 连续多少个回合没有进度就按 stalled 收尾；0 = 只提醒不停止。
     stall_stop_rounds: int = 24
+    #: 进程重启后的续跑策略：off / ask / resume。
+    auto_resume: Literal["off", "ask", "resume"] = "ask"
+    #: 只自动续跑最近这么多秒内开始的中断轮；0 = 不按时间过滤。
+    auto_resume_max_age_s: int = 86400
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     allow_bash_sandbox: bool = True
@@ -1466,20 +1491,101 @@ class Plugin(PluginBase):
         """启动对账：进程重启丢掉的内存轮次，在库里补成 `interrupted`。
 
         崩溃时 `_record_events` 的 finally 没跑，轨迹事件（含 turn.end）整批丢失；
-        但 turn.context 与增量事件是逐条落库的，所以用它当锚点。只补一次：
-        补过 turn.end 的轮次下次不会再被查出来。
+        但 turn.context、增量事件与工具结果事件是逐条落库的。除了补 turn.end，
+        还要把悬空的工具调用收口成真实结果或明确的 error 结果——否则下一次
+        请求会带着「有 tool call 没结果」的历史，厂商直接 400。
         """
         try:
             rows = self.store.unfinished_turns(limit=200)
         except Exception as exc:  # noqa: BLE001 - 对账失败不能挡住服务启动
             LOGGER.warning("启动对账查询失败：%s", exc)
             return
+        agent = getattr(self._ctx.runtime.config, "agent", None)
+        policy = str(getattr(agent, "auto_resume", "ask") or "ask")
+        max_age = int(getattr(agent, "auto_resume_max_age_s", 86400) or 0)
+        auto_resumed = 0
         for row in rows:
             session_id = str(row["session_id"])
             turn_id = str(row["turn_id"])
             if self.store.get_session(session_id) is None:
                 continue
             try:
+                had_assistant = self.store.turn_has_assistant(session_id, turn_id)
+                request_id = turn_id.rsplit(":", 1)[-1]
+                items = [Item(**entry) for entry in self.store.turn_items(session_id, turn_id)]
+                dangling = pending_calls(items)
+                events = self.store.turn_events(session_id=session_id, turn_id=turn_id)
+                result_events = {
+                    str(event["payload"].get("call_id")): event
+                    for event in events
+                    if event["type"] == "tool_result" and event["payload"].get("call_id")
+                }
+                started = {
+                    str(event["payload"].get("call_id"))
+                    for event in events
+                    if event["type"] in ("tool.start", "tool_result")
+                    and event["payload"].get("call_id")
+                }
+                next_seq = self.store.turn_max_seq(session_id, turn_id) + 1
+                for call in dangling:
+                    known = result_events.get(call.call_id)
+                    if known is not None:
+                        # 工具其实已经跑完，只是助手消息没来得及落库：用真实结果补齐。
+                        output = str(known["payload"].get("output") or "")
+                        status = str(known["payload"].get("status") or "ok")
+                        meta = dict(known["payload"].get("meta") or {})
+                        meta["synthesized"] = True
+                        meta["reason"] = "startup_reconcile"
+                    elif call.call_id in started:
+                        output = (
+                            "工具已经开始执行，但服务进程中断，结果未知。"
+                            "请先检查工作区，再决定是否重试。"
+                        )
+                        status = "error"
+                        meta = {"synthesized": True, "reason": "tool_outcome_unknown"}
+                    else:
+                        output = "工具还没有开始执行，服务进程就中断了。需要的话请重新调用。"
+                        status = "error"
+                        meta = {"synthesized": True, "reason": "tool_not_started"}
+                    extra = Item(
+                        type="function_call_output",
+                        call_id=call.call_id,
+                        name=call.name,
+                        content=[ContentPart(type="text", text=output)],
+                    )
+                    self.store.add_item(
+                        session_id=session_id,
+                        item_type="function_call_output",
+                        role="tool",
+                        content=[part.model_dump() for part in extra.content],
+                        meta={
+                            "call_id": call.call_id,
+                            "name": call.name,
+                            "arguments": call.arguments,
+                            **meta,
+                        },
+                        parent_id=self.store.last_message_id(session_id),
+                        status="interrupted",
+                        turn_id=turn_id,
+                    )
+                    if known is None:
+                        self.store.append_event(
+                            session_id=session_id,
+                            turn_id=turn_id,
+                            seq=next_seq,
+                            type="tool_result",
+                            payload={
+                                "type": "tool_result",
+                                "seq": next_seq,
+                                "request_id": request_id,
+                                "call_id": call.call_id,
+                                "name": call.name,
+                                "output": output,
+                                "status": status,
+                                "meta": meta,
+                            },
+                        )
+                        next_seq += 1
                 if not self.store.turn_has_assistant(session_id, turn_id):
                     self.store.add_message(
                         session_id=session_id,
@@ -1492,7 +1598,21 @@ class Plugin(PluginBase):
                 self.store.append_event(
                     session_id=session_id,
                     turn_id=turn_id,
-                    seq=self.store.turn_max_seq(session_id, turn_id) + 1,
+                    seq=next_seq,
+                    type="step.end",
+                    payload={
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "status": "interrupted",
+                        "synthesized": True,
+                        "reason": "startup_reconcile",
+                    },
+                )
+                next_seq += 1
+                self.store.append_event(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    seq=next_seq,
                     type="turn.end",
                     payload={
                         "session_id": session_id,
@@ -1503,6 +1623,20 @@ class Plugin(PluginBase):
                     },
                 )
                 LOGGER.info("启动对账：%s/%s 标记为 interrupted", session_id, turn_id)
+                if (
+                    policy == "resume"
+                    and not had_assistant
+                    and auto_resumed < 3
+                    and _recent_enough(str(row.get("created_at") or ""), max_age)
+                ):
+                    # 对齐 DSH 的 session-auto-resume：不重放半截流/工具，而是排一条
+                    # 「重启了，请检查工具结果后继续」的新用户消息，由 runner 开新轮。
+                    self.store.enqueue_inbox(
+                        session_id=session_id, target="next_turn", text=RESUME_NOTICE
+                    )
+                    self._runner.kick(session_id)
+                    auto_resumed += 1
+                    LOGGER.info("自动续跑：%s/%s", session_id, turn_id)
             except Exception as exc:  # noqa: BLE001 - 单轮失败不影响其他轮
                 LOGGER.warning("启动对账写入失败 %s/%s：%s", session_id, turn_id, exc)
 
@@ -2941,6 +3075,8 @@ class Plugin(PluginBase):
                 detached_max_turn_cost=agent.detached_max_turn_cost,
                 stall_reminder_rounds=agent.stall_reminder_rounds,
                 stall_stop_rounds=agent.stall_stop_rounds,
+                auto_resume=agent.auto_resume,
+                auto_resume_max_age_s=agent.auto_resume_max_age_s,
                 command_timeout_s=agent.command_timeout_s,
                 max_output_chars=agent.max_output_chars,
                 allow_bash_sandbox=agent.allow_bash_sandbox,
@@ -3776,6 +3912,32 @@ class Plugin(PluginBase):
         # 终止状态：轨迹事件缺席（取消/异常打断）时用它补一条 turn.end
         last_finish: str | None = None
         saw_error = False
+        #: 推理分片先攒着，按轮合并成一条 `reasoning.done` 再落库（对齐 DSH 的
+        #: compact stream：保留全文，但不为每个 token 写一行）。
+        reasoning_parts: list[str] = []
+        reasoning_seq: int | None = None
+
+        def flush_reasoning() -> None:
+            nonlocal reasoning_seq
+            if not reasoning_parts:
+                return
+            text = "".join(reasoning_parts)
+            reasoning_parts.clear()
+            seq = reasoning_seq or 0
+            reasoning_seq = None
+            store.append_event(
+                session_id=session_id,
+                turn_id=turn_id,
+                seq=seq,
+                type="reasoning.done",
+                payload={
+                    "type": "reasoning.done",
+                    "seq": seq,
+                    "request_id": request_id,
+                    "text": text,
+                    "coalesced": True,
+                },
+            )
 
         def write_context() -> None:
             bounds = list(pending.get("bound") or [])
@@ -3794,12 +3956,32 @@ class Plugin(PluginBase):
                 session_id=session_id, turn_id=turn_id, seq=0, type="turn.context", payload=payload
             )
             pending["context_written"] = True
+            # 之前排队的 turn.start/step.start 在上下文之后补写，保持 seq 0 在最前。
+            self._flush_trajectory(pending)
 
         try:
             async for ev in events:
                 if not wrote_context:
                     wrote_context = True
                     write_context()
+                ev_type = str(getattr(ev, "type", "unknown"))
+                if ev_type == "reasoning.delta":
+                    if reasoning_seq is None:
+                        reasoning_seq = int(getattr(ev, "seq", 0) or 0)
+                    reasoning_parts.append(str(getattr(ev, "text", "") or ""))
+                    yield ev
+                    continue
+                if ev_type == "tool_call.delta":
+                    # 工具参数的分片只在实时通道里有意义；落库由 tool_call.done
+                    # 带完整参数，避免每个分片一行。
+                    yield ev
+                    continue
+                if ev_type == "reasoning.done" and reasoning_parts:
+                    # 用攒下来的全文替代厂商的 done，避免重复两份。
+                    flush_reasoning()
+                    yield ev
+                    continue
+                flush_reasoning()
                 if ev.type == "end":
                     last_finish = ev.finish_reason
                 elif ev.type == "error":
@@ -3815,15 +3997,20 @@ class Plugin(PluginBase):
         finally:
             if not wrote_context:
                 write_context()
-            # 轨迹事件：轮末统一落库；缺 turn.end 时按看到的终止状态补一条
-            trajectory = list(self._pending.get(request_id, {}).get("turn_events") or [])
-            if not any(item["type"] == "turn.end" for item in trajectory):
+            flush_reasoning()
+            pending = self._pending.get(request_id) or {}
+            # 轨迹事件已由 _on_turn_event 逐条落库；只有写入失败的才在这里补。
+            self._flush_trajectory(pending)
+            trajectory = list(pending.get("trajectory_pending") or [])
+            if not pending.get("turn_end_written") and not any(
+                item["type"] == "turn.end" for item in trajectory
+            ):
                 status = (
                     "failed"
                     if saw_error
                     else ("cancelled" if last_finish == "cancelled" else "completed")
                 )
-                trajectory.append(
+                pending.setdefault("trajectory_pending", []).append(
                     {
                         "type": "turn.end",
                         "payload": {
@@ -3835,14 +4022,10 @@ class Plugin(PluginBase):
                         },
                     }
                 )
-            for index, item in enumerate(trajectory):
-                store.append_event(
-                    session_id=session_id,
-                    turn_id=turn_id,
-                    seq=TRAJECTORY_SEQ_BASE + index,
-                    type=item["type"],
-                    payload=item["payload"],
-                )
+                self._flush_trajectory(pending)
+                trajectory = list(pending.get("trajectory_pending") or [])
+            if trajectory:
+                LOGGER.warning("仍有 %d 条轨迹事件未能落库", len(trajectory))
             # 与 _on_llm_completed 的分工：那边只写消息，这里收尾清理
             self._pending.pop(request_id, None)
             close = getattr(events, "aclose", None)
@@ -3851,20 +4034,44 @@ class Plugin(PluginBase):
                     await close()
 
     def _on_turn_event(self, name: str, payload: dict[str, Any]) -> None:
-        """轨迹事件（turn / step / tool）先排队，轮末统一落库。
-
-        落库时机放在 `_record_events` 的 finally：turn.context 与 SSE 行要占掉
-        seq 0..N，轨迹事件从 TRAJECTORY_SEQ_BASE 起排，既不撞号也不打乱回放顺序。
-        """
+        """轨迹事件（turn / step / tool）逐条落库：生成中就能看到步骤进度。"""
         request_id = payload.get("request_id")
         if not request_id:
             return
         pending = self._pending.get(request_id)
         if pending is None:
             return
-        pending.setdefault("turn_events", []).append(
-            {"type": TURN_EVENT_TYPES.get(name, name), "payload": payload}
+        event_type = TURN_EVENT_TYPES.get(name, name)
+        pending.setdefault("trajectory_pending", []).append(
+            {"type": event_type, "payload": payload}
         )
+        # turn.context 必须先落（seq 0），所以首帧之前先排队，写好上下文再冲刷。
+        if pending.get("context_written"):
+            self._flush_trajectory(pending)
+
+    def _flush_trajectory(self, pending: dict[str, Any]) -> None:
+        """把排队的轨迹事件按 TRAJECTORY_SEQ_BASE 顺序写入；失败的留到下次。"""
+        queued = list(pending.get("trajectory_pending") or [])
+        if not queued:
+            return
+        pending["trajectory_pending"] = []
+        for position, item in enumerate(queued):
+            index = int(pending.get("trajectory_index", 0))
+            try:
+                self.store.append_event(
+                    session_id=pending["session_id"],
+                    turn_id=pending["turn_id"],
+                    seq=TRAJECTORY_SEQ_BASE + index,
+                    type=item["type"],
+                    payload=item["payload"],
+                )
+            except Exception as exc:  # noqa: BLE001 - 留给 finally 再试
+                LOGGER.warning("写入轨迹事件失败（%s）：%s", item["type"], exc)
+                pending["trajectory_pending"] = queued[position:]
+                return
+            pending["trajectory_index"] = index + 1
+            if item["type"] == "turn.end":
+                pending["turn_end_written"] = True
 
     def _on_turn_progress(self, name: str, payload: dict[str, Any]) -> None:
         """实时进度：只更新内存里的 running 状态，不落库（避免事件膨胀）。"""

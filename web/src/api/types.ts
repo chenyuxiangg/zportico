@@ -338,6 +338,10 @@ export interface AgentSettingsResponse {
   stall_reminder_rounds: number
   /** 连续多少个回合没有进度就按 stalled 收尾；0 = 只提醒不停止。 */
   stall_stop_rounds: number
+  /** 进程重启后的续跑策略。 */
+  auto_resume: 'off' | 'ask' | 'resume'
+  /** 只自动续跑最近这么多秒内开始的中断轮；0 = 不按时间过滤。 */
+  auto_resume_max_age_s: number
   command_timeout_s: number
   max_output_chars: number
   allow_bash_sandbox: boolean

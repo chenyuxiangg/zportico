@@ -215,6 +215,7 @@ export function SettingsPage({
     skillsText: string
     graphPathsText: string
     approvalMode: 'manual' | 'auto' | 'partition' | 'always'
+    autoResume: 'off' | 'ask' | 'resume'
     autoApproveText: string
   }>(null)
 
@@ -245,6 +246,7 @@ export function SettingsPage({
       skillsText: agent.skills_dirs.join('\n'),
       graphPathsText: agent.graph_paths.join('\n'),
       approvalMode: agent.approval_mode ?? 'manual',
+      autoResume: agent.auto_resume ?? 'ask',
       autoApproveText: agent.auto_approve.join('\n'),
     })
   }, [agentQuery.data, agentDraft])
@@ -756,6 +758,7 @@ export function SettingsPage({
                           skills_dirs: lines(agentDraft.skillsText),
                           graph_paths: lines(agentDraft.graphPathsText),
                           approval_mode: agentDraft.approvalMode,
+                          auto_resume: agentDraft.autoResume,
                           auto_approve: lines(agentDraft.autoApproveText),
                         })
                         await agentQuery.refetch()
@@ -933,6 +936,23 @@ export function SettingsPage({
                           <option value="auto">auto（全放行）</option>
                           <option value="partition">partition（白名单放行）</option>
                           <option value="always">always（全问）</option>
+                        </select>
+                      </label>
+                      <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                        重启续跑
+                        <select
+                          value={agentDraft.autoResume}
+                          onChange={(event) =>
+                            setAgentDraft({
+                              ...agentDraft,
+                              autoResume: event.target.value as 'off' | 'ask' | 'resume',
+                            })
+                          }
+                          className="h-8 rounded-md border border-line-strong bg-surface px-2 text-13 text-ink focus:outline-none"
+                        >
+                          <option value="ask">ask（默认，等用户继续）</option>
+                          <option value="resume">resume（自动排续跑消息）</option>
+                          <option value="off">off（只对账）</option>
                         </select>
                       </label>
                       <label className="flex flex-col gap-1 text-[11px] text-ink-3">

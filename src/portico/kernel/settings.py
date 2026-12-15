@@ -317,6 +317,10 @@ class SettingsWriter:
         if stall_reminder > 0 and stall_stop > 0 and stall_stop <= stall_reminder:
             raise SettingsError("stall_stop_rounds 必须大于 stall_reminder_rounds（否则没有提醒窗口）")
 
+        auto_age = int(cleaned.get("auto_resume_max_age_s") if cleaned.get("auto_resume_max_age_s") is not None else 86400)
+        if auto_age < 0:
+            raise SettingsError("auto_resume_max_age_s 必须是 0（不按时间过滤）或正整数")
+
 
         raw = self._read_yaml(self._config_path)
         raw["agent"] = cleaned

@@ -106,6 +106,11 @@ class AgentConfig(BaseModel):
     #: 连续多少个回合没有进度就按 finish_reason=stalled 收尾并输出进度报告；
     #: 0 = 只提醒不停止。默认 24 回合（再给 12 回合机会）。
     stall_stop_rounds: int = 24
+    #: 进程重启后对中断轮的处理：off（只对账）/ ask（默认，等用户继续）/
+    #: resume（自动排一条续跑消息，等价 DSH 的 session-auto-resume）。
+    auto_resume: Literal["off", "ask", "resume"] = "ask"
+    #: 只自动续跑最近这么多秒内开始的中断轮；0 = 不按时间过滤。
+    auto_resume_max_age_s: int = 86400
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     #: zgraph-tool-exec 辅助二进制路径；留空走 PATH，找不到则 fail-closed。
