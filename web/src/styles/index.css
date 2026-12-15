@@ -94,6 +94,12 @@ body,
   height: 100%;
 }
 
+/* 应用壳高度：iOS Safari 弹键盘时 100dvh 不缩，会被键盘压住下半截（输入条/审批按钮）。
+   useVisualViewportHeight 把真正可视高度写到 --ade-app-height；没有该变量时退回 100dvh。 */
+.ade-app-shell {
+  height: var(--ade-app-height, 100dvh);
+}
+
 body {
   margin: 0;
   background-color: var(--ade-bg);

@@ -24,6 +24,7 @@ import {
   clampSidebarWidth,
 } from '../../lib/layout'
 import { useViewportWidth } from '../../lib/useViewportWidth'
+import { useVisualViewportHeight } from '../../lib/useVisualViewportHeight'
 import { AutoResumeCard } from './AutoResumeCard'
 import { Composer } from './Composer'
 import { GraphPanel } from './GraphPanel'
@@ -69,6 +70,9 @@ const MESSAGE_PAGE_SIZE = 200
 
 export function ChatPage() {
   const queryClient = useQueryClient()
+
+  // iOS 键盘弹起时 100dvh 不变：把真实可视高度写到 --ade-app-height，壳子别被键盘压住
+  useVisualViewportHeight()
 
   const activeSessionId = useUiStore((state) => state.activeSessionId)
   const setActiveSessionId = useUiStore((state) => state.setActiveSessionId)
@@ -1023,7 +1027,7 @@ export function ChatPage() {
   )
 
   return (
-    <div className="flex h-dvh w-full overflow-hidden bg-bg text-ink">
+    <div className="ade-app-shell flex w-full overflow-hidden bg-bg text-ink">
       <AutoResumeCard />
       {sidebarOpen && isMobile ? (
         <div className="fixed inset-0 z-40">
@@ -1370,6 +1374,7 @@ export function ChatPage() {
                 onToggleOverride={() => setOverrideOpen((open) => !open)}
               approvalMode={agentSettingsQuery.data?.approval_mode ?? 'manual'}
               onChangeApprovalMode={(mode) => void changeApprovalMode(mode)}
+              compact={isMobile}
               />
             </div>
           </>

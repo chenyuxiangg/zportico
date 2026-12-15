@@ -12,6 +12,7 @@ import { collectTurnFiles } from './turnFiles'
 import { callIdOf, pairToolResults } from './toolItems'
 import { UsageBadge } from './UsageBadge'
 import type { StreamState } from './streamReducer'
+import { useApprovalReveal } from './useApprovalReveal'
 import { useTurnNav, type TurnJumpRequest } from './useTurnNav'
 import type { ReadingAnchor } from './turnScroll'
 import type { TurnEntry } from './turnIndex'
@@ -205,6 +206,10 @@ export function MessageList({
       !visiblePendingCallIds.has(approval.call_id) &&
       !streamPendingIds.has(approval.call_id),
   )
+
+  // 手机键盘弹起 / 小屏时挂起的审批可能整块落在折叠线以下：出现即滚进可视区
+  const pendingCardCount = pending.size
+  useApprovalReveal(scrollRef, pendingCardCount)
 
   return (
     <div

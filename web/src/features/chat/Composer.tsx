@@ -26,6 +26,16 @@ interface ComposerProps {
   /** 工具审批模式（manual/auto/partition/always）；不传则不显示控制。 */
   approvalMode?: 'manual' | 'auto' | 'partition' | 'always'
   onChangeApprovalMode?: (mode: 'manual' | 'auto' | 'partition' | 'always') => void
+  /** 手机端：工具条塞不下时用短标签（「审批 逐次」→「逐次」）。 */
+  compact?: boolean
+}
+
+/** 审批模式文案：手机端去掉「审批」前缀，避免工具条顶出可视区。 */
+const APPROVAL_LABEL: Record<'manual' | 'auto' | 'partition' | 'always', { full: string; short: string }> = {
+  manual: { full: '审批 逐次', short: '逐次' },
+  auto: { full: '审批 全放行', short: '全放行' },
+  partition: { full: '审批 白名单', short: '白名单' },
+  always: { full: '审批 全问', short: '全问' },
 }
 
 /**
@@ -48,6 +58,7 @@ export function Composer({
   onToggleOverride,
   approvalMode,
   onChangeApprovalMode,
+  compact = false,
 }: ComposerProps) {
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (!isSendKey(event.nativeEvent)) return
@@ -135,13 +146,14 @@ export function Composer({
                   )
                 }
                 aria-label="工具审批模式"
-                title="工具审批模式（manual 逐次 / auto 全放行 / partition 白名单 / always 全问）"
-                className="h-9 shrink-0 rounded-[var(--radius-control)] border border-line-strong bg-surface px-1.5 text-[11px] text-ink-2 focus:outline-none md:h-8"
+                title={`工具审批模式（${APPROVAL_LABEL[approvalMode].full}；manual 逐次 / auto 全放行 / partition 白名单 / always 全问）`}
+                className="h-9 min-w-0 max-w-[8.5rem] shrink truncate rounded-[var(--radius-control)] border border-line-strong bg-surface px-1.5 text-[11px] text-ink-2 focus:outline-none md:h-8"
               >
-                <option value="manual">审批 逐次</option>
-                <option value="auto">审批 全放行</option>
-                <option value="partition">审批 白名单</option>
-                <option value="always">审批 全问</option>
+                {(Object.keys(APPROVAL_LABEL) as (keyof typeof APPROVAL_LABEL)[]).map((mode) => (
+                  <option key={mode} value={mode}>
+                    {compact ? APPROVAL_LABEL[mode].short : APPROVAL_LABEL[mode].full}
+                  </option>
+                ))}
               </select>
             ) : null}
             {streaming ? (
