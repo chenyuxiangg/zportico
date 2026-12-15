@@ -41,6 +41,12 @@ import { TrajectoryView } from './TrajectoryView'
 import { MessageList } from './MessageList'
 import { mergeEarlierMessages } from './messagePaging'
 import { ModelMenu } from './ModelMenu'
+import { EffortMenu } from './EffortMenu'
+import {
+  effortInfoFor,
+  effortOptions as effortOptionsFor,
+  normalizeEffort,
+} from './modelEfforts'
 import { messageText } from './MessageBubble'
 import { NoticeBar } from './NoticeBar'
 import { useTransientNotice } from './useTransientNotice'
@@ -97,6 +103,8 @@ export function ChatPage() {
   const viewportWidth = useViewportWidth()
   const selectedModel = useUiStore((state) => state.selectedModel)
   const setSelectedModel = useUiStore((state) => state.setSelectedModel)
+  const reasoningEffort = useUiStore((state) => state.reasoningEffort)
+  const setReasoningEffort = useUiStore((state) => state.setReasoningEffort)
   const draft = useUiStore((state) => state.drafts[draftKey(activeSessionId)] ?? '')
   const setDraft = useUiStore((state) => state.setDraft)
 
@@ -209,6 +217,23 @@ export function ChatPage() {
     refetchInterval: 30_000,
     retry: false,
   })
+
+  // 思考强度：只列当前型号支持的档位（目录能力优先，其次部署上写的 caps）。
+  const effortInfo = useMemo(
+    () => effortInfoFor(catalogQuery.data, modelsQuery.data, selectedModel),
+    [catalogQuery.data, modelsQuery.data, selectedModel],
+  )
+  const effortOptions = useMemo(() => effortOptionsFor(effortInfo), [effortInfo])
+  // 型号换了以后原来那个档位可能已经不支持了：这时退回「默认」，
+  // 不带着非法档位发请求（网关会直接 400）。
+  const effectiveEffort = useMemo(
+    () => normalizeEffort(reasoningEffort, effortInfo),
+    [reasoningEffort, effortInfo],
+  )
+  const requestParams = useMemo(
+    () => (effectiveEffort ? { reasoning_effort: effectiveEffort } : undefined),
+    [effectiveEffort],
+  )
   const messagesQuery = useQuery({
     queryKey: ['messages', activeSessionId],
     queryFn: () => api.listMessages(activeSessionId ?? '', { limit: MESSAGE_PAGE_SIZE }),
@@ -797,6 +822,7 @@ export function ChatPage() {
         model: selectedModel,
         tools: activeTools,
         overrides: activeOverride,
+        params: requestParams,
       })
     })()
   }, [
@@ -805,6 +831,7 @@ export function ChatPage() {
     selectedModel,
     activeTools,
     activeOverride,
+    requestParams,
     send,
     queryClient,
   ])
@@ -948,6 +975,7 @@ export function ChatPage() {
       model: selectedModel,
       tools: activeTools,
       overrides: activeOverride,
+      params: requestParams,
     })
   }, [
     draft,
@@ -957,6 +985,7 @@ export function ChatPage() {
     selectedModel,
     activeTools,
     activeOverride,
+    requestParams,
     setDraft,
     send,
     queryClient,
@@ -1029,8 +1058,9 @@ export function ChatPage() {
       model: selectedModel,
       tools: activeTools,
       overrides: activeOverride,
+      params: requestParams,
     })
-  }, [draft, messages, isStreaming, activeSessionId, selectedModel, activeTools, activeOverride, send])
+  }, [draft, messages, isStreaming, activeSessionId, selectedModel, activeTools, activeOverride, requestParams, send])
 
   const handleDecideTool = useCallback(
     async (callId: string, decision: ApprovalDecision) => {
@@ -1043,6 +1073,7 @@ export function ChatPage() {
           model: selectedModel,
           tools: activeTools,
           overrides: activeOverride,
+          params: requestParams,
         })
         await queryClient.invalidateQueries({ queryKey: ['tool-approvals'] })
       } catch (err) {
@@ -1060,6 +1091,7 @@ export function ChatPage() {
       selectedModel,
       activeTools,
       activeOverride,
+      requestParams,
       queryClient,
     ],
   )
@@ -1478,11 +1510,18 @@ export function ChatPage() {
               onStop={handleStop}
               streaming={isStreaming}
               modelControl={
-                <ModelMenu
-                  catalog={catalogQuery.data}
-                  value={selectedModel}
-                  onChange={setSelectedModel}
-                />
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <ModelMenu
+                    catalog={catalogQuery.data}
+                    value={selectedModel}
+                    onChange={setSelectedModel}
+                  />
+                  <EffortMenu
+                    options={effortOptions}
+                    value={effectiveEffort}
+                    onChange={setReasoningEffort}
+                  />
+                </div>
               }
               contextRatio={contextRatio}
               toolsCount={tools.length}

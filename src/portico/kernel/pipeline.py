@@ -18,9 +18,17 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .compaction import COMPACTOR_CAPABILITY, CompactionResult, CompactionTrigger
-from .errors import CapabilityNotFound, Conflict, GatewayError, NoCandidate, UpstreamError
+from .errors import (
+    CapabilityNotFound,
+    Conflict,
+    GatewayError,
+    InvalidRequest,
+    NoCandidate,
+    UpstreamError,
+)
 from .graph.capabilities import GRAPH_CONTROLLER_CAPABILITY
 from .hooks import DROP
+from .model_caps import capability_from_caps, effort_error
 from .tooling import TOOL_RUNTIME_CAPABILITY, ToolCall, pending_calls, tool_result_item
 from .types import (
     CanonicalRequest,
@@ -352,6 +360,20 @@ class ChatPipeline:
             return True  # 未声明能力时不过滤；能力探测在后续里程碑补齐
         return all(deployment.caps.supports(cap) is not False for cap in required)
 
+    @staticmethod
+    def _check_reasoning_effort(req: CanonicalRequest, deployment: Deployment) -> None:
+        """档位必须是被选中的部署支持的；不支持就明确报错，不静默降级。
+
+        静默降级最坏：用户以为自己跑在高强度档位上，厂商那边其实把参数
+        忽略了（LiteLLM 的厂商白名单就会干这事），钱照花、效果照旧。
+        """
+        effort = (req.params.reasoning_effort or "").strip()
+        if not effort:
+            return
+        reason = effort_error(capability_from_caps(deployment.caps), effort)
+        if reason:
+            raise InvalidRequest(f"{deployment.key} 不支持思考档位「{effort}」：{reason}")
+
     async def route(self, req: CanonicalRequest) -> Deployment:
         """公开路由：手动压缩等旁路需要与正常请求一致的部署选择。"""
         return await self._route(req)
@@ -371,6 +393,22 @@ class ChatPipeline:
             raise NoCandidate(
                 f"没有满足要求的模型部署：{req.model or '默认'}（所需能力：{sorted(req.required_caps)}）"
             )
+        effort = (req.params.reasoning_effort or "").strip()
+        if effort:
+            # 档位也是路由条件：别名里排在前面的型号不支持这一档时，
+            # 自动退到支持它的那个，而不是直接失败。
+            usable = [
+                d for d in candidates if not effort_error(capability_from_caps(d.caps), effort)
+            ]
+            if not usable:
+                reasons = "；".join(
+                    f"{d.key}：{effort_error(capability_from_caps(d.caps), effort)}"
+                    for d in candidates
+                )
+                raise InvalidRequest(
+                    f"没有支持思考档位「{effort}」的部署（{reasons}）"
+                )
+            candidates = usable
         chosen = await self._k.hooks.first_result("on_route", req=req, candidates=candidates)
         return chosen if isinstance(chosen, Deployment) else candidates[0]
 
@@ -1480,6 +1518,7 @@ class ChatPipeline:
                 if transformed is not DROP and transformed is not None:
                     bound = transformed
                 deployment = await self._route(bound)
+                self._check_reasoning_effort(bound, deployment)
                 provider = self._provider_for(deployment)
                 bound = bound.for_deployment(deployment)
                 runtime = kernel.capabilities.get(TOOL_RUNTIME_CAPABILITY)
@@ -1596,6 +1635,7 @@ class ChatPipeline:
                 if transformed is not DROP and transformed is not None:
                     bound = transformed
                 deployment = await self._route(bound)
+                self._check_reasoning_effort(bound, deployment)
                 provider = self._provider_for(deployment)
                 bound = bound.for_deployment(deployment)
                 # 图模式（非流式）：至少把 graph 块注入，让模型看到图态。

@@ -18,6 +18,7 @@ from pathlib import Path
 import uvicorn
 
 from portico.kernel.app import create_app
+from portico.kernel.config import VendorConfig
 from portico.kernel.harness import FakeLLMProvider, PluginHarness
 from portico.kernel.types import StreamEvent, Usage
 
@@ -193,6 +194,17 @@ async def prepare() -> tuple[PluginHarness, object]:
     harness.fake_llm = E2EFakeLLM()
     harness.kernel.config.models_file = models
     harness.kernel.config_path = config
+    # 一个不配密钥的厂商：目录里仍有型号（extra_models），用来验「模型菜单」
+    # 与「思考强度档位选择器」的界面。配置是代码装配的，portico.yaml 不参与。
+    harness.kernel.config.vendors = [
+        VendorConfig(
+            provider="minimax",
+            name="MiniMax",
+            base_url="https://api.minimax.cn/v1",
+            key="${secret:MINIMAX_API_KEY}",
+            extra_models=["MiniMax-M4", "MiniMax-M3"],
+        )
+    ]
     harness.kernel.config.web.dist = str(REPO / "web" / "dist")
     harness.kernel.config.agent.allowed_roots = [str(code)]
     harness.kernel.config.agent.default_workspace = str(code)

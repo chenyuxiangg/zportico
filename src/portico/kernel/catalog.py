@@ -19,6 +19,7 @@ from typing import Any
 import httpx
 
 from .config import LITELLM_PROVIDER_ALIASES, VendorConfig
+from .model_caps import lookup_capability, normalize_model_id
 
 # 功能分类
 CATEGORY_TEXT = "text"  # 纯文本对话
@@ -70,6 +71,14 @@ class CatalogModel:
     context_window: int | None = None
     max_output_tokens: int | None = None
     capabilities: list[str] = field(default_factory=list)
+    #: 思考强度档位（低→高）；空 = 该型号不支持档位。
+    reasoning_efforts: list[str] = field(default_factory=list)
+    #: 厂商默认档位（只展示，不主动发）。
+    default_reasoning_effort: str | None = None
+    #: 思考模式：always（强制思考）/ optional（可开可关）/ off（不支持）。
+    thinking: str | None = None
+    #: 能力数据的出处：vendor = 厂商文档、probe = 线上实测、litellm = LiteLLM 表。
+    capability_source: str | None = None
     input_cost_per_token: float | None = None
     output_cost_per_token: float | None = None
     sources: list[str] = field(default_factory=list)  # api / static / extra
@@ -109,6 +118,10 @@ class VendorCatalog:
                     "context_window": m.context_window,
                     "max_output_tokens": m.max_output_tokens,
                     "capabilities": m.capabilities,
+                    "reasoning_efforts": m.reasoning_efforts,
+                    "default_reasoning_effort": m.default_reasoning_effort,
+                    "thinking": m.thinking,
+                    "capability_source": m.capability_source,
                     "input_cost_per_token": m.input_cost_per_token,
                     "output_cost_per_token": m.output_cost_per_token,
                     "sources": m.sources,
@@ -128,20 +141,8 @@ def _litellm_model_map() -> dict[str, dict[str, Any]]:
         return {}
 
 
-#: 末尾的版本/日期后缀：`-261017`、`-1017`、`-20241022`。
-#: 厂商型号列表里带快照版本，LiteLLM 表里往往只登记了不带后缀的型号。
-_SNAPSHOT_SUFFIX_RE = re.compile(r"-\d{4,}$")
-
-
-def normalize_model_id(model_id: str) -> str:
-    """去掉型号末尾的快照/版本数字后缀。
-
-    `deepseek-v4-1-flash-261017` → `deepseek-v4-1-flash`；
-    `claude-3-5-sonnet-20241022` → `claude-3-5-sonnet`。
-
-    只去掉**纯数字**后缀（4 位以上），像 `-32b`、`-4o` 这种带字母的型号名不受影响。
-    """
-    return _SNAPSHOT_SUFFIX_RE.sub("", model_id.strip())
+# 末尾的版本/日期后缀（`-261017`、`-1017`、`-20241022`）的去后缀规则只有一处
+# 定义，在 model_caps 里；这里保留 `normalize_model_id` 的转发，老调用方不用改。
 
 
 def _static_info(model_map: dict[str, dict[str, Any]], provider: str, model_id: str) -> dict[str, Any]:
@@ -352,15 +353,31 @@ class ModelCatalog:
         for model_id, sources in buckets.items():
             info = _static_info(model_map, vendor.provider, model_id)
             category, capabilities = _classify(info, model_id)
+            # 能力数据优先用静态表（厂商文档 / 线上实测），表里没有才退回
+            # LiteLLM 的上下文长度——LiteLLM 里没有的型号窗口就是空的。
+            capability = lookup_capability(vendor.provider, model_id)
+            window = info.get("max_input_tokens")
+            output = info.get("max_output_tokens")
+            source = "litellm" if window else None
+            if capability is not None:
+                window = capability.context_window or window
+                output = capability.max_output_tokens or output
+                source = "vendor" if capability.source else source
+                if capability.reasoning_efforts and "reasoning" not in capabilities:
+                    capabilities = [*capabilities, "reasoning"]
             models.append(
                 CatalogModel(
                     provider=vendor.provider,
                     model_id=model_id,
                     category=category,
                     free=_is_free(info),
-                    context_window=info.get("max_input_tokens"),
-                    max_output_tokens=info.get("max_output_tokens"),
+                    context_window=window,
+                    max_output_tokens=output,
                     capabilities=capabilities,
+                    reasoning_efforts=list(capability.reasoning_efforts) if capability else [],
+                    default_reasoning_effort=capability.default_reasoning_effort if capability else None,
+                    thinking=capability.thinking if capability else None,
+                    capability_source=source,
                     input_cost_per_token=info.get("input_cost_per_token"),
                     output_cost_per_token=info.get("output_cost_per_token"),
                     sources=sorted(sources),

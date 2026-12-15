@@ -14,6 +14,12 @@ from pydantic import BaseModel, Field, ValidationError
 
 from .catalog import normalize_model_id
 from .errors import ConfigError
+from .model_caps import (
+    ModelCapability,
+    lookup_capability,
+    merge_capabilities,
+    parse_override,
+)
 from .types import Deployment, ModelCaps
 
 
@@ -38,6 +44,8 @@ class ModelRegistry:
         self._vendor_base_urls: dict[str, str] = {}
         #: `provider/model` → 上下文窗口（models.yaml 顶层的 `context_windows`）。
         self._context_windows: dict[str, int] = {}
+        #: `provider/model` → 能力覆盖（models.yaml 顶层的 `model_caps`）。
+        self._model_caps: dict[str, ModelCapability] = {}
 
     def set_vendors(self, vendors: list[Any]) -> None:
         """记下各厂商的端点。
@@ -55,6 +63,7 @@ class ModelRegistry:
             self._path = Path(path).expanduser()
         if self._path is None or not self._path.exists():
             self._aliases, self._routing, self._context_windows = {}, RoutingConfig(), {}
+            self._model_caps = {}
             return
         try:
             raw = yaml.safe_load(self._path.read_text(encoding="utf-8")) or {}
@@ -83,7 +92,19 @@ class ModelRegistry:
             if window <= 0:
                 raise ConfigError(f"模型注册表：context_windows[{key}] 必须大于 0")
             windows[str(key)] = window
+        caps: dict[str, ModelCapability] = {}
+        for key, value in (raw.get("model_caps") or {}).items():
+            name = str(key).strip()
+            if not name or "/" not in name:
+                raise ConfigError(
+                    f"模型注册表：model_caps 的键必须是 provider/model（收到：{key!r}）"
+                )
+            try:
+                caps[name] = parse_override(name, value)
+            except ValueError as exc:
+                raise ConfigError(f"模型注册表：{exc}") from exc
         self._aliases, self._routing, self._context_windows = aliases, routing, windows
+        self._model_caps = caps
 
     def reload(self) -> None:
         self.load()
@@ -100,23 +121,72 @@ class ModelRegistry:
     def context_windows(self) -> dict[str, int]:
         return dict(self._context_windows)
 
-    def _with_window(self, deployment: Deployment) -> Deployment:
-        """给没有声明窗口的部署补上 `context_windows` 里的配置。
+    def model_caps(self) -> dict[str, ModelCapability]:
+        return dict(self._model_caps)
 
-        显式写在部署上的 `caps.context_window` 优先；这里只补空缺，这样既有
-        「按部署配」的写法，也有「按型号配一次、所有别名/直连都生效」的写法。
-        """
-        if deployment.caps is not None and deployment.caps.context_window:
-            return deployment
+    def _window_for(self, deployment: Deployment) -> int | None:
+        """`context_windows` 段里的窗口（去掉快照后缀再找一次）。"""
         window = self._context_windows.get(deployment.key)
         if window is None:
             normalized = normalize_model_id(deployment.model)
             if normalized != deployment.model:
                 window = self._context_windows.get(f"{deployment.provider}/{normalized}")
-        if not window:
+        return window
+
+    def _override_for(self, deployment: Deployment) -> ModelCapability | None:
+        """`model_caps` 段里对这个部署的覆盖（去掉快照后缀再找一次）。"""
+        override = self._model_caps.get(deployment.key)
+        if override is None:
+            normalized = normalize_model_id(deployment.model)
+            if normalized != deployment.model:
+                override = self._model_caps.get(f"{deployment.provider}/{normalized}")
+        return override
+
+    def _with_capabilities(self, deployment: Deployment) -> Deployment:
+        """给部署补上能力数据。
+
+        优先级：部署自己写的 `caps` > `models.yaml` 的 `model_caps` 段 >
+        `context_windows` 段（只管窗口）> 网关内置的静态表。
+
+        显式配置永远压过内置表：用户登记过的窗口不该被内置值盖掉。
+
+        静态表里没有的型号，能力就是空的——请求里带档位会被明确拒绝，
+        不会悄悄发过去让厂商自己忽略。
+        """
+        caps = deployment.caps or ModelCaps()
+        explicit = ModelCapability(
+            context_window=caps.context_window,
+            max_output_tokens=caps.max_output_tokens,
+            reasoning_efforts=tuple(caps.reasoning_efforts),
+            default_reasoning_effort=caps.default_reasoning_effort,
+            thinking=caps.thinking,
+            source=caps.capability_source or "",
+        )
+        capability = merge_capabilities(
+            explicit,
+            self._override_for(deployment),
+            ModelCapability(context_window=self._window_for(deployment)),
+            lookup_capability(deployment.provider, deployment.model),
+        )
+        updates: dict[str, Any] = {}
+
+        def put(field: str, value: Any) -> None:
+            if value is None or value == getattr(caps, field):
+                return
+            updates[field] = value
+
+        put("context_window", capability.context_window)
+        put("max_output_tokens", capability.max_output_tokens)
+        put("reasoning_efforts", list(capability.reasoning_efforts))
+        put("default_reasoning_effort", capability.default_reasoning_effort)
+        put("thinking", capability.thinking)
+        put("capability_source", capability.source or None)
+        if not caps.reasoning and (capability.reasoning_efforts or capability.thinking in ("always", "optional")):
+            updates["reasoning"] = True
+        if not updates:
             return deployment
-        caps = (deployment.caps or ModelCaps()).model_copy(update={"context_window": int(window)})
-        return deployment.model_copy(update={"caps": caps})
+        merged = caps.model_copy(update=updates)
+        return deployment.model_copy(update={"caps": merged})
 
     def routing(self) -> RoutingConfig:
         return self._routing
@@ -127,15 +197,15 @@ class ModelRegistry:
         if not name:
             return []
         if name in self._aliases:
-            return [self._with_window(d) for d in self.deployments(name) if d.enabled]
+            return [self._with_capabilities(d) for d in self.deployments(name) if d.enabled]
         if "/" in name:
             provider, model_name = name.split("/", 1)
             for deployment in self.all_deployments():
                 if deployment.key == name:
-                    return [self._with_window(deployment)] if deployment.enabled else []
+                    return [self._with_capabilities(deployment)] if deployment.enabled else []
             # 目录里发现、但没写进 models.yaml 的型号：按厂商表补上端点
             return [
-                self._with_window(
+                self._with_capabilities(
                     Deployment(
                         provider=provider,
                         model=model_name,
@@ -144,13 +214,24 @@ class ModelRegistry:
                     )
                 )
             ]
-        return [self._with_window(d) for d in self.all_deployments() if d.model == name and d.enabled]
+        return [self._with_capabilities(d) for d in self.all_deployments() if d.model == name and d.enabled]
 
     def describe(self) -> dict[str, Any]:
         return {
             "aliases": {
-                alias: [d.model_dump() for d in self.deployments(alias)] for alias in self.aliases()
+                alias: [self._with_capabilities(d).model_dump() for d in self.deployments(alias)]
+                for alias in self.aliases()
             },
             "routing": self._routing.model_dump(),
             "context_windows": dict(self._context_windows),
+            "model_caps": {
+                key: {
+                    "context_window": cap.context_window,
+                    "max_output_tokens": cap.max_output_tokens,
+                    "reasoning_efforts": list(cap.reasoning_efforts),
+                    "default_reasoning_effort": cap.default_reasoning_effort,
+                    "thinking": cap.thinking,
+                }
+                for key, cap in self._model_caps.items()
+            },
         }

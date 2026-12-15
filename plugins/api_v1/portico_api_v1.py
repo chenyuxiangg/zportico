@@ -67,6 +67,7 @@ from portico.kernel.errors import (
 )
 from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS, is_sensitive_path
 from portico.kernel.graph import GRAPH_ENGINE_CAPABILITY
+from portico.kernel.model_caps import capability_from_caps, effort_error
 from portico.kernel.plugins import affected_plugin_ids
 from portico.kernel.prompt import INSTRUCTION_MAX_BYTES, ORDER_RUNTIME_CONTEXT, build_prompt_plan
 from portico.kernel.settings import SettingsError
@@ -1162,6 +1163,8 @@ class ModelsUpdate(BaseModel):
     routing: dict[str, Any] | None = None
     #: 按型号配的上下文窗口（provider/model → tokens）；不给就不动这一节。
     context_windows: dict[str, Any] | None = None
+    #: 按型号配的能力覆盖（provider/model → 能力字段）；不给就不动这一节。
+    model_caps: dict[str, Any] | None = None
 
 
 class SecretUpdate(BaseModel):
@@ -1338,6 +1341,8 @@ class ModelsOut(BaseModel):
     default: str | None = None
     #: `models.yaml` 顶层按型号配的上下文窗口（provider/model → tokens）。
     context_windows: dict[str, int] = Field(default_factory=dict)
+    #: `models.yaml` 顶层按型号配的能力覆盖（provider/model → 能力字段）。
+    model_caps: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 class SessionOut(BaseModel):
@@ -2086,6 +2091,28 @@ class Plugin(PluginBase):
         routing = self._ctx.runtime.registry.routing()
         return routing.default
 
+    def _check_reasoning_effort(self, model: str, effort: str | None) -> None:
+        """请求级档位预检：进流之前就报 400。
+
+        不预检的话这个错会变成流里的 error 事件——HTTP 已经是 200 了，
+        用户只能从「生成失败」里猜原因。
+        """
+        value = (effort or "").strip()
+        if not value:
+            return
+        candidates = self._ctx.runtime.registry.resolve(model)
+        if not candidates:
+            return  # 路由阶段会报「没有满足要求的模型部署」
+        reasons: list[str] = []
+        for deployment in candidates:
+            reason = effort_error(capability_from_caps(deployment.caps), value)
+            if reason is None:
+                return
+            reasons.append(f"{deployment.key}：{reason}")
+        raise InvalidRequest(
+            f"模型 {model} 不支持思考档位「{value}」——" + "；".join(reasons)
+        )
+
     @property
     def worktrees(self) -> WorktreeService:
         """每次按当前 agent 配置构造：设置页改了 worktrees_root 不需要重载本插件。"""
@@ -2441,6 +2468,7 @@ class Plugin(PluginBase):
                 routing=routing,
                 default=routing.get("default"),
                 context_windows=described.get("context_windows") or {},
+                model_caps=described.get("model_caps") or {},
             )
 
         @router.get("/projects", response_model=ProjectsOut, summary="项目列表")
@@ -3690,6 +3718,7 @@ class Plugin(PluginBase):
                 routing=routing,
                 default=routing.get("default"),
                 context_windows=described.get("context_windows") or {},
+                model_caps=described.get("model_caps") or {},
             )
 
         # ---------- 配置平面 ----------
@@ -3857,7 +3886,9 @@ class Plugin(PluginBase):
             _require_local_origin(request)
             return await _write_settings(
                 runtime,
-                lambda w: w.write_models(body.models, body.routing, body.context_windows),
+                lambda w: w.write_models(
+                    body.models, body.routing, body.context_windows, body.model_caps
+                ),
             )
 
         @router.put(
@@ -4259,6 +4290,7 @@ class Plugin(PluginBase):
 
         alias = body.model or session.get("model") or self._default_model()
         model = alias or ""
+        self._check_reasoning_effort(model, body.params.reasoning_effort)
         items = history if resuming else self._close_dangling(session_id, history)
         items.extend(body.items)
 

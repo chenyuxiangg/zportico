@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from portico.kernel.config import LITELLM_PROVIDER_ALIASES
 from portico.kernel.errors import GatewayError, PermissionDenied, UpstreamError, UpstreamTimeout
+from portico.kernel.model_caps import vendor_payload
 from portico.kernel.secrets import SecretNotConfigured
 from portico.sdk import (
     CanonicalRequest,
@@ -564,8 +565,6 @@ class LiteLLMProvider:
             kwargs["stop"] = list(params.stop)
         if params.response_format is not None:
             kwargs["response_format"] = params.response_format
-        if params.reasoning_effort is not None:
-            kwargs["reasoning_effort"] = params.reasoning_effort
 
         extra_body: dict[str, Any] = {}
         vendor = req.metadata.get("vendor")
@@ -575,6 +574,13 @@ class LiteLLMProvider:
             extra_body.update(params.vendor)
         if req.request_vendor:
             extra_body.update(req.request_vendor)
+        if params.reasoning_effort is not None:
+            # 档位一律走 extra_body：LiteLLM 按厂商白名单过滤顶层参数，
+            # zai（GLM-5.4/4.5）、volcengine、minimax/DeepSeek-Flash 的顶层
+            # reasoning_effort 会被它丢掉或直接报错；DeepSeek 官方文档也写明
+            # thinking 必须放在 extra_body 里。档位放在最后合并：它是界面上的
+            # 专用控件，不该被请求里手写的 vendor 参数悄悄盖掉。
+            extra_body.update(vendor_payload(params.reasoning_effort))
         if extra_body:
             kwargs["extra_body"] = extra_body
 

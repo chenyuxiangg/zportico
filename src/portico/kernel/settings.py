@@ -29,6 +29,7 @@ from pydantic import ValidationError
 from .atomic import atomic_write_text
 from .config import AgentConfig, KernelConfig, VendorConfig, load_config
 from .errors import ConfigError
+from .model_caps import parse_override
 from .registry import ModelRegistry, RoutingConfig
 from .secrets import SecretStore
 from .types import Deployment
@@ -432,8 +433,9 @@ class SettingsWriter:
         models: dict[str, list[dict[str, Any]]],
         routing: dict[str, Any] | None = None,
         context_windows: dict[str, Any] | None = None,
+        model_caps: dict[str, Any] | None = None,
     ) -> WriteResult:
-        """整体替换 `models.yaml` 的别名与（可选的）routing / context_windows 段。"""
+        """整体替换 `models.yaml` 的别名与（可选的）routing / context_windows / model_caps 段。"""
         if self._models_path is None:
             raise SettingsError("没有配置 models_file，无法写入模型注册表")
         if not isinstance(models, dict):
@@ -485,6 +487,26 @@ class SettingsWriter:
                     raise SettingsError(f"context_windows[{name}] 必须大于 0")
                 windows[name] = window
             raw["context_windows"] = windows
+        if model_caps is not None:
+            caps: dict[str, dict[str, Any]] = {}
+            for key, value in model_caps.items():
+                name = str(key).strip()
+                if not name or "/" not in name:
+                    raise SettingsError(
+                        f"model_caps 的键必须是 provider/model（收到：{key!r}）"
+                    )
+                try:
+                    parsed = parse_override(name, value)
+                except ValueError as exc:
+                    raise SettingsError(str(exc)) from exc
+                caps[name] = {
+                    "context_window": parsed.context_window,
+                    "max_output_tokens": parsed.max_output_tokens,
+                    "reasoning_efforts": list(parsed.reasoning_efforts),
+                    "default_reasoning_effort": parsed.default_reasoning_effort,
+                    "thinking": parsed.thinking,
+                }
+            raw["model_caps"] = caps
         return self._commit_yaml(self._models_path, raw, verify=self._verify_models)
 
     # ---------- 写：密钥 ----------

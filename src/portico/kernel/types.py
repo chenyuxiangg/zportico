@@ -85,6 +85,14 @@ class ModelCaps(BaseModel):
     json_schema: bool = False
     prompt_caching: bool = False
     pricing: dict[str, Any] | None = None
+    #: 思考强度档位（低→高）；空 = 该型号不支持档位。
+    reasoning_efforts: list[str] = Field(default_factory=list)
+    #: 厂商默认档位（只展示，不主动发）。
+    default_reasoning_effort: str | None = None
+    #: 思考模式：always（强制思考）/ optional（可开可关）/ off（不支持）。
+    thinking: str | None = None
+    #: 能力数据出处：vendor（厂商文档）/ probe（线上实测）/ config（models.yaml）。
+    capability_source: str | None = None
 
     def supports(self, cap: str) -> bool | None:
         """返回是否支持某能力；未声明（None）时返回 None，由调用方决定是否放行。"""
