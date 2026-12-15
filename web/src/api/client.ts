@@ -7,6 +7,7 @@
 
 import type {
   AgentSettingsResponse,
+  AutoResumeResponse,
   AuthStatus,
   Project,
   ProjectSyncResponse,
@@ -292,6 +293,23 @@ export const api = {
       session_id: string
       running: boolean
       request_id: string | null
+      /** 正在跑的这一轮的 generation_id；恢复时按轮重放。 */
+      running_generation_id?: string | null
+      /** 无人附着（页面挂起/断网）但仍继续生成。 */
+      detached?: boolean
+      /** 这一轮在同步流里的起点；重放从它前一条开始。 */
+      running_turn_start_seq?: number | null
+      /** 实时进度：轮次/工具数/写文件数/停滞计数（不落库，仅 running 时）。 */
+      progress?: {
+        round?: number
+        tool_calls?: number
+        written_files?: number
+        created_files?: number
+        stall_rounds?: number
+        elapsed_ms?: number
+        input_tokens?: number
+        output_tokens?: number
+      } | null
       message_count?: number
       last_turn_id?: string | null
       latest_stream_seq?: number
@@ -399,6 +417,24 @@ export const api = {
 
   listAllToolApprovals: (status = 'pending') =>
     request<ToolApprovalListResponse>(`/tool-approvals${query({ status })}`),
+
+  /** 重启恢复卡：被中断的会话与历史报告。 */
+  getAutoResume: () => request<AutoResumeResponse>('/auto-resume'),
+
+  decideAutoResume: (
+    resume: string[],
+    dismiss: string[],
+    options: { resumeAll?: boolean; dismissAll?: boolean } = {},
+  ) =>
+    request<AutoResumeResponse>('/auto-resume/decide', {
+      method: 'POST',
+      body: JSON.stringify({
+        resume,
+        dismiss,
+        resume_all: options.resumeAll ?? false,
+        dismiss_all: options.dismissAll ?? false,
+      }),
+    }),
 
   /** 批准 / 拒绝一次工具调用；同一个决定重复提交是幂等的。 */
   decideToolApproval: (sessionId: string, callId: string, decision: ApprovalDecision) =>

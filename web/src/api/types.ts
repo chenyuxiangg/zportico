@@ -330,6 +330,22 @@ export interface AgentSettingsResponse {
   max_turn_input_tokens: number
   /** 单轮费用预算（币种由计量配置决定）；0 = 不限制。 */
   max_turn_cost: number
+  /** 掉线（页面挂起/断网）后的输入 token 预算；0 = 不额外限制。 */
+  detached_max_turn_input_tokens: number
+  /** 掉线后的费用预算；0 = 不额外限制。与全局预算取更严的那个。 */
+  detached_max_turn_cost: number
+  /** 连续多少个回合没有进度就提醒；0 = 关闭停滞看门狗。 */
+  stall_reminder_rounds: number
+  /** 连续多少个回合没有进度就按 stalled 收尾；0 = 只提醒不停止。 */
+  stall_stop_rounds: number
+  /** 进程重启后的续跑策略。 */
+  auto_resume: 'off' | 'ask' | 'resume'
+  /** 只自动续跑最近这么多秒内开始的中断轮；0 = 不按时间过滤。 */
+  auto_resume_max_age_s: number
+  auto_resume_unsettled: 'off' | 'ask' | 'resume'
+  auto_resume_settle_ms: number
+  auto_resume_concurrency: number
+  auto_resume_selection_limit: number
   command_timeout_s: number
   max_output_chars: number
   allow_bash_sandbox: boolean
@@ -340,6 +356,31 @@ export interface AgentSettingsResponse {
   graph_paths: string[]
   approval_mode: 'manual' | 'auto' | 'partition' | 'always'
   auto_approve: string[]
+}
+
+/** GET/POST /api/v1/auto-resume：重启恢复卡。 */
+export interface AutoResumeItem {
+  session_id: string
+  title: string
+  status: 'awaiting-decision' | 'queued' | 'resuming' | 'resumed' | 'failed' | 'dismissed'
+  error?: string | null
+  error_code?: string | null
+}
+
+export interface AutoResumeRun {
+  id: string
+  started_at: string
+  previous_settled: boolean
+  closed_at?: string | null
+  items: AutoResumeItem[]
+}
+
+export interface AutoResumeResponse {
+  previous_run: { id: string; started_at: string; previous_settled: boolean } | null
+  items: AutoResumeItem[]
+  total: number
+  selection_limit: number
+  earlier_runs: AutoResumeRun[]
 }
 
 /** GET /api/v1/settings/raw 的响应：配置文件原文（已脱敏）。 */
@@ -421,6 +462,8 @@ export interface SessionEvent {
   session_id: string
   turn_id: string
   seq: number
+  /** 会话级单调游标；老数据可能为 0。 */
+  stream_seq: number
   type: string
   payload: Record<string, unknown>
   created_at: string
@@ -562,6 +605,31 @@ export interface TextDeltaEvent {
   text: string
 }
 
+/** DSH 风格无损 compact stream：dt[] 保留分片间隔，texts[]/args[] 保留原文。 */
+export type AssistantStreamRecord =
+  | {
+      type: 'text-chunks' | 'reasoning-chunks'
+      time0: number
+      index: number
+      dt: number[]
+      texts: string[]
+    }
+  | {
+      type: 'tool-call-chunks'
+      time0: number
+      index: number
+      dt: number[]
+      id: string
+      name?: string
+      args: string[]
+    }
+
+export interface AssistantStreamEvent {
+  request_id?: string
+  start_seq?: number
+  records: AssistantStreamRecord[]
+}
+
 export interface ToolCallDeltaEvent {
   call_id: string
   name: string
@@ -636,6 +704,7 @@ export interface MemoryUpdatedEvent {
 /** 解码后的事件，按 type 区分。 */
 export type StreamEvent =
   | { type: 'session.started'; data: SessionStartedEvent }
+  | { type: 'assistant.stream'; data: AssistantStreamEvent }
   | { type: 'text.delta'; data: TextDeltaEvent }
   | { type: 'reasoning.delta'; data: TextDeltaEvent }
   | { type: 'tool_call.delta'; data: ToolCallDeltaEvent }

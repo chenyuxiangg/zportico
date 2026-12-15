@@ -95,6 +95,30 @@ class AgentConfig(BaseModel):
     #: 单个 turn 的费用预算（币种由 meter 的 pricing.currency 决定）；0 = 不限制。
     #: 需要配好价目表才有意义；算不出费用时按 token 预算兜底。
     max_turn_cost: float = 0.0
+    #: 页面挂起/断网后（这一轮没有任何读者）自动收紧的输入 token 预算；
+    #: 0 = 不额外限制（仍受上面的全局预算约束）。读者回来后自动恢复全局预算。
+    detached_max_turn_input_tokens: int = 0
+    #: 页面挂起/断网后的费用预算；0 = 不额外限制。与全局预算取更严的那个。
+    detached_max_turn_cost: float = 0.0
+    #: 连续多少个回合没有「进度」（写文件/推进 todo/新建文件）就注入一次提醒；
+    #: 0 = 关闭停滞看门狗。默认 12 回合。
+    stall_reminder_rounds: int = 12
+    #: 连续多少个回合没有进度就按 finish_reason=stalled 收尾并输出进度报告；
+    #: 0 = 只提醒不停止。默认 24 回合（再给 12 回合机会）。
+    stall_stop_rounds: int = 24
+    #: 进程重启后对中断轮的处理：off（只对账）/ ask（默认，等用户继续）/
+    #: resume（自动排一条续跑消息，等价 DSH 的 session-auto-resume）。
+    auto_resume: Literal["off", "ask", "resume"] = "ask"
+    #: 只自动续跑最近这么多秒内开始的中断轮；0 = 不按时间过滤。
+    auto_resume_max_age_s: int = 86400
+    #: 上一进程在 settleMs 内就退出（疑似崩溃循环）时使用的策略。
+    auto_resume_unsettled: Literal["off", "ask", "resume"] = "ask"
+    #: 进程启动后多久算「稳定运行」；用于区分普通重启与崩溃循环。
+    auto_resume_settle_ms: int = 60000
+    #: 同时恢复多少个会话。
+    auto_resume_concurrency: int = 2
+    #: 恢复卡一次最多列多少个未决会话。
+    auto_resume_selection_limit: int = 10
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     #: zgraph-tool-exec 辅助二进制路径；留空走 PATH，找不到则 fail-closed。

@@ -47,6 +47,8 @@ class _Generation:
     last_id: int = 0
     finished: bool = False
     finished_at: float | None = None
+    #: 有读者附着时才保留回放帧；掉线后只落盘，不再攒帧。
+    buffering: bool = True
 
 
 def client_frame(ev: StreamEvent, context: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -158,6 +160,7 @@ class SSEEncoder:
     ) -> AsyncIterator[bytes]:
         gen = self._generations.setdefault(generation_id, _Generation())
         gen.finished, gen.finished_at = False, None
+        gen.buffering = True
         iterator = events.__aiter__()
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=1)  # 背压：最多缓冲一条
 
@@ -188,9 +191,10 @@ class SSEEncoder:
                 name, data = client_frame(payload, context)
                 gen.last_id = payload.seq if payload.seq > gen.last_id else gen.last_id + 1
                 frame = _Frame(gen.last_id, name, data)
-                gen.frames.append(frame)
-                while len(gen.frames) > self._cfg.buffer_size:
-                    gen.frames.popleft()
+                if gen.buffering:
+                    gen.frames.append(frame)
+                    while len(gen.frames) > self._cfg.buffer_size:
+                        gen.frames.popleft()
                 yield frame.to_bytes()
         finally:
             gen.finished, gen.finished_at = True, time.monotonic()
@@ -214,6 +218,18 @@ class SSEEncoder:
         if last_event_id + 1 < gen.frames[0].id:
             return None
         return [frame.to_bytes() for frame in gen.frames if frame.id > last_event_id]
+
+    def set_buffering(self, generation_id: str, enabled: bool) -> None:
+        """掉线后关掉回放缓冲（只落盘）；重新附着时再打开。
+
+        打开时从当前时刻重新攒帧，掉线期间的空洞由会话同步流按轮重放补齐。
+        """
+        gen = self._generations.get(generation_id)
+        if gen is None:
+            return
+        gen.buffering = enabled
+        if not enabled:
+            gen.frames.clear()
 
     def discard(self, generation_id: str) -> None:
         self._generations.pop(generation_id, None)

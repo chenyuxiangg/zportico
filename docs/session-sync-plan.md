@@ -589,3 +589,20 @@ location /api/v1/sessions/ {
 2. 实时推送轨迹事件（`step.tick`）：现在轨迹仍是轮末批量落库，订阅端看不到步骤级进度。
 3. `resume` 请求强制携带 `claim_token`：目前抢占是「先到先得登记」，resume 本身还没校验 token（下一版收紧）。
 4. APNs 离线推送（§10）。
+
+## 0.1 实现进度（2026-12-15）：生成与连接解耦
+
+对应本方案 §阶段二「生成的生命周期与 HTTP 连接解耦」，由用户拍板：不设 orphan TTL、掉线后禁用帧缓冲只落盘、掉线预算自己配（0=不限制）。
+
+| 项 | 状态 | 位置 |
+|---|---|---|
+| 后台 pump 承载生成；响应体只是读者，断连只 detach 不取消 | ✅ | `portico_api_v1.py` `_TurnStream` / `_pump` / `body` |
+| 无读者时不缓冲（只落盘）；慢读者 >1024 帧踢掉，改走同步流 | ✅ | `_TurnStream.fanout`；编码器 `set_buffering(False)` |
+| `/status` 增加 `detached` / `running_generation_id` / `running_turn_start_seq` | ✅ | 会话状态端点 |
+| 生成中 `resume` 接回活流（回放 + 后续帧），不再是快照 | ✅ | `_resume` |
+| 掉线预算（`detached_max_turn_input_tokens` / `detached_max_turn_cost`，0=不额外限制） | ✅ | `pipeline._budget_gate` + `turn_budget` 能力 + 设置页 |
+| 启动对账：有 `turn.context` 无 `turn.end` → assistant(interrupted) + turn.end(interrupted) | ✅ | `_reconcile_interrupted` |
+| Web：hidden 主动 detach 不报错；visible 查 status，running 按轮重放、结束则刷新收尾 | ✅ | `useChatStream` / `useSessionSync` / `ChatPage` |
+
+复盘与后续（P1 停滞看门狗、步骤级事件、提示词规则、事件保留）见
+`docs/postmortem-2026-12-15-stalled-turn.md`。

@@ -1,10 +1,11 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 
 import type { SessionEvent } from '../../api/types'
+import { subscribeSession } from '../../api/sessionStream'
 import { ChevronIcon } from '../../components/icons'
 import { formatTokens } from '../../lib/format'
-import { fetchTrajectoryEvents } from './trajectoryEvents'
+import { fetchTrajectoryEvents, TRAJECTORY_EVENT_TYPES } from './trajectoryEvents'
 
 interface TrajectoryViewProps {
   sessionId: string | null
@@ -13,6 +14,7 @@ interface TrajectoryViewProps {
 interface StepRow {
   kind: 'step'
   round: number
+  running: boolean
   durationMs: number | null
   ttftMs: number | null
   input: number
@@ -64,7 +66,7 @@ function numberOr(value: unknown, fallback: number | null): number | null {
 }
 
 /** 把事件流折成「turn → step → tool」的账本（M4-b）。 */
-function buildTurns(events: SessionEvent[]): TurnView[] {
+export function buildTurns(events: SessionEvent[]): TurnView[] {
   // 同一 call_id 可能因恢复/审批在多个 turn 重复出现；结果状态以全局为准，
   // 并且同一个工具调用只渲染一行，避免后到的 tool.call 把已完成状态重置成 pending。
   const resultStatus = new Map<string, string>()
@@ -104,29 +106,66 @@ function buildTurns(events: SessionEvent[]): TurnView[] {
         case 'turn.context':
           turn.contextPayload = payload
           break
+        case 'turn.start':
+          turn.status = 'running'
+          break
         case 'turn.end':
           turn.status = String(payload.status ?? turn.status)
           turn.durationMs = numberOr(payload.duration_ms, turn.durationMs)
           turn.rounds = numberOr(payload.rounds, turn.rounds)
           break
+        case 'step.start': {
+          const round = Number(payload.round ?? turn.rows.length + 1)
+          turn.rows.push({
+            kind: 'step',
+            round,
+            running: true,
+            durationMs: null,
+            ttftMs: null,
+            input: 0,
+            output: 0,
+            textChars: 0,
+            tools: 0,
+            finish: null,
+            payload,
+          })
+          break
+        }
         case 'step.end': {
           const usage = nested(payload, 'usage')
           const input = Number(usage.input_tokens ?? 0)
           const output = Number(usage.output_tokens ?? 0)
           turn.input += input
           turn.output += output
-          turn.rows.push({
-            kind: 'step',
-            round: Number(payload.round ?? turn.rows.length + 1),
-            durationMs: numberOr(payload.duration_ms, null),
-            ttftMs: numberOr(payload.ttft_ms, null),
-            input,
-            output,
-            textChars: Number(payload.text_chars ?? 0),
-            tools: Number(payload.tool_calls ?? 0),
-            finish: payload.finish_reason ? String(payload.finish_reason) : null,
-            payload,
-          })
+          const round = Number(payload.round ?? turn.rows.length + 1)
+          const existing = turn.rows.find(
+            (row) => row.kind === 'step' && row.round === round,
+          ) as StepRow | undefined
+          if (existing) {
+            existing.running = false
+            existing.durationMs = numberOr(payload.duration_ms, existing.durationMs)
+            existing.ttftMs = numberOr(payload.ttft_ms, existing.ttftMs)
+            existing.input = input
+            existing.output = output
+            existing.textChars = Number(payload.text_chars ?? existing.textChars)
+            existing.tools = Number(payload.tool_calls ?? existing.tools)
+            existing.finish = payload.finish_reason ? String(payload.finish_reason) : null
+            existing.payload = payload
+          } else {
+            turn.rows.push({
+              kind: 'step',
+              round,
+              running: false,
+              durationMs: numberOr(payload.duration_ms, null),
+              ttftMs: numberOr(payload.ttft_ms, null),
+              input,
+              output,
+              textChars: Number(payload.text_chars ?? 0),
+              tools: Number(payload.tool_calls ?? 0),
+              finish: payload.finish_reason ? String(payload.finish_reason) : null,
+              payload,
+            })
+          }
           break
         }
         case 'tool.call': {
@@ -203,7 +242,79 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
     enabled: Boolean(sessionId),
     retry: false,
   })
-  const turns = useMemo(() => buildTurns(eventsQuery.data?.items ?? []), [eventsQuery.data])
+  const [events, setEvents] = useState<SessionEvent[]>([])
+  const [live, setLive] = useState(false)
+  const liveSeq = useRef(1_000_000)
+
+  useEffect(() => {
+    if (!eventsQuery.data) return
+    setEvents(eventsQuery.data.items)
+    liveSeq.current = Math.max(
+      1_000_000,
+      ...eventsQuery.data.items.map((event) => event.seq + 1),
+    )
+  }, [eventsQuery.data])
+
+  useEffect(() => {
+    if (!sessionId || !eventsQuery.data) return undefined
+    const cursor = Math.max(
+      0,
+      ...eventsQuery.data.items.map((event) => event.stream_seq ?? 0),
+    )
+    const controller = new AbortController()
+    setLive(false)
+    void subscribeSession({
+      sessionId,
+      after: cursor,
+      signal: controller.signal,
+      types: TRAJECTORY_EVENT_TYPES.split(','),
+      onFrame: (frame) => {
+        if (frame.event === 'stream.ready') {
+          setLive(true)
+          return
+        }
+        if (!frame.data) return
+        let payload: Record<string, unknown>
+        try {
+          payload = JSON.parse(frame.data) as Record<string, unknown>
+        } catch {
+          return
+        }
+        const streamSeq = Number(frame.id)
+        const requestId = String(payload.request_id ?? '')
+        const turnId = String(payload.turn_id ?? `${sessionId}:${requestId}`)
+        const seq = liveSeq.current
+        liveSeq.current += 1
+        const event: SessionEvent = {
+          id: `live_${streamSeq || seq}`,
+          session_id: sessionId,
+          turn_id: turnId,
+          seq,
+          stream_seq: Number.isFinite(streamSeq) ? streamSeq : 0,
+          type: frame.event,
+          payload,
+          created_at: new Date().toISOString(),
+        }
+        setEvents((prev) => {
+          if (
+            prev.some(
+              (item) => item.stream_seq === event.stream_seq && item.type === event.type,
+            )
+          ) {
+            return prev
+          }
+          return [...prev, event]
+        })
+      },
+      onRetry: () => setLive(false),
+    })
+    return () => {
+      controller.abort()
+      setLive(false)
+    }
+  }, [sessionId, eventsQuery.data])
+
+  const turns = useMemo(() => buildTurns(events), [events])
 
   const summary = useMemo(() => {
     let llmMs = 0
@@ -249,6 +360,12 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
 
   return (
     <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 overflow-y-auto px-5 py-4">
+      <div className="flex items-center justify-end gap-1.5 text-[10.5px] text-ink-3">
+        <span
+          className={`h-1.5 w-1.5 rounded-full ${live ? 'bg-ok' : 'bg-ink-3/40'}`}
+        />
+        {live ? '实时轨迹' : '历史轨迹'}
+      </div>
       <div className="grid grid-cols-3 gap-2">
         <Stat label="LLM 时间" value={formatDuration(summary.llmMs)} />
         <Stat label="工具时间" value={formatDuration(summary.toolMs)} />
@@ -287,11 +404,23 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
                       </span>
                       {row.kind === 'step' ? (
                         <>
-                          <span className="min-w-0 flex-1 truncate text-ink-2">LLM 请求</span>
+                          <span className="min-w-0 flex-1 truncate text-ink-2">
+                            {row.running ? (
+                              <span className="text-warn">生成中…</span>
+                            ) : (
+                              'LLM 请求'
+                            )}
+                          </span>
                           <span className="tnum shrink-0 text-[11px] text-ink-3">
-                            {formatDuration(row.durationMs)}
-                            {row.ttftMs !== null ? ` · ttft ${formatDuration(row.ttftMs)}` : ''}
-                            {` · ${formatTokens(row.input)}→${formatTokens(row.output)}`}
+                            {row.running ? (
+                              '等待模型返回'
+                            ) : (
+                              <>
+                                {formatDuration(row.durationMs)}
+                                {row.ttftMs !== null ? ` · ttft ${formatDuration(row.ttftMs)}` : ''}
+                                {` · ${formatTokens(row.input)}→${formatTokens(row.output)}`}
+                              </>
+                            )}
                           </span>
                         </>
                       ) : (
@@ -366,9 +495,12 @@ function Stat({ label, value }: { label: string; value: string }) {
 }
 
 function statusLabel(status: string): string {
+  if (status === 'running') return '进行中'
   if (status === 'completed') return '完成'
   if (status === 'failed') return '失败'
   if (status === 'cancelled') return '已取消'
+  if (status === 'interrupted') return '已中断'
+  if (status === 'stalled') return '已停滞'
   return status
 }
 
@@ -387,4 +519,3 @@ function primaryArg(arguments_: Record<string, unknown>): string {
   }
   return ''
 }
-

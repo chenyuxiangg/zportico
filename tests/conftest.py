@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 from helpers import MODELS_YAML
 
 from portico.kernel.harness import PluginHarness
+
+# LiteLLM 默认会拉远端成本表；测试必须离线且不能因此变慢（e2e 服务同理）。
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 
 @pytest.fixture

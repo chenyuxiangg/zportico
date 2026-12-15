@@ -301,6 +301,35 @@ class SettingsWriter:
         if turn_cost < 0:
             raise SettingsError("max_turn_cost 必须是 0（不限制）或正数")
 
+        detached_tokens = int(cleaned.get("detached_max_turn_input_tokens") or 0)
+        if detached_tokens < 0:
+            raise SettingsError("detached_max_turn_input_tokens 必须是 0（不额外限制）或正整数")
+        detached_cost = float(cleaned.get("detached_max_turn_cost") or 0.0)
+        if detached_cost < 0:
+            raise SettingsError("detached_max_turn_cost 必须是 0（不额外限制）或正数")
+
+        stall_reminder = int(cleaned.get("stall_reminder_rounds") if cleaned.get("stall_reminder_rounds") is not None else 12)
+        if stall_reminder < 0:
+            raise SettingsError("stall_reminder_rounds 必须是 0（关闭）或正整数")
+        stall_stop = int(cleaned.get("stall_stop_rounds") if cleaned.get("stall_stop_rounds") is not None else 24)
+        if stall_stop < 0:
+            raise SettingsError("stall_stop_rounds 必须是 0（只提醒不停止）或正整数")
+        if stall_reminder > 0 and stall_stop > 0 and stall_stop <= stall_reminder:
+            raise SettingsError("stall_stop_rounds 必须大于 stall_reminder_rounds（否则没有提醒窗口）")
+
+        auto_age = int(cleaned.get("auto_resume_max_age_s") if cleaned.get("auto_resume_max_age_s") is not None else 86400)
+        if auto_age < 0:
+            raise SettingsError("auto_resume_max_age_s 必须是 0（不按时间过滤）或正整数")
+        settle_ms = int(cleaned.get("auto_resume_settle_ms") if cleaned.get("auto_resume_settle_ms") is not None else 60000)
+        if settle_ms < 0:
+            raise SettingsError("auto_resume_settle_ms 必须是 0 或正整数")
+        concurrency = int(cleaned.get("auto_resume_concurrency") if cleaned.get("auto_resume_concurrency") is not None else 2)
+        if concurrency < 1:
+            raise SettingsError("auto_resume_concurrency 至少为 1")
+        selection = int(cleaned.get("auto_resume_selection_limit") if cleaned.get("auto_resume_selection_limit") is not None else 10)
+        if selection < 1:
+            raise SettingsError("auto_resume_selection_limit 至少为 1")
+
 
         raw = self._read_yaml(self._config_path)
         raw["agent"] = cleaned

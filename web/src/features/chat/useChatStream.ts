@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useReducer, useRef } from 'react'
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 
 import { ApiError, api } from '../../api/client'
 import { decodeFrame } from '../../api/sse'
@@ -44,11 +44,15 @@ export interface DecideOptions {
  */
 export function useChatStream(options: UseChatStreamOptions = {}) {
   const [state, dispatch] = useReducer(streamReducer, initialStreamState)
+  /** 只表示「本端 POST 通道」在跑；同步流折叠出来的 streaming 不算。 */
+  const [localStreaming, setLocalStreaming] = useState(false)
 
   const controllerRef = useRef<AbortController | null>(null)
   const pendingRef = useRef({ text: '', reasoning: '' })
   const cancelRef = useRef<(() => void) | null>(null)
   const cursorRef = useRef<StreamCursor>({})
+  /** 这一轮期间页面是否被挂起过：挂起导致的断流不算错误。 */
+  const wasHiddenRef = useRef(false)
   const onSettledRef = useRef(options.onSettled)
 
   useEffect(() => {
@@ -80,6 +84,8 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
   const run = useCallback(
     async (request: ChatStreamRequest, controller: AbortController) => {
       cursorRef.current = {}
+      wasHiddenRef.current = false
+      setLocalStreaming(true)
       dispatch({ type: 'start' })
       try {
         const result = await streamChatWithResume({
@@ -106,18 +112,30 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
         })
         flush()
         if (!result.completed) {
-          dispatch({
-            type: 'fail',
-            code: 'stream_interrupted',
-            message: '连接中断，请重新生成。',
-            retryable: true,
-          })
+          // 页面在后台被冻结/掐 TCP 是常态：这一轮已交给服务端继续跑，
+          // 回前台由 ChatPage 按同步流重放，不在这里报“连接中断”。
+          if (wasHiddenRef.current || document.visibilityState === 'hidden') {
+            dispatch({ type: 'reset' })
+          } else {
+            dispatch({
+              type: 'fail',
+              code: 'stream_interrupted',
+              message: '连接中断，请重新生成。',
+              retryable: true,
+            })
+          }
         }
       } catch (err) {
-        flush()
-        if (controller.signal.aborted) {
+        const detached = wasHiddenRef.current || document.visibilityState === 'hidden'
+        if (detached) {
+          // 页面被挂起导致的断流：本地半成品直接丢掉，回前台按同步流整轮重放。
+          pendingRef.current = { text: '', reasoning: '' }
+          dispatch({ type: 'reset' })
+        } else if (controller.signal.aborted) {
+          flush()
           dispatch({ type: 'abort' })
         } else {
+          flush()
           const apiError = err instanceof ApiError ? err : null
           dispatch({
             type: 'fail',
@@ -128,6 +146,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
         }
       } finally {
         controllerRef.current = null
+        setLocalStreaming(false)
         onSettledRef.current?.()
       }
     },
@@ -215,6 +234,26 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     controllerRef.current?.abort()
   }, [])
 
+  // iOS 切后台/锁屏会冻结页面并掐断连接。这里主动 detach：本地不再假装
+  // “正在生成”，服务端把这一轮跑完；回前台由 ChatPage 按轮重放。
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'hidden') return
+      wasHiddenRef.current = true
+      if (!controllerRef.current) return
+      if (cancelRef.current) {
+        cancelRef.current()
+        cancelRef.current = null
+      }
+      pendingRef.current = { text: '', reasoning: '' }
+      controllerRef.current.abort()
+      controllerRef.current = null
+      dispatch({ type: 'reset' })
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange)
+  }, [])
+
   /** 外部事件入口：同步通道把「另一台设备/后台轮次」的帧喂进同一个 reducer。 */
   const dispatchEvent = useCallback((event: StreamEvent) => {
     dispatch({ type: 'event', event })
@@ -228,5 +267,6 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     reset,
     dispatchEvent,
     isStreaming: state.status === 'streaming',
+    isLocalStreaming: localStreaming,
   }
 }

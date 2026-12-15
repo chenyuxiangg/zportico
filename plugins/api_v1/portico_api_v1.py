@@ -22,6 +22,9 @@ import signal
 import sqlite3
 import time
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from dataclasses import field as dc_field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
@@ -30,7 +33,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from portico_api_v1_graph import register_graph_routes
-from portico_api_v1_store import SessionStore, new_id
+from portico_api_v1_store import SessionStore, new_id, utcnow_iso
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from starlette.exceptions import HTTPException
 
@@ -58,6 +61,7 @@ from portico.kernel.plugins import affected_plugin_ids
 from portico.kernel.prompt import INSTRUCTION_MAX_BYTES, ORDER_RUNTIME_CONTEXT, build_prompt_plan
 from portico.kernel.settings import SettingsError
 from portico.kernel.storage import migrate
+from portico.kernel.stream_compact import StreamPacker
 from portico.kernel.tooling import (
     SKILLS_CAPABILITY,
     TOOL_RUNTIME_CAPABILITY,
@@ -66,6 +70,7 @@ from portico.kernel.tooling import (
     ToolResult,
     ToolSpec,
     close_dangling_calls,
+    pending_calls,
 )
 from portico.kernel.types import StreamEvent, SystemBlock
 from portico.kernel.worktree import WorktreeConflict, WorktreeError, WorktreeService
@@ -104,10 +109,22 @@ SYNC_HEARTBEAT_S = 15.0
 SYNC_CATCHUP_LIMIT = 500
 #: `after` 落后超过这么多行就拒绝接流，让客户端先走分页补齐。
 SYNC_LAG_THRESHOLD = 20_000
+#: 一个附着读者的待发帧上限。超过说明客户端读得太慢：断开它（从同步流补齐），
+#: 而不是把生成卡在一条写不动的连接上。
+READER_QUEUE_LIMIT = 1_024
+#: 启动对账补的助手条目正文。
+INTERRUPTED_NOTICE = "（服务端重启，这一轮被中断。已完成的改动与工具结果都已保留；需要的话回复「继续」。）"
+#: auto_resume=resume 时排给模型/会话的续跑消息（对齐 DSH 的 session-auto-resume）。
+RESUME_NOTICE = (
+    "服务端在上一轮执行中被重启。请继续之前的工作：先检查对话与工作区，"
+    "确认哪些工具已经执行、哪些没有结果；不要重复已经完成的工具调用，"
+    "从中断处接着做。"
+)
 #: 同步通道默认只推「对话可见」的事件；轨迹事件体量大且轮末才落库，
 #: 历史缺口一律走 `/events` 分页补。
 SYNC_DEFAULT_TYPES = (
     "start",
+    "assistant.stream",
     "text.delta",
     "text.done",
     "reasoning.delta",
@@ -132,6 +149,7 @@ SYNC_DEFAULT_TYPES = (
 #: 这些不是内核语义事件（`StreamEvent.type` 是 Literal），载荷原样透传。
 SYNC_RAW_TYPES = frozenset(
     {
+        "assistant.stream",
         "message.appended",
         "turn.cancelled",
         "approval.decided",
@@ -151,11 +169,307 @@ TURN_EVENT_TYPES = {
     "turn.end": "turn.end",
 }
 
+@dataclass(eq=False)
+class _TurnReader:
+    """一个正在读这一轮的 HTTP 连接。"""
+
+    queue: asyncio.Queue[bytes | None]
+    overflow: bool = False
+
+
+@dataclass
+class _TurnStream:
+    """一轮生成的「生成者」与「读者」分离后的运行态。
+
+    生成跑在后台 task 里，HTTP 响应体只是读者；断连只减少读者，不取消生成。
+    没有读者时**不缓冲任何帧**（只落盘），恢复走同步流按轮重放。
+    """
+
+    request_id: str
+    session_id: str
+    generation_id: str
+    readers: set[_TurnReader] = dc_field(default_factory=set)
+    finished: bool = False
+    task: asyncio.Task[None] | None = None
+    #: 最近一次 turn.progress 事件（轮次/工具数/写文件数/停滞计数）。
+    progress: dict[str, Any] = dc_field(default_factory=dict)
+
+    @property
+    def detached(self) -> bool:
+        """还在跑但一个读者都没有。"""
+        return not self.finished and not self.readers
+
+    def attach(self) -> _TurnReader:
+        reader = _TurnReader(queue=asyncio.Queue())
+        self.readers.add(reader)
+        return reader
+
+    def detach(self, reader: _TurnReader) -> None:
+        self.readers.discard(reader)
+        with contextlib.suppress(asyncio.QueueFull):
+            reader.queue.put_nowait(None)
+
+    def fanout(self, chunk: bytes) -> None:
+        """把编码后的帧发给读者；没人看就直接丢（只落盘，不占内存）。"""
+        for reader in list(self.readers):
+            if reader.queue.qsize() >= READER_QUEUE_LIMIT:
+                # 读得太慢：断开它，让客户端走同步流补齐，生成不背这个包袱。
+                reader.overflow = True
+                self.readers.discard(reader)
+                with contextlib.suppress(asyncio.QueueFull):
+                    reader.queue.put_nowait(None)
+                continue
+            reader.queue.put_nowait(chunk)
+
+    def close(self) -> None:
+        self.finished = True
+        for reader in list(self.readers):
+            with contextlib.suppress(asyncio.QueueFull):
+                reader.queue.put_nowait(None)
+        self.readers.clear()
+
+
+class DetachedBudget:
+    """`turn_budget` 能力：管线在每轮模型调用前问一句「这一轮还有人看吗」。
+
+    没有读者（页面挂起/断网）时返回掉线预算；有读者时返回 None，用全局预算。
+    掉线预算为 0 表示不额外收紧（用户自己决定，见设置页）。
+    """
+
+    def __init__(self, plugin: Any) -> None:
+        self._plugin = plugin
+
+    def detached_limits(self, req: CanonicalRequest) -> tuple[int, float] | None:
+        run = self._plugin._runs_by_request.get(req.id)
+        if run is None or not run.detached:
+            return None
+        agent = getattr(self._plugin._ctx.runtime.config, "agent", None)
+        tokens = int(getattr(agent, "detached_max_turn_input_tokens", 0) or 0)
+        cost = float(getattr(agent, "detached_max_turn_cost", 0.0) or 0.0)
+        if tokens <= 0 and cost <= 0:
+            return None
+        return tokens, cost
+
+
+class AutoResumeService:
+    """重启恢复（对齐 DSH 的 session-auto-resume）：marker + settle + 恢复卡。"""
+
+    def __init__(self, plugin: Any) -> None:
+        self._plugin = plugin
+        self.run_id: str | None = None
+        self.started_at: str | None = None
+        self.previous_settled = True
+        self.items: list[dict[str, Any]] = []
+        self._semaphore = asyncio.Semaphore(2)
+        self._settle_task: asyncio.Task[None] | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def _store(self) -> SessionStore:
+        return self._plugin.store
+
+    def _settle_after(self, settle_ms: int) -> None:
+        async def run() -> None:
+            if settle_ms > 0:
+                await asyncio.sleep(settle_ms / 1000)
+            self._store.set_meta("settled", "1")
+
+        self._settle_task = asyncio.create_task(run())
+
+    async def startup(self) -> None:
+        """setup 时调用：读 settle 标志、扫描 marker、按策略排队/建恢复卡。"""
+        previous = self._store.get_meta("settled")
+        self.previous_settled = previous != "0"
+        self._store.set_meta("settled", "0")
+        agent = getattr(self._plugin._ctx.runtime.config, "agent", None)
+        settle_ms = int(getattr(agent, "auto_resume_settle_ms", 60000) or 0)
+        self._settle_after(settle_ms)
+
+        policy = str(getattr(agent, "auto_resume", "ask") or "ask")
+        if not self.previous_settled:
+            policy = str(getattr(agent, "auto_resume_unsettled", "ask") or "ask")
+        concurrency = max(1, int(getattr(agent, "auto_resume_concurrency", 2) or 2))
+        self._semaphore = asyncio.Semaphore(concurrency)
+        max_age = int(getattr(agent, "auto_resume_max_age_s", 86400) or 0)
+
+        candidates = []
+        for marker in self._store.list_resume_markers():
+            session_id = str(marker["session_id"])
+            turn_id = str(marker["turn_id"])
+            if self._store.get_session(session_id) is None:
+                self._store.delete_resume_marker(session_id)
+                continue
+            if not _recent_enough(str(marker.get("opened_at") or ""), max_age):
+                self._store.delete_resume_marker(session_id)
+                continue
+            ends = [
+                event
+                for event in self._store.turn_events(session_id=session_id, turn_id=turn_id)
+                if event["type"] == "turn.end"
+            ]
+            if ends:
+                status = str(ends[-1]["payload"].get("status") or "")
+                request_id = turn_id.rsplit(":", 1)[-1]
+                if status in ("completed", "failed"):
+                    self._store.delete_resume_marker(session_id)
+                    continue
+                if status == "cancelled" and self._store.has_user_cancel(session_id, request_id):
+                    self._store.delete_resume_marker(session_id)
+                    continue
+            candidates.append(marker)
+
+        if not candidates:
+            return
+        if policy == "off":
+            for marker in candidates:
+                self._store.delete_resume_marker(str(marker["session_id"]))
+            return
+
+        self.run_id = new_id("resume_run")
+        self.started_at = utcnow_iso()
+        self.items = [
+            {
+                "session_id": str(marker["session_id"]),
+                "title": str(marker.get("title") or ""),
+                "status": "awaiting-decision" if policy == "ask" else "queued",
+                "error": None,
+                "error_code": None,
+            }
+            for marker in candidates
+        ]
+        self._persist()
+        if policy == "ask":
+            for item in self.items:
+                self._store.set_resume_marker_decision(item["session_id"], True)
+            return
+        for item in self.items:
+            self._schedule_restore(item)
+
+    def snapshot(self) -> dict[str, Any]:
+        agent = getattr(self._plugin._ctx.runtime.config, "agent", None)
+        limit = max(1, int(getattr(agent, "auto_resume_selection_limit", 10) or 10))
+        items = [dict(item) for item in self.items if item["status"] != "dismissed"]
+        earlier = [
+            run
+            for run in self._store.list_resume_runs(limit=6)
+            if run["id"] != self.run_id
+        ]
+        return {
+            "previous_run": (
+                {
+                    "id": self.run_id,
+                    "started_at": self.started_at,
+                    "previous_settled": self.previous_settled,
+                }
+                if self.run_id is not None
+                else None
+            ),
+            "items": items[:limit],
+            "total": len(items),
+            "selection_limit": limit,
+            "earlier_runs": earlier,
+        }
+
+    async def decide(
+        self,
+        *,
+        resume: list[str],
+        dismiss: list[str],
+        resume_all: bool = False,
+        dismiss_all: bool = False,
+    ) -> dict[str, Any]:
+        resume_ids = set(resume)
+        dismiss_ids = set(dismiss)
+        if resume_all:
+            resume_ids.update(
+                str(item["session_id"])
+                for item in self.items
+                if item["status"] in ("awaiting-decision", "failed")
+            )
+        if dismiss_all:
+            dismiss_ids.update(
+                str(item["session_id"])
+                for item in self.items
+                if item["status"] != "dismissed"
+            )
+        for item in self.items:
+            session_id = str(item["session_id"])
+            if session_id in dismiss_ids:
+                if item["status"] not in ("dismissed",):
+                    previous = str(item["status"])
+                    item["status"] = "dismissed"
+                    if previous != "resumed":
+                        self._store.delete_resume_marker(session_id)
+                continue
+            if session_id in resume_ids and item["status"] in (
+                "awaiting-decision",
+                "failed",
+            ):
+                item["status"] = "queued"
+                self._store.set_resume_marker_decision(session_id, False)
+                self._schedule_restore(item)
+        self._persist()
+        return self.snapshot()
+
+    def _schedule_restore(self, item: dict[str, Any]) -> None:
+        task = asyncio.create_task(self._restore(item))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _restore(self, item: dict[str, Any]) -> None:
+        session_id = str(item["session_id"])
+        async with self._semaphore:
+            item["status"] = "resuming"
+            self._persist()
+            try:
+                if self._store.get_session(session_id) is None:
+                    raise RuntimeError("session/not-found")
+                self._store.enqueue_inbox(
+                    session_id=session_id, target="next_turn", text=RESUME_NOTICE
+                )
+                self._plugin._runner.kick(session_id)
+                item["status"] = "resumed"
+            except Exception as exc:  # noqa: BLE001 - 失败要留在恢复卡上
+                item["status"] = "failed"
+                item["error"] = str(exc)
+                item["error_code"] = "resume_failed"
+            self._persist()
+
+    def _persist(self) -> None:
+        if self.run_id is None:
+            return
+        with contextlib.suppress(Exception):
+            self._store.update_resume_run(self.run_id, items=self.items)
+
+    async def stop(self) -> None:
+        if self._settle_task is not None and not self._settle_task.done():
+            self._settle_task.cancel()
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+
+
 # ---------- 通用小工具 ----------
 
 
 def new_request_id() -> str:
     return new_id("req")
+
+
+def _recent_enough(created_at: str, max_age_s: int) -> bool:
+    """中断轮是否在自动续跑的时间窗内；解析失败时按「不过滤」处理。"""
+    if max_age_s <= 0 or not created_at:
+        return True
+    try:
+        value = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - value).total_seconds() <= max_age_s
 
 
 def new_trace_id() -> str:
@@ -678,6 +992,31 @@ class ResumeClaimOut(BaseModel):
     claim_token: str
 
 
+class AutoResumeItemOut(BaseModel):
+    session_id: str
+    title: str = ""
+    status: str
+    error: str | None = None
+    error_code: str | None = None
+
+
+class AutoResumeOut(BaseModel):
+    previous_run: dict[str, Any] | None = None
+    items: list[AutoResumeItemOut] = Field(default_factory=list)
+    total: int = 0
+    selection_limit: int = 10
+    earlier_runs: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AutoResumeDecideIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resume: list[str] = Field(default_factory=list)
+    dismiss: list[str] = Field(default_factory=list)
+    resume_all: bool = False
+    dismiss_all: bool = False
+
+
 class GoalActionRequest(BaseModel):
     """人工控制 goal：resume / pause / clear。"""
 
@@ -827,6 +1166,26 @@ class AgentSettingsOut(BaseModel):
     max_turn_input_tokens: int = 0
     #: 单轮费用预算（币种由 meter 的 pricing.currency 决定）；0 = 不限制。
     max_turn_cost: float = 0.0
+    #: 掉线（页面挂起/断网、没有读者）后的输入 token 预算；0 = 不额外限制。
+    detached_max_turn_input_tokens: int = 0
+    #: 掉线后的费用预算；0 = 不额外限制。与全局预算取更严的那个。
+    detached_max_turn_cost: float = 0.0
+    #: 连续多少个回合没有进度就提醒；0 = 关闭停滞看门狗。
+    stall_reminder_rounds: int = 12
+    #: 连续多少个回合没有进度就按 stalled 收尾；0 = 只提醒不停止。
+    stall_stop_rounds: int = 24
+    #: 进程重启后的续跑策略：off / ask / resume。
+    auto_resume: Literal["off", "ask", "resume"] = "ask"
+    #: 只自动续跑最近这么多秒内开始的中断轮；0 = 不按时间过滤。
+    auto_resume_max_age_s: int = 86400
+    #: 上一进程未 settle（疑似崩溃循环）时的策略。
+    auto_resume_unsettled: Literal["off", "ask", "resume"] = "ask"
+    #: 启动后多久算稳定运行。
+    auto_resume_settle_ms: int = 60000
+    #: 同时恢复多少个会话。
+    auto_resume_concurrency: int = 2
+    #: 恢复卡一次最多列多少项。
+    auto_resume_selection_limit: int = 10
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     allow_bash_sandbox: bool = True
@@ -1275,8 +1634,17 @@ class Plugin(PluginBase):
         self._pending: dict[str, dict[str, Any]] = {}
         #: 会话 → 正在跑的请求（request_id 与承载它的 asyncio.Task），供 /chat/stop 用。
         self._running: dict[str, dict[str, Any]] = {}
+        #: 生成轮 → 运行态（读者集合）。断连后仍留在这里，供 resume/status 查。
+        self._streams: dict[str, _TurnStream] = {}
+        #: request_id → 运行态；管线预算门用它判断「这一轮还有没有读者」。
+        self._runs_by_request: dict[str, _TurnStream] = {}
         #: 收件箱派发器：会话空闲时由网关自己开下一轮。
         self._runner = SessionRunner(self)
+        #: 重启恢复：marker + settle + 恢复卡。
+        self._auto_resume = AutoResumeService(self)
+        #: 人工 /chat/stop 的 request_id：turn.end 时据此删掉 marker。
+        self._user_stops: set[str] = set()
+        self._stopping = False
         #: 会话同步流的等待器：写入后 set 全部，订阅者自己从库里读增量。
         #: 用 Event 而不是 per-client 队列——慢客户端只会变慢，不会丢帧。
         self._waiters: dict[str, set[asyncio.Event]] = {}
@@ -1287,6 +1655,7 @@ class Plugin(PluginBase):
 
     async def setup(self, ctx: Any) -> None:
         self._ctx = ctx
+        self._stopping = False
         self._router = self._build_router()
         # 先挂载：内核在 startup(app) 里先绑定应用再启动插件，这里拿不到应用就明确失败
         try:
@@ -1313,6 +1682,8 @@ class Plugin(PluginBase):
         ctx.capabilities.provide("endpoint", self)
         # 收件箱：正在生成时排队的消息 + step 边界的插话
         ctx.capabilities.provide("session_inbox", SessionInboxService(self), priority=50)
+        # 单轮预算：掉线后自动收紧（0 = 用户不额外限制）
+        ctx.capabilities.provide("turn_budget", DetachedBudget(self), priority=50)
         # agent 侧发布工具（需要人工审批）：让自开发流程能自己走到 push + tag。
         ctx.capabilities.provide("tool_provider", ReleaseToolProvider(self), priority=60)
         ctx.events.subscribe("llm.completed", self._on_llm_completed)
@@ -1321,10 +1692,31 @@ class Plugin(PluginBase):
         # 轨迹：turn/step/tool 事件先在内存里排队，轮末按序落库（见 _record_events）
         for event_name in TURN_EVENT_TYPES:
             ctx.events.subscribe(event_name, self._on_turn_event)
+        ctx.events.subscribe("turn.progress", self._on_turn_progress)
         # 压缩留痕：被裁掉的内容模型这一轮没看到，但要能查到
         ctx.events.subscribe("context.compacted", self._on_context_compacted)
+        # 进程重启对账：有 turn.context 没有 turn.end 的轮次补 interrupted
+        self._reconcile_interrupted()
+        # 重启恢复：marker 扫描 + 恢复卡/自动续跑
+        await self._auto_resume.startup()
 
     async def teardown(self) -> None:
+        self._stopping = True
+        await self._auto_resume.stop()
+        tasks = [
+            entry["task"]
+            for entry in list(self._running.values())
+            if entry.get("task") is not None and not entry["task"].done()
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(*tasks, return_exceptions=True)
+        self._running.clear()
+        self._streams.clear()
+        self._runs_by_request.clear()
+        self._user_stops.clear()
         self._pending.clear()
         self._resume_claims.clear()
         for events in self._waiters.values():
@@ -1339,6 +1731,140 @@ class Plugin(PluginBase):
             self._conn = None
         self._store = None
         self._router = None
+
+    def _reconcile_interrupted(self) -> None:
+        """启动对账：进程重启丢掉的内存轮次，在库里补成 `interrupted`。
+
+        崩溃时 `_record_events` 的 finally 没跑，轨迹事件（含 turn.end）整批丢失；
+        但 turn.context、增量事件与工具结果事件是逐条落库的。除了补 turn.end，
+        还要把悬空的工具调用收口成真实结果或明确的 error 结果——否则下一次
+        请求会带着「有 tool call 没结果」的历史，厂商直接 400。
+        """
+        try:
+            rows = self.store.unfinished_turns(limit=200)
+        except Exception as exc:  # noqa: BLE001 - 对账失败不能挡住服务启动
+            LOGGER.warning("启动对账查询失败：%s", exc)
+            return
+        for row in rows:
+            session_id = str(row["session_id"])
+            turn_id = str(row["turn_id"])
+            if self.store.get_session(session_id) is None:
+                continue
+            try:
+                request_id = turn_id.rsplit(":", 1)[-1]
+                items = [Item(**entry) for entry in self.store.turn_items(session_id, turn_id)]
+                dangling = pending_calls(items)
+                events = self.store.turn_events(session_id=session_id, turn_id=turn_id)
+                result_events = {
+                    str(event["payload"].get("call_id")): event
+                    for event in events
+                    if event["type"] == "tool_result" and event["payload"].get("call_id")
+                }
+                started = {
+                    str(event["payload"].get("call_id"))
+                    for event in events
+                    if event["type"] in ("tool.start", "tool_result")
+                    and event["payload"].get("call_id")
+                }
+                next_seq = self.store.turn_max_seq(session_id, turn_id) + 1
+                for call in dangling:
+                    known = result_events.get(call.call_id)
+                    if known is not None:
+                        # 工具其实已经跑完，只是助手消息没来得及落库：用真实结果补齐。
+                        output = str(known["payload"].get("output") or "")
+                        status = str(known["payload"].get("status") or "ok")
+                        meta = dict(known["payload"].get("meta") or {})
+                        meta["synthesized"] = True
+                        meta["reason"] = "startup_reconcile"
+                    elif call.call_id in started:
+                        output = (
+                            "工具已经开始执行，但服务进程中断，结果未知。"
+                            "请先检查工作区，再决定是否重试。"
+                        )
+                        status = "error"
+                        meta = {"synthesized": True, "reason": "tool_outcome_unknown"}
+                    else:
+                        output = "工具还没有开始执行，服务进程就中断了。需要的话请重新调用。"
+                        status = "error"
+                        meta = {"synthesized": True, "reason": "tool_not_started"}
+                    extra = Item(
+                        type="function_call_output",
+                        call_id=call.call_id,
+                        name=call.name,
+                        content=[ContentPart(type="text", text=output)],
+                    )
+                    self.store.add_item(
+                        session_id=session_id,
+                        item_type="function_call_output",
+                        role="tool",
+                        content=[part.model_dump() for part in extra.content],
+                        meta={
+                            "call_id": call.call_id,
+                            "name": call.name,
+                            "arguments": call.arguments,
+                            **meta,
+                        },
+                        parent_id=self.store.last_message_id(session_id),
+                        status="interrupted",
+                        turn_id=turn_id,
+                    )
+                    if known is None:
+                        self.store.append_event(
+                            session_id=session_id,
+                            turn_id=turn_id,
+                            seq=next_seq,
+                            type="tool_result",
+                            payload={
+                                "type": "tool_result",
+                                "seq": next_seq,
+                                "request_id": request_id,
+                                "call_id": call.call_id,
+                                "name": call.name,
+                                "output": output,
+                                "status": status,
+                                "meta": meta,
+                            },
+                        )
+                        next_seq += 1
+                if not self.store.turn_has_assistant(session_id, turn_id):
+                    self.store.add_message(
+                        session_id=session_id,
+                        role="assistant",
+                        content=[{"type": "text", "text": INTERRUPTED_NOTICE}],
+                        parent_id=self.store.last_message_id(session_id),
+                        status="interrupted",
+                        turn_id=turn_id,
+                    )
+                self.store.append_event(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    seq=next_seq,
+                    type="step.end",
+                    payload={
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "status": "interrupted",
+                        "synthesized": True,
+                        "reason": "startup_reconcile",
+                    },
+                )
+                next_seq += 1
+                self.store.append_event(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    seq=next_seq,
+                    type="turn.end",
+                    payload={
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "status": "interrupted",
+                        "synthesized": True,
+                        "reason": "startup_reconcile",
+                    },
+                )
+                LOGGER.info("启动对账：%s/%s 标记为 interrupted", session_id, turn_id)
+            except Exception as exc:  # noqa: BLE001 - 单轮失败不影响其他轮
+                LOGGER.warning("启动对账写入失败 %s/%s：%s", session_id, turn_id, exc)
 
     def routes(self) -> list[tuple[str, Any]]:
         """endpoint 能力的接口：返回 [(prefix, router)]。"""
@@ -1525,6 +2051,9 @@ class Plugin(PluginBase):
             return
         usage = payload.get("usage")
         status = str(payload.get("status") or "completed")
+        finish_reason = str(payload.get("finish_reason") or "")
+        # 停滞看门狗主动收尾：让轮次索引/轨迹能显示「已停滞」，而不是普通完成。
+        message_status = "stalled" if finish_reason == "stalled" else status
         parent_id = pending.get("parent_id")
         written = False
         try:
@@ -1542,7 +2071,7 @@ class Plugin(PluginBase):
                         content=list(raw.get("content") or []),
                         parent_id=parent_id,
                         usage=usage,
-                        status=status,
+                        status=message_status,
                         message_id=ident,
                         turn_id=pending.get("turn_id"),
                     )
@@ -1574,7 +2103,7 @@ class Plugin(PluginBase):
                     content=[],
                     parent_id=parent_id,
                     usage=usage,
-                    status=status,
+                    status=message_status,
                     message_id=pending["message_id"],
                     turn_id=pending.get("turn_id"),
                 )
@@ -2606,6 +3135,8 @@ class Plugin(PluginBase):
             if task is None or task.done():
                 self._running.pop(session_id, None)
                 return {"stopped": False, "session_id": session_id, "request_id": request_id}
+            if request_id:
+                self._user_stops.add(str(request_id))
             task.cancel()
             # 对齐 DSH 的 keepInbox：停止只取消当前轮，剩下的排队消息等下一次用户动作
             self._runner.pause(session_id)
@@ -2634,6 +3165,8 @@ class Plugin(PluginBase):
             active = running is not None and task is not None and not task.done()
             if not active:
                 self._running.pop(session_id, None)
+            run = (running or {}).get("run") if active else None
+            generation_id = run.generation_id if run is not None else None
             # 消息计数与最后一轮 id：后台跑的轮次可能在两次轮询之间就结束，
             # 前端靠这两个值判断「有新内容」，避免界面停在旧消息上。
             count, last_turn = self.store.message_stats(session_id)
@@ -2641,6 +3174,16 @@ class Plugin(PluginBase):
                 "session_id": session_id,
                 "running": active,
                 "request_id": (running or {}).get("request_id") if active else None,
+                "running_generation_id": generation_id,
+                # 无人附着（页面挂起/断网）：生成仍在跑，前端恢复时按轮重放。
+                "detached": bool(run.detached) if run is not None else False,
+                # 这一轮在同步流里的起点：恢复时从它前一条开始订阅，整轮重放。
+                "running_turn_start_seq": (
+                    self.store.turn_start_stream_seq(session_id, generation_id)
+                    if generation_id
+                    else None
+                ),
+                "progress": dict(run.progress) if run is not None else None,
                 "message_count": count,
                 "last_turn_id": last_turn,
                 # 同步通道的起点：首次订阅用它跳过历史（历史由消息接口补齐）
@@ -2679,6 +3222,33 @@ class Plugin(PluginBase):
                 payload={"call_id": call_id, "claimed_by": claimed_by, "turn_id": None},
             )
             return ResumeClaimOut(call_id=call_id, turn_id="", claim_token=token)
+
+        @router.get(
+            "/auto-resume",
+            response_model=AutoResumeOut,
+            summary="重启恢复卡（挂起会话列表与历史报告）",
+        )
+        async def get_auto_resume(request: Request) -> AutoResumeOut:
+            del request
+            return AutoResumeOut(**self._auto_resume.snapshot())
+
+        @router.post(
+            "/auto-resume/decide",
+            response_model=AutoResumeOut,
+            summary="重启恢复卡：继续/忽略选中的会话",
+            responses=ERROR_RESPONSES,
+        )
+        async def decide_auto_resume(
+            request: Request, body: AutoResumeDecideIn
+        ) -> AutoResumeOut:
+            del request
+            result = await self._auto_resume.decide(
+                resume=body.resume,
+                dismiss=body.dismiss,
+                resume_all=body.resume_all,
+                dismiss_all=body.dismiss_all,
+            )
+            return AutoResumeOut(**result)
 
         @router.get("/plugins", response_model=PluginListOut, summary="插件列表")
         async def list_plugins(request: Request) -> PluginListOut:
@@ -2756,6 +3326,16 @@ class Plugin(PluginBase):
                 worktrees_root=agent.worktrees_root,
                 max_turn_input_tokens=agent.max_turn_input_tokens,
                 max_turn_cost=agent.max_turn_cost,
+                detached_max_turn_input_tokens=agent.detached_max_turn_input_tokens,
+                detached_max_turn_cost=agent.detached_max_turn_cost,
+                stall_reminder_rounds=agent.stall_reminder_rounds,
+                stall_stop_rounds=agent.stall_stop_rounds,
+                auto_resume=agent.auto_resume,
+                auto_resume_max_age_s=agent.auto_resume_max_age_s,
+                auto_resume_unsettled=agent.auto_resume_unsettled,
+                auto_resume_settle_ms=agent.auto_resume_settle_ms,
+                auto_resume_concurrency=agent.auto_resume_concurrency,
+                auto_resume_selection_limit=agent.auto_resume_selection_limit,
                 command_timeout_s=agent.command_timeout_s,
                 max_output_chars=agent.max_output_chars,
                 allow_bash_sandbox=agent.allow_bash_sandbox,
@@ -3288,7 +3868,16 @@ class Plugin(PluginBase):
                         "workspace": session.get("workspace"),
                     },
                 )
-                default_blocks = assembly.sections
+                # 注册表只管它自己注册的 section；`build_prompt_plan` 生成的 per-tool
+                # guidance 不能丢——否则模型看不到「用 read 而不是 cat/sed」这类规则。
+                default_blocks = list(assembly.sections)
+                known = {block.name for block in default_blocks}
+                default_blocks.extend(
+                    block
+                    for block in prompt_plan.system_blocks
+                    if block.name.startswith("tool:") and block.name not in known
+                )
+                default_blocks.sort(key=lambda block: (block.order, block.name))
                 if request_tools:
                     request_tools = registry.order_tools(request_tools)
             else:
@@ -3494,28 +4083,72 @@ class Plugin(PluginBase):
         except TypeError:  # 兼容不认 context 的编码器实现
             frames = encoder.encode(recorded, generation_id=generation_id)
 
-        async def body() -> AsyncIterator[bytes]:
-            """把这一轮登记为「正在跑」，供 /chat/stop 定位并取消。
+        # 生成搬进后台 task：HTTP 响应体只是读者。客户端断开（iOS 切后台、
+        # 锁屏、断网）只减少读者，/chat/stop 才是唯一的取消入口。
+        run = _TurnStream(
+            request_id=request_id,
+            session_id=session_id,
+            generation_id=generation_id,
+        )
+        self._streams[generation_id] = run
+        self._runs_by_request[request_id] = run
+        self._running[session_id] = {"request_id": request_id, "task": None, "run": run}
+        task = asyncio.create_task(self._pump(run, frames))
+        run.task = task
+        self._running[session_id]["task"] = task
+        # 先把首个读者挂上，再让泵开跑：否则 session.started 可能在被迭代前就被丢掉。
+        reader = run.attach()
+        self._set_replay_buffering(run, True)
 
-            真正的执行就在这个 task 里：取消它 = 取消上游模型流与工具循环。
-            """
-            task = asyncio.current_task()
-            self._running[session_id] = {"request_id": request_id, "task": task}
+        async def body() -> AsyncIterator[bytes]:
+            """读者：从后台 task 的帧队列里取数据；断开只 detach，不取消生成。"""
             try:
-                async for chunk in self._sse_body(frames, recorded):
+                while True:
+                    chunk = await reader.queue.get()
+                    if chunk is None:
+                        break
                     yield chunk
             finally:
-                entry = self._running.get(session_id)
-                if entry is not None and entry.get("request_id") == request_id:
-                    self._running.pop(session_id, None)
-                # 本轮结束后看看收件箱里有没有排队的：有就由网关直接开下一轮
-                self._runner.kick(session_id)
+                run.detach(reader)
+                # 正常结束不关缓冲（保留轮末回放）；只有断连才关，掉线后只落盘。
+                if not run.finished and not run.readers:
+                    self._set_replay_buffering(run, False)
 
         return StreamingResponse(
             body(),
             status_code=200,
             headers=_sse_headers(request_id, generation_id),
         )
+
+    async def _pump(self, run: _TurnStream, frames: Any) -> None:
+        """后台消费编码器：读者在就发，没人看就丢；落库与生成不受连接影响。"""
+        try:
+            async for chunk in frames:
+                run.fanout(chunk)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - 生成失败已在事件流里体现，这里只记日志
+            LOGGER.exception("生成轮异常退出：%s", run.generation_id)
+        finally:
+            run.close()
+            if self._streams.get(run.generation_id) is run:
+                self._streams.pop(run.generation_id, None)
+            if self._runs_by_request.get(run.request_id) is run:
+                self._runs_by_request.pop(run.request_id, None)
+            entry = self._running.get(run.session_id)
+            if entry is not None and entry.get("request_id") == run.request_id:
+                self._running.pop(run.session_id, None)
+            # 本轮结束后看看收件箱里有没有排队的：有就由网关直接开下一轮
+            if not self._stopping:
+                self._runner.kick(run.session_id)
+
+    def _set_replay_buffering(self, run: _TurnStream, enabled: bool) -> None:
+        """有读者才留回放帧；掉线后只落盘（会话同步流按轮重放）。"""
+        encoder = self._ctx.capabilities.get("stream_encoder") if self._ctx else None
+        setter = getattr(encoder, "set_buffering", None)
+        if callable(setter):
+            with contextlib.suppress(Exception):
+                setter(run.generation_id, enabled)
 
     async def _record_events(
         self,
@@ -3538,6 +4171,28 @@ class Plugin(PluginBase):
         # 终止状态：轨迹事件缺席（取消/异常打断）时用它补一条 turn.end
         last_finish: str | None = None
         saw_error = False
+        #: 一次模型尝试的 delta 打包成 compact records（对齐 DSH 的
+        #: AssistantStreamAccumulator：dt[] + texts[]/args[]，无损）。
+        packer = StreamPacker()
+
+        def flush_stream() -> None:
+            records = packer.snapshot()
+            if not records:
+                return
+            seq = packer.first_seq or 0
+            packer.clear()
+            store.append_event(
+                session_id=session_id,
+                turn_id=turn_id,
+                seq=seq,
+                type="assistant.stream",
+                payload={
+                    "type": "assistant.stream",
+                    "request_id": request_id,
+                    "start_seq": seq,
+                    "records": records,
+                },
+            )
 
         def write_context() -> None:
             bounds = list(pending.get("bound") or [])
@@ -3556,12 +4211,26 @@ class Plugin(PluginBase):
                 session_id=session_id, turn_id=turn_id, seq=0, type="turn.context", payload=payload
             )
             pending["context_written"] = True
+            # 之前排队的 turn.start/step.start 在上下文之后补写，保持 seq 0 在最前。
+            self._flush_trajectory(pending)
 
         try:
             async for ev in events:
                 if not wrote_context:
                     wrote_context = True
                     write_context()
+                ev_type = str(getattr(ev, "type", "unknown"))
+                if ev_type in ("text.delta", "reasoning.delta", "tool_call.delta"):
+                    # 实时通道照常发 delta；落库只留一条无损 compact stream。
+                    packer.push(ev, time.time_ns() // 1_000_000)
+                    yield ev
+                    continue
+                if ev_type in ("text.done", "reasoning.done"):
+                    # done 只是实时通道的收尾；正文/推理已在 compact records 里。
+                    yield ev
+                    continue
+                if ev_type in ("end", "error"):
+                    flush_stream()
                 if ev.type == "end":
                     last_finish = ev.finish_reason
                 elif ev.type == "error":
@@ -3577,15 +4246,20 @@ class Plugin(PluginBase):
         finally:
             if not wrote_context:
                 write_context()
-            # 轨迹事件：轮末统一落库；缺 turn.end 时按看到的终止状态补一条
-            trajectory = list(self._pending.get(request_id, {}).get("turn_events") or [])
-            if not any(item["type"] == "turn.end" for item in trajectory):
+            flush_stream()
+            pending = self._pending.get(request_id) or {}
+            # 轨迹事件已由 _on_turn_event 逐条落库；只有写入失败的才在这里补。
+            self._flush_trajectory(pending)
+            trajectory = list(pending.get("trajectory_pending") or [])
+            if not pending.get("turn_end_written") and not any(
+                item["type"] == "turn.end" for item in trajectory
+            ):
                 status = (
                     "failed"
                     if saw_error
                     else ("cancelled" if last_finish == "cancelled" else "completed")
                 )
-                trajectory.append(
+                pending.setdefault("trajectory_pending", []).append(
                     {
                         "type": "turn.end",
                         "payload": {
@@ -3597,14 +4271,10 @@ class Plugin(PluginBase):
                         },
                     }
                 )
-            for index, item in enumerate(trajectory):
-                store.append_event(
-                    session_id=session_id,
-                    turn_id=turn_id,
-                    seq=TRAJECTORY_SEQ_BASE + index,
-                    type=item["type"],
-                    payload=item["payload"],
-                )
+                self._flush_trajectory(pending)
+                trajectory = list(pending.get("trajectory_pending") or [])
+            if trajectory:
+                LOGGER.warning("仍有 %d 条轨迹事件未能落库", len(trajectory))
             # 与 _on_llm_completed 的分工：那边只写消息，这里收尾清理
             self._pending.pop(request_id, None)
             close = getattr(events, "aclose", None)
@@ -3613,20 +4283,83 @@ class Plugin(PluginBase):
                     await close()
 
     def _on_turn_event(self, name: str, payload: dict[str, Any]) -> None:
-        """轨迹事件（turn / step / tool）先排队，轮末统一落库。
-
-        落库时机放在 `_record_events` 的 finally：turn.context 与 SSE 行要占掉
-        seq 0..N，轨迹事件从 TRAJECTORY_SEQ_BASE 起排，既不撞号也不打乱回放顺序。
-        """
+        """轨迹事件（turn / step / tool）逐条落库：生成中就能看到步骤进度。"""
         request_id = payload.get("request_id")
         if not request_id:
             return
         pending = self._pending.get(request_id)
         if pending is None:
             return
-        pending.setdefault("turn_events", []).append(
-            {"type": TURN_EVENT_TYPES.get(name, name), "payload": payload}
+        event_type = TURN_EVENT_TYPES.get(name, name)
+        session_id = str(pending["session_id"])
+        turn_id = str(pending["turn_id"])
+        if event_type == "turn.start":
+            session = self.store.get_session(session_id)
+            self.store.set_resume_marker(
+                session_id=session_id,
+                turn_id=turn_id,
+                title=str((session or {}).get("title") or ""),
+            )
+        elif event_type == "turn.end":
+            status = str(payload.get("status") or "")
+            request_id = str(payload.get("request_id") or turn_id.rsplit(":", 1)[-1])
+            if status in ("completed", "failed"):
+                self.store.delete_resume_marker(session_id)
+            elif status == "cancelled":
+                # /chat/stop 是用户主动停：删 marker；进程 dispose/停机则保留
+                if request_id in self._user_stops:
+                    self._user_stops.discard(request_id)
+                    self.store.delete_resume_marker(session_id)
+        pending.setdefault("trajectory_pending", []).append(
+            {"type": event_type, "payload": payload}
         )
+        # turn.context 必须先落（seq 0），所以首帧之前先排队，写好上下文再冲刷。
+        if pending.get("context_written"):
+            self._flush_trajectory(pending)
+
+    def _flush_trajectory(self, pending: dict[str, Any]) -> None:
+        """把排队的轨迹事件按 TRAJECTORY_SEQ_BASE 顺序写入；失败的留到下次。"""
+        queued = list(pending.get("trajectory_pending") or [])
+        if not queued:
+            return
+        pending["trajectory_pending"] = []
+        for position, item in enumerate(queued):
+            index = int(pending.get("trajectory_index", 0))
+            try:
+                self.store.append_event(
+                    session_id=pending["session_id"],
+                    turn_id=pending["turn_id"],
+                    seq=TRAJECTORY_SEQ_BASE + index,
+                    type=item["type"],
+                    payload=item["payload"],
+                )
+            except Exception as exc:  # noqa: BLE001 - 留给 finally 再试
+                LOGGER.warning("写入轨迹事件失败（%s）：%s", item["type"], exc)
+                pending["trajectory_pending"] = queued[position:]
+                return
+            pending["trajectory_index"] = index + 1
+            if item["type"] == "turn.end":
+                pending["turn_end_written"] = True
+
+    def _on_turn_progress(self, name: str, payload: dict[str, Any]) -> None:
+        """实时进度：只更新内存里的 running 状态，不落库（避免事件膨胀）。"""
+        del name
+        run = self._runs_by_request.get(str(payload.get("request_id") or ""))
+        if run is None:
+            return
+        run.progress = {
+            key: payload.get(key)
+            for key in (
+                "round",
+                "tool_calls",
+                "written_files",
+                "created_files",
+                "stall_rounds",
+                "elapsed_ms",
+                "input_tokens",
+                "output_tokens",
+            )
+        }
 
     def _on_request_bound(self, name: str, payload: dict[str, Any]) -> None:
         """收下管线发来的「模型这一轮实际收到什么」。
@@ -3697,24 +4430,47 @@ class Plugin(PluginBase):
                     last_event_id = int(raw.strip())
                 except ValueError as exc:
                     raise InvalidRequest(f"Last-Event-ID 非法：{raw}") from exc
+        run = self._streams.get(generation_id)
+        if run is not None and not run.finished:
+            # 生成还在跑：接回活流，而不是回一次性快照（快照永远补不出 done）。
+            replay = (
+                encoder.replay(generation_id, last_event_id)
+                if last_event_id is not None
+                else None
+            )
+            if replay is None:
+                return self._stream_expired(
+                    request_id, generation_id, last_event_id, retryable=True
+                )
+            reader = run.attach()
+            self._set_replay_buffering(run, True)
+
+            async def resumed_body() -> AsyncIterator[bytes]:
+                try:
+                    for frame in replay:
+                        yield frame
+                    while True:
+                        chunk = await reader.queue.get()
+                        if chunk is None:
+                            break
+                        yield chunk
+                finally:
+                    run.detach(reader)
+                    if not run.finished and not run.readers:
+                        self._set_replay_buffering(run, False)
+
+            return StreamingResponse(
+                resumed_body(),
+                status_code=200,
+                headers=_sse_headers(request_id, generation_id),
+            )
         replay = getattr(encoder, "replay", None)
         frames = None
         if replay is not None and last_event_id is not None:
             frames = replay(generation_id, last_event_id)
         if frames is None:
-            frame = _sse_frame(
-                "error",
-                {
-                    "code": "stream_expired",
-                    "message": "流缓冲已过期或生成不存在，请重新生成",
-                    "retryable": False,
-                },
-                event_id=(last_event_id or 0) + 1,
-            )
-            return Response(
-                content=frame,
-                status_code=200,
-                headers=_sse_headers(request_id, generation_id),
+            return self._stream_expired(
+                request_id, generation_id, last_event_id, retryable=False
             )
         return Response(
             content=b"".join(frames),
@@ -3722,18 +4478,32 @@ class Plugin(PluginBase):
             headers=_sse_headers(request_id, generation_id),
         )
 
-    async def _sse_body(self, frames: Any, events: Any) -> AsyncIterator[bytes]:
-        """把编码器输出成响应体；客户端断开时务必关闭编码器与上游生成器。"""
-        try:
-            async for chunk in frames:
-                yield chunk
-        finally:
-            with contextlib.suppress(BaseException):
-                await frames.aclose()
-            close = getattr(events, "aclose", None)
-            if close is not None:
-                with contextlib.suppress(BaseException):
-                    await close()
+    def _stream_expired(
+        self,
+        request_id: str,
+        generation_id: str,
+        last_event_id: int | None,
+        *,
+        retryable: bool,
+    ) -> Response:
+        frame = _sse_frame(
+            "error",
+            {
+                "code": "stream_expired",
+                "message": (
+                    "流缓冲已过期或生成不存在；这一轮仍在跑的话，请改用会话同步流补齐"
+                    if retryable
+                    else "流缓冲已过期或生成不存在，请重新生成"
+                ),
+                "retryable": retryable,
+            },
+            event_id=(last_event_id or 0) + 1,
+        )
+        return Response(
+            content=frame,
+            status_code=200,
+            headers=_sse_headers(request_id, generation_id),
+        )
 
     # ---------- 用量 ----------
 

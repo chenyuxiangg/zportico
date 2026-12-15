@@ -54,6 +54,15 @@ class E2EFakeLLM(FakeLLMProvider):
         has_tool_result = any(
             item.type == "function_call_output" or item.role == "tool" for item in req.items
         )
+        if "slowbackground" in prompt:
+            # 模拟 iOS 切后台时的长轮：先出一段字，再继续跑（连接可能已被冻结/掐断）。
+            yield StreamEvent(type="start", model="fake-model", provider="fake")
+            yield StreamEvent(type="text.delta", index=0, text="后台继续生成")
+            await asyncio.sleep(2.0)
+            yield StreamEvent(type="text.delta", index=0, text="E2E_BG_OK")
+            yield StreamEvent(type="usage", usage=Usage(input_tokens=3, output_tokens=2))
+            yield StreamEvent(type="end", finish_reason="stop")
+            return
         yield StreamEvent(type="start", model="fake-model", provider="fake")
         called = {
             item.name for item in req.items if item.type == "function_call" and item.name

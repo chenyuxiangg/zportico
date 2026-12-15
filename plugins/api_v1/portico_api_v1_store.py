@@ -311,6 +311,11 @@ class SessionStore:
             self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             self._conn.execute("DELETE FROM session_events WHERE session_id = ?", (session_id,))
             self._conn.execute("DELETE FROM session_context WHERE session_id = ?", (session_id,))
+            self._conn.execute("DELETE FROM session_inbox WHERE session_id = ?", (session_id,))
+            self._conn.execute("DELETE FROM quality_gates WHERE session_id = ?", (session_id,))
+            self._conn.execute(
+                "DELETE FROM session_auto_resume WHERE session_id = ?", (session_id,)
+            )
         return cursor.rowcount > 0
 
     def touch_session(self, session_id: str) -> None:
@@ -544,6 +549,156 @@ class SessionStore:
             )
         return items
 
+    # ---------- 自动续跑（对齐 DSH session-auto-resume） ----------
+
+    def set_resume_marker(
+        self, *, session_id: str, turn_id: str, title: str = ""
+    ) -> None:
+        now = utcnow_iso()
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO session_auto_resume"
+                " (session_id, turn_id, title, opened_at, awaiting_decision)"
+                " VALUES (?, ?, ?, ?, 0)"
+                " ON CONFLICT(session_id) DO UPDATE SET"
+                " turn_id=excluded.turn_id, title=excluded.title,"
+                " opened_at=excluded.opened_at, awaiting_decision=0",
+                (session_id, turn_id, title, now),
+            )
+
+    def update_resume_marker_title(self, session_id: str, title: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE session_auto_resume SET title = ? WHERE session_id = ?",
+                (title, session_id),
+            )
+
+    def delete_resume_marker(self, session_id: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM session_auto_resume WHERE session_id = ?", (session_id,)
+            )
+
+    def set_resume_marker_decision(self, session_id: str, awaiting: bool) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE session_auto_resume SET awaiting_decision = ? WHERE session_id = ?",
+                (1 if awaiting else 0, session_id),
+            )
+
+    def list_resume_markers(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM session_auto_resume ORDER BY opened_at ASC"
+        ).fetchall()
+        return [
+            {
+                "session_id": row["session_id"],
+                "turn_id": row["turn_id"],
+                "title": row["title"],
+                "opened_at": row["opened_at"],
+                "awaiting_decision": bool(row["awaiting_decision"]),
+            }
+            for row in rows
+        ]
+
+    def has_user_cancel(self, session_id: str, request_id: str) -> bool:
+        """这台会话里是否有人工 `/chat/stop` 留下的 turn.cancelled。"""
+        row = self._conn.execute(
+            "SELECT 1 FROM session_events WHERE session_id = ? AND type = 'turn.cancelled'"
+            " AND json_extract(payload_json, '$.request_id') = ? LIMIT 1",
+            (session_id, request_id),
+        ).fetchone()
+        return row is not None
+
+    def get_resume_marker(self, session_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM session_auto_resume WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "session_id": row["session_id"],
+            "turn_id": row["turn_id"],
+            "title": row["title"],
+            "opened_at": row["opened_at"],
+            "awaiting_decision": bool(row["awaiting_decision"]),
+        }
+
+    def get_meta(self, key: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT value FROM auto_resume_meta WHERE key = ?", (key,)
+        ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO auto_resume_meta (key, value) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    def create_resume_run(
+        self,
+        *,
+        run_id: str,
+        started_at: str,
+        previous_settled: bool,
+        items: list[dict[str, Any]],
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO auto_resume_runs"
+                " (id, started_at, previous_settled, items_json)"
+                " VALUES (?, ?, ?, ?)",
+                (
+                    run_id,
+                    started_at,
+                    1 if previous_settled else 0,
+                    json.dumps(items, ensure_ascii=False),
+                ),
+            )
+
+    def update_resume_run(
+        self,
+        run_id: str,
+        *,
+        items: list[dict[str, Any]] | None = None,
+        closed_at: str | None = None,
+    ) -> None:
+        fields = []
+        params: list[Any] = []
+        if items is not None:
+            fields.append("items_json = ?")
+            params.append(json.dumps(items, ensure_ascii=False))
+        if closed_at is not None:
+            fields.append("closed_at = ?")
+            params.append(closed_at)
+        if not fields:
+            return
+        params.append(run_id)
+        with self._conn:
+            self._conn.execute(
+                f"UPDATE auto_resume_runs SET {', '.join(fields)} WHERE id = ?",
+                params,
+            )
+
+    def list_resume_runs(self, *, limit: int = 10) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM auto_resume_runs ORDER BY started_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "started_at": row["started_at"],
+                "previous_settled": bool(row["previous_settled"]),
+                "closed_at": row["closed_at"],
+                "items": json.loads(row["items_json"] or "[]"),
+            }
+            for row in rows
+        ]
+
     # ---------- 收件箱（对齐 DSH inbox） ----------
 
     def enqueue_inbox(
@@ -746,6 +901,15 @@ class SessionStore:
             params.append(after_seq)
         sql += " ORDER BY seq ASC, id ASC"
         rows = self._conn.execute(sql, params).fetchall()
+        return [_item_dict(row) for row in rows]
+
+    def turn_items(self, session_id: str, turn_id: str) -> list[dict[str, Any]]:
+        """某一轮落库的消息条目（按 seq 升序；对账用）。"""
+        rows = self._conn.execute(
+            "SELECT * FROM messages WHERE session_id = ? AND turn_id = ?"
+            " ORDER BY seq ASC, id ASC",
+            (session_id, turn_id),
+        ).fetchall()
         return [_item_dict(row) for row in rows]
 
     def message_rows(self, session_id: str) -> list[dict[str, Any]]:
@@ -1004,6 +1168,66 @@ class SessionStore:
             (session_id, turn_id),
         ).fetchall()
         return [_event_dict(row) for row in rows]
+
+    def turn_start_stream_seq(self, session_id: str, turn_id: str) -> int | None:
+        """该轮在同步流里的起点（最小的 stream_seq）；没有事件时返回 None。
+
+        前端恢复连接时要从这一轮的**开头**重放，而不是从当前游标往后——
+        中间掉线期间的帧不会再补发，只能按轮重放。
+        """
+        row = self._conn.execute(
+            "SELECT MIN(stream_seq) FROM session_events WHERE session_id = ? AND turn_id = ?",
+            (session_id, turn_id),
+        ).fetchone()
+        value = row[0] if row is not None else None
+        return int(value) if value is not None else None
+
+    def turn_max_seq(self, session_id: str, turn_id: str) -> int:
+        """该轮已有事件的最大 seq（没有则 0）；对账补行时接在它后面。"""
+        row = self._conn.execute(
+            "SELECT MAX(seq) FROM session_events WHERE session_id = ? AND turn_id = ?",
+            (session_id, turn_id),
+        ).fetchone()
+        value = row[0] if row is not None else None
+        return int(value) if value is not None else 0
+
+    def unfinished_turns(self, *, limit: int = 200) -> list[dict[str, Any]]:
+        """有 `turn.context` 但没有 `turn.end` 的轮次：进程重启留下的半轮。
+
+        轨迹事件是轮末批量落库的，进程半路挂掉时通常连 `turn.start` 都没有，
+        只有逐条落库的 `turn.context`/增量事件，所以对账锚点选 `turn.context`。
+        """
+        rows = self._conn.execute(
+            "SELECT c.session_id AS session_id, c.turn_id AS turn_id,"
+            " MAX(c.created_at) AS created_at"
+            " FROM session_events c"
+            " WHERE c.type = 'turn.context'"
+            "   AND NOT EXISTS ("
+            "       SELECT 1 FROM session_events e"
+            "       WHERE e.session_id = c.session_id AND e.turn_id = c.turn_id"
+            "         AND e.type = 'turn.end'"
+            "   )"
+            " GROUP BY c.session_id, c.turn_id"
+            " ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                "session_id": row["session_id"],
+                "turn_id": row["turn_id"],
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def turn_has_assistant(self, session_id: str, turn_id: str) -> bool:
+        """这一轮是否已经有助手消息（只认 message，不认工具调用/结果条目）。"""
+        row = self._conn.execute(
+            "SELECT 1 FROM messages WHERE session_id = ? AND turn_id = ?"
+            " AND role = 'assistant' AND item_type = 'message' LIMIT 1",
+            (session_id, turn_id),
+        ).fetchone()
+        return row is not None
 
     def turn_ids(self, session_id: str) -> list[str]:
         """会话里出现过的生成轮次，按时间升序。"""

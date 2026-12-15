@@ -14,7 +14,12 @@ from pathlib import Path
 
 import pytest
 
-from plugins.tools_code.portico_tools_code import CodeTools, Config
+from plugins.tools_code.portico_tools_code import (
+    CodeTools,
+    Config,
+    _diff_snapshot,
+    _workspace_snapshot,
+)
 from portico.kernel.tooling import ToolCall
 
 TOOLS_DIR = Path(__file__).resolve().parents[3] / "plugins" / "tools_code"
@@ -277,6 +282,32 @@ async def test_bash_env_is_reduced(tools: CodeTools, ws: Path):
     )
     assert f"HOME={ws}" in result.value
     assert "MYVAR=unset" in result.value
+
+
+def test_workspace_snapshot_detects_changed_created_deleted(ws: Path):
+    (ws / "old.txt").write_text("old\n", encoding="utf-8")
+    before = _workspace_snapshot(ws)
+    (ws / "src" / "calc.py").write_text("def divide(a, b):\n    return 0\n", encoding="utf-8")
+    (ws / "new.txt").write_text("new\n", encoding="utf-8")
+    (ws / "old.txt").unlink()
+    after = _workspace_snapshot(ws)
+
+    changed, created, deleted = _diff_snapshot(before, after)
+    assert "src/calc.py" in changed
+    assert created == ["new.txt"]
+    assert deleted == ["old.txt"]
+
+
+async def test_bash_reports_files_written_by_heredoc(tools: CodeTools, ws: Path):
+    """heredoc/重定向绕过 write/edit 时，命令前后快照仍要认出「新增了文件」。"""
+    result = await tools.execute(
+        "bash",
+        {"command": "cat > made.txt <<'EOF'\nhello\nEOF\n"},
+        context=ctx(ws),
+    )
+    assert result.meta["created_files"] == ["made.txt"]
+    assert result.meta["changed_files"] == []
+    assert "新增 1" in result.value
 
 
 # ---------- 运行时契约 ----------

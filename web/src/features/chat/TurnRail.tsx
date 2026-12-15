@@ -31,7 +31,14 @@ function sampleTurns(turns: TurnEntry[], activeTurnId: string | null): TurnEntry
 function tickTone(turn: TurnEntry, active: boolean): string {
   if (active) return 'bg-accent'
   if (turn.status === 'failed') return 'bg-bad'
-  if (turn.status === 'stopped' || turn.status === 'cancelled') return 'bg-warn'
+  if (
+    turn.status === 'stopped' ||
+    turn.status === 'cancelled' ||
+    turn.status === 'interrupted' ||
+    turn.status === 'stalled'
+  ) {
+    return 'bg-warn'
+  }
   if (turn.live) return 'bg-accent-strong'
   return 'bg-line-strong'
 }

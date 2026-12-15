@@ -24,6 +24,7 @@ import {
   clampSidebarWidth,
 } from '../../lib/layout'
 import { useViewportWidth } from '../../lib/useViewportWidth'
+import { AutoResumeCard } from './AutoResumeCard'
 import { Composer } from './Composer'
 import { GraphPanel } from './GraphPanel'
 import { TrajectoryView } from './TrajectoryView'
@@ -55,7 +56,7 @@ import { readScrollAnchor, useScrollAnchorStore } from './scrollAnchorStore'
 import type { TurnJumpRequest } from './useTurnNav'
 import { UsageView } from './UsageView'
 import { useChatStream } from './useChatStream'
-import { useSessionSync } from './useSessionSync'
+import { saveCursor, useSessionSync } from './useSessionSync'
 import { SettingsPage } from '../settings/SettingsPage'
 import { GraphModelsDialog } from '../graph/GraphModelsDialog'
 
@@ -86,6 +87,9 @@ export function ChatPage() {
 
   const [restError, setRestError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  // 从后台回来时强制重订阅同步流（从这一轮开头重放）。
+  const [syncResyncKey, setSyncResyncKey] = useState(0)
+  const localStreamingRef = useRef(false)
   // 生成期间用户发的消息进服务端收件箱（落库、刷新不丢），由网关自己派出。
   const [syncNotice, setSyncNotice] = useState<string | null>(null)
   const [pendingUser, setPendingUser] = useState<string | null>(null)
@@ -221,7 +225,8 @@ export function ChatPage() {
   const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.settings })
   const secretNames = (settingsQuery.data?.secrets ?? []).map((secret) => secret.name)
 
-  const { state, send, decideTool, stop, reset, dispatchEvent, isStreaming } = useChatStream({
+  const { state, send, decideTool, stop, reset, dispatchEvent, isStreaming, isLocalStreaming } =
+    useChatStream({
     onSettled: () => {
       // 一轮结束后所有会被这一轮改动的服务端视图都要失效：
       // 轨迹/用量按 turn 聚合，文件树与 Worktree 会被工具写入改掉。
@@ -249,16 +254,27 @@ export function ChatPage() {
   const localRequestId = state.generationId
     ? state.generationId.slice(state.generationId.lastIndexOf(':') + 1)
     : null
+  localStreamingRef.current = isLocalStreaming
   useSessionSync({
     sessionId: activeSessionId,
     dispatchEvent,
     localRequestId,
     latestStreamSeq: sessionStatusQuery.data?.latest_stream_seq,
     remoteRunning: sessionStatusQuery.data?.running ?? false,
+    resyncKey: syncResyncKey,
+    // 从后台回来时，这一轮是自己的，但必须靠同步流整轮重放，不能按 request_id 跳过。
+    ignoreLocalRequestId: syncResyncKey > 0,
+    onFinished: () => {
+      // 后台这一轮在同步流里结束了：丢掉本地实时半成品，按库里的最终消息收尾。
+      reset()
+      void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
+      void queryClient.invalidateQueries({ queryKey: ['turns', activeSessionId] })
+      void queryClient.invalidateQueries({ queryKey: ['sessions'] })
+    },
     // 状态还没拿到就先不订阅：否则会从 0 回放整段历史，把旧轮次重放成「正在生成」
     enabled:
       Boolean(activeSessionId) &&
-      !isStreaming &&
+      !isLocalStreaming &&
       sessionStatusQuery.data?.latest_stream_seq !== undefined,
     onRefresh: () => {
       void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
@@ -268,6 +284,41 @@ export function ChatPage() {
       void queryClient.invalidateQueries({ queryKey: ['session-status', activeSessionId] })
     },
   })
+
+  // 页面从后台回来：服务端可能还在跑。正在跑就从这一轮开头重放同步流；
+  // 已经结束则直接刷新消息收尾。旧实现回来只会看到「连接中断，请重新生成」。
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible' || !activeSessionId) return
+      void (async () => {
+        try {
+          const status = await api.getSessionStatus(activeSessionId)
+          if (localStreamingRef.current) return
+          queryClient.setQueryData(['session-status', activeSessionId], status)
+          reset()
+          if (status.running) {
+            const start = status.running_turn_start_seq ?? status.latest_stream_seq ?? 1
+            // 从这一轮的前一条开始订阅：掉线期间的帧不补发，只能整轮重放。
+            saveCursor(activeSessionId, Math.max(0, start - 1))
+            setSyncResyncKey((key) => key + 1)
+            setNotice(
+              status.detached
+                ? '后台仍在生成这一轮，已恢复同步'
+                : '已恢复同步这一轮',
+            )
+          } else {
+            void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
+            void queryClient.invalidateQueries({ queryKey: ['turns', activeSessionId] })
+            void queryClient.invalidateQueries({ queryKey: ['sessions'] })
+          }
+        } catch {
+          /* 状态查询失败就保持原样，兜底轮询会补上 */
+        }
+      })()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange)
+  }, [activeSessionId, queryClient, reset])
 
 
   // 图工具结果携带最新快照（meta.graph）：直接写入查询缓存，避免等轮询间隔。
@@ -973,6 +1024,7 @@ export function ChatPage() {
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-bg text-ink">
+      <AutoResumeCard />
       {sidebarOpen && isMobile ? (
         <div className="fixed inset-0 z-40">
           <button
@@ -1152,13 +1204,33 @@ export function ChatPage() {
                 ))}
               </div>
             ) : null}
+            {sessionStatusQuery.data?.running &&
+            (sessionStatusQuery.data.progress?.round ?? 0) > 0 ? (
+              <div
+                role="status"
+                className={`border-b border-line px-4 py-1 text-[11px] ${
+                  (sessionStatusQuery.data.progress?.stall_rounds ?? 0) > 0
+                    ? 'bg-warn-soft text-warn'
+                    : 'bg-surface-2 text-ink-3'
+                }`}
+              >
+                第 {sessionStatusQuery.data.progress?.round} 回合 · 工具{' '}
+                {sessionStatusQuery.data.progress?.tool_calls ?? 0} 次 · 已改{' '}
+                {sessionStatusQuery.data.progress?.written_files ?? 0} 个文件
+                {(sessionStatusQuery.data.progress?.stall_rounds ?? 0) > 0
+                  ? ` · 连续无进展 ${sessionStatusQuery.data.progress?.stall_rounds} 回合`
+                  : ''}
+              </div>
+            ) : null}
             {sessionStatusQuery.data?.running && !isStreaming ? (
               <div
                 role="status"
                 className="flex items-center gap-2 border-b border-line bg-surface-2 px-4 py-1.5 text-12 text-ink-2"
               >
                 <span className="min-w-0 flex-1 truncate">
-                  服务端仍在生成这一轮（可能来自其他标签页，或在刷新前就已开始）
+                  {sessionStatusQuery.data.detached
+                    ? '后台仍在生成这一轮（页面已离线，生成没有被中断）；回前台会自动同步'
+                    : '服务端仍在生成这一轮（可能来自其他标签页，或在刷新前就已开始）'}
                 </span>
                 <button
                   type="button"
