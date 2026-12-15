@@ -107,6 +107,13 @@ COPY --from=web /build/web/dist ./web/dist
 RUN pip install --no-deps . \
     && chmod 755 /app/deploy/docker-entrypoint.sh
 COPY tests ./tests
+# tests/kernel/test_version.py 守着「版本号只有一处字面量」这条不变量，要读
+# Dockerfile / release-image.yml / scripts/bump-version.py 的原文。dev 镜像的 COPY
+# 清单是刻意收窄的，不补这几个文件 pytest 会以 FileNotFoundError 失败（v0.1.81
+# 首次带这个测试发布时即因此挂掉 CI）。
+COPY Dockerfile ./
+COPY scripts ./scripts
+COPY .github/workflows/release-image.yml ./.github/workflows/release-image.yml
 
 # 默认构建目标仍是精简 runtime（dev 仅供自开发/质量门使用）
 FROM runtime AS release
