@@ -421,10 +421,19 @@ export const api = {
   /** 重启恢复卡：被中断的会话与历史报告。 */
   getAutoResume: () => request<AutoResumeResponse>('/auto-resume'),
 
-  decideAutoResume: (resume: string[], dismiss: string[]) =>
+  decideAutoResume: (
+    resume: string[],
+    dismiss: string[],
+    options: { resumeAll?: boolean; dismissAll?: boolean } = {},
+  ) =>
     request<AutoResumeResponse>('/auto-resume/decide', {
       method: 'POST',
-      body: JSON.stringify({ resume, dismiss }),
+      body: JSON.stringify({
+        resume,
+        dismiss,
+        resume_all: options.resumeAll ?? false,
+        dismiss_all: options.dismissAll ?? false,
+      }),
     }),
 
   /** 批准 / 拒绝一次工具调用；同一个决定重复提交是幂等的。 */

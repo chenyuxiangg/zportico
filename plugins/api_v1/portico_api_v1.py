@@ -370,9 +370,28 @@ class AutoResumeService:
             "earlier_runs": earlier,
         }
 
-    async def decide(self, *, resume: list[str], dismiss: list[str]) -> dict[str, Any]:
+    async def decide(
+        self,
+        *,
+        resume: list[str],
+        dismiss: list[str],
+        resume_all: bool = False,
+        dismiss_all: bool = False,
+    ) -> dict[str, Any]:
         resume_ids = set(resume)
         dismiss_ids = set(dismiss)
+        if resume_all:
+            resume_ids.update(
+                str(item["session_id"])
+                for item in self.items
+                if item["status"] in ("awaiting-decision", "failed")
+            )
+        if dismiss_all:
+            dismiss_ids.update(
+                str(item["session_id"])
+                for item in self.items
+                if item["status"] != "dismissed"
+            )
         for item in self.items:
             session_id = str(item["session_id"])
             if session_id in dismiss_ids:
@@ -994,6 +1013,8 @@ class AutoResumeDecideIn(BaseModel):
 
     resume: list[str] = Field(default_factory=list)
     dismiss: list[str] = Field(default_factory=list)
+    resume_all: bool = False
+    dismiss_all: bool = False
 
 
 class GoalActionRequest(BaseModel):
@@ -3222,7 +3243,10 @@ class Plugin(PluginBase):
         ) -> AutoResumeOut:
             del request
             result = await self._auto_resume.decide(
-                resume=body.resume, dismiss=body.dismiss
+                resume=body.resume,
+                dismiss=body.dismiss,
+                resume_all=body.resume_all,
+                dismiss_all=body.dismiss_all,
             )
             return AutoResumeOut(**result)
 

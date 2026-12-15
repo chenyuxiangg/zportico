@@ -48,11 +48,15 @@ export function AutoResumeCard() {
         : [...prev, sessionId],
     )
 
-  const decide = async (resume: string[], dismiss: string[]) => {
+  const decide = async (
+    resume: string[],
+    dismiss: string[],
+    options: { resumeAll?: boolean; dismissAll?: boolean } = {},
+  ) => {
     setBusy(true)
     setError(null)
     try {
-      await api.decideAutoResume(resume, dismiss)
+      await api.decideAutoResume(resume, dismiss, options)
       await query.refetch()
     } catch (err) {
       setError(err instanceof Error ? err.message : '恢复操作失败')
@@ -76,7 +80,7 @@ export function AutoResumeCard() {
         <button
           type="button"
           aria-label="关闭恢复卡"
-          onClick={() => void decide([], data.items.map((item) => item.session_id))}
+          onClick={() => void decide([], [], { dismissAll: true })}
           className="shrink-0 rounded px-1 text-16 leading-none text-ink-3 hover:bg-surface-2"
         >
           ×
@@ -114,15 +118,30 @@ export function AutoResumeCard() {
       </div>
 
       {error ? <div className="mt-1 text-[11px] text-bad">{error}</div> : null}
+      {data.total > data.items.length ? (
+        <div className="mt-1 text-[11px] text-ink-3">
+          还有 {data.total - data.items.length} 个未显示，可用「继续全部 / 全部不继续」。
+        </div>
+      ) : null}
       <div className="mt-2 flex items-center justify-end gap-2">
         <Button
           variant="ghost"
           size="sm"
           disabled={busy}
-          onClick={() => void decide([], data.items.map((item) => item.session_id))}
+          onClick={() => void decide([], [], { dismissAll: true })}
         >
           全部不继续
         </Button>
+        {data.total > data.items.length ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={busy}
+            onClick={() => void decide([], [], { resumeAll: true })}
+          >
+            继续全部
+          </Button>
+        ) : null}
         <Button
           variant="secondary"
           size="sm"
