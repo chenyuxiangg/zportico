@@ -203,6 +203,7 @@ export function SettingsPage({
     rootsText: string
     defaultWorkspace: string
     worktreesRoot: string
+    gitMirror: string
     maxTurnTokens: string
     maxTurnCost: string
     detachedTurnTokens: string
@@ -238,6 +239,7 @@ export function SettingsPage({
       rootsText: agent.allowed_roots.join('\n'),
       defaultWorkspace: agent.default_workspace,
       worktreesRoot: agent.worktrees_root,
+      gitMirror: agent.git_mirror ?? '',
       maxTurnTokens: String(agent.max_turn_input_tokens ?? 0),
       maxTurnCost: String(agent.max_turn_cost ?? 0),
       detachedTurnTokens: String(agent.detached_max_turn_input_tokens ?? 0),
@@ -773,6 +775,7 @@ export function SettingsPage({
                           allowed_roots: lines(agentDraft.rootsText),
                           default_workspace: agentDraft.defaultWorkspace.trim(),
                           worktrees_root: agentDraft.worktreesRoot.trim(),
+                          git_mirror: agentDraft.gitMirror.trim(),
                           max_turn_input_tokens: turnTokens,
                           max_turn_cost: turnCost,
                           detached_max_turn_input_tokens: detachedTokens,
@@ -826,6 +829,11 @@ export function SettingsPage({
                           label="worktree 根"
                           value={agentDraft.worktreesRoot}
                           onChange={(value) => setAgentDraft({ ...agentDraft, worktreesRoot: value })}
+                        />
+                        <Field
+                          label="GitHub 镜像（留空直连，如 https://gh-proxy.com）"
+                          value={agentDraft.gitMirror}
+                          onChange={(value) => setAgentDraft({ ...agentDraft, gitMirror: value })}
                         />
                       </div>
                     </div>

@@ -19,6 +19,8 @@
 
 - 创建项目时指定 `name`、`workspace`（allowed root 下的子目录）与 `repo_url`；
 - 服务端自动把仓库拉到工作区：空目录 `git clone`，已有仓库 `git fetch` + `git pull --ff-only`；
+- 拉 GitHub 走 `agent.git_mirror` 配的镜像（见下），clone/fetch/pull 都改写到镜像，
+  remote 里仍存 GitHub 原始地址，`git_push` 不受影响；
 - 项目里的每个对话在项目仓库上自动开一个 worktree（`ade/<session_id>`），互相隔离；
 - 项目列表按创建时间倒序，会话通过 `project_id` 归属项目。
 
@@ -35,8 +37,19 @@ POST /api/v1/sessions
 - 项目工作区必须在 `agent.allowed_roots` 内，且不能是 allowed root 本身；
 - 工作区已存在且非空时，必须是 git 仓库，否则 400；
 - 公开仓库建议直接填 HTTPS 地址；填 `git@github.com:...` 时，SSH 克隆失败会自动再尝试 HTTPS（公开仓库可成功）；
+- 大陆机房直连 GitHub 常见 30–50 KB/s（丢包把 TCP 窗口压死），32 MB 的仓库要十几分钟，
+  会撞上克隆的 300s 超时（`git 操作超时（300s）`）。给 `agent.git_mirror` 配一个镜像前缀
+  （如 `https://gh-proxy.com`，实测 2 MB/s）即可；镜像只对 `github.com` 生效，
+  克隆成功后 `origin` 会被改回 `https://github.com/<owner>/<repo>.git`，推送仍走 GitHub。
+  镜像失败（非超时）会自动回退直连；超时则直接报错，避免再等一个 300s；
 - 私有仓库需要给容器挂载 deploy key（如 `-v ./ssh:/root/.ssh:ro`），或改用带凭据的 HTTPS 地址；
 - 项目对话的 worktree 基线默认项目仓库 HEAD，可在创建会话时传 `base_ref`。
+
+```yaml
+# portico.yaml
+agent:
+  git_mirror: https://gh-proxy.com   # 留空 = 直连 GitHub
+```
 
 ## 界面
 

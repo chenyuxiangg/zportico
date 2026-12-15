@@ -17,6 +17,10 @@ agent:
   allowed_roots:
     - /workspaces
   default_workspace: /workspaces
+  # 拉 GitHub 仓库时走镜像：大陆机房直连常见 30–50 KB/s，大仓库会撞项目克隆的
+  # 300s 超时。只改写 github.com / git@github.com 地址；克隆后 origin 仍写回
+  # GitHub 原始 HTTPS 地址，push 不受影响。镜像失败会自动回退直连。
+  git_mirror: https://gh-proxy.com
   # 单轮预算：跑满一轮模型+工具后检查，超了暂停并输出账单/进度报告（0 = 不限制）。
   # 想给长任务留余地就调大；想严格控成本就调小。
   # max_turn_input_tokens: 2000000
