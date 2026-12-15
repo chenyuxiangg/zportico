@@ -10,6 +10,7 @@ import { baseName, groupByDirectory } from '../../lib/fileTree'
 import { DiffView } from './DiffView'
 import { FileViewer } from './FileViewer'
 import { HtmlPreview } from './HtmlPreview'
+import { hasWorktree, isWorktreeMerged, worktreeTarget } from './worktreeState'
 
 interface RightPanelProps {
   /** 桌面端宽度（px）；不传走默认宽度类，移动端抽屉用 w-full 覆盖。 */
@@ -47,7 +48,7 @@ export function RightPanel({ width, session }: RightPanelProps) {
       ? 'worktree'
       : 'files',
   )
-  const active = session?.worktree_status === 'active' || session?.worktree_status === 'merged'
+  const active = hasWorktree(session)
 
   return (
     <aside
@@ -297,12 +298,13 @@ function WorktreeTab({ session }: { session: Session }) {
   const statusQuery = useQuery({
     queryKey: ['worktree', session.id],
     queryFn: () => api.getWorktree(session.id),
-    enabled: session.worktree_status === 'active' || session.worktree_status === 'merged',
+    enabled: hasWorktree(session),
     refetchInterval: 3000,
     retry: false,
   })
   const status = statusQuery.data
-  const merged = status?.status === 'merged' || session.worktree_status === 'merged'
+  const merged = isWorktreeMerged(session, status)
+  const target = worktreeTarget(status)
   const files = useMemo(() => status?.files ?? [], [status])
   const groups = useMemo(() => groupByDirectory(files), [files])
   const diffQuery = useFileDiff(session.id, diffPath)
@@ -367,6 +369,8 @@ function WorktreeTab({ session }: { session: Session }) {
             </section>
           ))}
         </div>
+      ) : merged ? (
+        <p className="text-13 text-ink-3">上次合并后还没有新的改动。</p>
       ) : (
         <p className="text-13 text-ink-3">还没有变更文件。</p>
       )}
@@ -382,8 +386,8 @@ function WorktreeTab({ session }: { session: Session }) {
       {merged ? (
         <p className="shrink-0 text-[11px] leading-relaxed text-ink-3">
           {files.length > 0
-            ? `已合并到 main；工作区还有 ${files.length} 个未提交改动。`
-            : '已合并到 main。'}
+            ? `已合并到 ${target}；工作区还有 ${files.length} 个未提交改动。`
+            : `已合并到 ${target}。`}
         </p>
       ) : null}
 

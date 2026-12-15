@@ -318,3 +318,21 @@
 
 详见 `docs/self-dev-plan.md`。已开始 Stage 0：bwrap 遮蔽 `/data`、`/app/config`、`~/.ssh`；
 `self_dev` 开启时强制质量门。
+
+### worktree 状态改为 git 现状驱动（2026-12-15）
+
+- 问题：同一会话 ship 过一次后，`worktree_status` 被写死成 `merged`，之后在该会话里的
+  二次开发再也 ship 不出去（`409 没有活跃的 worktree`），删除会话时也不再有未合并守卫。
+- 根因：`merged` 被当成终态写库，而它其实只是「此刻分支上没有主分支之外的提交」的快照；
+  且 diff/领先提交数用会话创建时的 `base_ref` 当基线，ship 之后基线过期，第二轮开发会把
+  上一轮已发布的改动重复算成「本次修改」。
+- 修法：`WorktreeService.worktree_state()` 按 git 历史判定状态（有主分支之外的提交 →
+  `active`；没有且确实合并过 → `merged`），`commits_ahead()`/`status()`/`diff_file()` 的
+  基线改为主仓库当前分支；`_require_worktree_session()` 先按 git 现状校正缓存再判准入，
+  `GET /sessions/{id}`、`GET /sessions/{id}/worktree` 顺手回写，删除守卫不再依赖缓存状态。
+- 前端：`worktreeState.ts` 收口判定（`hasWorktree` / `isWorktreeMerged` / `worktreeTarget`），
+  右栏与侧栏徽标以 git 现状为准，「已合并到 X」的目标分支由接口的 `target` 给出。
+- 测试：内核 `test_state_follows_git_after_merge_then_new_commit`、
+  `test_status_merged_only_counts_uncommitted_changes`；契约
+  `test_ship_twice_in_same_session`、`test_delete_after_ship_then_new_commit_requires_confirm`、
+  `test_ship_without_new_commits_says_nothing_to_release`；前端 `worktreeState.test.ts`。

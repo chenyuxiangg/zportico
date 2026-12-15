@@ -125,6 +125,8 @@ export interface WorktreeStatusResponse {
   status: string
   dirty: boolean
   commits_ahead: number
+  /** 合并目标（主仓库当前分支）。 */
+  target?: string
   files: WorktreeFile[]
 }
 

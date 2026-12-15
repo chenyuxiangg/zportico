@@ -5,6 +5,7 @@ import type { GraphModelSummary, Project, Session } from '../../api/types'
 import { ChevronIcon, PlusIcon, TrashIcon } from '../../components/icons'
 import { formatTime } from '../../lib/format'
 import { APP_VERSION } from '../../lib/version'
+import { hasWorktree } from './worktreeState'
 
 interface SessionSidebarProps {
   /** 桌面端宽度（px）；不传走默认宽度类，移动端抽屉用 w-full 覆盖。 */
@@ -44,7 +45,7 @@ function SessionRow({
   onDelete: (id: string) => void
   onRename: (id: string, title: string) => void
 }) {
-  const isWorktree = session.worktree_status === 'active' && session.branch
+  const isWorktree = hasWorktree(session)
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState(session.title || '')
   const save = () => {
