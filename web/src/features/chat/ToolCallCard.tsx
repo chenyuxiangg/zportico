@@ -82,7 +82,11 @@ export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCa
   const outputText = tool.output === undefined ? '' : safeStringify(tool.output)
 
   return (
-    <div className="overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface shadow-card">
+    <div
+      className="overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface shadow-card"
+      // 待确认的卡片会被 MessageList 找出来滚进可视区（手机键盘弹起时尤其需要）
+      data-approval-pending={awaiting ? '' : undefined}
+    >
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
@@ -197,11 +201,11 @@ export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCa
 
       {awaiting ? (
         <div className="border-t border-line bg-surface-2 px-3 py-2.5">
-          <p className="mb-1 flex items-center gap-1.5 text-13 font-medium text-ink">
-            <span className="text-warn" aria-hidden="true">
+          <p className="mb-1 flex min-w-0 items-center gap-1.5 text-13 font-medium text-ink">
+            <span className="shrink-0 text-warn" aria-hidden="true">
               ⓘ
             </span>
-            待确认 · {tool.name}
+            <span className="min-w-0 truncate">待确认 · {tool.name}</span>
           </p>
           {summary ? (
             <pre className="mb-2 whitespace-pre-wrap break-all rounded-[7px] border border-line bg-surface px-2 py-1.5 font-mono text-[11.5px] text-ink-2">
@@ -229,7 +233,7 @@ export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCa
               type="button"
               disabled={deciding}
               onClick={() => onDecide?.(tool.call_id, 'deny')}
-              className="text-13 text-bad hover:underline disabled:opacity-60"
+              className="min-w-[44px] shrink-0 rounded-[var(--radius-control)] px-2 text-13 text-bad hover:bg-[color-mix(in_srgb,var(--ade-bad)_8%,transparent)] disabled:opacity-60 md:min-w-0 md:px-0 md:hover:bg-transparent md:hover:underline"
             >
               拒绝
             </button>
