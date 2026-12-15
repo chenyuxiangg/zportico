@@ -25,6 +25,24 @@ def test_package_exports_source_version():
     assert SEMVER.match(__version__), f"版本号应是 x.y.z：{__version__}"
 
 
+def test_imports_come_from_this_checkout():
+    """`import portico` 必须来自本 checkout 的 src，而不是 site-packages 里的安装副本。
+
+    这是上面所有断言的前提：一旦被测的是安装副本，改完代码跑的仍是旧包，
+    version 断言还会拿旧版本号跟这份 version.py 比，报「0.1.83 != 0.1.82」这种
+    与改动无关的假失败（v0.1.83 发布时踩过一次，当时只靠 `PYTHONPATH=src` 绕过）。
+    守卫由 pyproject.toml 的 `pythonpath = ["src"]` 提供，这里确保它没被人删掉。
+    """
+    import portico
+
+    imported = Path(portico.__file__).resolve()
+    expected = (ROOT / "src" / "portico").resolve()
+    assert imported.is_relative_to(expected), (
+        f"import portico 落到了 {imported}，应来自本 checkout 的 {expected}；"
+        "请检查 pyproject.toml 的 [tool.pytest.ini_options] pythonpath 是否还在"
+    )
+
+
 def test_version_file_has_single_literal():
     text = VERSION_FILE.read_text(encoding="utf-8")
     assignments = re.findall(r'^__version__\s*=\s*["\']([^"\']+)["\']', text, re.MULTILINE)

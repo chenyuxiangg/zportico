@@ -23,6 +23,12 @@ cd web && npx playwright test
 
 - 先在本地跑，失败先修；不要把同一个失败命令反复重跑刷屏。
 - 报告里写清通过数量与仍未跑的项目（例如没有浏览器时的 E2E）。
+- **不用手动加 `PYTHONPATH=src`**：`pyproject.toml` 的 `[tool.pytest.ini_options]`
+  已配 `pythonpath = ["src"]`，`python -m pytest` 一定测这份 checkout 的源码。
+  曾经缺这一行时，`import portico` 会落到 site-packages 里的安装副本上，改完代码
+  跑的是旧包（表现：改动没生效、version 断言报「0.1.83 != 0.1.82」）。
+  守卫用例 `tests/kernel/test_version.py::test_imports_come_from_this_checkout`
+  会在这一行被删掉时立刻失败。
 
 ## 版本号
 
