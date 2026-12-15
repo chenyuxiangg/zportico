@@ -666,8 +666,10 @@ export function SettingsPage({
         </nav>
       </aside>
 
-      {/* 右内容 */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      {/* 右内容：min-h-0 必须给——否则 min-height:auto 让这一列被内容撑高，
+          内部 overflow-y-auto 的 clientHeight 跟着变成内容高度（可滚距离 0），
+          iOS 上再被壳子的 overflow-hidden 一裁，底部信息就永远看不到。 */}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-5">
           <h1 className="text-15 font-semibold text-ink">
             {TABS.find((item) => item.key === tab)?.label}
@@ -685,8 +687,10 @@ export function SettingsPage({
           ) : null}
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-5 py-5">
+        {/* data-settings-scroll：E2E 的稳定锚点（与 data-chat-scroll 同一约定） */}
+        <div className="min-h-0 flex-1 overflow-y-auto" data-settings-scroll>
+          {/* 手机端底部留 safe-area：设置页没有输入条兜底，最后一行否则会压到 home indicator 下 */}
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-5 px-5 pt-5 pb-[max(1.25rem,env(safe-area-inset-bottom))]">
             {settingsQuery.isLoading ? <p className="text-13 text-ink-3">正在读取配置…</p> : null}
             {settingsQuery.isError ? (
               <p className="text-13 text-bad">读取配置失败：{settingsQuery.error.message}</p>

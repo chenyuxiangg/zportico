@@ -67,6 +67,27 @@ class E2EFakeLLM(FakeLLMProvider):
         called = {
             item.name for item in req.items if item.type == "function_call" and item.name
         }
+        if "widecontent" in prompt:
+            # 复现 iOS 横向滚动条：超长不可断词的 token、超长代码行、宽表格、长 URL
+            long_token = "a" * 160
+            long_url = "https://example.com/" + "/".join(["segment" + str(i) for i in range(24)])
+            table_row = "| 列A | 列B |\n| --- | --- |\n" + "".join(
+                f"| {long_token[:40]}-{i} | {long_url[:60]}-{i} |\n" for i in range(3)
+            )
+            body = "\n\n".join(
+                (
+                    f"长 token：{long_token}",
+                    f"长 URL：{long_url}",
+                    "长代码行：\n\n```text\n" + ("x" * 200) + "\n" + ("y" * 200) + "\n```",
+                    "宽表格：\n\n" + table_row,
+                    "行内代码：`/very/long/path/" + ("d" * 120) + "`",
+                )
+            )
+            yield StreamEvent(type="text.delta", index=0, text=body)
+            yield StreamEvent(type="text.delta", index=0, text="\n\nE2E_WIDE_OK")
+            yield StreamEvent(type="usage", usage=Usage(input_tokens=3, output_tokens=2))
+            yield StreamEvent(type="end", finish_reason="stop")
+            return
         if "htmlwrite" in prompt and not has_tool_result:
             yield StreamEvent(
                 type="tool_call.done",
