@@ -7,7 +7,6 @@ import type {
   ApprovalDecision,
   ChatRequestContent,
   ChatStreamRequest,
-  RequestOverrides,
   StreamEvent,
   ToolSpec,
 } from '../../api/types'
@@ -22,8 +21,6 @@ export interface SendOptions {
   model?: string | null
   /** 本次请求带上哪些工具（网关已注册的）。 */
   tools?: ToolSpec[]
-  /** 本会话的请求级配置与凭证；null 表示不带。 */
-  overrides?: RequestOverrides | null
   /** 采样参数（如思考强度档位）；不给就不带。 */
   params?: Record<string, unknown>
 }
@@ -38,7 +35,6 @@ export interface DecideOptions {
   sessionId?: string | null
   model?: string | null
   tools?: ToolSpec[]
-  overrides?: RequestOverrides | null
   /** 采样参数（如思考强度档位）；不给就不带。 */
   params?: Record<string, unknown>
 }
@@ -161,7 +157,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
   )
 
   const send = useCallback(
-    async ({ text, attachments, sessionId, model, tools, overrides, params }: SendOptions) => {
+    async ({ text, attachments, sessionId, model, tools, params }: SendOptions) => {
       const controller = new AbortController()
       controllerRef.current = controller
       // 附件引用排在内联正文之后：`type: text` 只有一段时网关仍按纯文本处理。
@@ -173,7 +169,6 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
         ...(sessionId ? { session_id: sessionId } : {}),
         ...(model ? { model } : {}),
         ...(tools && tools.length > 0 ? { tools } : {}),
-        ...(overrides ? { overrides } : {}),
         ...(params && Object.keys(params).length > 0 ? { params } : {}),
         items: [{ type: 'message', role: 'user', content }],
       }
@@ -190,7 +185,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
    */
   const decideTool = useCallback(
     async (callId: string, decision: ApprovalDecision, options: DecideOptions = {}) => {
-      const { sessionId, model, tools, overrides, params } = options
+      const { sessionId, model, tools, params } = options
       if (!sessionId || controllerRef.current) return
       const controller = new AbortController()
       controllerRef.current = controller
@@ -212,7 +207,6 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
           session_id: sessionId,
           ...(model ? { model } : {}),
           ...(tools && tools.length > 0 ? { tools } : {}),
-          ...(overrides ? { overrides } : {}),
           ...(params && Object.keys(params).length > 0 ? { params } : {}),
           tool_decisions: { [callId]: decision },
         },

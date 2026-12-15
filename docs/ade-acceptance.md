@@ -40,7 +40,7 @@
 - 文件内容查看器（行号、折行开关、复制/下载）与文件树选中态：`docs/assets/ade-ui-file-viewer.png`、`ade-ui-files-selected.png`
 - 设置页重构（左导航 + 单行列表 + 展开编辑）：`docs/assets/ade-ui-settings-models.png`、`ade-ui-settings-vendor-edit.png`、`ade-ui-settings-sandbox.png`
 - 输入框聚焦（无边框高亮）：`docs/assets/ade-ui-composer-focus.png`、`ade-ui-input-focus.png`（服务商 API Key 输入框，计算样式为 outline none / 中性边框）
-- 请求覆盖入口（图标化）：`docs/assets/ade-ui-override-icon.png`
+- 请求覆盖入口（图标化）：`docs/assets/ade-ui-override-icon.png`（2026-12-15 起该入口已移除，见 §14）
 - ZPortico 品牌与无发送按钮的输入条：`docs/assets/ade-ui-chat-brand.png`、`ade-ui-settings-brand.png`
 - 聊天页/模型菜单/设置（精简版）：`docs/assets/ade-ui-chat-clean.png`、`ade-ui-model-menu-clean.png`、`ade-ui-settings-clean.png`
 - 聊天页与模型选择（对齐 DSH）：`docs/assets/ade-ui-chat-dsh.png`、`ade-ui-model-menu.png`、`ade-ui-chat-mobile.png`、`ade-ui-model-menu-mobile.png`
@@ -63,7 +63,7 @@ cd web && npx tsc --noEmit && npx vitest run && npm run build
 - `ship` 在本地 `merge --no-ff` 后 push origin main 并推送 patch tag；内核改动需要重启进程，前端改动需要重新构建。分支推送仍由 `git_push` 工具负责（不允许直接推 main）。
 - 技能目录每次请求重新扫描（没有文件监听/热更新）；技能正文截断到 32 KiB。
 - 移动端审批仍是卡片内嵌，不是设计稿的底部抽屉；真机 Safari 未手测。
-- 请求级覆盖面板保存在浏览器 localStorage，不跨设备同步。
+- 请求级覆盖面板已于 2026-12-15 从界面上移除（见 §14）；网关侧的 `overrides` 协议仍在，前端不再设置。
 - agent 段的 `command_timeout_s` / `max_output_chars` 目前不在设置页编辑；修改仍需 YAML 或重启。
 
 ## 11. Linux 沙箱与 Docker（2026-12-10）
@@ -128,3 +128,12 @@ PY
 
 10 轮 / 1107 条事件的会话，修复前轨迹最多 5 页只显示 6 轮；修复后完整显示 10 轮。
 截图：`docs/assets/ade-ui-trajectory-10.png`。
+
+## 14. 输入条精简：工具开关与请求覆盖（2026-12-15）
+
+- 输入条底栏只剩：添加附件、模型（含思考强度）、上下文环、工具审批模式、发送/停止；
+  「工具 开/关」与「请求覆盖」两个入口都不在了。
+- 工具**恒开**：每轮 `POST /api/v1/chat/stream` 的请求体都带 `tools`（网关已注册的工具表）。
+- 覆盖面板与它的草稿/校验/本地存取模块一并删除；网关侧的 `overrides` 协议未动，前端不再设置。
+- 判据：`web/e2e/composer-trim.spec.ts`（底栏无两个入口、请求恒带工具表），
+  全量 `npx playwright test` 44 例通过。

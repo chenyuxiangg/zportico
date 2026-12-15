@@ -336,3 +336,15 @@
   `test_status_merged_only_counts_uncommitted_changes`；契约
   `test_ship_twice_in_same_session`、`test_delete_after_ship_then_new_commit_requires_confirm`、
   `test_ship_without_new_commits_says_nothing_to_release`；前端 `worktreeState.test.ts`。
+
+### 输入条精简：去掉工具开关与请求覆盖（2026-12-15）
+
+- 输入条底栏上的「工具 开/关」按钮与「请求覆盖」图标按钮都删掉；工具改为**恒开**——
+  每轮请求照旧带上网关已注册的工具表（`GET /api/v1/tools` 的结果），只是没有「这一轮不用工具」这个选项了。
+- 覆盖功能整条前端链一起删掉：`SessionOverridePanel.tsx`、`sessionOverrides.ts`（草稿/校验/本地存取）
+  及其单测 `sessionOverrides.test.ts` 一并移除——入口没了，面板就是打不开的死代码；
+  `ChatPage` 里对应的 state、载入/迁移 effect、发送时带的 `overrides` 也一并清掉。
+- 网关侧的 `overrides` 协议**不动**（`POST /chat/stream` 仍然接受 `overrides`，后端契约测试保留），
+  只是前端不再设置它；`web/src/api/types.ts` 里的 `RequestOverrides` / `ChatStreamRequest.overrides`
+  作为协议镜像保留。
+- 判据：`web/e2e/composer-trim.spec.ts` 两例——底栏没有工具开关与覆盖入口、每轮请求都带工具表。
