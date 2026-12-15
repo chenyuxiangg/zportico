@@ -59,6 +59,8 @@ class WorktreeStatus:
     dirty: bool
     commits_ahead: int
     files: list[dict[str, Any]]  # {"path", "added", "removed"}：工作树相对 merge-base
+    #: 合并/对比的目标分支（主仓库当前分支），用于界面提示「已合并到 X」。
+    target: str = "main"
 
 
 class WorktreeService:
@@ -155,40 +157,86 @@ class WorktreeService:
         return True
 
     def branch_is_merged(self, *, repo: Path, branch: str, base_ref: str) -> bool:
-        """分支上没有 base_ref 之外的提交时视为已合并。"""
-        out = self._run(
-            "rev-list", "--count", f"{base_ref}..{branch}", cwd=repo, check=False
-        ).strip()
-        return out == "0"
+        """分支上没有主分支之外的提交时视为已合并（删除守卫用：没有可丢的提交）。
+
+        基线取主仓库**当前**分支而不是 `base_ref`：`base_ref` 是会话创建时的
+        快照，ship 一次之后它仍停在旧 main 上，拿它算差集会把上一轮已发布的
+        提交又当成「未合并」。
+
+        分支已被删除/引用读不出来时按「未合并」处理：删除守卫宁可多要一次
+        confirm，也不要静默丢掉查不到的历史。
+        """
+        try:
+            return self.commits_ahead(repo=repo, branch=branch, base_ref=base_ref) == 0
+        except WorktreeError:
+            return False
+
+    def commits_ahead(self, *, repo: Path, branch: str, base_ref: str) -> int:
+        """分支相对主仓库当前分支领先的提交数（0 表示没有待合并的提交）。"""
+        target = self._target_ref(repo, base_ref)
+        out = self._run("rev-list", "--count", f"{target}..{branch}", cwd=repo, check=False).strip()
+        if not out.isdigit():
+            raise WorktreeError(f"无法判定分支 {branch} 相对 {target} 的提交数")
+        return int(out)
+
+    def worktree_state(
+        self, *, repo: Path, branch: str, base_ref: str, cached: str | None = None
+    ) -> str:
+        """只按 git 历史判定 `active` / `merged`（不算 diff，供准入判断与状态回写）。
+
+        判据是「分支此刻有没有主分支之外的提交」：
+
+        - 有 → `active`：可以（再次）ship，上一轮已发布的提交不算在内；
+        - 没有 → 只有确实合并过（`cached == 'merged'`）才算 `merged`，否则是刚建好
+          还没提交的 `active` worktree。
+
+        `merged` 因此是随 git 变化的实时结论，会话记录里的 `worktree_status`
+        只是它的缓存快照：同一会话 ship 之后继续开发会产生新提交，这里就会
+        重新返回 `active`。
+        """
+        ahead = self.commits_ahead(repo=repo, branch=branch, base_ref=base_ref)
+        if ahead > 0:
+            return "active"
+        return "merged" if cached == "merged" else "active"
+
+    def _target_ref(self, repo: Path, base_ref: str | None = None) -> str:
+        """合并/对比的目标引用：主仓库当前分支；detached HEAD（如 CI）退回 base_ref。"""
+        name = self._run("rev-parse", "--abbrev-ref", "HEAD", cwd=repo, check=False).strip()
+        if name and name != "HEAD":
+            return name
+        return (base_ref or "HEAD").strip() or "HEAD"
 
     # ---------- 状态 ----------
 
-    def status(self, *, repo: Path, session_id: str, branch: str, base_ref: str) -> WorktreeStatus:
+    def status(
+        self,
+        *,
+        repo: Path,
+        session_id: str,
+        branch: str,
+        base_ref: str,
+        cached_status: str | None = None,
+    ) -> WorktreeStatus:
         worktree = repo / self._worktrees_root / session_id
         if not worktree.exists():
             raise NotFound(f"会话 {session_id} 的 worktree 不存在")
         dirty = bool(self._run("status", "--porcelain", cwd=worktree, check=False).strip())
-        # 主仓库当前分支（main）：分支已经合进来时，再拿 merge-base 算 diff 会把
-        # 已合并的提交继续当成「变更」展示。此时只看未提交改动（vs HEAD）。
-        main_branch = self._run(
-            "rev-parse", "--abbrev-ref", "HEAD", cwd=repo, check=False
-        ).strip() or "main"
-        merged = (
-            self._run(
-                "rev-list", "--count", f"{main_branch}..{branch}", cwd=worktree, check=False
-            ).strip()
-            == "0"
+        target = self._target_ref(repo, base_ref)
+        ahead_out = self._run(
+            "rev-list", "--count", f"{target}..{branch}", cwd=worktree, check=False
+        ).strip()
+        ahead = int(ahead_out) if ahead_out.isdigit() else 0
+        # 「没有待合并的提交」只有在确实合并过时才显示成 merged；刚建好的 worktree
+        # 同样是 0 个提交，仍然算 active。
+        state = self.worktree_state(
+            repo=repo, branch=branch, base_ref=base_ref, cached=cached_status
         )
-        ahead_out = (
-            "0"
-            if merged
-            else self._run(
-                "rev-list", "--count", f"{base_ref}..{branch}", cwd=worktree, check=False
-            ).strip()
-        )
-        # 未合并：与 merge-base 的工作树对比（含分支提交 + 未提交改动 + 未跟踪文件）；
-        # 已合并：只展示尚未提交的改动，合并过的内容不再算「有修改」。
-        base = "HEAD" if merged else self._merge_base(repo, base_ref, branch)
+        merged = state == "merged"
+        # 未合并：与 merge-base(main, branch) 的工作树对比（含本轮提交 + 未提交改动 +
+        # 未跟踪文件）；已合并：只展示尚未提交的改动，合并过的内容不再算「有修改」。
+        # 用「主分支」而不是 base_ref 做基线，第二轮开发才不会把上一轮已发布的改动
+        # 重复算进变更列表。
+        base = "HEAD" if merged else self._merge_base(repo, target, branch)
         numstat = self._run("diff", "--numstat", base, cwd=worktree, check=False)
         files: dict[str, dict[str, Any]] = {}
         for line in numstat.strip().splitlines():
@@ -217,10 +265,11 @@ class WorktreeService:
             branch=branch,
             base_ref=base_ref,
             worktree=str(worktree),
-            status="merged" if merged else "active",
+            status=state,
             dirty=dirty,
-            commits_ahead=int(ahead_out) if ahead_out.isdigit() else 0,
+            commits_ahead=ahead,
             files=[files[path] for path in sorted(files)],
+            target=target,
         )
 
     def head_sha(self, worktree: Path) -> str:
@@ -238,16 +287,20 @@ class WorktreeService:
         """返回单个文件的统一 diff（工作树相对基线，包含未提交与未跟踪改动）。
 
         `path` 必须是相对工作区的路径（由调用方先过 WorkspaceFS 围栏）。
-        带 repo/branch/base_ref 的 worktree 会话用 merge-base 作基线，普通 git 工作区
-        退回 HEAD；不是 git 仓库时抛 WorktreeError，由接口翻译成 400。
+        带 repo/branch/base_ref 的 worktree 会话用 merge-base(主分支, 分支) 作基线，
+        普通 git 工作区退回 HEAD；不是 git 仓库时抛 WorktreeError，由接口翻译成 400。
+
+        基线取主仓库当前分支而非 `base_ref`：后者是会话创建时的快照，ship 之后
+        仍停在旧 main 上，拿它算 diff 会把上一轮已发布的改动重复列成「本次修改」。
         """
         if not self.is_git_repo(workspace):
             raise WorktreeError("会话工作区不是 git 仓库，无法生成 diff")
         base = (base_ref or "HEAD").strip() or "HEAD"
         rev = "HEAD"
-        if repo is not None and branch and base_ref:
-            rev = self._merge_base(repo, base_ref, branch)
-            base = base_ref
+        if repo is not None and branch:
+            target = self._target_ref(repo, base_ref)
+            rev = self._merge_base(repo, target, branch)
+            base = target
         diff = self._run(
             "diff",
             "--no-color",

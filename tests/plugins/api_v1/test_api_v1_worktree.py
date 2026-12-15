@@ -154,6 +154,90 @@ def test_branch_is_merged(repo: Path):
     assert svc.branch_is_merged(repo=repo, branch=info.branch, base_ref=info.base_ref) is False
 
 
+def test_state_follows_git_after_merge_then_new_commit(repo: Path):
+    """ship 过一轮后本地又提交：状态必须回到 active（回归：曾永久停在 merged）。
+
+    `base_ref` 是会话创建时的快照，合并后它仍指向旧 main；拿它算「已合并」会把
+    上一轮已发布的提交当成新提交，或者反过来把新一轮的提交当成已合并。
+    """
+    svc = WorktreeService()
+    info = svc.create(repo=repo, session_id="sess_round2")
+    worktree = Path(info.worktree)
+
+    # 刚建好、还没提交：0 个待合并提交，但仍是 active（没合并过）
+    assert svc.worktree_state(
+        repo=repo, branch=info.branch, base_ref=info.base_ref, cached="active"
+    ) == "active"
+
+    (worktree / "first.txt").write_text("one\n", encoding="utf-8")
+    git("add", ".", cwd=worktree)
+    git("commit", "-qm", "first", cwd=worktree)
+    assert svc.worktree_state(
+        repo=repo, branch=info.branch, base_ref=info.base_ref, cached="active"
+    ) == "active"
+    assert svc.commits_ahead(repo=repo, branch=info.branch, base_ref=info.base_ref) == 1
+
+    svc.merge(repo=repo, branch=info.branch)
+    assert svc.worktree_state(
+        repo=repo, branch=info.branch, base_ref=info.base_ref, cached="merged"
+    ) == "merged"
+    assert svc.branch_is_merged(repo=repo, branch=info.branch, base_ref=info.base_ref) is True
+
+    # 第二轮开发：同一 worktree 里新提交 → 缓存虽是 merged，git 说又有新提交
+    (worktree / "second.txt").write_text("two\n", encoding="utf-8")
+    git("add", ".", cwd=worktree)
+    git("commit", "-qm", "second", cwd=worktree)
+    assert svc.worktree_state(
+        repo=repo, branch=info.branch, base_ref=info.base_ref, cached="merged"
+    ) == "active"
+    assert svc.commits_ahead(repo=repo, branch=info.branch, base_ref=info.base_ref) == 1
+
+    status = svc.status(
+        repo=repo,
+        session_id="sess_round2",
+        branch=info.branch,
+        base_ref=info.base_ref,
+        cached_status="merged",
+    )
+    assert status.status == "active"
+    assert status.commits_ahead == 1
+    assert status.target == "main"
+    # 只有第二轮的文件算待合并，第一轮已发布的不再重复出现
+    assert [f["path"] for f in status.files] == ["second.txt"]
+
+
+def test_status_merged_only_counts_uncommitted_changes(repo: Path):
+    """已合并且没有新提交时：diff 基线退回 HEAD，只列未提交改动。"""
+    svc = WorktreeService()
+    info = svc.create(repo=repo, session_id="sess_clean")
+    worktree = Path(info.worktree)
+    (worktree / "a.txt").write_text("a\n", encoding="utf-8")
+    git("add", ".", cwd=worktree)
+    git("commit", "-qm", "a", cwd=worktree)
+    svc.merge(repo=repo, branch=info.branch)
+
+    status = svc.status(
+        repo=repo,
+        session_id="sess_clean",
+        branch=info.branch,
+        base_ref=info.base_ref,
+        cached_status="merged",
+    )
+    assert status.status == "merged"
+    assert status.files == []
+
+    (worktree / "a.txt").write_text("a\nb\n", encoding="utf-8")
+    status = svc.status(
+        repo=repo,
+        session_id="sess_clean",
+        branch=info.branch,
+        base_ref=info.base_ref,
+        cached_status="merged",
+    )
+    assert status.status == "merged"
+    assert [f["path"] for f in status.files] == ["a.txt"]
+
+
 def test_remove(repo: Path):
     svc = WorktreeService()
     info = svc.create(repo=repo, session_id="sess_h")

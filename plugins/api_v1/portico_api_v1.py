@@ -1267,6 +1267,8 @@ class WorktreeStatusOut(BaseModel):
     status: str
     dirty: bool = False
     commits_ahead: int = 0
+    #: 合并目标（主仓库当前分支）。
+    target: str = "main"
     files: list[WorktreeFileOut] = Field(default_factory=list)
 
 
@@ -1906,19 +1908,70 @@ class Plugin(PluginBase):
         repo = str(session.get("repo") or "").strip()
         return repo or None
 
+    def _worktree_state(self, session: dict[str, Any]) -> str | None:
+        """按 git 现状算 worktree 状态（`active`/`merged`），非 worktree 会话返回 None。
+
+        会话记录里的 `worktree_status` 只是缓存：ship 之后写死成 `merged`，
+        但同一会话继续开发会再产生提交，缓存就过期了。凡是需要判断「还能不能
+        ship / 要不要确认删除」的地方，都必须问这里而不是读库。
+        """
+        repo = str(session.get("repo") or "").strip()
+        branch = str(session.get("branch") or "").strip()
+        if not repo or not branch:
+            return None
+        path = Path(repo)
+        if not self.worktrees.is_git_repo(path):
+            return None
+        try:
+            return self.worktrees.worktree_state(
+                repo=path,
+                branch=branch,
+                base_ref=session.get("base_ref") or "HEAD",
+                cached=session.get("worktree_status"),
+            )
+        except WorktreeError:
+            # 分支被手工删掉/引用读不出来：保持缓存状态，不把接口带崩。
+            LOGGER.warning("会话 %s 的 worktree 状态无法按 git 判定，沿用缓存", session["id"])
+            return None
+
+    def _sync_worktree_state(self, session: dict[str, Any]) -> dict[str, Any]:
+        """把 git 现状回写进会话记录；只有真的变了才写库。"""
+        state = self._worktree_state(session)
+        if state and state != session.get("worktree_status"):
+            updated = self.store.set_worktree(session["id"], worktree_status=state)
+            if updated is not None:
+                return updated
+        return session
+
     def _require_worktree_session(
         self, session_id: str, *, allow_merged: bool = False
     ) -> dict[str, Any]:
-        """取一个 worktree 处于 active（或允许已合并）状态的会话记录。"""
+        """取一个 worktree 处于 active（或允许已合并）状态的会话记录。
+
+        状态以 git 现状为准：上一次 ship 把缓存置为 `merged` 之后，只要会话里
+        又提交了新的改动，这里会把它重新认回 `active`，二次 ship 才不会被拒。
+        """
         session = self.store.get_session(session_id)
         if session is None:
             raise NotFound(f"未知会话：{session_id}")
+        if not session.get("repo") or not session.get("branch"):
+            raise Conflict(
+                f"会话 {session_id} 没有活跃的 worktree（状态：{session.get('worktree_status')}）"
+            )
+        cached = session.get("worktree_status")
+        if cached not in {"active", "merged"}:
+            raise Conflict(f"会话 {session_id} 没有活跃的 worktree（状态：{cached}）")
+        session = self._sync_worktree_state(session)
         state = session.get("worktree_status")
         allowed = state == "active" or (allow_merged and state == "merged")
-        if not allowed or not session.get("repo") or not session.get("branch"):
-            raise Conflict(
-                f"会话 {session_id} 没有活跃的 worktree（状态：{state}）"
-            )
+        if not allowed:
+            if state == "merged":
+                # 合并过且之后没有新提交：不是错误配置，而是没东西可发。
+                raise Conflict(
+                    f"会话 {session_id} 的分支 {session['branch']} 没有新的提交可发布"
+                    "（上次合并后还没有新改动）。"
+                )
+            raise Conflict(f"会话 {session_id} 没有活跃的 worktree（状态：{state}）")
         return session
 
     async def _merge_and_reload(
@@ -1931,11 +1984,15 @@ class Plugin(PluginBase):
             session_id=session["id"],
             branch=session["branch"],
             base_ref=session.get("base_ref") or "HEAD",
+            cached_status=session.get("worktree_status"),
         )
         changed = [item["path"] for item in status.files]
         result = await asyncio.to_thread(
             self.worktrees.merge, repo=repo, branch=session["branch"]
         )
+        # 刚合并完，分支此刻确实没有待合并的提交：缓存写 merged 是正确的。
+        # 之后同一会话再提交，_sync_worktree_state / status 会按 git 现状把它翻回
+        # active，所以它不是「一次性写死的终态」。
         self.store.set_worktree(session["id"], worktree_status="merged")
 
         # 合并后热重载改动过的插件；内核与前端改动只能给出重启/构建提示
@@ -2476,6 +2533,9 @@ class Plugin(PluginBase):
             session = self.store.get_session(session_id)
             if session is None:
                 raise NotFound(f"未知会话：{session_id}")
+            # worktree 会话的状态以 git 现状为准（缓存可能停在上一轮的 merged）。
+            if session.get("repo") and session.get("branch"):
+                session = self._sync_worktree_state(session)
             return SessionOut(**session)
 
         @router.get(
@@ -2718,7 +2778,12 @@ class Plugin(PluginBase):
                 session_id=session_id,
                 branch=session["branch"],
                 base_ref=session.get("base_ref") or "HEAD",
+                cached_status=session.get("worktree_status"),
             )
+            # 分支上一轮 ship 后又有新提交时，把缓存从 merged 改回 active，
+            # 侧栏徽标与后续 ship 才跟着恢复。
+            if status.status != session.get("worktree_status"):
+                self.store.set_worktree(session_id, worktree_status=status.status)
             return WorktreeStatusOut(
                 session_id=session_id,
                 branch=status.branch,
@@ -2727,6 +2792,7 @@ class Plugin(PluginBase):
                 status=status.status,
                 dirty=status.dirty,
                 commits_ahead=status.commits_ahead,
+                target=status.target,
                 files=[WorktreeFileOut(**f) for f in status.files],
             )
 
@@ -2779,12 +2845,10 @@ class Plugin(PluginBase):
             session = self.store.get_session(session_id)
             if session is None:
                 raise NotFound(f"未知会话：{session_id}")
-            if (
-                session.get("worktree_status") == "active"
-                and session.get("repo")
-                and session.get("branch")
-            ):
+            if session.get("repo") and session.get("branch"):
                 repo = Path(session["repo"])
+                # 守卫以 git 现状为准：缓存里的 merged 可能是上一轮 ship 留下的，
+                # 之后又提交的改动不能被当成「已合并」悄悄删掉。
                 merged = await asyncio.to_thread(
                     self.worktrees.branch_is_merged,
                     repo=repo,

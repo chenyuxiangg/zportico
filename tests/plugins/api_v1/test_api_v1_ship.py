@@ -177,6 +177,93 @@ async def test_ship_reports_plugin_reload_and_warnings(client):
     assert any("重启网关" in warning for warning in body["merge"]["warnings"])
 
 
+async def test_ship_twice_in_same_session(client, tmp_path: Path):
+    """同一会话发布过一次后，继续开发再 ship 必须仍然可用。
+
+    回归点：ship 会把会话的 `worktree_status` 置成 `merged`，而 `_require_worktree_session`
+    原先只认 `active`，于是第二轮开发的提交再也发不出去（409 会话没有活跃的 worktree）。
+    """
+    http, code_root, _ = client
+    repo = _make_repo(code_root, "ship-twice")
+    origin = tmp_path / "origin-twice.git"
+    git("init", "-q", "--bare", str(origin))
+    git("remote", "add", "origin", str(origin), cwd=repo)
+    git("push", "-q", "origin", "main", cwd=repo)
+
+    session = (await http.post("/api/v1/sessions", json={"workspace": str(repo)})).json()
+    worktree = Path(session["workspace"])
+
+    (worktree / "first.txt").write_text("one\n", encoding="utf-8")
+    git("add", ".", cwd=worktree)
+    git("commit", "-qm", "first", cwd=worktree)
+    first = await http.post(
+        f"/api/v1/sessions/{session['id']}/ship", json={"push": True, "tag": True}
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["tag"] == "v0.0.1"
+    assert (await http.get(f"/api/v1/sessions/{session['id']}")).json()[
+        "worktree_status"
+    ] == "merged"
+
+    # 同一会话接着开发第二轮：提交新改动
+    (worktree / "second.txt").write_text("two\n", encoding="utf-8")
+    git("add", ".", cwd=worktree)
+    git("commit", "-qm", "second", cwd=worktree)
+
+    detail = (await http.get(f"/api/v1/sessions/{session['id']}")).json()
+    assert detail["worktree_status"] == "active"
+    status = (await http.get(f"/api/v1/sessions/{session['id']}/worktree")).json()
+    assert status["status"] == "active"
+    # 只有第二轮的提交算「待合并」，第一轮已发布的改动不再重复计入
+    assert status["commits_ahead"] == 1
+    assert [f["path"] for f in status["files"]] == ["second.txt"]
+
+    second = await http.post(
+        f"/api/v1/sessions/{session['id']}/ship", json={"push": True, "tag": True}
+    )
+    assert second.status_code == 200, second.text
+    body = second.json()
+    assert body["pushed"] is True
+    assert body["push_error"] is None
+    assert body["tag"] == "v0.0.2"
+    assert "second" in git("log", "--oneline", "main", cwd=origin)
+    assert sorted(git("tag", "--list", cwd=origin).split()) == ["v0.0.1", "v0.0.2"]
+
+
+async def test_delete_after_ship_then_new_commit_requires_confirm(client, tmp_path: Path):
+    """ship 过一轮后再提交，删除仍要 confirm（缓存里的 merged 不能当免死金牌）。"""
+    http, code_root, _ = client
+    session, repo, worktree = await _session_with_commit(http, code_root, "ship-del")
+    first = await http.post(
+        f"/api/v1/sessions/{session['id']}/ship", json={"push": False, "tag": False}
+    )
+    assert first.status_code == 200, first.text
+
+    (worktree / "later.txt").write_text("later\n", encoding="utf-8")
+    git("add", ".", cwd=worktree)
+    git("commit", "-qm", "later", cwd=worktree)
+
+    resp = await http.delete(f"/api/v1/sessions/{session['id']}")
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["error"]["code"] == "conflict"
+
+
+async def test_ship_without_new_commits_says_nothing_to_release(client, tmp_path: Path):
+    """已经合并、之后没有新提交时 ship：409 且提示「没有新的提交」，不是状态坏了。"""
+    http, code_root, _ = client
+    session, repo, _ = await _session_with_commit(http, code_root, "ship-idle")
+    first = await http.post(
+        f"/api/v1/sessions/{session['id']}/ship", json={"push": False, "tag": False}
+    )
+    assert first.status_code == 200, first.text
+
+    resp = await http.post(
+        f"/api/v1/sessions/{session['id']}/ship", json={"push": False, "tag": False}
+    )
+    assert resp.status_code == 409, resp.text
+    assert "没有新的提交" in resp.json()["error"]["message"]
+
+
 def test_affected_plugin_ids(tmp_path: Path):
     from portico.kernel.plugins import affected_plugin_ids
 
