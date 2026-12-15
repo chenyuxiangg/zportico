@@ -938,7 +938,8 @@ async def test_auto_resume_enqueues_continuation_after_restart(make_harness):
             await harness.kernel.reload_plugin("api.v1")
 
             items: list[dict[str, Any]] = []
-            for _ in range(300):
+            texts: list[str] = []
+            for _ in range(750):
                 items = (
                     await http.get(f"/api/v1/sessions/{session_id}/messages")
                 ).json()["items"]
@@ -948,7 +949,10 @@ async def test_auto_resume_enqueues_continuation_after_restart(make_harness):
                     )
                     for item in items
                 ]
-                if any("服务端在上一轮执行中被重启" in text for text in texts):
+                if any("服务端在上一轮执行中被重启" in text for text in texts) and any(
+                    item["role"] == "assistant" and "你好" in text
+                    for item, text in zip(items, texts, strict=False)
+                ):
                     break
                 await asyncio.sleep(0.02)
             texts = [
