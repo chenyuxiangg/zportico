@@ -216,7 +216,7 @@ export function MessageList({
       ref={scrollRef}
       data-chat-scroll
       onScroll={handleScroll}
-      className="mx-auto flex w-full min-w-0 max-w-3xl flex-1 flex-col gap-5 overflow-y-auto px-3 py-4 md:px-5 md:py-6"
+      className="ade-chat-scroll mx-auto flex w-full min-w-0 max-w-3xl flex-1 flex-col gap-5 overflow-y-auto px-3 py-4 md:px-5 md:py-6"
     >
       {hasEarlier || loadingEarlier ? (
         <div className="flex shrink-0 justify-center">
@@ -304,7 +304,7 @@ export function MessageList({
 
       {pendingUser ? (
         <div className="flex justify-end">
-          <div className="max-w-[85%] whitespace-pre-wrap rounded-[14px] rounded-br-[4px] bg-accent px-3.5 py-2 text-14 leading-relaxed text-white">
+          <div className="ade-wrap-text max-w-[85%] rounded-[14px] rounded-br-[4px] bg-accent px-3.5 py-2 text-14 leading-relaxed text-white">
             {pendingUser}
           </div>
         </div>

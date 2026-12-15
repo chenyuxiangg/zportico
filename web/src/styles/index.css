@@ -153,7 +153,34 @@ select:focus-visible {
   }
 }
 
+/* ============ 横向不溢出（iOS 上消息区曾出现水平滚动条） ============
+   约定：对话里的文字一律折行，宁可难看也不要横向滚动条。
+   折行顺序两件套：overflow-wrap: anywhere 优先断长串（URL / hash / base64），
+   word-break: break-word 给不认 anywhere 的旧 WebKit（iOS 15 及更早）兜底。 */
+
+.markdown,
+.ade-diff,
+.ade-wrap-text {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+
+/* 用户气泡等保留换行的纯文本块：white-space 与断词一起给，避免只加一半 */
+.ade-wrap-text {
+  white-space: pre-wrap;
+}
+
+/* 消息区滚动容器：纵向滚动 + 横向裁掉（内容已折行，这里只兜住 1px 取整与漏网元素） */
+.ade-chat-scroll {
+  overflow-x: hidden;
+}
+
 /* ============ 消息正文（Markdown） ============ */
+
+.markdown {
+  max-width: 100%;
+}
 
 .markdown > *:first-child {
   margin-top: 0;
@@ -211,15 +238,23 @@ select:focus-visible {
   padding: 0.05rem 0.3rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.85em;
+  /* 行内代码里的长路径 / URL 也要折行，否则整段把它顶出可视区 */
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
+/* 代码块不横向滚动：长行折行（iOS 上没有水平滚动条，也没有被裁掉的右边缘） */
 .markdown pre {
   margin: 0.5rem 0;
-  overflow-x: auto;
+  max-width: 100%;
+  overflow-x: hidden;
   border: 1px solid var(--ade-line);
   border-radius: 0.5rem;
   background: var(--ade-surface-2);
   padding: 0.75rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .markdown pre code {
@@ -240,8 +275,12 @@ select:focus-visible {
   color: var(--ade-ink-2);
 }
 
+/* 表格同样不横向滚：列按可用宽度压缩，单元格内任意断词 */
 .markdown table {
   margin: 0.5rem 0;
+  width: 100%;
+  max-width: 100%;
+  table-layout: auto;
   border-collapse: collapse;
   font-size: 0.9em;
 }
@@ -251,6 +290,16 @@ select:focus-visible {
   border: 1px solid var(--ade-line);
   padding: 0.25rem 0.5rem;
   text-align: left;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* 图片/视频不撑破容器（模型输出里的远程图片宽度未知） */
+.markdown img,
+.markdown video,
+.markdown iframe {
+  max-width: 100%;
+  height: auto;
 }
 
 /* ============ 工具卡与 diff（单行 + 展开） ============ */

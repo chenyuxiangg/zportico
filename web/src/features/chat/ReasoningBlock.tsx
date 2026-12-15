@@ -20,7 +20,7 @@ export function ReasoningBlock({ content }: ReasoningBlockProps) {
         <ChevronIcon className={`h-3.5 w-3.5 transition-transform ${open ? 'rotate-180' : ''}`} />
         推理过程
       </summary>
-      <div className="whitespace-pre-wrap border-t border-line px-3 py-2 text-[11.5px] leading-relaxed text-ink-2">
+      <div className="ade-wrap-text border-t border-line px-3 py-2 text-[11.5px] leading-relaxed text-ink-2">
         {content}
       </div>
     </details>
