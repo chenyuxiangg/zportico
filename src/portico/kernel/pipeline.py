@@ -241,6 +241,8 @@ class _Turn:
     last_todo: str | None = None
     #: 是否因停滞看门狗收尾。
     stalled: bool = False
+    #: 本 turn 累计工具调用数（进度展示用）。
+    tool_calls: int = 0
 
 
 @dataclass
@@ -839,8 +841,16 @@ class ChatPipeline:
         elif outcome.name == "git_commit":
             phase.progress = True
         elif outcome.name == "bash":
-            command = str((call.arguments or {}).get("command") or "")
-            if _looks_like_write_command(command):
+            changed = [str(path) for path in (meta.get("changed_files") or [])]
+            created = [str(path) for path in (meta.get("created_files") or [])]
+            deleted = [str(path) for path in (meta.get("deleted_files") or [])]
+            if changed or created or deleted:
+                # 命令前后工作区快照的 diff：heredoc/脚本写文件也逃不掉。
+                phase.progress = True
+                phase.created_files += len(created)
+                phase.touched_files.update(changed)
+                phase.touched_files.update(created)
+            elif _looks_like_write_command(str((call.arguments or {}).get("command") or "")):
                 phase.progress = True
         elif outcome.name == "todo_write":
             todos = meta.get("todos")
@@ -1284,6 +1294,7 @@ class ChatPipeline:
                 for item in round_items
                 if item.type == "function_call" and item.call_id
             ]
+            turn.tool_calls += len(calls)
             await self._publish_turn_event(
                 "step.end",
                 req,
@@ -1369,7 +1380,23 @@ class ChatPipeline:
                 return
             # 停滞看门狗：只有写文件/推进 todo/新建文件才算「有进度」；
             # 一直只读就提醒，再一直只读就按 stalled 收尾并给出进度报告。
-            if not self._note_round_progress(turn, phase):
+            progressed = self._note_round_progress(turn, phase)
+            await self._k.events.publish(
+                "turn.progress",
+                {
+                    "request_id": req.id,
+                    "conversation_id": req.conversation_id,
+                    "round": turn.rounds,
+                    "tool_calls": turn.tool_calls,
+                    "written_files": len(turn.written_files),
+                    "created_files": turn.created_files,
+                    "stall_rounds": turn.stall_rounds,
+                    "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    "input_tokens": turn.usage.input_tokens,
+                    "output_tokens": turn.usage.output_tokens,
+                },
+            )
+            if not progressed:
                 stopped = self._stall_report(turn, req, started)
                 if stopped is not None:
                     report, payload = stopped

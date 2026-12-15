@@ -137,6 +137,10 @@ async def test_stalled_turn_stops_with_progress_report(client):
 
     paused: list[dict[str, Any]] = []
     harness.kernel.events.subscribe("stall.paused", lambda name, payload: paused.append(payload))
+    progress: list[dict[str, Any]] = []
+    harness.kernel.events.subscribe(
+        "turn.progress", lambda name, payload: progress.append(payload)
+    )
 
     session = (await http.post("/api/v1/sessions", json={})).json()
     frames, messages = await _ask(http, session["id"])
@@ -146,6 +150,10 @@ async def test_stalled_turn_stops_with_progress_report(client):
     assert paused and paused[0]["rounds"] == 4
     assert paused[0]["stall_rounds"] == 4
     assert paused[0]["files"] == []
+    assert progress[-1]["round"] == 4
+    assert progress[-1]["tool_calls"] == 4
+    assert progress[-1]["written_files"] == 0
+    assert progress[-1]["stall_rounds"] == 4
 
     done = [frame["data"] for frame in frames if frame.get("event") == "done"]
     assert done[-1]["finish_reason"] == "stalled"

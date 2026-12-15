@@ -54,7 +54,12 @@ PLUGIN_ID = "tools.code"
 
 #: 工具插件自己的提示词 section；不再依赖 kernel/prompt.py 的中心映射。
 TOOL_PROMPTS: dict[str, str] = {
-    "bash": "## bash\nUse bash for commands, tests, git inspection, and scripts. Prefer short, diagnostic commands; do not run destructive commands without explaining why.",
+    "bash": (
+        "## bash\nUse bash for commands, tests, git inspection, and scripts. Prefer short, "
+        "diagnostic commands; do not run destructive commands without explaining why. "
+        "Do not create or modify workspace files with redirection/heredoc; use write/edit "
+        "so the change is reviewable and tracked by the harness."
+    ),
     "read": "## read\nRead files before editing. Use offset/limit for long files; never assume file contents.",
     "write": "## write\nUse write for new files. For existing files prefer edit to preserve surrounding content.",
     "edit": "## edit\nUse edit for precise replacements. old_string must match exactly and be unique; set replace_all only when intentional.",
@@ -97,6 +102,9 @@ PRUNE_DIRS = SENSITIVE_DIR_NAMES | {
     ".ruff_cache",
 }
 
+#: 工作区快照最多扫多少文件；超过就不做 diff（大仓库里宁可退回命令启发式）。
+SNAPSHOT_MAX_FILES = 20_000
+
 
 def _ctx_workspace(context: dict[str, Any] | None) -> str:
     workspace = (context or {}).get("workspace")
@@ -137,6 +145,40 @@ def _walk_files(base: Path) -> Iterator[Path]:
         dirs[:] = [d for d in dirs if not d.startswith(".") and d not in PRUNE_DIRS]
         for name in sorted(files):
             yield Path(current) / name
+
+
+def _workspace_snapshot(root: Path) -> dict[str, tuple[int, int]] | None:
+    """工作区文件的轻量快照（相对路径 → size/mtime_ns）。
+
+    bash 可以绕过 write/edit 直接写文件（重定向、heredoc、Python 脚本）。这里在
+    命令前后各拍一次快照，用 diff 判断它到底改了什么；超过扫描上限则返回 None，
+    由调用方退回命令启发式。
+    """
+    snapshot: dict[str, tuple[int, int]] = {}
+    for path in _walk_files(root):
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        snapshot[_rel(root, path)] = (stat.st_size, stat.st_mtime_ns)
+        if len(snapshot) > SNAPSHOT_MAX_FILES:
+            return None
+    return snapshot
+
+
+def _diff_snapshot(
+    before: dict[str, tuple[int, int]] | None,
+    after: dict[str, tuple[int, int]] | None,
+) -> tuple[list[str], list[str], list[str]]:
+    """(修改, 新增, 删除)；任一快照不可用就返回空（不误判）。"""
+    if before is None or after is None:
+        return [], [], []
+    changed = sorted(
+        path for path in before.keys() & after.keys() if before[path] != after[path]
+    )
+    created = sorted(after.keys() - before.keys())
+    deleted = sorted(before.keys() - after.keys())
+    return changed, created, deleted
 
 
 # ---------- 只读工具 ----------
@@ -384,6 +426,9 @@ async def _bash(arguments: dict[str, Any], fs: WorkspaceFS, cfg: Config) -> Tool
     if not argv:
         argv = [bash_bin, "--noprofile", "--norc", "-c", command]
     started = time.monotonic()
+    # bash 可能通过重定向/heredoc/脚本写文件：命令前后各拍一次工作区快照，
+    # 让「有没有产生写操作」不依赖命令文本猜测。
+    before_snapshot = await asyncio.to_thread(_workspace_snapshot, root)
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -412,6 +457,10 @@ async def _bash(arguments: dict[str, Any], fs: WorkspaceFS, cfg: Config) -> Tool
             stdout, stderr = await proc.communicate()
 
     duration_ms = int((time.monotonic() - started) * 1000)
+    after_snapshot = await asyncio.to_thread(_workspace_snapshot, root)
+    changed_files, created_files, deleted_files = _diff_snapshot(
+        before_snapshot, after_snapshot
+    )
     sections = []
     if stdout:
         sections.append("[stdout]\n" + _head_tail(stdout).decode("utf-8", errors="replace"))
@@ -419,6 +468,11 @@ async def _bash(arguments: dict[str, Any], fs: WorkspaceFS, cfg: Config) -> Tool
         sections.append("[stderr]\n" + _head_tail(stderr).decode("utf-8", errors="replace"))
     if timed_out:
         sections.append(f"[超时] 命令超过 {timeout:g} 秒，进程组已被终止。")
+    if changed_files or created_files or deleted_files:
+        sections.append(
+            f"[文件变化] 修改 {len(changed_files)} / 新增 {len(created_files)} / "
+            f"删除 {len(deleted_files)}"
+        )
     exit_code: int | None = proc.returncode
     meta: dict[str, Any] = {
         "command": command,
@@ -427,6 +481,9 @@ async def _bash(arguments: dict[str, Any], fs: WorkspaceFS, cfg: Config) -> Tool
         "duration_ms": duration_ms,
         "timed_out": timed_out,
         "sandbox": sandbox,
+        "changed_files": changed_files,
+        "created_files": created_files,
+        "deleted_files": deleted_files,
     }
     summary = "\n".join(sections) if sections else "（无输出）"
     summary += f"\n[exit code: {exit_code if exit_code is not None else 'killed'}]"

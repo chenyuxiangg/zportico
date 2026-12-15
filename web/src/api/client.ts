@@ -298,6 +298,17 @@ export const api = {
       detached?: boolean
       /** 这一轮在同步流里的起点；重放从它前一条开始。 */
       running_turn_start_seq?: number | null
+      /** 实时进度：轮次/工具数/写文件数/停滞计数（不落库，仅 running 时）。 */
+      progress?: {
+        round?: number
+        tool_calls?: number
+        written_files?: number
+        created_files?: number
+        stall_rounds?: number
+        elapsed_ms?: number
+        input_tokens?: number
+        output_tokens?: number
+      } | null
       message_count?: number
       last_turn_id?: string | null
       latest_stream_seq?: number

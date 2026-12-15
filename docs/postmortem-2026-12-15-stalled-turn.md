@@ -105,10 +105,11 @@
 ### P1（停滞看门狗已实现；其余建议本迭代内做）
 
 1. ~~**停滞看门狗（真正解决「空转」）**~~ ✅ **已实现（2026-12-15）**：连续 12 个工具回合没有「写文件 / todo 真正变化 / 新建文件」就注入 `[停滞提醒]`；再连续 12 个回合无进展，按 `finish_reason=stalled` 收尾并输出进度报告（`stall_reminder_rounds` / `stall_stop_rounds`，0 = 关闭/只提醒）。写文件、`git_commit`、todo 指纹变化、bash 写命令都会清零计数；原地重写 todo 不算推进。
-2. **把「只读」变成可见指标**：`/status` 增加 `rounds/elapsed_s/tool_calls/write_calls`；前端顶部显示「第 n 回合 · 已读 x 文件 · 已改 0 文件」，超过阈值标黄。
+2. ~~**把「只读」变成可见指标**~~ ✅ **已实现（轻量版）**：管线每轮发 `turn.progress`（不落库，避免加剧事件膨胀），`/status.progress` 暴露 `round/tool_calls/written_files/created_files/stall_rounds/elapsed_ms`；前端顶部实时显示「第 n 回合 · 工具 m 次 · 已改 x 个文件 · 连续无进展 k 回合」。**逐 step 的轨迹事件仍轮末落库**，没有改成逐条持久化——那会直接放大已经 1.8 GB 的事件表。
 3. **步骤事件实时落库**：`turn.start/step.start/tool.call` 改为逐条落库（或每 500ms 批量），不再等轮末；轨迹页生成中就能看。
 4. ~~**系统提示词补两条硬规则**~~ ✅ **已随 P0 下发**：`tool:bash` 的「不要用 cat/sed/head/tail 打印整文件」与 `tool:read` 的「同一文件不要反复整读」已经进入实际请求。
 5. **事件保留策略**：`reasoning.delta` 按轮合并/抽样落库（或单独文件 spill），`request.bound` 只留摘要；给 `session_events` 加保留天数/大小上限。
+6. ~~**bash heredoc / 脚本写文件无法识别**~~ ✅ **已识别（2026-12-15）**：bash 执行前后各拍一次工作区快照（size/mtime），diff 出修改/新增/删除并写进 `meta`；写文件、新建文件都会计入停滞看门狗的「进度」，命令文本启发式只作为快照不可用时的兜底。提示词也明确要求「不要用重定向/heredoc 改工作区文件，改用 write/edit」。真正「禁止」写入需要 overlayfs/文件审计，未做。
 
 ### P2（后续）
 
@@ -125,11 +126,13 @@
 - 前端：`hidden` 不产生 `stream_interrupted` 红条；`visible` 且服务端 running 时从轮起点重放；结束/取消后消息收尾。
 - 请求留痕的 `system_blocks` 里出现 `tool:*`（至少 `tool:bash`），包含「不要用 cat/sed 打印整文件」规则。
 - 连续 12 个工具回合无「写文件 / todo 推进 / 新建文件」→ 下一次模型请求出现 `[停滞提醒]`；再连续 12 个回合无进展 → `finish_reason=stalled`，助手报告含回合数、文件数、最后几步与 todo；写文件或 todo 真正变化会清零。
+- bash 用 heredoc 新建/修改文件时，工具结果 `meta.created_files/changed_files` 能识别，并计入进度（不依赖命令文本）。
+- 生成中 `/status.progress` 有 `round/tool_calls/written_files/stall_rounds`，前端顶部实时显示；事件流仍保持原来的推理审计（不做逐 step 持久化）。
 - 全量 `pytest`、`ruff`、`tsc`、`vitest`、`build` 通过；Playwright 按 AGENTS.md 跑（无浏览器则注明未跑）。
 
 ## 7. 本次实现的边界与遗留
 
 - 掉线不设 TTL 是用户明确选择；停滞看门狗会在连续 24 个无进展回合（第 12 回合先提醒）后停下，但**这 24 个回合本身仍会消耗 token**；阈值可调，`stall_reminder_rounds=0` 可关闭。
-- 进程崩溃仍会丢内存中的轮次；P0 只做「事后对账为 interrupted」，不做「重启续跑」。
+- 进程崩溃仍会丢内存中的轮次；P0 只做「事后对账为 interrupted」。**重启续跑没做**：需要把每步的 request/工具调用/结果/用量持久化成 job，启动后 claim 并保证工具副作用幂等（已执行的工具不能重放），还要处理审批 answerer 只在进程内的问题；这是 P4 量级，当前先保证「能查账、不假装完成」。
 - 慢读者会被踢掉（>1024 帧积压），需要靠同步流补齐；这是用「不阻塞生成」换「极端慢网可能丢一段 POST 流」。
-- `reasoning.delta` 的落库量没有变；1.8 GB 的单会话库需要 P1 的保留策略来处理。
+- `reasoning.delta` 的落库量没有变；**1.8 GB 的单会话库没有自动缩**。原因是这属于保留策略的产品决策：逐 token 的推理是审计数据还是可丢弃数据，会决定「按轮合并成一条 reasoning.done」「保留 N 天后删除」「完全不落库」三种方案；代码层不应单方面删用户数据。现有库还需要一次 `VACUUM` 才能回收文件空间。

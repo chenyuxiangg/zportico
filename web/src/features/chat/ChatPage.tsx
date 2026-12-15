@@ -1202,6 +1202,24 @@ export function ChatPage() {
                 ))}
               </div>
             ) : null}
+            {sessionStatusQuery.data?.running &&
+            (sessionStatusQuery.data.progress?.round ?? 0) > 0 ? (
+              <div
+                role="status"
+                className={`border-b border-line px-4 py-1 text-[11px] ${
+                  (sessionStatusQuery.data.progress?.stall_rounds ?? 0) > 0
+                    ? 'bg-warn-soft text-warn'
+                    : 'bg-surface-2 text-ink-3'
+                }`}
+              >
+                第 {sessionStatusQuery.data.progress?.round} 回合 · 工具{' '}
+                {sessionStatusQuery.data.progress?.tool_calls ?? 0} 次 · 已改{' '}
+                {sessionStatusQuery.data.progress?.written_files ?? 0} 个文件
+                {(sessionStatusQuery.data.progress?.stall_rounds ?? 0) > 0
+                  ? ` · 连续无进展 ${sessionStatusQuery.data.progress?.stall_rounds} 回合`
+                  : ''}
+              </div>
+            ) : null}
             {sessionStatusQuery.data?.running && !isStreaming ? (
               <div
                 role="status"

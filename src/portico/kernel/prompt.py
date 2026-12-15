@@ -41,7 +41,9 @@ TOOL_GUIDANCE: dict[str, str] = {
         "Use bash for commands, tests, git inspection, and scripts. Prefer short, "
         "diagnostic commands; do not run destructive commands without explaining why. "
         "Do not print whole files with cat/sed/head/tail: read the relevant slice with "
-        "the read tool (offset/limit) or filter with grep, and keep output short."
+        "the read tool (offset/limit) or filter with grep, and keep output short. "
+        "Do not create or modify workspace files with redirection/heredoc; use write/edit "
+        "so the change is reviewable and tracked by the harness."
     ),
     "read": (
         "## read\n"

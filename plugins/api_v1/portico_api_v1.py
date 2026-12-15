@@ -180,6 +180,8 @@ class _TurnStream:
     readers: set[_TurnReader] = dc_field(default_factory=set)
     finished: bool = False
     task: asyncio.Task[None] | None = None
+    #: 最近一次 turn.progress 事件（轮次/工具数/写文件数/停滞计数）。
+    progress: dict[str, Any] = dc_field(default_factory=dict)
 
     @property
     def detached(self) -> bool:
@@ -1424,6 +1426,7 @@ class Plugin(PluginBase):
         # 轨迹：turn/step/tool 事件先在内存里排队，轮末按序落库（见 _record_events）
         for event_name in TURN_EVENT_TYPES:
             ctx.events.subscribe(event_name, self._on_turn_event)
+        ctx.events.subscribe("turn.progress", self._on_turn_progress)
         # 压缩留痕：被裁掉的内容模型这一轮没看到，但要能查到
         ctx.events.subscribe("context.compacted", self._on_context_compacted)
         # 进程重启对账：有 turn.context 没有 turn.end 的轮次补 interrupted
@@ -2818,6 +2821,7 @@ class Plugin(PluginBase):
                     if generation_id
                     else None
                 ),
+                "progress": dict(run.progress) if run is not None else None,
                 "message_count": count,
                 "last_turn_id": last_turn,
                 # 同步通道的起点：首次订阅用它跳过历史（历史由消息接口补齐）
@@ -3861,6 +3865,26 @@ class Plugin(PluginBase):
         pending.setdefault("turn_events", []).append(
             {"type": TURN_EVENT_TYPES.get(name, name), "payload": payload}
         )
+
+    def _on_turn_progress(self, name: str, payload: dict[str, Any]) -> None:
+        """实时进度：只更新内存里的 running 状态，不落库（避免事件膨胀）。"""
+        del name
+        run = self._runs_by_request.get(str(payload.get("request_id") or ""))
+        if run is None:
+            return
+        run.progress = {
+            key: payload.get(key)
+            for key in (
+                "round",
+                "tool_calls",
+                "written_files",
+                "created_files",
+                "stall_rounds",
+                "elapsed_ms",
+                "input_tokens",
+                "output_tokens",
+            )
+        }
 
     def _on_request_bound(self, name: str, payload: dict[str, Any]) -> None:
         """收下管线发来的「模型这一轮实际收到什么」。
