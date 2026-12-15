@@ -88,3 +88,35 @@ def test_bump_script_reports_consistent_state():
     spec.loader.exec_module(module)
     assert module.read_version() == __version__
     assert module.check() == 0
+
+
+def test_dev_image_ships_files_the_version_tests_read():
+    """dev 镜像必须带上本文件读的那几个文件，否则 CI 里的 pytest 会 FileNotFoundError。
+
+    CI 在 `--target dev` 里跑 pytest，而 dev 阶段的 COPY 清单是刻意收窄的。
+    本文件守不变量要读 Dockerfile / release-image.yml / scripts，一旦有人收紧
+    这份清单，就得在这里先失败，而不是等 tag 推上去后 CI 跑 15 分钟才发现。
+    """
+    text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    dev_stage = text.split("FROM toolchain AS dev", 1)[1].split("\nFROM ", 1)[0]
+    copied = _dev_stage_copy_sources(dev_stage)
+    for required in ("tests", "Dockerfile", "scripts", ".github/workflows/release-image.yml"):
+        assert required in copied, f"dev 镜像缺少 {required}，本文件的版本不变量测试会失败"
+
+
+def _dev_stage_copy_sources(stage: str) -> set[str]:
+    """从 dev 阶段的 COPY 指令里抽出被复制进镜像的仓库路径。"""
+    import shlex
+
+    sources: set[str] = set()
+    for line in stage.splitlines():
+        line = line.strip()
+        if not line.upper().startswith("COPY "):
+            continue
+        parts = shlex.split(line)[1:]
+        # 去掉 `--from=...` / `--chown=...` 这类选项
+        parts = [p for p in parts if not p.startswith("--")]
+        if len(parts) < 2:
+            continue
+        sources.update(parts[:-1])
+    return {src.removeprefix("./").rstrip("/") for src in sources}

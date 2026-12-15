@@ -127,6 +127,7 @@ jobs:
             ) > /tmp/front.log 2>&1 & p2=$!
             wait "$p1"; r1=$?
             wait "$p2"; r2=$?
+            echo "pytest rc=$r1 frontend rc=$r2"
             echo "===== pytest ====="; cat /tmp/pytest.log
             echo "===== frontend ====="; cat /tmp/front.log
             [ "$r1" -eq 0 ] && [ "$r2" -eq 0 ]
