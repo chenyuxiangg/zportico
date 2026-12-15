@@ -1,8 +1,9 @@
-import type { KeyboardEvent } from 'react'
+import { useRef, useState, type DragEvent, type KeyboardEvent } from 'react'
 
-import { SlidersHorizontal } from 'lucide-react'
+import { Paperclip, SlidersHorizontal, X } from 'lucide-react'
 
 import { StopIcon } from '../../components/icons'
+import { formatBytes, type PendingAttachment } from './attachments'
 import { isSendKey } from './composerKeys'
 
 interface ComposerProps {
@@ -28,6 +29,13 @@ interface ComposerProps {
   onChangeApprovalMode?: (mode: 'manual' | 'auto' | 'partition' | 'always') => void
   /** 手机端：工具条塞不下时用短标签（「审批 逐次」→「逐次」）。 */
   compact?: boolean
+  /** 待发送的附件（选好、还没上传到网关）。 */
+  attachments?: PendingAttachment[]
+  /** 选中/拖入/粘贴到一批文件。 */
+  onPickFiles?: (files: File[]) => void
+  onRemoveAttachment?: (id: string) => void
+  /** 上传中的数量：发送按钮据此提示。 */
+  uploading?: number
 }
 
 /** 审批模式文案：手机端去掉「审批」前缀，避免工具条顶出可视区。 */
@@ -59,17 +67,118 @@ export function Composer({
   approvalMode,
   onChangeApprovalMode,
   compact = false,
+  attachments = [],
+  onPickFiles,
+  onRemoveAttachment,
+  uploading = 0,
 }: ComposerProps) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  // 拖拽进入的计数：子元素上 move 会触发 leave，只用 boolean 会抖。
+  const dragDepth = useRef(0)
+  const [dragging, setDragging] = useState(false)
+
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (!isSendKey(event.nativeEvent)) return
     event.preventDefault()
     onSend()
   }
 
+  const pick = (list: FileList | null) => {
+    if (!list || list.length === 0) return
+    onPickFiles?.(Array.from(list))
+  }
+
+  const handleDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (!onPickFiles || !event.dataTransfer.types.includes('Files')) return
+    event.preventDefault()
+    dragDepth.current += 1
+    setDragging(true)
+  }
+
+  const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!onPickFiles || !event.dataTransfer.types.includes('Files')) return
+    // 不 preventDefault 浏览器会把文件当成导航目标打开
+    event.preventDefault()
+  }
+
+  const handleDragLeave = () => {
+    dragDepth.current = Math.max(0, dragDepth.current - 1)
+    if (dragDepth.current === 0) setDragging(false)
+  }
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    if (!onPickFiles) return
+    event.preventDefault()
+    dragDepth.current = 0
+    setDragging(false)
+    pick(event.dataTransfer.files)
+  }
+
+  const canAttach = Boolean(onPickFiles)
+
   return (
     <div className="shrink-0 bg-surface px-4 pb-3 pt-2">
       <div className="mx-auto w-full max-w-3xl">
-        <div className="rounded-[var(--radius-card)] border border-line-strong bg-surface shadow-card">
+        <div
+          onDragEnter={handleDragEnter}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
+          className={`rounded-[var(--radius-card)] border bg-surface shadow-card ${
+            dragging ? 'border-accent' : 'border-line-strong'
+          }`}
+        >
+          {canAttach ? (
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              data-testid="composer-file-input"
+              onChange={(event) => {
+                pick(event.target.files)
+                // 清空 value：同一个文件再选一次也要触发 change
+                event.target.value = ''
+              }}
+            />
+          ) : null}
+          {attachments.length > 0 ? (
+            <ul className="flex flex-wrap gap-1.5 px-2.5 pt-2.5" aria-label="待发送的附件">
+              {attachments.map((item) => (
+                <li
+                  key={item.id}
+                  className="flex max-w-[15rem] items-center gap-1.5 rounded-[var(--radius-control)] border border-line bg-surface-2 py-1 pl-1 pr-1.5"
+                >
+                  {item.previewUrl ? (
+                    <img
+                      src={item.previewUrl}
+                      alt=""
+                      className="h-7 w-7 shrink-0 rounded-[4px] object-cover"
+                    />
+                  ) : (
+                    <Paperclip
+                      className="ml-1 h-3.5 w-3.5 shrink-0 text-ink-3"
+                      strokeWidth={1.5}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-2" title={item.file.name}>
+                    {item.file.name}
+                    <span className="text-ink-3"> · {formatBytes(item.file.size)}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveAttachment?.(item.id)}
+                    aria-label={`移除 ${item.file.name}`}
+                    title="移除"
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-ink-3 hover:bg-surface hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    <X className="h-3.5 w-3.5" strokeWidth={1.6} aria-hidden="true" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : null}
           <label className="sr-only" htmlFor="composer">
             消息内容
           </label>
@@ -81,9 +190,28 @@ export function Composer({
             placeholder="输入需求…"
             onChange={(event) => onChange(event.target.value)}
             onKeyDown={handleKeyDown}
+            onPaste={(event) => {
+              // 截图直接 Ctrl/Cmd+V：只处理文件，纯文本粘贴照旧走默认行为。
+              const files = Array.from(event.clipboardData?.files ?? [])
+              if (files.length === 0 || !onPickFiles) return
+              event.preventDefault()
+              onPickFiles(files)
+            }}
             className="max-h-48 w-full resize-none border-0 bg-transparent px-3 pt-2.5 text-[16px] leading-relaxed text-ink placeholder:text-ink-3 focus:outline-none disabled:text-ink-3 md:text-14"
           />
           <div className="flex items-center gap-1.5 px-2 pb-2 pt-1 md:gap-2 md:px-2.5">
+            {canAttach ? (
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={disabled}
+                aria-label="添加附件"
+                title="添加附件（也可以拖进来或粘贴图片）"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-control)] text-ink-3 hover:bg-surface-2 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50 md:h-8 md:w-8"
+              >
+                <Paperclip className="h-[17px] w-[17px]" strokeWidth={1.6} aria-hidden="true" />
+              </button>
+            ) : null}
             {modelControl}
             {toolsCount ? (
               <button
@@ -165,6 +293,10 @@ export function Composer({
                 <StopIcon className="h-3.5 w-3.5" />
                 <span className="hidden md:inline">停止</span>
               </button>
+            ) : uploading > 0 ? (
+              <span role="status" className="shrink-0 px-1 text-[11px] text-ink-3">
+                上传中 {uploading}
+              </span>
             ) : null}
           </div>
         </div>

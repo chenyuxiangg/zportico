@@ -4,6 +4,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../../api/client'
 import type {
   ApprovalDecision,
+  Attachment,
+  ChatRequestContent,
   GraphSnapshot,
   Message,
   Project,
@@ -25,6 +27,13 @@ import {
 } from '../../lib/layout'
 import { useViewportWidth } from '../../lib/useViewportWidth'
 import { useVisualViewportHeight } from '../../lib/useVisualViewportHeight'
+import {
+  attachmentPart,
+  checkFile,
+  DEFAULT_MAX_BYTES,
+  makePending,
+  type PendingAttachment,
+} from './attachments'
 import { AutoResumeCard } from './AutoResumeCard'
 import { Composer } from './Composer'
 import { GraphPanel } from './GraphPanel'
@@ -101,6 +110,10 @@ export function ChatPage() {
   const [syncNotice, setSyncNotice] = useTransientNotice()
   // 生成期间用户发的消息进服务端收件箱（落库、刷新不丢），由网关自己派出。
   const [pendingUser, setPendingUser] = useState<string | null>(null)
+  // 待发送的附件：选好先本地预览，发送时才真正上传（对齐 DSH 的 attachment）。
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([])
+  const [uploading, setUploading] = useState(0)
+  const attachmentSeq = useRef(0)
   const [view, setView] = useState<MainView>(() => {
     // ?view=events|usage 深链（验收/分享用）
     const requested = typeof window === 'undefined'
@@ -810,9 +823,66 @@ export function ChatPage() {
     }
   }, [activeSessionId, goalQuery.data?.armed, queryClient])
 
+  // 单文件上限：先用默认值挡一次，服务端的 413 才是最终依据（配置可能被改过）。
+  const maxAttachmentBytes = DEFAULT_MAX_BYTES
+
+  /** 选/拖/粘贴进来的一批文件：先本地验收，再进待发列表。 */
+  const handlePickFiles = useCallback((files: File[]) => {
+    setRestError(null)
+    const accepted: PendingAttachment[] = []
+    for (const file of files) {
+      const verdict = checkFile(file, maxAttachmentBytes)
+      if (!verdict.ok) {
+        setRestError(verdict.reason)
+        continue
+      }
+      attachmentSeq.current += 1
+      accepted.push(makePending(file, attachmentSeq.current))
+    }
+    if (accepted.length > 0) setAttachments((current) => [...current, ...accepted])
+  }, [maxAttachmentBytes])
+
+  const handleRemoveAttachment = useCallback((id: string) => {
+    setAttachments((current) => {
+      const target = current.find((item) => item.id === id)
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl)
+      return current.filter((item) => item.id !== id)
+    })
+  }, [])
+
+  /** 没有会话时先建一个：上传接口要求 session_id。 */
+  const ensureSession = useCallback(async (): Promise<string | null> => {
+    if (activeSessionId) return activeSessionId
+    const session = await api.createSession({
+      ...(selectedModel ? { model: selectedModel } : {}),
+      ...(graphModelId ? { graph_model_id: graphModelId } : {}),
+    })
+    setActiveSessionId(session.id)
+    return session.id
+  }, [activeSessionId, selectedModel, graphModelId, setActiveSessionId])
+
+  /** 依次上传待发附件，返回可放进请求的引用分段。失败直接抛出（界面报错）。 */
+  const uploadPending = useCallback(
+    async (sessionId: string, pending: PendingAttachment[]): Promise<ChatRequestContent[]> => {
+      const parts: ChatRequestContent[] = []
+      setUploading(pending.length)
+      try {
+        for (const item of pending) {
+          const uploaded: Attachment = await api.uploadAttachment(sessionId, item.file)
+          parts.push(attachmentPart(uploaded))
+        }
+      } finally {
+        setUploading(0)
+      }
+      return parts
+    },
+    [],
+  )
+
   const handleSend = useCallback(async () => {
     const text = draft.trim()
-    if (!text) return
+    // 只有附件也能发（上传完就是一条带图/带文件的消息）。
+    if (!text && attachments.length === 0) return
     setNotice(null)
     if (text === '/compact') {
       setDraft(activeSessionId, '')
@@ -831,16 +901,47 @@ export function ChatPage() {
       return
     }
     setDraft(activeSessionId, '')
-    setPendingUser(text)
+    // 只有附件时给气泡一个可读的占位文案，历史回来后被真实消息替换。
+    setPendingUser(
+      text ||
+        (attachments.length > 0
+          ? `已发送 ${attachments.length} 个附件：${attachments
+              .map((item) => item.file.name)
+              .join('、')}`
+          : ''),
+    )
+    let parts: ChatRequestContent[] = []
+    let sessionId = activeSessionId
+    const pending = attachments
+    if (pending.length > 0) {
+      try {
+        sessionId = await ensureSession()
+        if (!sessionId) {
+          setRestError('无法创建会话，附件没有发出去')
+          return
+        }
+        parts = await uploadPending(sessionId, pending)
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '附件上传失败')
+        return
+      }
+      // 上传成功才清空：失败时保留列表，用户可以直接重发。
+      for (const item of pending) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+      }
+      setAttachments([])
+    }
     await send({
       text,
-      sessionId: activeSessionId,
+      attachments: parts,
+      sessionId,
       model: selectedModel,
       tools: activeTools,
       overrides: activeOverride,
     })
   }, [
     draft,
+    attachments,
     isStreaming,
     activeSessionId,
     selectedModel,
@@ -849,6 +950,8 @@ export function ChatPage() {
     setDraft,
     send,
     queryClient,
+    ensureSession,
+    uploadPending,
   ])
 
   // 排队消息由网关自己派发（收件箱 runner），前端只负责刷新消息与状态。
@@ -1380,6 +1483,10 @@ export function ChatPage() {
               approvalMode={agentSettingsQuery.data?.approval_mode ?? 'manual'}
               onChangeApprovalMode={(mode) => void changeApprovalMode(mode)}
               compact={isMobile}
+              attachments={attachments}
+              onPickFiles={handlePickFiles}
+              onRemoveAttachment={handleRemoveAttachment}
+              uploading={uploading}
               />
             </div>
           </>

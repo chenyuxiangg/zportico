@@ -508,10 +508,17 @@ export interface ApiErrorBody {
   }
 }
 
-/** 请求里的消息片段。 */
+/**
+ * 请求里的消息片段。
+ *
+ * 正文是 `text`；附件只发引用（`vendor.attachment_id`），字节早已上传到
+ * `POST /sessions/{id}/attachments`，网关发出前才现读现展开（对齐 DSH 的 attachment）。
+ */
 export interface ChatRequestContent {
-  type: 'text'
-  text: string
+  type: 'text' | 'image' | 'file'
+  text?: string
+  /** 附件引用：attachment_id + filename（其余元数据网关自己有）。 */
+  vendor?: Record<string, unknown>
 }
 
 /** 请求里的条目。目前只有用户消息一种形态。 */
@@ -519,6 +526,29 @@ export interface ChatRequestItem {
   type: 'message'
   role: 'user'
   content: ChatRequestContent[]
+}
+
+/** 已上传的附件（对齐 DSH 的 attachment）。 */
+export interface Attachment {
+  id: string
+  session_id: string
+  filename: string
+  mime_type: string
+  /** image 走图片分段（需要 vision 部署）/ text 内联进 prompt / file 走 file 分段。 */
+  kind: 'image' | 'text' | 'file'
+  size: number
+  sha256?: string
+  created_at?: string
+  /** 浏览器可直接用的地址（图片内联，其它按下载）。 */
+  url?: string
+}
+
+/** GET /api/v1/sessions/{id}/attachments 的响应。 */
+export interface AttachmentListResponse {
+  items: Attachment[]
+  /** 单个文件上限（字节）：界面在选文件时就拦一次。 */
+  max_bytes: number
+  max_inline_image_bytes: number
 }
 
 /** 网关已注册的工具。 */

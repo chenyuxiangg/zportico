@@ -132,7 +132,7 @@ H-1 ～ H-4 补的是"网关内核"最值钱的部分，但它们都建立在 **
 | 10 | **计划 / 目标 / 待办 / 工作流** | `plan-mode`、`goal`、`todo`、`workflow` + PTC | 无 | ⬜ |
 | 11 | **调度 / 后台任务** | `schedule`（RFC 5545 / cron）、`jobs`（后台进程、流式输出） | 无 | ⬜ |
 | 12 | **控制面 / API** | Web、headless、ACP、SDK；Typert Remote、会话 follow/page、workspace controller | REST + SSE；无 headless/ACP/SDK；无 typed Remote | ⬜/🟡 |
-| 13 | **存储 / 附件 / 工作区 / spill** | storage domain、attachment、workspace、workspace changes、spill、deliverables | SQLite + ScopedFS；无附件、无 spill、无工作区模型 | 🟡 |
+| 13 | **存储 / 附件 / 工作区 / spill** | storage domain、attachment、workspace、workspace changes、spill、deliverables | SQLite + ScopedFS + 附件（`attachments` 表 + 磁盘字节 + image-offload 预算）；无 spill | 🟡 |
 | 14 | **认证 / 安全 / 遥测** | 启动 token、签名 cookie、Host/Origin、权限分级、OTel | 仅 loopback + 写端点同源；无登录、无 trace | ⬜/🟡 |
 
 **覆盖判断**：按机制域数，Portico **0/14 达到 DSH 等价完整、8/14 部分、6/14 为空**（模型接入是唯一接近完整的一项，但还缺 retry/token meter）；按"支撑一个 DSH 等价 UI 所需的 Host 能力"算，不足 **1/5**。
@@ -269,7 +269,7 @@ Portico 是 30 条 REST + 一条 SSE。功能上够用，但没有：
 | 3 | 会话/工作区树 | 分组/平铺、搜索、置顶、重排、fork、归档、重命名、右键菜单 | 🟡 只有列表/删除 | session fork/archive/search、workspace |
 | 4 | 会话头 + View tabs | 标题/面包屑/操作带/Chat+Trajectory/More | 🟡 顶栏 + 两个自造 tab | turn outline、view registry |
 | 5 | Chat 转录 | Turn/Step 分组、过程折叠、4 种展示模式、推理、工具树、统计、消息操作 | 🟡 消息/推理/工具卡/用量 | 事件投影、tool presentation |
-| 6 | Composer | Lexical、`/` `@`、附件、模型/权限、队列/steering、上下文环、goal/todo dock | 🟡 纯文本 textarea | inbox、attachments、commands、permission |
+| 6 | Composer | Lexical、`/` `@`、附件、模型/权限、队列/steering、上下文环、goal/todo dock | 🟡 纯文本 textarea + 附件 | commands |
 | 7 | 设置壳 + General + Models | 800×800、5 分区、13 行 General、模型卡/密钥 | 🟡 一个长页，厂商/别名/密钥 | settings schema、credentials |
 | 8 | 主题 / i18n / 快捷键 / a11y | light/dark/system、8 语言、命令注册表、焦点管理 | ⬜/🟡 | 无（纯前端，但工作量巨大） |
 | 9 | 右栏 | files/preview/browser/terminal/schedule/plan/subagent/changes | ⬜ | workspaceFiles、terminal、browser |
