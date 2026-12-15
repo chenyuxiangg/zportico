@@ -24,8 +24,22 @@ cd web && npx playwright test
 - 先在本地跑，失败先修；不要把同一个失败命令反复重跑刷屏。
 - 报告里写清通过数量与仍未跑的项目（例如没有浏览器时的 E2E）。
 
+## 版本号
+
+- **唯一来源：`src/portico/version.py` 的 `__version__`**。仓库里只有这一处写着版本号字面量。
+- 派生关系：`pyproject.toml`（`dynamic = ["version"]` + `[tool.hatch.version]`）打包时读它；
+  `web/vite.config.ts` 读它并注入 `__APP_VERSION__`，供 `web/src/lib/version.ts` 使用；
+  `/api/v1/health`、`portico version`、侧栏的 `v{版本}` 全都来自它。
+- 改版本只改这一处：`python3 scripts/bump-version.py`（默认 patch +1，也可以 `0.2.0`）。
+  不要再去改 `package.json` / Dockerfile / CI 里的版本——那些地方已经不再持有版本号。
+- `scripts/bump-version.py --check` 与 `tests/kernel/test_version.py` 守住这条不变量：
+  谁再写一份版本号进去，测试就会失败。
+- CI 会用 Git tag 校验该文件：`v0.1.82` 的 tag 配 `0.1.81` 的源码会直接失败，不会推出错版本镜像。
+
 ## 发布
 
 - 只有用户明确要求发布时才调用 `ship` 工具（需要审批）；它会：`merge --no-ff` 合入 main → push origin → 打下一个 `vX.Y.Z` tag 并推送。
+- `ship` 打的 tag 号来自现有 tag 序列，**不会**自动改 `src/portico/version.py`：发布前先
+  `python3 scripts/bump-version.py` 把版本改到与将要打的 tag 一致，否则 CI 校验不通过。
 - 打完 tag 后 CI 构建镜像；部署由部署方执行 `update-rollback.sh <版本>`，不要自动重启线上。
 - 不要用 `git_push` 直接推 main（工具本身也禁止受保护分支）。

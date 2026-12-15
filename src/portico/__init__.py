@@ -1,5 +1,5 @@
 """Portico：只给自己用的大模型网关。"""
 
-import os
+from .version import __version__
 
-__version__ = os.environ.get("PORTICO_VERSION") or "0.1.0"
+__all__ = ["__version__"]

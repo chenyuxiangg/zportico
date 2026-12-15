@@ -76,6 +76,24 @@ jobs:
           git clean -ffdx
           echo "checked out $(git rev-parse --short HEAD) (${GITHUB_REF_NAME})"
 
+      - name: Verify tag matches source version
+        run: |
+          set -eu
+          # 版本号唯一来源是 src/portico/version.py；tag 打错就地失败，
+          # 不把「tag 说 v0.1.80、代码说 0.1.79」的镜像推到线上。
+          source_version=$(sed -n 's/^__version__[[:space:]]*=[[:space:]]*["'\'']\([^"'\'']*\)["'\'']$/\1/p' src/portico/version.py | head -n 1)
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [ -z "$source_version" ]; then
+            echo "无法从 src/portico/version.py 读取 __version__"
+            exit 1
+          fi
+          if [ "$source_version" != "$tag_version" ]; then
+            echo "tag ${GITHUB_REF_NAME} 与源码版本 ${source_version} 不一致"
+            echo "先把 src/portico/version.py 改成 ${tag_version} 再打 tag"
+            exit 1
+          fi
+          echo "version ${source_version} 与 tag 一致"
+
       - name: Log in to Aliyun ACR (VPC)
         env:
           ACR_USERNAME: ${{ secrets.ALIYUN_ACR_USERNAME }}
@@ -86,9 +104,6 @@ jobs:
           password=$(printf '%s' "$ACR_PASSWORD" | tr -d '\r\n')
           printf '%s' "$password" | docker login --username "$username" --password-stdin "$REGISTRY"
 
-      - name: Compute app version
-        run: echo "APP_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
-
       - name: Build and test dev image
         run: |
           set -eu
@@ -98,7 +113,6 @@ jobs:
             --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
             --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
             --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
-            --build-arg APP_VERSION="${APP_VERSION}" \
             -t "${DEV_IMAGE}" .
           # pytest 与前端 tsc/vitest/E2E 互不依赖，并行跑缩短墙钟时间
           docker run --rm -e CI=1 "${DEV_IMAGE}" sh -c '
@@ -127,7 +141,6 @@ jobs:
             --build-arg APT_MIRROR=mirrors.tuna.tsinghua.edu.cn \
             --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
             --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
-            --build-arg APP_VERSION="${APP_VERSION}" \
             -t "${IMAGE}:${TAG}" -t "${IMAGE}:latest" .
           echo "TAG=${TAG}" >> "$GITHUB_ENV"
 

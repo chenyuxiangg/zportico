@@ -38,10 +38,12 @@ journalctl -u actions-runner-zportico.service -n 50 --no-pager
 下载 action 很慢，之前 `actions/checkout` 会卡在 `Set up job`。现在全部用 shell：
 
 1. `git init` + `git fetch --depth 1 origin "$GITHUB_REF"`（带 `GITHUB_TOKEN`）
-2. `docker login` 到 VPC ACR（Secrets：`ALIYUN_ACR_USERNAME` / `ALIYUN_ACR_PASSWORD`）
-3. 构建 `dev` 镜像并跑 pytest/tsc/vitest；失败则整条 CI 失败
-4. `docker build --provenance=false` 构建 runtime（tag = Git tag + `latest`）
-5. 推送 `:dev`、`:TAG`、`:latest`，并 `docker manifest inspect` 回读
+2. 校验 `GITHUB_REF_NAME` 与 `src/portico/version.py` 的 `__version__` 一致，不一致直接失败
+   （避免「tag 说 v0.1.82、代码说 0.1.81」的镜像被推到线上）
+3. `docker login` 到 VPC ACR（Secrets：`ALIYUN_ACR_USERNAME` / `ALIYUN_ACR_PASSWORD`）
+4. 构建 `dev` 镜像并跑 pytest/tsc/vitest；失败则整条 CI 失败
+5. `docker build --provenance=false` 构建 runtime（tag = Git tag + `latest`）
+6. 推送 `:dev`、`:TAG`、`:latest`，并 `docker manifest inspect` 回读
 
 `dev` 镜像在构建/测试阶段使用只存在于 runner 本地的
 `zportico-ci-dev:<run_id>` 标签，全部测试通过后才在推送步骤绑定到线上的 `:dev`。
@@ -101,6 +103,8 @@ cd /opt/zportico
 ## CI 增量构建（2026-12-12）
 
 - `Dockerfile` 新增稳定 `toolchain` 阶段：apt/pip 依赖与源码、dist、版本层分离。
+- 版本号不再通过 `--build-arg APP_VERSION` 传入：`src/portico/version.py` 是唯一来源，
+  镜像里由源码自带（详见 AGENTS.md「版本号」）。
   换 tag 或改源码不会让 Chromium/Node/node_modules 大层失效。
 - runner `ali_hy` 上维护 `/opt/zportico-ci-mirror.git`，systemd timer 每 30s fetch。
 - workflow checkout 优先从本地 mirror 浅取 tag（最多等 45s），miss 才回退 GitHub。

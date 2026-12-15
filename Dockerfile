@@ -3,13 +3,15 @@
 
 FROM node:22-bookworm-slim AS web
 ARG NPM_REGISTRY=""
-ARG APP_VERSION="0.1.0"
 WORKDIR /build/web
 COPY web/package.json web/package-lock.json ./
 RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi \
     && npm ci --no-audit --no-fund
 COPY web/ ./
-RUN VITE_APP_VERSION="$APP_VERSION" npm run build
+# 版本号唯一来源在 src/portico/version.py，vite.config.ts 从这里读出来注入前端。
+# 只复制这一个文件，版本没变时这一层仍然命中缓存。
+COPY src/portico/version.py /build/src/portico/version.py
+RUN npm run build
 
 
 # toolchain 只放系统依赖与 Python 依赖，不包含 src/plugins/dist。
@@ -70,9 +72,6 @@ COPY --from=web /build/web/dist ./web/dist
 RUN pip install --no-deps . \
     && chmod 755 /app/deploy/docker-entrypoint.sh
 
-ARG APP_VERSION="0.1.0"
-ENV PORTICO_VERSION="$APP_VERSION"
-
 
 # 自开发/质量门镜像：先装测试工具链，再叠加源码，避免源码/tag 变化让大层失效。
 FROM toolchain AS dev
@@ -108,11 +107,6 @@ COPY --from=web /build/web/dist ./web/dist
 RUN pip install --no-deps . \
     && chmod 755 /app/deploy/docker-entrypoint.sh
 COPY tests ./tests
-
-# 版本层放在最后：tag 变化只影响这一层
-ARG APP_VERSION="0.1.0"
-ENV PORTICO_VERSION="$APP_VERSION"
-
 
 # 默认构建目标仍是精简 runtime（dev 仅供自开发/质量门使用）
 FROM runtime AS release

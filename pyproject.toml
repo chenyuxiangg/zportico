@@ -1,6 +1,6 @@
 [project]
 name = "portico"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Portico：只给自己用的大模型网关（微内核 + 插件总线）"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -23,6 +23,12 @@ dev = [
 
 [project.scripts]
 portico = "portico.cli:main"
+
+[tool.hatch.version]
+# 版本号只在 src/portico/version.py 里写一次，打包时从那里读。
+source = "code"
+path = "src/portico/version.py"
+expression = "__version__"
 
 [build-system]
 requires = ["hatchling"]
