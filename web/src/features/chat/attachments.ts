@@ -89,6 +89,42 @@ export function makePending(file: File, seq: number): PendingAttachment {
   }
 }
 
+/**
+ * 待发列表的折叠阈值：超过这么多个就收成一行摘要。
+ *
+ * Composer 是 `shrink-0` 的，附件胶囊一多会排成好几行把人顶高，把上面的消息区
+ * （以及输入框自己）挤出可视区。折叠 + 列表内滚动两件一起做，才既看得见又不糊。
+ */
+export const COLLAPSE_AFTER = 3
+
+/** 折起来的那一行要显示的东西。 */
+export interface PendingSummary {
+  count: number
+  totalBytes: number
+  /** 一行摘要：文件名（最多 3 个）或「N 个文件」。 */
+  title: string
+  /** 右侧数量与体积：`12 个 · 24.3 MB`。 */
+  detail: string
+  /** 其中图片数（预览缩略图用）。 */
+  images: number
+}
+
+/** 待发列表 → 摘要（折叠态渲染，也给展开态的表头用）。 */
+export function summarizePending(items: PendingAttachment[]): PendingSummary {
+  const totalBytes = items.reduce((sum, item) => sum + item.file.size, 0)
+  const images = items.filter((item) => Boolean(item.previewUrl)).length
+  const names = items.slice(0, COLLAPSE_AFTER).map((item) => item.file.name)
+  const title =
+    items.length > COLLAPSE_AFTER
+      ? `${names.join('、')} 等 ${items.length} 个文件`
+      : names.join('、')
+  const detail =
+    images > 0
+      ? `${items.length} 个 · ${formatBytes(totalBytes)} · ${images} 张图`
+      : `${items.length} 个 · ${formatBytes(totalBytes)}`
+  return { count: items.length, totalBytes, title, detail, images }
+}
+
 /** 已上传的附件 → 请求里的引用分段（只带 id 与文件名，字节不进 JSON）。 */
 export function attachmentPart(attachment: Attachment): ChatRequestContent {
   return {
