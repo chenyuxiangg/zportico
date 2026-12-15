@@ -62,6 +62,12 @@ class Limits:
     max_inline_image_bytes: int = 20 * 1024 * 1024
     #: 单个文本附件内联进 prompt 的上限（超了截断并说明）。
     inline_text_bytes: int = 200 * 1024
+    #: 一次请求里内联**文本附件**的总字节预算（超出后旧附件退化成占位文字）。
+    #:
+    #: 单文件上限管不住总量：20 份 60KB 的设计文档照样是 1.2MB，合起来
+    #: 三十多万 token，一次就把上下文撑爆——线上踩过：整条用户消息被按
+    #: 比例截断，20 字的指令被砍到只剩 3 个字，模型只看到「将这些…」。
+    max_inline_text_bytes_total: int = 512 * 1024
     #: 非文本、非图片附件内联成 `file` 分段的上限。
     max_inline_file_bytes: int = 8 * 1024 * 1024
 
@@ -240,9 +246,10 @@ def attachment_ref(part: ContentPart) -> str | None:
     return str(reference) if reference else None
 
 
-def _placeholder(part: ContentPart, reason: str) -> ContentPart:
-    name = (part.vendor or {}).get("filename") or "附件"
-    return ContentPart(type="text", text=f"[{name}{reason}]")
+def _placeholder(part: ContentPart, reason: str, *, name: str | None = None) -> ContentPart:
+    """占位文字：模型至少要知道「有这个文件，但内容没过来」。"""
+    label = name or (part.vendor or {}).get("filename") or "附件"
+    return ContentPart(type="text", text=f"[{label}{reason}]")
 
 
 def _text_part(filename: str, text: str) -> ContentPart:
@@ -259,12 +266,14 @@ def expand_parts(
     session_id: str,
     limits: Limits,
     image_budget: list[int],
+    text_budget: list[int],
     seen: set[str],
 ) -> list[ContentPart]:
     """把带 `vendor.attachment_id` 的分段展开成模型能读的分段。
 
-    `image_budget` 是一个单元素列表（跨条目共享的剩余字节预算），`seen` 记录
-    已经展开过的附件：同一条请求里重复引用只算一次，避免同一张图被塞两边。
+    `image_budget` / `text_budget` 是单元素列表（跨条目共享的剩余字节预算），
+    `seen` 记录已经展开过的附件：同一条请求里重复引用只算一次，避免同一张
+    图被塞两边。
     """
     expanded: list[ContentPart] = []
     for part in parts:
@@ -300,9 +309,24 @@ def expand_parts(
             )
             continue
         if kind == KIND_TEXT:
-            text = payload[: limits.inline_text_bytes].decode("utf-8", errors="replace")
-            if size > limits.inline_text_bytes:
-                text += f"\n…（附件共 {_human(size)}，这里只内联了前 {_human(limits.inline_text_bytes)}）"
+            take = min(size, limits.inline_text_bytes)
+            if take > text_budget[0]:
+                # 文本总量预算用完了：这个附件只留名字，内容不进上下文。
+                # 和图片一个路子（image-offload），只是文本更占 token，预算更紧。
+                expanded.append(
+                    _placeholder(
+                        part,
+                        f"：内容未随请求上传（本次上下文文本预算只剩 "
+                        f"{_human(text_budget[0])}），需要内容请让用户改用仓库里的"
+                        f"文件或分段提供",
+                        name=name,
+                    )
+                )
+                continue
+            text_budget[0] -= take
+            text = payload[:take].decode("utf-8", errors="replace")
+            if size > take:
+                text += f"\n…（附件共 {_human(size)}，这里只内联了前 {_human(take)}）"
             expanded.append(_text_part(name, text))
             continue
         if size <= limits.max_inline_file_bytes and reference not in seen:
@@ -345,11 +369,13 @@ def expand_items(
     """把整条请求里的附件引用展开成厂商可读分段。
 
     内联预算按「最近优先」分配（对齐 DSH 的 image-offload）：从最后一条往前
-    走，越新的图片越可能留在上下文里，老图退化成占位文字。
+    走，越新的图片越可能留在上下文里，老图退化成占位文字。文本附件共用
+    另一份总量预算——单文件上限管不住总量，二十份文档能把上下文一次撑爆。
     """
     if not any(has_attachment_refs(item.content) for item in items):
         return list(items)
     budget = [limits.max_inline_image_bytes]
+    text_budget = [limits.max_inline_text_bytes_total]
     seen: set[str] = set()
     expanded: list[Item | None] = [None] * len(items)
     for index in range(len(items) - 1, -1, -1):
@@ -360,6 +386,7 @@ def expand_items(
             session_id=session_id,
             limits=limits,
             image_budget=budget,
+            text_budget=text_budget,
             seen=seen,
         )
         expanded[index] = item.model_copy(update={"content": parts})

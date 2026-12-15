@@ -504,6 +504,104 @@ def _add_image(store: AttachmentStore, tmp_path: Path, ident: str, size: int) ->
     store._conn.commit()
 
 
+def _add_text(store: AttachmentStore, tmp_path: Path, ident: str, filename: str, size: int) -> None:
+    """登记一个文本附件（内容就是 size 个字节的假文）。"""
+    target = tmp_path / filename
+    target.write_bytes(b"x" * size)
+    store._conn.execute(
+        "INSERT INTO attachments VALUES (?,?,?,?,?,?,?,?,?)",
+        (ident, "s1", filename, "text/plain", "text", size, "", str(target), utcnow_iso()),
+    )
+    store._conn.commit()
+
+
+def test_expand_items_respects_total_text_budget(tmp_path: Path):
+    """文本附件的总量预算用完后，旧附件只留名字，内容不进上下文。
+
+    单文件上限管不住总量：20 份 60KB 的文档合起来就是 1.2MB，一次就把
+    上下文撑爆——线上那次的指令被砍到只剩 3 个字就是这么来的。
+    """
+    store = _memory_store(tmp_path)
+    _add_text(store, tmp_path, "att_old", "old.md", 40)
+    _add_text(store, tmp_path, "att_new", "new.md", 40)
+    items = [
+        Item(
+            type="message",
+            role="user",
+            content=[ContentPart(type="file", vendor={"attachment_id": "att_old"})],
+        ),
+        Item(
+            type="message",
+            role="user",
+            content=[ContentPart(type="file", vendor={"attachment_id": "att_new"})],
+        ),
+    ]
+    out = expand_items(
+        items,
+        store=store,
+        session_id="s1",
+        limits=Limits(max_inline_text_bytes_total=50),
+    )
+    # 最近优先：最后一份留下，前面那份退化成带文件名的占位
+    assert out[0].content[0].type == "text"
+    assert "old.md" in (out[0].content[0].text or "")
+    assert "未随请求上传" in (out[0].content[0].text or "")
+    assert out[1].content[0].type == "text"
+    assert (out[1].content[0].text or "").startswith('<attachment name="new.md">')
+
+
+def test_text_attachment_within_total_budget_is_inlined(tmp_path: Path):
+    """总量预算够时，文本附件照常内联（别把正常用法一起砍掉）。"""
+    store = _memory_store(tmp_path)
+    _add_text(store, tmp_path, "att_txt", "doc.md", 40)
+    out = expand_items(
+        [
+            Item(
+                type="message",
+                role="user",
+                content=[ContentPart(type="file", vendor={"attachment_id": "att_txt"})],
+            )
+        ],
+        store=store,
+        session_id="s1",
+        limits=Limits(max_inline_text_bytes_total=512),
+    )
+    assert (out[0].content[0].text or "").startswith('<attachment name="doc.md">')
+
+
+def test_text_attachments_keep_total_budget_under_limit(tmp_path: Path):
+    """多份文本附件内联起来的总量不能超过预算（预算是一个总量，不是每份一份）。"""
+    store = _memory_store(tmp_path)
+    for index in range(5):
+        _add_text(store, tmp_path, f"att_{index}", f"doc{index}.md", 30)
+    items = [
+        Item(
+            type="message",
+            role="user",
+            content=[ContentPart(type="file", vendor={"attachment_id": f"att_{index}"})],
+        )
+        for index in range(5)
+    ]
+    out = expand_items(
+        items, store=store, session_id="s1", limits=Limits(max_inline_text_bytes_total=70)
+    )
+    inlined = [
+        part
+        for item in out
+        for part in item.content
+        if (part.text or "").startswith("<attachment")
+    ]
+    placeholders = [
+        part
+        for item in out
+        for part in item.content
+        if "未随请求上传" in (part.text or "")
+    ]
+    # 总量 70 字节：最近优先只够内联两份（30+30），其余三份退化成占位
+    assert len(inlined) == 2
+    assert len(placeholders) == 3
+
+
 def test_expand_items_respects_image_budget(tmp_path: Path):
     """超预算的旧图退化成占位文字（对齐 DSH 的 image-offload）。"""
     store = _memory_store(tmp_path)
