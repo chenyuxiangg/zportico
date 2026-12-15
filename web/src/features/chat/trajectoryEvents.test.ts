@@ -9,6 +9,7 @@ function event(index: number): SessionEvent {
     session_id: 'sess',
     turn_id: `turn-${Math.floor(index / 100)}`,
     seq: index,
+    stream_seq: index,
     type: 'step.end',
     payload: {},
     created_at: '2026-01-01T00:00:00Z',

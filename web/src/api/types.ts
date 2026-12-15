@@ -462,6 +462,8 @@ export interface SessionEvent {
   session_id: string
   turn_id: string
   seq: number
+  /** 会话级单调游标；老数据可能为 0。 */
+  stream_seq: number
   type: string
   payload: Record<string, unknown>
   created_at: string

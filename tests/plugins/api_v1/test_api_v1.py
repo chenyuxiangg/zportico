@@ -226,14 +226,34 @@ async def test_turn_can_be_replayed(client):
 
 
 async def test_events_are_removed_with_the_session(client):
-    http, _ = client
+    http, harness = client
     session = (await http.post("/api/v1/sessions", json={})).json()
     await http.post("/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS})
     assert (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()["items"]
+    plugin = harness.kernel.plugins.get("api.v1").instance
+    plugin.store.enqueue_inbox(
+        session_id=session["id"], target="next_turn", text="排队"
+    )
+    plugin.store.set_resume_marker(
+        session_id=session["id"], turn_id=f"{session['id']}:req", title="删"
+    )
+    with plugin.store._conn:
+        plugin.store._conn.execute(
+            "INSERT INTO quality_gates"
+            " (session_id, head_sha, passed, result_json, created_at)"
+            " VALUES (?, 'head', 1, '{}', '2026-01-01T00:00:00Z')",
+            (session["id"],),
+        )
 
     assert (await http.delete(f"/api/v1/sessions/{session['id']}")).status_code == 204
     gone = await http.get(f"/api/v1/sessions/{session['id']}/events")
     assert gone.status_code == 404
+    for table in ("messages", "session_events", "session_context", "session_inbox",
+                  "quality_gates", "session_auto_resume"):
+        count = plugin.store._conn.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE session_id = ?", (session["id"],)
+        ).fetchone()[0]
+        assert count == 0, table
 
 
 async def test_events_endpoint_rejects_unknown_session(client):

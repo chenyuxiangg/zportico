@@ -311,6 +311,11 @@ class SessionStore:
             self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             self._conn.execute("DELETE FROM session_events WHERE session_id = ?", (session_id,))
             self._conn.execute("DELETE FROM session_context WHERE session_id = ?", (session_id,))
+            self._conn.execute("DELETE FROM session_inbox WHERE session_id = ?", (session_id,))
+            self._conn.execute("DELETE FROM quality_gates WHERE session_id = ?", (session_id,))
+            self._conn.execute(
+                "DELETE FROM session_auto_resume WHERE session_id = ?", (session_id,)
+            )
         return cursor.rowcount > 0
 
     def touch_session(self, session_id: str) -> None:
