@@ -850,6 +850,16 @@ export function ChatPage() {
     })
   }, [])
 
+  /** 一次清空：选错一整批时不用逐个点。 */
+  const handleClearAttachments = useCallback(() => {
+    setAttachments((current) => {
+      for (const item of current) {
+        if (item.previewUrl) URL.revokeObjectURL(item.previewUrl)
+      }
+      return []
+    })
+  }, [])
+
   /** 没有会话时先建一个：上传接口要求 session_id。 */
   const ensureSession = useCallback(async (): Promise<string | null> => {
     if (activeSessionId) return activeSessionId
@@ -1486,6 +1496,7 @@ export function ChatPage() {
               attachments={attachments}
               onPickFiles={handlePickFiles}
               onRemoveAttachment={handleRemoveAttachment}
+              onClearAttachments={handleClearAttachments}
               uploading={uploading}
               />
             </div>

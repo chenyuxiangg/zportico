@@ -1,9 +1,14 @@
-import { useRef, useState, type DragEvent, type KeyboardEvent } from 'react'
+import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react'
 
-import { Paperclip, SlidersHorizontal, X } from 'lucide-react'
+import { ChevronDown, ChevronUp, Paperclip, SlidersHorizontal, X } from 'lucide-react'
 
 import { StopIcon } from '../../components/icons'
-import { formatBytes, type PendingAttachment } from './attachments'
+import {
+  COLLAPSE_AFTER,
+  formatBytes,
+  summarizePending,
+  type PendingAttachment,
+} from './attachments'
 import { isSendKey } from './composerKeys'
 
 interface ComposerProps {
@@ -34,6 +39,8 @@ interface ComposerProps {
   /** 选中/拖入/粘贴到一批文件。 */
   onPickFiles?: (files: File[]) => void
   onRemoveAttachment?: (id: string) => void
+  /** 一次清空全部待发附件。 */
+  onClearAttachments?: () => void
   /** 上传中的数量：发送按钮据此提示。 */
   uploading?: number
 }
@@ -70,12 +77,23 @@ export function Composer({
   attachments = [],
   onPickFiles,
   onRemoveAttachment,
+  onClearAttachments,
   uploading = 0,
 }: ComposerProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   // 拖拽进入的计数：子元素上 move 会触发 leave，只用 boolean 会抖。
   const dragDepth = useRef(0)
   const [dragging, setDragging] = useState(false)
+  // 附件多于阈值时默认折成一行：输入框不能被一长串胶囊顶出可视区。
+  const [expanded, setExpanded] = useState(false)
+  const collapsible = attachments.length > COLLAPSE_AFTER
+  const showList = collapsible ? expanded : attachments.length > 0
+  const summary = collapsible ? summarizePending(attachments) : null
+
+  // 列表清空后复位，下次选文件仍是折叠态（不然上一次的展开会一直留着）。
+  useEffect(() => {
+    if (attachments.length === 0) setExpanded(false)
+  }, [attachments.length])
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (!isSendKey(event.nativeEvent)) return
@@ -142,8 +160,46 @@ export function Composer({
               }}
             />
           ) : null}
-          {attachments.length > 0 ? (
-            <ul className="flex flex-wrap gap-1.5 px-2.5 pt-2.5" aria-label="待发送的附件">
+          {summary ? (
+            <div className="flex items-center gap-1.5 px-2.5 pt-2.5">
+              <button
+                type="button"
+                onClick={() => setExpanded((open) => !open)}
+                aria-expanded={expanded}
+                title={expanded ? '收起附件' : '展开附件'}
+                className="flex min-h-9 min-w-0 flex-1 items-center gap-1.5 rounded-[var(--radius-control)] border border-line bg-surface-2 px-1.5 py-1 text-left hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent md:min-h-7"
+              >
+                {expanded ? (
+                  <ChevronUp className="h-3.5 w-3.5 shrink-0 text-ink-3" strokeWidth={1.6} aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-ink-3" strokeWidth={1.6} aria-hidden="true" />
+                )}
+                <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-2" title={summary.title}>
+                  {summary.title}
+                </span>
+                <span className="shrink-0 text-[11px] text-ink-3 tnum">{summary.detail}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onClearAttachments}
+                aria-label={`清空 ${attachments.length} 个附件`}
+                title="清空附件"
+                className="flex min-h-9 shrink-0 items-center rounded-[var(--radius-control)] px-2 text-[11px] text-ink-3 hover:bg-surface-2 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent md:min-h-7"
+              >
+                清空
+              </button>
+            </div>
+          ) : null}
+          {showList && attachments.length > 0 ? (
+            <ul
+              className={`flex flex-wrap gap-1.5 px-2.5 ${
+                summary ? 'pt-1.5' : 'pt-2.5'
+              } ${
+                // 展开后自身限高滚动：永远不把输入框顶出可视区。
+                summary ? 'max-h-[5.5rem] overflow-y-auto' : ''
+              }`}
+              aria-label="待发送的附件"
+            >
               {attachments.map((item) => (
                 <li
                   key={item.id}

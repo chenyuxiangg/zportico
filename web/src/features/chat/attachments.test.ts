@@ -6,10 +6,12 @@ import {
   attachmentUrl,
   buildUserContent,
   checkFile,
+  COLLAPSE_AFTER,
   formatBytes,
   makePending,
   mimeOf,
   referencedAttachments,
+  summarizePending,
 } from './attachments'
 
 const imageAttachment: Attachment = {
@@ -147,5 +149,42 @@ describe('makePending', () => {
     expect(image.id).toBe('pending-1')
     const pdf = makePending(new File([new Uint8Array([1])], 'a.pdf', { type: 'application/pdf' }), 2)
     expect(pdf.previewUrl).toBeUndefined()
+  })
+})
+
+describe('summarizePending', () => {
+  const pending = (name: string, size: number, image = false) => ({
+    id: `pending-${name}`,
+    file: new File([new Uint8Array(size)], name, { type: image ? 'image/png' : 'text/plain' }),
+    previewUrl: image ? `blob:${name}` : undefined,
+  })
+
+  it('少量文件时列出全部文件名', () => {
+    const summary = summarizePending([pending('a.txt', 10), pending('b.txt', 20)])
+    expect(summary.count).toBe(2)
+    expect(summary.title).toBe('a.txt、b.txt')
+    expect(summary.detail).toBe('2 个 · 30 B')
+    expect(summary.totalBytes).toBe(30)
+  })
+
+  it('超过阈值时标题收成「等 N 个文件」', () => {
+    const many = [pending('a.png', 1, true), pending('b.png', 1, true), pending('c.png', 1, true), pending('d.png', 1, true), pending('e.png', 1, true)]
+    const summary = summarizePending(many)
+    expect(COLLAPSE_AFTER).toBe(3)
+    expect(summary.count).toBe(5)
+    expect(summary.title).toBe('a.png、b.png、c.png 等 5 个文件')
+    expect(summary.images).toBe(5)
+    expect(summary.detail).toBe('5 个 · 5 B · 5 张图')
+  })
+
+  it('体积进位到 KB/MB', () => {
+    const big = pending('big.bin', 3 * 1024 * 1024)
+    expect(summarizePending([big]).detail).toBe('1 个 · 3.0 MB')
+  })
+
+  it('空列表不炸', () => {
+    const summary = summarizePending([])
+    expect(summary.count).toBe(0)
+    expect(summary.title).toBe('')
   })
 })
