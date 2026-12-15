@@ -39,6 +39,13 @@ packages = ["src/portico"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# 测试永远测这份 checkout 的 src，不测 site-packages 里安装的副本。
+# 没有这一行时 `python -m pytest` 会把仓库根放进 sys.path[0]（那里没有 portico 包），
+# 于是 `import portico` 落到 site-packages 的安装副本上：改完代码跑的却是旧包，
+# 表现是「改完仍是旧行为」或 version 断言莫名失败（v0.1.83 发布时踩过一次，
+# 当时只能靠手动加 `PYTHONPATH=src` 绕过）。守卫用例：
+# tests/kernel/test_version.py::test_imports_come_from_this_checkout。
+pythonpath = ["src"]
 testpaths = ["tests"]
 filterwarnings = ["ignore::DeprecationWarning"]
 
