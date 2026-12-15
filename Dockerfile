@@ -65,6 +65,7 @@ FROM toolchain AS runtime
 COPY src ./src
 COPY plugins ./plugins
 COPY deploy ./deploy
+COPY scripts ./scripts
 COPY --from=web /build/web/dist ./web/dist
 RUN pip install --no-deps . \
     && chmod 755 /app/deploy/docker-entrypoint.sh
