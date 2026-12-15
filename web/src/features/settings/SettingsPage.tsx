@@ -207,6 +207,8 @@ export function SettingsPage({
     maxTurnCost: string
     detachedTurnTokens: string
     detachedTurnCost: string
+    stallReminderRounds: string
+    stallStopRounds: string
     allowBash: boolean
     bashSandbox: 'auto' | 'bwrap' | 'none'
     sandboxNetwork: boolean
@@ -235,6 +237,8 @@ export function SettingsPage({
       maxTurnCost: String(agent.max_turn_cost ?? 0),
       detachedTurnTokens: String(agent.detached_max_turn_input_tokens ?? 0),
       detachedTurnCost: String(agent.detached_max_turn_cost ?? 0),
+      stallReminderRounds: String(agent.stall_reminder_rounds ?? 12),
+      stallStopRounds: String(agent.stall_stop_rounds ?? 24),
       allowBash: agent.allow_bash_sandbox,
       bashSandbox: agent.bash_sandbox ?? 'auto',
       sandboxNetwork: agent.sandbox_network ?? true,
@@ -718,6 +722,20 @@ export function SettingsPage({
                         setError('掉线费用预算必须是 0（不额外限制）或正数')
                         return
                       }
+                      const stallReminder = Number(agentDraft.stallReminderRounds || 0)
+                      if (!Number.isInteger(stallReminder) || stallReminder < 0) {
+                        setError('停滞提醒回合必须是 0（关闭）或正整数')
+                        return
+                      }
+                      const stallStop = Number(agentDraft.stallStopRounds || 0)
+                      if (!Number.isInteger(stallStop) || stallStop < 0) {
+                        setError('停滞停止回合必须是 0（只提醒）或正整数')
+                        return
+                      }
+                      if (stallReminder > 0 && stallStop > 0 && stallStop <= stallReminder) {
+                        setError('停滞停止回合必须大于提醒回合')
+                        return
+                      }
                       const base = agentQuery.data
                       if (!base) return
                       void run(async () => {
@@ -730,6 +748,8 @@ export function SettingsPage({
                           max_turn_cost: turnCost,
                           detached_max_turn_input_tokens: detachedTokens,
                           detached_max_turn_cost: detachedCost,
+                          stall_reminder_rounds: stallReminder,
+                          stall_stop_rounds: stallStop,
                           allow_bash_sandbox: agentDraft.allowBash,
                           bash_sandbox: agentDraft.bashSandbox,
                           sandbox_network: agentDraft.sandboxNetwork,
@@ -810,6 +830,24 @@ export function SettingsPage({
                         value={agentDraft.detachedTurnCost}
                         onChange={(value) =>
                           setAgentDraft({ ...agentDraft, detachedTurnCost: value })
+                        }
+                      />
+                      <Field
+                        label="停滞提醒回合（0 = 关闭）"
+                        type="number"
+                        min={0}
+                        value={agentDraft.stallReminderRounds}
+                        onChange={(value) =>
+                          setAgentDraft({ ...agentDraft, stallReminderRounds: value })
+                        }
+                      />
+                      <Field
+                        label="停滞停止回合（0 = 只提醒）"
+                        type="number"
+                        min={0}
+                        value={agentDraft.stallStopRounds}
+                        onChange={(value) =>
+                          setAgentDraft({ ...agentDraft, stallStopRounds: value })
                         }
                       />
                       <label className="flex h-8 items-center gap-2 text-13 text-ink-2">

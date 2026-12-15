@@ -276,6 +276,7 @@ def _write(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
     fs.write_text(rel_path, content)
     meta = _meta_diff(old, content, rel)
     meta["path"] = rel
+    meta["created"] = not existed
     verb = "更新" if existed else "新建"
     summary = (
         f"{verb} {rel}：{len(content.encode('utf-8'))} 字节（+{meta['added']} −{meta['removed']}）"

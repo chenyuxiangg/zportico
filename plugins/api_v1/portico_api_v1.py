@@ -918,6 +918,10 @@ class AgentSettingsOut(BaseModel):
     detached_max_turn_input_tokens: int = 0
     #: 掉线后的费用预算；0 = 不额外限制。与全局预算取更严的那个。
     detached_max_turn_cost: float = 0.0
+    #: 连续多少个回合没有进度就提醒；0 = 关闭停滞看门狗。
+    stall_reminder_rounds: int = 12
+    #: 连续多少个回合没有进度就按 stalled 收尾；0 = 只提醒不停止。
+    stall_stop_rounds: int = 24
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     allow_bash_sandbox: bool = True
@@ -1684,6 +1688,9 @@ class Plugin(PluginBase):
             return
         usage = payload.get("usage")
         status = str(payload.get("status") or "completed")
+        finish_reason = str(payload.get("finish_reason") or "")
+        # 停滞看门狗主动收尾：让轮次索引/轨迹能显示「已停滞」，而不是普通完成。
+        message_status = "stalled" if finish_reason == "stalled" else status
         parent_id = pending.get("parent_id")
         written = False
         try:
@@ -1701,7 +1708,7 @@ class Plugin(PluginBase):
                         content=list(raw.get("content") or []),
                         parent_id=parent_id,
                         usage=usage,
-                        status=status,
+                        status=message_status,
                         message_id=ident,
                         turn_id=pending.get("turn_id"),
                     )
@@ -1733,7 +1740,7 @@ class Plugin(PluginBase):
                     content=[],
                     parent_id=parent_id,
                     usage=usage,
-                    status=status,
+                    status=message_status,
                     message_id=pending["message_id"],
                     turn_id=pending.get("turn_id"),
                 )
@@ -2928,6 +2935,8 @@ class Plugin(PluginBase):
                 max_turn_cost=agent.max_turn_cost,
                 detached_max_turn_input_tokens=agent.detached_max_turn_input_tokens,
                 detached_max_turn_cost=agent.detached_max_turn_cost,
+                stall_reminder_rounds=agent.stall_reminder_rounds,
+                stall_stop_rounds=agent.stall_stop_rounds,
                 command_timeout_s=agent.command_timeout_s,
                 max_output_chars=agent.max_output_chars,
                 allow_bash_sandbox=agent.allow_bash_sandbox,

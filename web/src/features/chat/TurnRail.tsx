@@ -34,7 +34,8 @@ function tickTone(turn: TurnEntry, active: boolean): string {
   if (
     turn.status === 'stopped' ||
     turn.status === 'cancelled' ||
-    turn.status === 'interrupted'
+    turn.status === 'interrupted' ||
+    turn.status === 'stalled'
   ) {
     return 'bg-warn'
   }

@@ -370,6 +370,7 @@ function statusLabel(status: string): string {
   if (status === 'failed') return '失败'
   if (status === 'cancelled') return '已取消'
   if (status === 'interrupted') return '已中断'
+  if (status === 'stalled') return '已停滞'
   return status
 }
 

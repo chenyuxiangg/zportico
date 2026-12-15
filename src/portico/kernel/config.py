@@ -100,6 +100,12 @@ class AgentConfig(BaseModel):
     detached_max_turn_input_tokens: int = 0
     #: 页面挂起/断网后的费用预算；0 = 不额外限制。与全局预算取更严的那个。
     detached_max_turn_cost: float = 0.0
+    #: 连续多少个回合没有「进度」（写文件/推进 todo/新建文件）就注入一次提醒；
+    #: 0 = 关闭停滞看门狗。默认 12 回合。
+    stall_reminder_rounds: int = 12
+    #: 连续多少个回合没有进度就按 finish_reason=stalled 收尾并输出进度报告；
+    #: 0 = 只提醒不停止。默认 24 回合（再给 12 回合机会）。
+    stall_stop_rounds: int = 24
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     #: zgraph-tool-exec 辅助二进制路径；留空走 PATH，找不到则 fail-closed。

@@ -146,6 +146,8 @@ export function turnStatusLabel(status: string): string {
       return '生成中'
     case 'interrupted':
       return '已中断'
+    case 'stalled':
+      return '已停滞'
     default:
       return status || '完成'
   }

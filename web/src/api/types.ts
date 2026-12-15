@@ -334,6 +334,10 @@ export interface AgentSettingsResponse {
   detached_max_turn_input_tokens: number
   /** 掉线后的费用预算；0 = 不额外限制。与全局预算取更严的那个。 */
   detached_max_turn_cost: number
+  /** 连续多少个回合没有进度就提醒；0 = 关闭停滞看门狗。 */
+  stall_reminder_rounds: number
+  /** 连续多少个回合没有进度就按 stalled 收尾；0 = 只提醒不停止。 */
+  stall_stop_rounds: number
   command_timeout_s: number
   max_output_chars: number
   allow_bash_sandbox: boolean

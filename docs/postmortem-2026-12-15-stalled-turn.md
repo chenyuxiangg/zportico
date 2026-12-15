@@ -102,12 +102,12 @@
 7. **活流 resume**：生成还在跑时 `resume` 接回活流（回放 + 后续帧），不再是一次性快照；只有已结束且缓冲过期才回 `stream_expired`。
 8. **per-tool guidance 回到请求**：`system_prompt` 注册表装配后，把 `build_prompt_plan()` 的 `tool:*` 段补回并按 order 排序；线上请求从 7 段变为包含各工具规则，`tool:bash` 的「不要 cat/sed 打整文件」真正生效。
 
-### P1（下一步，建议本迭代内做）
+### P1（停滞看门狗已实现；其余建议本迭代内做）
 
-1. **停滞看门狗（真正解决「空转」）**：在管线里记录「连续 N 个回合没有写工具、没有 todo 状态推进、没有新增文件」；达到阈值（建议 12 回合）时注入一条 user 提醒，连续两次仍无进展就按 `finish_reason=stalled` 收尾并输出进度报告。**注意**：DSH 也没有这个机制，所以这是 ZPortico 可以领先的地方，但要可配置、只警告不误杀。
+1. ~~**停滞看门狗（真正解决「空转」）**~~ ✅ **已实现（2026-12-15）**：连续 12 个工具回合没有「写文件 / todo 真正变化 / 新建文件」就注入 `[停滞提醒]`；再连续 12 个回合无进展，按 `finish_reason=stalled` 收尾并输出进度报告（`stall_reminder_rounds` / `stall_stop_rounds`，0 = 关闭/只提醒）。写文件、`git_commit`、todo 指纹变化、bash 写命令都会清零计数；原地重写 todo 不算推进。
 2. **把「只读」变成可见指标**：`/status` 增加 `rounds/elapsed_s/tool_calls/write_calls`；前端顶部显示「第 n 回合 · 已读 x 文件 · 已改 0 文件」，超过阈值标黄。
 3. **步骤事件实时落库**：`turn.start/step.start/tool.call` 改为逐条落库（或每 500ms 批量），不再等轮末；轨迹页生成中就能看。
-4. **系统提示词补两条硬规则**：①「查文本用 read/grep，不要用 cat/sed/head/tail」；②「同一文件同一段不要读第 3 次；读够就 edit/write，改完再验证」。这是 DSH 已有、ZPortico 缺的。
+4. ~~**系统提示词补两条硬规则**~~ ✅ **已随 P0 下发**：`tool:bash` 的「不要用 cat/sed/head/tail 打印整文件」与 `tool:read` 的「同一文件不要反复整读」已经进入实际请求。
 5. **事件保留策略**：`reasoning.delta` 按轮合并/抽样落库（或单独文件 spill），`request.bound` 只留摘要；给 `session_events` 加保留天数/大小上限。
 
 ### P2（后续）
@@ -124,11 +124,12 @@
 - 进程重启前有 `turn.context` 无 `turn.end` 的轮：重启后出现 `assistant(status=interrupted)` 与 `turn.end{status=interrupted}`。
 - 前端：`hidden` 不产生 `stream_interrupted` 红条；`visible` 且服务端 running 时从轮起点重放；结束/取消后消息收尾。
 - 请求留痕的 `system_blocks` 里出现 `tool:*`（至少 `tool:bash`），包含「不要用 cat/sed 打印整文件」规则。
+- 连续 12 个工具回合无「写文件 / todo 推进 / 新建文件」→ 下一次模型请求出现 `[停滞提醒]`；再连续 12 个回合无进展 → `finish_reason=stalled`，助手报告含回合数、文件数、最后几步与 todo；写文件或 todo 真正变化会清零。
 - 全量 `pytest`、`ruff`、`tsc`、`vitest`、`build` 通过；Playwright 按 AGENTS.md 跑（无浏览器则注明未跑）。
 
 ## 7. 本次实现的边界与遗留
 
-- 掉线不设 TTL 是用户明确选择；因此**空转仍可能烧钱**，P0 只保证「连接断了不杀、回来能接上」，不保证「空转自己停」。P1 的停滞看门狗是补这一刀的关键。
+- 掉线不设 TTL 是用户明确选择；停滞看门狗会在连续 24 个无进展回合（第 12 回合先提醒）后停下，但**这 24 个回合本身仍会消耗 token**；阈值可调，`stall_reminder_rounds=0` 可关闭。
 - 进程崩溃仍会丢内存中的轮次；P0 只做「事后对账为 interrupted」，不做「重启续跑」。
 - 慢读者会被踢掉（>1024 帧积压），需要靠同步流补齐；这是用「不阻塞生成」换「极端慢网可能丢一段 POST 流」。
 - `reasoning.delta` 的落库量没有变；1.8 GB 的单会话库需要 P1 的保留策略来处理。
