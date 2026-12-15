@@ -342,6 +342,10 @@ export interface AgentSettingsResponse {
   auto_resume: 'off' | 'ask' | 'resume'
   /** 只自动续跑最近这么多秒内开始的中断轮；0 = 不按时间过滤。 */
   auto_resume_max_age_s: number
+  auto_resume_unsettled: 'off' | 'ask' | 'resume'
+  auto_resume_settle_ms: number
+  auto_resume_concurrency: number
+  auto_resume_selection_limit: number
   command_timeout_s: number
   max_output_chars: number
   allow_bash_sandbox: boolean

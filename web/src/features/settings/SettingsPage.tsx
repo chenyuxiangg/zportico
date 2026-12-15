@@ -216,6 +216,10 @@ export function SettingsPage({
     graphPathsText: string
     approvalMode: 'manual' | 'auto' | 'partition' | 'always'
     autoResume: 'off' | 'ask' | 'resume'
+    autoResumeUnsettled: 'off' | 'ask' | 'resume'
+    autoResumeSettleMs: string
+    autoResumeConcurrency: string
+    autoResumeSelectionLimit: string
     autoApproveText: string
   }>(null)
 
@@ -247,6 +251,10 @@ export function SettingsPage({
       graphPathsText: agent.graph_paths.join('\n'),
       approvalMode: agent.approval_mode ?? 'manual',
       autoResume: agent.auto_resume ?? 'ask',
+      autoResumeUnsettled: agent.auto_resume_unsettled ?? 'ask',
+      autoResumeSettleMs: String(agent.auto_resume_settle_ms ?? 60000),
+      autoResumeConcurrency: String(agent.auto_resume_concurrency ?? 2),
+      autoResumeSelectionLimit: String(agent.auto_resume_selection_limit ?? 10),
       autoApproveText: agent.auto_approve.join('\n'),
     })
   }, [agentQuery.data, agentDraft])
@@ -738,6 +746,21 @@ export function SettingsPage({
                         setError('停滞停止回合必须大于提醒回合')
                         return
                       }
+                      const settleMs = Number(agentDraft.autoResumeSettleMs || 0)
+                      if (!Number.isInteger(settleMs) || settleMs < 0) {
+                        setError('settle 毫秒必须是 0 或正整数')
+                        return
+                      }
+                      const concurrency = Number(agentDraft.autoResumeConcurrency || 1)
+                      if (!Number.isInteger(concurrency) || concurrency < 1) {
+                        setError('续跑并发至少为 1')
+                        return
+                      }
+                      const selectionLimit = Number(agentDraft.autoResumeSelectionLimit || 1)
+                      if (!Number.isInteger(selectionLimit) || selectionLimit < 1) {
+                        setError('恢复卡最多项数至少为 1')
+                        return
+                      }
                       const base = agentQuery.data
                       if (!base) return
                       void run(async () => {
@@ -759,6 +782,10 @@ export function SettingsPage({
                           graph_paths: lines(agentDraft.graphPathsText),
                           approval_mode: agentDraft.approvalMode,
                           auto_resume: agentDraft.autoResume,
+                          auto_resume_unsettled: agentDraft.autoResumeUnsettled,
+                          auto_resume_settle_ms: settleMs,
+                          auto_resume_concurrency: concurrency,
+                          auto_resume_selection_limit: selectionLimit,
                           auto_approve: lines(agentDraft.autoApproveText),
                         })
                         await agentQuery.refetch()
@@ -955,6 +982,53 @@ export function SettingsPage({
                           <option value="off">off（只对账）</option>
                         </select>
                       </label>
+                      <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                        崩溃循环策略（上一进程未 settle）
+                        <select
+                          value={agentDraft.autoResumeUnsettled}
+                          onChange={(event) =>
+                            setAgentDraft({
+                              ...agentDraft,
+                              autoResumeUnsettled: event.target.value as
+                                | 'off'
+                                | 'ask'
+                                | 'resume',
+                            })
+                          }
+                          className="h-8 rounded-md border border-line-strong bg-surface px-2 text-13 text-ink focus:outline-none"
+                        >
+                          <option value="ask">ask（默认，弹恢复卡）</option>
+                          <option value="resume">resume（自动续跑）</option>
+                          <option value="off">off（只清理 marker）</option>
+                        </select>
+                      </label>
+                      <Field
+                        label="settle 毫秒（0 = 立即算稳定）"
+                        type="number"
+                        min={0}
+                        value={agentDraft.autoResumeSettleMs}
+                        onChange={(value) =>
+                          setAgentDraft({ ...agentDraft, autoResumeSettleMs: value })
+                        }
+                      />
+                      <Field
+                        label="续跑并发（至少 1）"
+                        type="number"
+                        min={1}
+                        value={agentDraft.autoResumeConcurrency}
+                        onChange={(value) =>
+                          setAgentDraft({ ...agentDraft, autoResumeConcurrency: value })
+                        }
+                      />
+                      <Field
+                        label="恢复卡最多显示（至少 1）"
+                        type="number"
+                        min={1}
+                        value={agentDraft.autoResumeSelectionLimit}
+                        onChange={(value) =>
+                          setAgentDraft({ ...agentDraft, autoResumeSelectionLimit: value })
+                        }
+                      />
                       <label className="flex flex-col gap-1 text-[11px] text-ink-3">
                         partition 白名单（工具名，支持 mcp__* 通配）
                         <textarea
