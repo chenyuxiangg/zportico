@@ -89,6 +89,11 @@ class AgentConfig(BaseModel):
     default_workspace: str = "~/code"
     #: 每会话一个 worktree 的存放位置（相对各仓库根）。
     worktrees_root: str = ".ade/worktrees"
+    #: 拉取 GitHub 仓库时走的中转（镜像）前缀，例如 `https://gh-proxy.com`。
+    #: 只改写 github.com / git@github.com 的地址；镜像克隆成功后 origin 仍写回
+    #: GitHub 的原始 HTTPS 地址，push 不受影响。镜像失败会自动回退直连。
+    #: 留空 = 直连 GitHub（大陆机房直连常见 30–50 KB/s，大仓库会撞 300s 克隆超时）。
+    git_mirror: str = ""
     #: 单个 turn 的输入 token 预算（工具循环里每个模型回合累加）；0 = 不限制。
     #: 超限时管线停下来把账单与进度讲清楚，等用户回复怎么继续，不自动续跑。
     max_turn_input_tokens: int = 0

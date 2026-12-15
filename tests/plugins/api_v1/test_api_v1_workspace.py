@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import httpx
@@ -216,12 +217,40 @@ async def test_project_rejects_nonempty_non_repo_workspace(client, code_root: Pa
 
 
 async def test_github_https_url_conversion(client):
-    import sys
-
     api = sys.modules["portico_api_v1"]
     assert api._github_https_url("git@github.com:owner/repo.git") == "https://github.com/owner/repo.git"
     assert api._github_https_url("ssh://git@github.com/owner/repo.git") == "https://github.com/owner/repo.git"
     assert api._github_https_url("https://github.com/owner/repo.git") is None
+
+
+async def test_github_https_repo_and_mirror_args(client):
+    """镜像只改写 github.com 的地址；其余（gitee/本地路径）原样直连。"""
+    api = sys.modules["portico_api_v1"]
+    assert api._github_https_repo("git@github.com:owner/repo.git") == "https://github.com/owner/repo.git"
+    assert api._github_https_repo("https://github.com/owner/repo") == "https://github.com/owner/repo.git"
+    assert api._github_https_repo("https://github.com/owner/repo.git/") == "https://github.com/owner/repo.git"
+    assert api._github_https_repo("https://gitee.com/owner/repo.git") is None
+    assert api._github_https_repo("https://github.com/owner/repo/tree/main") is None
+
+    assert api._mirror_git_args("") == []
+    assert api._mirror_git_args("   ") == []
+    args = api._mirror_git_args("https://gh-proxy.com/")
+    target = "url.https://gh-proxy.com/https://github.com/"
+    assert f"{target}.insteadOf=https://github.com/" in args
+    assert f"{target}.insteadOf=git@github.com:" in args
+    assert f"{target}.insteadOf=ssh://git@github.com/" in args
+
+
+def test_partial_clone_residue_is_cleared(tmp_path: Path):
+    """克隆被 kill 后残留的 .git 要清掉，否则重试会误走 fetch 分支再超时一次。"""
+    api = sys.modules["portico_api_v1"]
+    workspace = tmp_path / "ws"
+    pack = workspace / ".git" / "objects" / "pack"
+    pack.mkdir(parents=True)
+    (pack / "tmp_pack_abc").write_bytes(b"x" * 16)
+    api._discard_partial_clone(workspace)
+    assert workspace.is_dir()
+    assert list(workspace.iterdir()) == []
 
 
 async def test_project_creates_nested_workspace_parents(client, code_root: Path, demo_repo: Path):
@@ -275,3 +304,168 @@ async def test_sync_project_fetches_new_commits(client, code_root: Path, demo_re
     assert body["head"] == new_head
     assert body["project"]["updated_at"] >= project["updated_at"]
     assert (workspace / "new.txt").exists()
+
+
+def _commit(repo: Path, name: str) -> str:
+    """在仓库里加一个文件并提交，返回新 HEAD。"""
+    (repo / name).write_text(name + "\n")
+    subprocess.run(["git", "-C", str(repo), "add", name], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            name,
+        ],
+        check=True,
+    )
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _origin(workspace: Path) -> str:
+    return subprocess.run(
+        ["git", "-C", str(workspace), "remote", "get-url", "origin"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+@pytest.fixture
+def github_mirror(tmp_path: Path, demo_repo: Path) -> tuple[str, Path]:
+    """把 demo_repo 摆成「镜像上的 GitHub 仓库」，返回 (file:// 前缀, 裸仓库路径)。
+
+    目录布局必须和 `_mirror_git_args` 拼出来的地址一致：
+    `<前缀>/https://github.com/owner/repo.git`。
+    """
+    root = tmp_path / "mirror"
+    bare = root / "https:" / "github.com" / "owner" / "repo.git"
+    bare.parent.mkdir(parents=True)
+    subprocess.run(["git", "clone", "-q", "--bare", str(demo_repo), str(bare)], check=True)
+    return f"file://{root}", bare
+
+
+@pytest.mark.parametrize(
+    "repo_url",
+    ["https://github.com/owner/repo.git", "git@github.com:owner/repo.git"],
+    ids=["https", "ssh"],
+)
+async def test_create_project_clones_through_mirror(
+    client, code_root: Path, demo_repo: Path, github_mirror: tuple[str, Path], repo_url: str
+):
+    """配了 agent.git_mirror 就从镜像拉；origin 仍写回 GitHub 原始地址。"""
+    http, harness = client
+    prefix, _ = github_mirror
+    harness.kernel.config.agent.git_mirror = prefix
+    workspace = code_root / f"mirrored-{repo_url.startswith('git@')}"
+    resp = await http.post(
+        "/api/v1/projects",
+        json={"workspace": str(workspace), "repo_url": repo_url},
+    )
+    assert resp.status_code == 201, resp.text
+    assert (workspace / ".git").exists()
+    assert _origin(workspace) == "https://github.com/owner/repo.git"
+    head = subprocess.run(
+        ["git", "-C", str(workspace), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert head == subprocess.run(
+        ["git", "-C", str(demo_repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+async def test_sync_project_fetches_through_mirror_and_keeps_origin(
+    client, code_root: Path, demo_repo: Path, github_mirror: tuple[str, Path]
+):
+    """同步同样走镜像：origin 不动，fetch/pull 靠 insteadOf 改写到镜像。"""
+    http, harness = client
+    prefix, bare = github_mirror
+    harness.kernel.config.agent.git_mirror = prefix
+    workspace = code_root / "mirror-sync"
+    project = (
+        await http.post(
+            "/api/v1/projects",
+            json={"workspace": str(workspace), "repo_url": "https://github.com/owner/repo.git"},
+        )
+    ).json()
+
+    new_head = _commit(demo_repo, "next.txt")
+    subprocess.run(["git", "-C", str(bare), "fetch", "-q", str(demo_repo), "main:main"], check=True)
+
+    resp = await http.post(f"/api/v1/projects/{project['id']}/sync")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["head"] == new_head
+    assert (workspace / "next.txt").exists()
+    assert _origin(workspace) == "https://github.com/owner/repo.git"
+
+
+async def test_create_project_falls_back_to_direct_when_mirror_fails(
+    client, code_root: Path, demo_repo: Path, monkeypatch
+):
+    """镜像报错（非超时）时回退直连，别让镜像故障把建项目堵死。"""
+    http, harness = client
+    harness.kernel.config.agent.git_mirror = "https://mirror.invalid"
+    api = sys.modules["portico_api_v1"]
+    real = api._run_git
+    attempts: list[str] = []
+    github_url = "https://github.com/owner/repo.git"
+
+    async def flaky(args, **kwargs):
+        if kwargs.get("config_args"):
+            attempts.append("mirror")
+            raise api.InvalidRequest("镜像不可用")
+        attempts.append("direct")
+        # 直连那一步换成真实本地仓库，避免测试真的去访问 GitHub
+        return await real([str(demo_repo) if arg == github_url else arg for arg in args], **kwargs)
+
+    monkeypatch.setattr(api, "_run_git", flaky)
+    workspace = code_root / "mirror-down"
+    resp = await http.post(
+        "/api/v1/projects",
+        json={"workspace": str(workspace), "repo_url": github_url},
+    )
+    assert resp.status_code == 201, resp.text
+    assert attempts == ["mirror", "direct"]
+    assert (workspace / ".git").exists()
+
+
+async def test_mirror_timeout_does_not_fall_back(
+    client, code_root: Path, demo_repo: Path, monkeypatch
+):
+    """镜像超时直接返回 400：再直连一次会多等一个 300s，前端扛不住。"""
+    http, harness = client
+    harness.kernel.config.agent.git_mirror = "https://mirror.invalid"
+    api = sys.modules["portico_api_v1"]
+    attempts: list[str] = []
+
+    async def slow(args, **kwargs):
+        attempts.append("mirror" if kwargs.get("config_args") else "direct")
+        raise api._GitTimeout("git 操作超时（300s）：clone --")
+
+    monkeypatch.setattr(api, "_run_git", slow)
+    resp = await http.post(
+        "/api/v1/projects",
+        json={
+            "workspace": str(code_root / "mirror-timeout"),
+            "repo_url": "https://github.com/owner/repo.git",
+        },
+    )
+    assert resp.status_code == 400
+    assert "超时" in resp.json()["error"]["message"]
+    assert attempts == ["mirror"]

@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import time
@@ -619,8 +620,20 @@ def resolve_allowed_target(path: str, allowed_roots: list[str]) -> Path:
     return resolved
 
 
-async def _run_git(args: list[str], *, timeout_s: float = 300.0) -> None:
-    """运行 git 命令；失败时把 stderr 尾部带回 400。"""
+class _GitTimeout(InvalidRequest):
+    """git 超时。与普通失败分开：镜像超时不再回退直连，否则等待时间翻倍。"""
+
+
+async def _run_git(
+    args: list[str],
+    *,
+    timeout_s: float = 300.0,
+    config_args: list[str] | None = None,
+) -> None:
+    """运行 git 命令；失败时把 stderr 尾部带回 400。
+
+    `config_args` 是插在子命令前的 `git -c` 参数（目前只用于镜像改写）。
+    """
     env = {
         **os.environ,
         "GIT_TERMINAL_PROMPT": "0",
@@ -628,9 +641,9 @@ async def _run_git(args: list[str], *, timeout_s: float = 300.0) -> None:
         # 容器里没有交互终端；首次连接接受 GitHub 新主机键，但拒绝变更后的键
         "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new",
     }
+    command = ["git", *(config_args or []), *args]
     proc = await asyncio.create_subprocess_exec(
-        "git",
-        *args,
+        *command,
         env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -642,7 +655,7 @@ async def _run_git(args: list[str], *, timeout_s: float = 300.0) -> None:
         with contextlib.suppress(ProcessLookupError, OSError):
             os.killpg(proc.pid, signal.SIGKILL)
         await proc.communicate()
-        raise InvalidRequest(f"git 操作超时（{timeout_s:g}s）：{' '.join(args[:2])}") from None
+        raise _GitTimeout(f"git 操作超时（{timeout_s:g}s）：{' '.join(args[:2])}") from None
     if proc.returncode != 0:
         lines = stderr.decode("utf-8", errors="replace").strip().splitlines()
         detail = lines[-8:] if lines else ["（git 无 stderr）"]
@@ -661,7 +674,7 @@ def _normalize_repo_url(repo_url: str) -> str:
 
 
 def _github_https_url(repo_url: str) -> str | None:
-    """把 GitHub 的 SSH 地址转成 HTTPS；非 GitHub 返回 None。"""
+    """把 GitHub 的 SSH 地址转成 HTTPS；非 GitHub SSH 返回 None。"""
     match = re.match(r"^git@github\.com:([^/]+/[^/]+?)(?:\.git)?$", repo_url.strip())
     if match:
         return f"https://github.com/{match.group(1)}.git"
@@ -671,39 +684,135 @@ def _github_https_url(repo_url: str) -> str | None:
     return None
 
 
-async def _clone_repo(repo_url: str, workspace: Path) -> None:
-    """克隆仓库；GitHub SSH 没有可用私钥时回退 HTTPS（公开仓库可直接用）。"""
+_GITHUB_HTTPS_PREFIX = "https://github.com/"
+_GITHUB_REPO_PATH = re.compile(r"^([^/]+/[^/]+?)(?:\.git)?/?$")
+
+
+def _github_https_repo(repo_url: str) -> str | None:
+    """GitHub 仓库的规范 HTTPS 地址：https / ssh 两种写法都收，非 GitHub 返回 None。"""
+    url = (repo_url or "").strip()
+    if url[: len(_GITHUB_HTTPS_PREFIX)].lower() == _GITHUB_HTTPS_PREFIX:
+        match = _GITHUB_REPO_PATH.match(url[len(_GITHUB_HTTPS_PREFIX) :])
+        return f"{_GITHUB_HTTPS_PREFIX}{match.group(1)}.git" if match else None
+    return _github_https_url(url)
+
+
+def _mirror_git_args(mirror: str) -> list[str]:
+    """把 GitHub 地址改写到镜像的 `git -c` 参数；没配镜像返回空列表。
+
+    用 `url.<镜像>.insteadOf` 而不是替换 origin：fetch/pull 走镜像，remote 里
+    存的仍是 GitHub 原始地址，`git_push`（只认 github.com）不受影响。
+    """
+    base = (mirror or "").strip().rstrip("/")
+    if not base:
+        return []
+    target = f"{base}/{_GITHUB_HTTPS_PREFIX}"
+    return [
+        "-c",
+        f"url.{target}.insteadOf={_GITHUB_HTTPS_PREFIX}",
+        "-c",
+        f"url.{target}.insteadOf=git@github.com:",
+        "-c",
+        f"url.{target}.insteadOf=ssh://git@github.com/",
+    ]
+
+
+def _discard_partial_clone(workspace: Path) -> None:
+    """清掉克隆失败/超时留下的半成品目录。
+
+    `git clone` 被 SIGKILL 时来不及自清理；残留的 `.git` 会让下一次重试被误判成
+    「已是 git 仓库」而走 fetch 分支，再白白超时一次。工作区是空的或原本不存在，
+    所以清空内容不会丢用户数据。
+    """
+    if not workspace.is_dir():
+        return
+    for child in workspace.iterdir():
+        with contextlib.suppress(OSError):
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                child.unlink()
+
+
+async def _restore_github_origin(workspace: Path, repo_url: str) -> None:
+    """镜像克隆成功后把 origin 写回 GitHub 原始 HTTPS 地址（push 只认 github.com）。"""
+    canonical = _github_https_repo(repo_url)
+    if canonical is not None:
+        await _run_git(["-C", str(workspace), "remote", "set-url", "origin", canonical])
+
+
+def _clone_failed(repo_url: str, exc: InvalidRequest, mirror: str) -> InvalidRequest:
+    """直连克隆失败的 400 文案：GitHub 且没配镜像时补一句怎么配镜像。"""
+    hint = ""
+    if _github_https_repo(repo_url) and not _mirror_git_args(mirror):
+        hint = "（GitHub 直连慢/超时，可在服务端配置 agent.git_mirror 走镜像）"
+    return InvalidRequest(
+        f"无法拉取代码仓{hint}。GitHub 公开仓库请使用 HTTPS 地址；私有仓库请配置部署密钥。"
+        f"\n{exc}"
+    )
+
+
+async def _clone_repo(repo_url: str, workspace: Path, mirror: str = "") -> None:
+    """克隆仓库：配了镜像就先走镜像（仅 GitHub），失败再回退直连。
+
+    GitHub SSH 没有可用私钥时回退 HTTPS（公开仓库可直接用）。镜像只在成功时
+    改写回 origin；超时不回退，免得堆出两个 300s 的等待。
+    """
+    # 镜像只对 GitHub 生效：别的远端照样直连，别为一次失败再重试一次
+    mirror_args = _mirror_git_args(mirror) if _github_https_repo(repo_url) else []
+    if mirror_args:
+        try:
+            await _run_git(["clone", "--", repo_url, str(workspace)], config_args=mirror_args)
+        except _GitTimeout:
+            raise
+        except InvalidRequest as mirror_exc:
+            LOGGER.warning("镜像克隆失败，回退直连：%s", mirror_exc)
+            _discard_partial_clone(workspace)
+        else:
+            await _restore_github_origin(workspace, repo_url)
+            return
+
     try:
         await _run_git(["clone", "--", repo_url, str(workspace)])
         return
-    except InvalidRequest as ssh_exc:
+    except InvalidRequest as first_exc:
+        _discard_partial_clone(workspace)
         fallback = _github_https_url(repo_url)
         if fallback:
             try:
                 await _run_git(["clone", "--", fallback, str(workspace)])
                 return
             except InvalidRequest as https_exc:
+                _discard_partial_clone(workspace)
                 raise InvalidRequest(
                     "SSH 与 HTTPS 克隆都失败。公开仓库请改用 HTTPS 地址；"
                     "私有仓库请给容器挂载 SSH deploy key，或使用带凭据的 HTTPS 地址。"
-                    f"\nSSH：{ssh_exc}\nHTTPS：{https_exc}"
+                    f"\nSSH：{first_exc}\nHTTPS：{https_exc}"
                 ) from https_exc
-        raise InvalidRequest(
-            "无法拉取代码仓。GitHub 公开仓库请使用 HTTPS 地址；私有仓库请配置部署密钥。"
-            f"\n{ssh_exc}"
-        ) from ssh_exc
+        raise _clone_failed(repo_url, first_exc, mirror) from first_exc
 
 
-async def _sync_project_workspace(workspace: Path, repo_url: str) -> None:
+async def _sync_project_workspace(workspace: Path, repo_url: str, mirror: str = "") -> None:
     """把项目代码仓拉到工作区：空目录 clone，已有仓库 fetch + pull --ff-only。"""
     if workspace.exists() and any(workspace.iterdir()):
         if not is_git_repo(workspace):
             raise InvalidRequest(f"工作区已存在且不是 git 仓库：{workspace}")
-        await _run_git(["-C", str(workspace), "fetch", "--all", "--prune"])
-        await _run_git(["-C", str(workspace), "pull", "--ff-only"])
+        # fetch 走镜像；镜像不可用时回退直连，pull 复用同一条路径避免二次改写
+        rewrite = _mirror_git_args(mirror) if _github_https_repo(repo_url) else []
+        try:
+            await _run_git(["-C", str(workspace), "fetch", "--all", "--prune"], config_args=rewrite)
+        except _GitTimeout:
+            raise
+        except InvalidRequest as exc:
+            if not rewrite:
+                raise
+            LOGGER.warning("镜像拉取失败，回退直连：%s", exc)
+            rewrite = []
+            await _run_git(["-C", str(workspace), "fetch", "--all", "--prune"])
+        await _run_git(["-C", str(workspace), "pull", "--ff-only"], config_args=rewrite)
     else:
         workspace.parent.mkdir(parents=True, exist_ok=True)
-        await _clone_repo(repo_url, workspace)
+        await _clone_repo(repo_url, workspace, mirror)
     if not is_git_repo(workspace):
         raise InvalidRequest(f"代码仓拉取后仍不是 git 仓库：{workspace}")
 
@@ -1162,6 +1271,8 @@ class AgentSettingsOut(BaseModel):
     allowed_roots: list[str] = Field(default_factory=list)
     default_workspace: str = ""
     worktrees_root: str = ".ade/worktrees"
+    #: 拉取 GitHub 仓库时走的中转（镜像）前缀；留空 = 直连 GitHub。
+    git_mirror: str = ""
     #: 单轮输入 token 预算；0 = 不限制。超限暂停并把账单/进度讲清楚。
     max_turn_input_tokens: int = 0
     #: 单轮费用预算（币种由 meter 的 pricing.currency 决定）；0 = 不限制。
@@ -2265,7 +2376,7 @@ class Plugin(PluginBase):
             if not repo_url:
                 raise InvalidRequest("repo_url 不能为空")
             workspace = resolve_allowed_target(body.workspace, agent.allowed_roots)
-            await _sync_project_workspace(workspace, repo_url)
+            await _sync_project_workspace(workspace, repo_url, agent.git_mirror)
             name = (body.name or "").strip()
             if not name:
                 name = Path(repo_url.rstrip("/")).name
@@ -2289,7 +2400,9 @@ class Plugin(PluginBase):
             if project is None:
                 raise NotFound(f"未知项目：{project_id}")
             workspace = Path(project["workspace"])
-            await _sync_project_workspace(workspace, str(project["repo_url"]))
+            await _sync_project_workspace(
+                workspace, str(project["repo_url"]), runtime.config.agent.git_mirror
+            )
             head = await asyncio.to_thread(self.worktrees.head_sha, workspace)
             updated = self.store.touch_project(project_id) or project
             return ProjectSyncOut(project=ProjectOut(**updated), head=head)
@@ -3388,6 +3501,7 @@ class Plugin(PluginBase):
                 allowed_roots=list(agent.allowed_roots),
                 default_workspace=agent.default_workspace,
                 worktrees_root=agent.worktrees_root,
+                git_mirror=agent.git_mirror,
                 max_turn_input_tokens=agent.max_turn_input_tokens,
                 max_turn_cost=agent.max_turn_cost,
                 detached_max_turn_input_tokens=agent.detached_max_turn_input_tokens,

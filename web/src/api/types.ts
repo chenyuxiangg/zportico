@@ -328,6 +328,8 @@ export interface AgentSettingsResponse {
   allowed_roots: string[]
   default_workspace: string
   worktrees_root: string
+  /** 拉取 GitHub 仓库时走的中转（镜像）前缀；空 = 直连 GitHub。 */
+  git_mirror: string
   /** 单轮输入 token 预算；0 = 不限制。 */
   max_turn_input_tokens: number
   /** 单轮费用预算（币种由计量配置决定）；0 = 不限制。 */
