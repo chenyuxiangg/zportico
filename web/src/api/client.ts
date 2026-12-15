@@ -7,6 +7,7 @@
 
 import type {
   AgentSettingsResponse,
+  AutoResumeResponse,
   AuthStatus,
   Project,
   ProjectSyncResponse,
@@ -416,6 +417,15 @@ export const api = {
 
   listAllToolApprovals: (status = 'pending') =>
     request<ToolApprovalListResponse>(`/tool-approvals${query({ status })}`),
+
+  /** 重启恢复卡：被中断的会话与历史报告。 */
+  getAutoResume: () => request<AutoResumeResponse>('/auto-resume'),
+
+  decideAutoResume: (resume: string[], dismiss: string[]) =>
+    request<AutoResumeResponse>('/auto-resume/decide', {
+      method: 'POST',
+      body: JSON.stringify({ resume, dismiss }),
+    }),
 
   /** 批准 / 拒绝一次工具调用；同一个决定重复提交是幂等的。 */
   decideToolApproval: (sessionId: string, callId: string, decision: ApprovalDecision) =>

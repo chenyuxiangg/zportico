@@ -12,6 +12,7 @@ from helpers import write_plugin
 from portico.kernel.app import create_app
 from portico.kernel.harness import FakeLLMProvider
 from portico.kernel.plugins import load_manifest
+from portico.kernel.stream_compact import expand_stream_records
 from portico.kernel.types import StreamEvent, Usage
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -164,8 +165,11 @@ async def test_events_are_recorded_for_each_turn(client):
     events = body["items"]
     types = [event["type"] for event in events]
     assert types[0] == "turn.context"
-    assert "text.delta" in types
+    assert "assistant.stream" in types
     assert "usage" in types
+    stream = next(event for event in events if event["type"] == "assistant.stream")
+    chunks = expand_stream_records(stream["payload"]["records"])
+    assert "".join(chunk["text"] for chunk in chunks if chunk["type"] == "text.delta") == "你好"
     # 落库事件的 seq 仍来自 SSE 帧 id（推理/工具参数分片会按轮合并，所以是子集；
     # turn.context 是 0；轨迹事件从 1e6 起排，不参与）
     frame_ids = sorted(frame["id"] for frame in frames if "id" in frame)
@@ -182,7 +186,7 @@ async def test_events_are_recorded_for_each_turn(client):
 
 
 async def test_event_stream_keeps_reasoning_that_messages_drop(client):
-    """推理内容只在事件流里留痕：按轮合并成 reasoning.done，消息表只存正文。"""
+    """推理内容只在事件流里留痕：包进无损 assistant.stream，消息表只存正文。"""
     http, harness = client
     harness.fake_llm.script = [
         StreamEvent(type="start", model="fake-model", provider="fake"),
@@ -194,10 +198,9 @@ async def test_event_stream_keeps_reasoning_that_messages_drop(client):
     await http.post("/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS})
 
     events = (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()["items"]
-    reasoning = [event for event in events if event["type"] == "reasoning.done"]
-    assert reasoning
-    assert reasoning[0]["payload"]["text"] == "先想想"
-    assert reasoning[0]["payload"]["coalesced"] is True
+    stream = next(event for event in events if event["type"] == "assistant.stream")
+    chunks = expand_stream_records(stream["payload"]["records"])
+    assert "".join(chunk["text"] for chunk in chunks if chunk["type"] == "reasoning.delta") == "先想想"
 
     messages = (await http.get(f"/api/v1/sessions/{session['id']}/messages")).json()["items"]
     assert all("先想想" not in str(message["content"]) for message in messages)
@@ -907,6 +910,10 @@ async def test_auto_resume_enqueues_continuation_after_restart(make_harness):
                 type="turn.context",
                 payload={"session_id": session_id, "turn_id": turn_id},
             )
+            plugin.store.set_resume_marker(
+                session_id=session_id, turn_id=turn_id, title="重启"
+            )
+            plugin.store.set_meta("settled", "1")
 
             await harness.kernel.reload_plugin("api.v1")
 
@@ -937,6 +944,102 @@ async def test_auto_resume_enqueues_continuation_after_restart(make_harness):
                 item["role"] == "assistant" and "你好" in text
                 for item, text in zip(items, texts, strict=False)
             )
+    await harness.stop()
+
+
+async def test_auto_resume_ask_card_and_decide(make_harness):
+    """ask 策略：先出恢复卡，用户点继续后才排续跑消息。"""
+    harness = make_harness()
+    harness.kernel.config.agent.auto_resume = "ask"
+    harness.register_fakes()
+    app = create_app(kernel=harness.kernel)
+    async with app.router.lifespan_context(app):
+        await harness.load(SSE_DIR)
+        await harness.load(PLUGIN_DIR)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            session_id = (await http.post("/api/v1/sessions", json={})).json()["id"]
+            turn_id = f"{session_id}:req_ask"
+            plugin = harness.kernel.plugins.get("api.v1").instance
+            plugin.store.add_message(
+                session_id=session_id,
+                role="user",
+                content=[{"type": "text", "text": "做到一半"}],
+                status="completed",
+                turn_id=turn_id,
+            )
+            plugin.store.append_event(
+                session_id=session_id,
+                turn_id=turn_id,
+                seq=0,
+                type="turn.context",
+                payload={"session_id": session_id, "turn_id": turn_id},
+            )
+            plugin.store.set_resume_marker(session_id=session_id, turn_id=turn_id, title="等确认")
+            plugin.store.set_meta("settled", "1")
+
+            await harness.kernel.reload_plugin("api.v1")
+            card = (await http.get("/api/v1/auto-resume")).json()
+            assert card["items"][0]["status"] == "awaiting-decision"
+            assert card["items"][0]["title"] == "等确认"
+
+            decided = (
+                await http.post(
+                    "/api/v1/auto-resume/decide",
+                    json={"resume": [session_id], "dismiss": []},
+                )
+            ).json()
+            assert decided["items"][0]["status"] in ("queued", "resuming", "resumed")
+
+            for _ in range(300):
+                items = (
+                    await http.get(f"/api/v1/sessions/{session_id}/messages")
+                ).json()["items"]
+                if any(
+                    "服务端在上一轮执行中被重启"
+                    in "".join(
+                        str(part.get("text") or "") for part in item.get("content") or []
+                    )
+                    for item in items
+                ):
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                raise AssertionError("用户点继续后没有排续跑消息")
+    await harness.stop()
+
+
+async def test_resume_marker_is_removed_after_normal_turn(client):
+    http, harness = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    await http.post(
+        "/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS}
+    )
+    plugin = harness.kernel.plugins.get("api.v1").instance
+    assert plugin.store.list_resume_markers() == []
+
+
+async def test_auto_resume_off_forgets_markers(make_harness):
+    harness = make_harness()
+    harness.kernel.config.agent.auto_resume = "off"
+    harness.register_fakes()
+    app = create_app(kernel=harness.kernel)
+    async with app.router.lifespan_context(app):
+        await harness.load(SSE_DIR)
+        await harness.load(PLUGIN_DIR)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            session_id = (await http.post("/api/v1/sessions", json={})).json()["id"]
+            turn_id = f"{session_id}:req_off"
+            plugin = harness.kernel.plugins.get("api.v1").instance
+            plugin.store.set_resume_marker(session_id=session_id, turn_id=turn_id, title="忽略")
+            plugin.store.set_meta("settled", "1")
+            await harness.kernel.reload_plugin("api.v1")
+
+            plugin = harness.kernel.plugins.get("api.v1").instance
+            assert plugin.store.list_resume_markers() == []
+            card = (await http.get("/api/v1/auto-resume")).json()
+            assert card["items"] == []
     await harness.stop()
 
 

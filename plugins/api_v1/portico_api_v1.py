@@ -33,7 +33,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from portico_api_v1_graph import register_graph_routes
-from portico_api_v1_store import SessionStore, new_id
+from portico_api_v1_store import SessionStore, new_id, utcnow_iso
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from starlette.exceptions import HTTPException
 
@@ -61,6 +61,7 @@ from portico.kernel.plugins import affected_plugin_ids
 from portico.kernel.prompt import INSTRUCTION_MAX_BYTES, ORDER_RUNTIME_CONTEXT, build_prompt_plan
 from portico.kernel.settings import SettingsError
 from portico.kernel.storage import migrate
+from portico.kernel.stream_compact import StreamPacker
 from portico.kernel.tooling import (
     SKILLS_CAPABILITY,
     TOOL_RUNTIME_CAPABILITY,
@@ -123,6 +124,7 @@ RESUME_NOTICE = (
 #: 历史缺口一律走 `/events` 分页补。
 SYNC_DEFAULT_TYPES = (
     "start",
+    "assistant.stream",
     "text.delta",
     "text.done",
     "reasoning.delta",
@@ -147,6 +149,7 @@ SYNC_DEFAULT_TYPES = (
 #: 这些不是内核语义事件（`StreamEvent.type` 是 Literal），载荷原样透传。
 SYNC_RAW_TYPES = frozenset(
     {
+        "assistant.stream",
         "message.appended",
         "turn.cancelled",
         "approval.decided",
@@ -246,6 +249,188 @@ class DetachedBudget:
         if tokens <= 0 and cost <= 0:
             return None
         return tokens, cost
+
+
+class AutoResumeService:
+    """重启恢复（对齐 DSH 的 session-auto-resume）：marker + settle + 恢复卡。"""
+
+    def __init__(self, plugin: Any) -> None:
+        self._plugin = plugin
+        self.run_id: str | None = None
+        self.started_at: str | None = None
+        self.previous_settled = True
+        self.items: list[dict[str, Any]] = []
+        self._semaphore = asyncio.Semaphore(2)
+        self._settle_task: asyncio.Task[None] | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    @property
+    def _store(self) -> SessionStore:
+        return self._plugin.store
+
+    def _settle_after(self, settle_ms: int) -> None:
+        async def run() -> None:
+            if settle_ms > 0:
+                await asyncio.sleep(settle_ms / 1000)
+            self._store.set_meta("settled", "1")
+
+        self._settle_task = asyncio.create_task(run())
+
+    async def startup(self) -> None:
+        """setup 时调用：读 settle 标志、扫描 marker、按策略排队/建恢复卡。"""
+        previous = self._store.get_meta("settled")
+        self.previous_settled = previous != "0"
+        self._store.set_meta("settled", "0")
+        agent = getattr(self._plugin._ctx.runtime.config, "agent", None)
+        settle_ms = int(getattr(agent, "auto_resume_settle_ms", 60000) or 0)
+        self._settle_after(settle_ms)
+
+        policy = str(getattr(agent, "auto_resume", "ask") or "ask")
+        if not self.previous_settled:
+            policy = str(getattr(agent, "auto_resume_unsettled", "ask") or "ask")
+        concurrency = max(1, int(getattr(agent, "auto_resume_concurrency", 2) or 2))
+        self._semaphore = asyncio.Semaphore(concurrency)
+        max_age = int(getattr(agent, "auto_resume_max_age_s", 86400) or 0)
+
+        candidates = []
+        for marker in self._store.list_resume_markers():
+            session_id = str(marker["session_id"])
+            turn_id = str(marker["turn_id"])
+            if self._store.get_session(session_id) is None:
+                self._store.delete_resume_marker(session_id)
+                continue
+            if not _recent_enough(str(marker.get("opened_at") or ""), max_age):
+                self._store.delete_resume_marker(session_id)
+                continue
+            ends = [
+                event
+                for event in self._store.turn_events(session_id=session_id, turn_id=turn_id)
+                if event["type"] == "turn.end"
+            ]
+            if ends:
+                status = str(ends[-1]["payload"].get("status") or "")
+                request_id = turn_id.rsplit(":", 1)[-1]
+                if status in ("completed", "failed"):
+                    self._store.delete_resume_marker(session_id)
+                    continue
+                if status == "cancelled" and self._store.has_user_cancel(session_id, request_id):
+                    self._store.delete_resume_marker(session_id)
+                    continue
+            candidates.append(marker)
+
+        if not candidates:
+            return
+        if policy == "off":
+            for marker in candidates:
+                self._store.delete_resume_marker(str(marker["session_id"]))
+            return
+
+        self.run_id = new_id("resume_run")
+        self.started_at = utcnow_iso()
+        self.items = [
+            {
+                "session_id": str(marker["session_id"]),
+                "title": str(marker.get("title") or ""),
+                "status": "awaiting-decision" if policy == "ask" else "queued",
+                "error": None,
+                "error_code": None,
+            }
+            for marker in candidates
+        ]
+        self._persist()
+        if policy == "ask":
+            for item in self.items:
+                self._store.set_resume_marker_decision(item["session_id"], True)
+            return
+        for item in self.items:
+            self._schedule_restore(item)
+
+    def snapshot(self) -> dict[str, Any]:
+        agent = getattr(self._plugin._ctx.runtime.config, "agent", None)
+        limit = max(1, int(getattr(agent, "auto_resume_selection_limit", 10) or 10))
+        items = [dict(item) for item in self.items if item["status"] != "dismissed"]
+        earlier = [
+            run
+            for run in self._store.list_resume_runs(limit=6)
+            if run["id"] != self.run_id
+        ]
+        return {
+            "previous_run": (
+                {
+                    "id": self.run_id,
+                    "started_at": self.started_at,
+                    "previous_settled": self.previous_settled,
+                }
+                if self.run_id is not None
+                else None
+            ),
+            "items": items[:limit],
+            "total": len(items),
+            "selection_limit": limit,
+            "earlier_runs": earlier,
+        }
+
+    async def decide(self, *, resume: list[str], dismiss: list[str]) -> dict[str, Any]:
+        resume_ids = set(resume)
+        dismiss_ids = set(dismiss)
+        for item in self.items:
+            session_id = str(item["session_id"])
+            if session_id in dismiss_ids:
+                if item["status"] not in ("dismissed",):
+                    previous = str(item["status"])
+                    item["status"] = "dismissed"
+                    if previous != "resumed":
+                        self._store.delete_resume_marker(session_id)
+                continue
+            if session_id in resume_ids and item["status"] in (
+                "awaiting-decision",
+                "failed",
+            ):
+                item["status"] = "queued"
+                self._store.set_resume_marker_decision(session_id, False)
+                self._schedule_restore(item)
+        self._persist()
+        return self.snapshot()
+
+    def _schedule_restore(self, item: dict[str, Any]) -> None:
+        task = asyncio.create_task(self._restore(item))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _restore(self, item: dict[str, Any]) -> None:
+        session_id = str(item["session_id"])
+        async with self._semaphore:
+            item["status"] = "resuming"
+            self._persist()
+            try:
+                if self._store.get_session(session_id) is None:
+                    raise RuntimeError("session/not-found")
+                self._store.enqueue_inbox(
+                    session_id=session_id, target="next_turn", text=RESUME_NOTICE
+                )
+                self._plugin._runner.kick(session_id)
+                item["status"] = "resumed"
+            except Exception as exc:  # noqa: BLE001 - 失败要留在恢复卡上
+                item["status"] = "failed"
+                item["error"] = str(exc)
+                item["error_code"] = "resume_failed"
+            self._persist()
+
+    def _persist(self) -> None:
+        if self.run_id is None:
+            return
+        with contextlib.suppress(Exception):
+            self._store.update_resume_run(self.run_id, items=self.items)
+
+    async def stop(self) -> None:
+        if self._settle_task is not None and not self._settle_task.done():
+            self._settle_task.cancel()
+        for task in list(self._tasks):
+            task.cancel()
+        if self._tasks:
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
 
 
 # ---------- 通用小工具 ----------
@@ -788,6 +973,29 @@ class ResumeClaimOut(BaseModel):
     claim_token: str
 
 
+class AutoResumeItemOut(BaseModel):
+    session_id: str
+    title: str = ""
+    status: str
+    error: str | None = None
+    error_code: str | None = None
+
+
+class AutoResumeOut(BaseModel):
+    previous_run: dict[str, Any] | None = None
+    items: list[AutoResumeItemOut] = Field(default_factory=list)
+    total: int = 0
+    selection_limit: int = 10
+    earlier_runs: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class AutoResumeDecideIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    resume: list[str] = Field(default_factory=list)
+    dismiss: list[str] = Field(default_factory=list)
+
+
 class GoalActionRequest(BaseModel):
     """人工控制 goal：resume / pause / clear。"""
 
@@ -949,6 +1157,14 @@ class AgentSettingsOut(BaseModel):
     auto_resume: Literal["off", "ask", "resume"] = "ask"
     #: 只自动续跑最近这么多秒内开始的中断轮；0 = 不按时间过滤。
     auto_resume_max_age_s: int = 86400
+    #: 上一进程未 settle（疑似崩溃循环）时的策略。
+    auto_resume_unsettled: Literal["off", "ask", "resume"] = "ask"
+    #: 启动后多久算稳定运行。
+    auto_resume_settle_ms: int = 60000
+    #: 同时恢复多少个会话。
+    auto_resume_concurrency: int = 2
+    #: 恢复卡一次最多列多少项。
+    auto_resume_selection_limit: int = 10
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     allow_bash_sandbox: bool = True
@@ -1403,6 +1619,10 @@ class Plugin(PluginBase):
         self._runs_by_request: dict[str, _TurnStream] = {}
         #: 收件箱派发器：会话空闲时由网关自己开下一轮。
         self._runner = SessionRunner(self)
+        #: 重启恢复：marker + settle + 恢复卡。
+        self._auto_resume = AutoResumeService(self)
+        #: 人工 /chat/stop 的 request_id：turn.end 时据此删掉 marker。
+        self._user_stops: set[str] = set()
         self._stopping = False
         #: 会话同步流的等待器：写入后 set 全部，订阅者自己从库里读增量。
         #: 用 Event 而不是 per-client 队列——慢客户端只会变慢，不会丢帧。
@@ -1456,9 +1676,12 @@ class Plugin(PluginBase):
         ctx.events.subscribe("context.compacted", self._on_context_compacted)
         # 进程重启对账：有 turn.context 没有 turn.end 的轮次补 interrupted
         self._reconcile_interrupted()
+        # 重启恢复：marker 扫描 + 恢复卡/自动续跑
+        await self._auto_resume.startup()
 
     async def teardown(self) -> None:
         self._stopping = True
+        await self._auto_resume.stop()
         tasks = [
             entry["task"]
             for entry in list(self._running.values())
@@ -1472,6 +1695,7 @@ class Plugin(PluginBase):
         self._running.clear()
         self._streams.clear()
         self._runs_by_request.clear()
+        self._user_stops.clear()
         self._pending.clear()
         self._resume_claims.clear()
         for events in self._waiters.values():
@@ -1500,17 +1724,12 @@ class Plugin(PluginBase):
         except Exception as exc:  # noqa: BLE001 - 对账失败不能挡住服务启动
             LOGGER.warning("启动对账查询失败：%s", exc)
             return
-        agent = getattr(self._ctx.runtime.config, "agent", None)
-        policy = str(getattr(agent, "auto_resume", "ask") or "ask")
-        max_age = int(getattr(agent, "auto_resume_max_age_s", 86400) or 0)
-        auto_resumed = 0
         for row in rows:
             session_id = str(row["session_id"])
             turn_id = str(row["turn_id"])
             if self.store.get_session(session_id) is None:
                 continue
             try:
-                had_assistant = self.store.turn_has_assistant(session_id, turn_id)
                 request_id = turn_id.rsplit(":", 1)[-1]
                 items = [Item(**entry) for entry in self.store.turn_items(session_id, turn_id)]
                 dangling = pending_calls(items)
@@ -1623,20 +1842,6 @@ class Plugin(PluginBase):
                     },
                 )
                 LOGGER.info("启动对账：%s/%s 标记为 interrupted", session_id, turn_id)
-                if (
-                    policy == "resume"
-                    and not had_assistant
-                    and auto_resumed < 3
-                    and _recent_enough(str(row.get("created_at") or ""), max_age)
-                ):
-                    # 对齐 DSH 的 session-auto-resume：不重放半截流/工具，而是排一条
-                    # 「重启了，请检查工具结果后继续」的新用户消息，由 runner 开新轮。
-                    self.store.enqueue_inbox(
-                        session_id=session_id, target="next_turn", text=RESUME_NOTICE
-                    )
-                    self._runner.kick(session_id)
-                    auto_resumed += 1
-                    LOGGER.info("自动续跑：%s/%s", session_id, turn_id)
             except Exception as exc:  # noqa: BLE001 - 单轮失败不影响其他轮
                 LOGGER.warning("启动对账写入失败 %s/%s：%s", session_id, turn_id, exc)
 
@@ -2909,6 +3114,8 @@ class Plugin(PluginBase):
             if task is None or task.done():
                 self._running.pop(session_id, None)
                 return {"stopped": False, "session_id": session_id, "request_id": request_id}
+            if request_id:
+                self._user_stops.add(str(request_id))
             task.cancel()
             # 对齐 DSH 的 keepInbox：停止只取消当前轮，剩下的排队消息等下一次用户动作
             self._runner.pause(session_id)
@@ -2995,6 +3202,30 @@ class Plugin(PluginBase):
             )
             return ResumeClaimOut(call_id=call_id, turn_id="", claim_token=token)
 
+        @router.get(
+            "/auto-resume",
+            response_model=AutoResumeOut,
+            summary="重启恢复卡（挂起会话列表与历史报告）",
+        )
+        async def get_auto_resume(request: Request) -> AutoResumeOut:
+            del request
+            return AutoResumeOut(**self._auto_resume.snapshot())
+
+        @router.post(
+            "/auto-resume/decide",
+            response_model=AutoResumeOut,
+            summary="重启恢复卡：继续/忽略选中的会话",
+            responses=ERROR_RESPONSES,
+        )
+        async def decide_auto_resume(
+            request: Request, body: AutoResumeDecideIn
+        ) -> AutoResumeOut:
+            del request
+            result = await self._auto_resume.decide(
+                resume=body.resume, dismiss=body.dismiss
+            )
+            return AutoResumeOut(**result)
+
         @router.get("/plugins", response_model=PluginListOut, summary="插件列表")
         async def list_plugins(request: Request) -> PluginListOut:
             return PluginListOut(items=[PluginInfoOut(**info) for info in runtime.plugin_infos()])
@@ -3077,6 +3308,10 @@ class Plugin(PluginBase):
                 stall_stop_rounds=agent.stall_stop_rounds,
                 auto_resume=agent.auto_resume,
                 auto_resume_max_age_s=agent.auto_resume_max_age_s,
+                auto_resume_unsettled=agent.auto_resume_unsettled,
+                auto_resume_settle_ms=agent.auto_resume_settle_ms,
+                auto_resume_concurrency=agent.auto_resume_concurrency,
+                auto_resume_selection_limit=agent.auto_resume_selection_limit,
                 command_timeout_s=agent.command_timeout_s,
                 max_output_chars=agent.max_output_chars,
                 allow_bash_sandbox=agent.allow_bash_sandbox,
@@ -3912,30 +4147,26 @@ class Plugin(PluginBase):
         # 终止状态：轨迹事件缺席（取消/异常打断）时用它补一条 turn.end
         last_finish: str | None = None
         saw_error = False
-        #: 推理分片先攒着，按轮合并成一条 `reasoning.done` 再落库（对齐 DSH 的
-        #: compact stream：保留全文，但不为每个 token 写一行）。
-        reasoning_parts: list[str] = []
-        reasoning_seq: int | None = None
+        #: 一次模型尝试的 delta 打包成 compact records（对齐 DSH 的
+        #: AssistantStreamAccumulator：dt[] + texts[]/args[]，无损）。
+        packer = StreamPacker()
 
-        def flush_reasoning() -> None:
-            nonlocal reasoning_seq
-            if not reasoning_parts:
+        def flush_stream() -> None:
+            records = packer.snapshot()
+            if not records:
                 return
-            text = "".join(reasoning_parts)
-            reasoning_parts.clear()
-            seq = reasoning_seq or 0
-            reasoning_seq = None
+            seq = packer.first_seq or 0
+            packer.clear()
             store.append_event(
                 session_id=session_id,
                 turn_id=turn_id,
                 seq=seq,
-                type="reasoning.done",
+                type="assistant.stream",
                 payload={
-                    "type": "reasoning.done",
-                    "seq": seq,
+                    "type": "assistant.stream",
                     "request_id": request_id,
-                    "text": text,
-                    "coalesced": True,
+                    "start_seq": seq,
+                    "records": records,
                 },
             )
 
@@ -3965,23 +4196,17 @@ class Plugin(PluginBase):
                     wrote_context = True
                     write_context()
                 ev_type = str(getattr(ev, "type", "unknown"))
-                if ev_type == "reasoning.delta":
-                    if reasoning_seq is None:
-                        reasoning_seq = int(getattr(ev, "seq", 0) or 0)
-                    reasoning_parts.append(str(getattr(ev, "text", "") or ""))
+                if ev_type in ("text.delta", "reasoning.delta", "tool_call.delta"):
+                    # 实时通道照常发 delta；落库只留一条无损 compact stream。
+                    packer.push(ev, time.time_ns() // 1_000_000)
                     yield ev
                     continue
-                if ev_type == "tool_call.delta":
-                    # 工具参数的分片只在实时通道里有意义；落库由 tool_call.done
-                    # 带完整参数，避免每个分片一行。
+                if ev_type in ("text.done", "reasoning.done"):
+                    # done 只是实时通道的收尾；正文/推理已在 compact records 里。
                     yield ev
                     continue
-                if ev_type == "reasoning.done" and reasoning_parts:
-                    # 用攒下来的全文替代厂商的 done，避免重复两份。
-                    flush_reasoning()
-                    yield ev
-                    continue
-                flush_reasoning()
+                if ev_type in ("end", "error"):
+                    flush_stream()
                 if ev.type == "end":
                     last_finish = ev.finish_reason
                 elif ev.type == "error":
@@ -3997,7 +4222,7 @@ class Plugin(PluginBase):
         finally:
             if not wrote_context:
                 write_context()
-            flush_reasoning()
+            flush_stream()
             pending = self._pending.get(request_id) or {}
             # 轨迹事件已由 _on_turn_event 逐条落库；只有写入失败的才在这里补。
             self._flush_trajectory(pending)
@@ -4042,6 +4267,25 @@ class Plugin(PluginBase):
         if pending is None:
             return
         event_type = TURN_EVENT_TYPES.get(name, name)
+        session_id = str(pending["session_id"])
+        turn_id = str(pending["turn_id"])
+        if event_type == "turn.start":
+            session = self.store.get_session(session_id)
+            self.store.set_resume_marker(
+                session_id=session_id,
+                turn_id=turn_id,
+                title=str((session or {}).get("title") or ""),
+            )
+        elif event_type == "turn.end":
+            status = str(payload.get("status") or "")
+            request_id = str(payload.get("request_id") or turn_id.rsplit(":", 1)[-1])
+            if status in ("completed", "failed"):
+                self.store.delete_resume_marker(session_id)
+            elif status == "cancelled":
+                # /chat/stop 是用户主动停：删 marker；进程 dispose/停机则保留
+                if request_id in self._user_stops:
+                    self._user_stops.discard(request_id)
+                    self.store.delete_resume_marker(session_id)
         pending.setdefault("trajectory_pending", []).append(
             {"type": event_type, "payload": payload}
         )

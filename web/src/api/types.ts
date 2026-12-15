@@ -354,6 +354,31 @@ export interface AgentSettingsResponse {
   auto_approve: string[]
 }
 
+/** GET/POST /api/v1/auto-resume：重启恢复卡。 */
+export interface AutoResumeItem {
+  session_id: string
+  title: string
+  status: 'awaiting-decision' | 'queued' | 'resuming' | 'resumed' | 'failed' | 'dismissed'
+  error?: string | null
+  error_code?: string | null
+}
+
+export interface AutoResumeRun {
+  id: string
+  started_at: string
+  previous_settled: boolean
+  closed_at?: string | null
+  items: AutoResumeItem[]
+}
+
+export interface AutoResumeResponse {
+  previous_run: { id: string; started_at: string; previous_settled: boolean } | null
+  items: AutoResumeItem[]
+  total: number
+  selection_limit: number
+  earlier_runs: AutoResumeRun[]
+}
+
 /** GET /api/v1/settings/raw 的响应：配置文件原文（已脱敏）。 */
 export interface SettingsRaw {
   path: string
@@ -574,6 +599,31 @@ export interface TextDeltaEvent {
   text: string
 }
 
+/** DSH 风格无损 compact stream：dt[] 保留分片间隔，texts[]/args[] 保留原文。 */
+export type AssistantStreamRecord =
+  | {
+      type: 'text-chunks' | 'reasoning-chunks'
+      time0: number
+      index: number
+      dt: number[]
+      texts: string[]
+    }
+  | {
+      type: 'tool-call-chunks'
+      time0: number
+      index: number
+      dt: number[]
+      id: string
+      name?: string
+      args: string[]
+    }
+
+export interface AssistantStreamEvent {
+  request_id?: string
+  start_seq?: number
+  records: AssistantStreamRecord[]
+}
+
 export interface ToolCallDeltaEvent {
   call_id: string
   name: string
@@ -648,6 +698,7 @@ export interface MemoryUpdatedEvent {
 /** 解码后的事件，按 type 区分。 */
 export type StreamEvent =
   | { type: 'session.started'; data: SessionStartedEvent }
+  | { type: 'assistant.stream'; data: AssistantStreamEvent }
   | { type: 'text.delta'; data: TextDeltaEvent }
   | { type: 'reasoning.delta'; data: TextDeltaEvent }
   | { type: 'tool_call.delta'; data: ToolCallDeltaEvent }

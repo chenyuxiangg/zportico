@@ -544,6 +544,156 @@ class SessionStore:
             )
         return items
 
+    # ---------- 自动续跑（对齐 DSH session-auto-resume） ----------
+
+    def set_resume_marker(
+        self, *, session_id: str, turn_id: str, title: str = ""
+    ) -> None:
+        now = utcnow_iso()
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO session_auto_resume"
+                " (session_id, turn_id, title, opened_at, awaiting_decision)"
+                " VALUES (?, ?, ?, ?, 0)"
+                " ON CONFLICT(session_id) DO UPDATE SET"
+                " turn_id=excluded.turn_id, title=excluded.title,"
+                " opened_at=excluded.opened_at, awaiting_decision=0",
+                (session_id, turn_id, title, now),
+            )
+
+    def update_resume_marker_title(self, session_id: str, title: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE session_auto_resume SET title = ? WHERE session_id = ?",
+                (title, session_id),
+            )
+
+    def delete_resume_marker(self, session_id: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "DELETE FROM session_auto_resume WHERE session_id = ?", (session_id,)
+            )
+
+    def set_resume_marker_decision(self, session_id: str, awaiting: bool) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE session_auto_resume SET awaiting_decision = ? WHERE session_id = ?",
+                (1 if awaiting else 0, session_id),
+            )
+
+    def list_resume_markers(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM session_auto_resume ORDER BY opened_at ASC"
+        ).fetchall()
+        return [
+            {
+                "session_id": row["session_id"],
+                "turn_id": row["turn_id"],
+                "title": row["title"],
+                "opened_at": row["opened_at"],
+                "awaiting_decision": bool(row["awaiting_decision"]),
+            }
+            for row in rows
+        ]
+
+    def has_user_cancel(self, session_id: str, request_id: str) -> bool:
+        """这台会话里是否有人工 `/chat/stop` 留下的 turn.cancelled。"""
+        row = self._conn.execute(
+            "SELECT 1 FROM session_events WHERE session_id = ? AND type = 'turn.cancelled'"
+            " AND json_extract(payload_json, '$.request_id') = ? LIMIT 1",
+            (session_id, request_id),
+        ).fetchone()
+        return row is not None
+
+    def get_resume_marker(self, session_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM session_auto_resume WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "session_id": row["session_id"],
+            "turn_id": row["turn_id"],
+            "title": row["title"],
+            "opened_at": row["opened_at"],
+            "awaiting_decision": bool(row["awaiting_decision"]),
+        }
+
+    def get_meta(self, key: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT value FROM auto_resume_meta WHERE key = ?", (key,)
+        ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO auto_resume_meta (key, value) VALUES (?, ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    def create_resume_run(
+        self,
+        *,
+        run_id: str,
+        started_at: str,
+        previous_settled: bool,
+        items: list[dict[str, Any]],
+    ) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO auto_resume_runs"
+                " (id, started_at, previous_settled, items_json)"
+                " VALUES (?, ?, ?, ?)",
+                (
+                    run_id,
+                    started_at,
+                    1 if previous_settled else 0,
+                    json.dumps(items, ensure_ascii=False),
+                ),
+            )
+
+    def update_resume_run(
+        self,
+        run_id: str,
+        *,
+        items: list[dict[str, Any]] | None = None,
+        closed_at: str | None = None,
+    ) -> None:
+        fields = []
+        params: list[Any] = []
+        if items is not None:
+            fields.append("items_json = ?")
+            params.append(json.dumps(items, ensure_ascii=False))
+        if closed_at is not None:
+            fields.append("closed_at = ?")
+            params.append(closed_at)
+        if not fields:
+            return
+        params.append(run_id)
+        with self._conn:
+            self._conn.execute(
+                f"UPDATE auto_resume_runs SET {', '.join(fields)} WHERE id = ?",
+                params,
+            )
+
+    def list_resume_runs(self, *, limit: int = 10) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM auto_resume_runs ORDER BY started_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "started_at": row["started_at"],
+                "previous_settled": bool(row["previous_settled"]),
+                "closed_at": row["closed_at"],
+                "items": json.loads(row["items_json"] or "[]"),
+            }
+            for row in rows
+        ]
+
     # ---------- 收件箱（对齐 DSH inbox） ----------
 
     def enqueue_inbox(

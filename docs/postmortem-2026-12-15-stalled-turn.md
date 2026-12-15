@@ -93,7 +93,7 @@
 
 | DSH 机制 | ZPortico 对应实现 |
 |---|---|
-| `assistant/message` 内嵌 compact stream（`text-chunks`/`reasoning-chunks`/`tool-call-chunks` 数组） | `reasoning.delta` 按轮合并成 `reasoning.done`；`tool_call.delta` 不落库，靠 `tool_call.done` 带完整参数 |
+| `assistant/message` 内嵌 compact stream（`text-chunks`/`reasoning-chunks`/`tool-call-chunks`，`dt[] + texts[]/args[]`） | 每轮一条 `assistant.stream`，三类 delta 全部打包，`dt[]` 保留每个分片的毫秒间隔；实时 SSE 仍逐片下发 |
 | `turn/step/tool` 边界事件按发生提交 | `_on_turn_event` 改为逐条 `append_event`，`/events` 生成中可见步骤 |
 | `interruptedTurnClosers`：补 error tool result、`step/end`、`turn/end{interrupted}` | 启动对账补 `function_call_output`（已开始→结果未知；未开始→未开始）、`step.end`、`turn.end` |
 | `session-auto-resume`：marker + 策略 + 续跑消息（不重放半截流/工具） | `agent.auto_resume=off/ask/resume`：对账后按策略排一条续跑 user 消息，由 runner 开新轮 |
@@ -117,12 +117,12 @@
 2. ~~**把「只读」变成可见指标**~~ ✅ **已实现**：管线每轮发 `turn.progress`（不落库，避免加剧事件膨胀），`/status.progress` 暴露 `round/tool_calls/written_files/created_files/stall_rounds/elapsed_ms`；前端顶部实时显示「第 n 回合 · 工具 m 次 · 已改 x 个文件 · 连续无进展 k 回合」。
 3. ~~**步骤事件实时落库**~~ ✅ **已实现**：`turn.start/step.start/tool.call/tool.result` 改为逐条落库，生成中 `/events` 就能看到步骤；token 分片走 compact，不再一 token 一行。
 4. ~~**系统提示词补两条硬规则**~~ ✅ **已随 P0 下发**：`tool:bash` 的「不要用 cat/sed/head/tail 打印整文件」与 `tool:read` 的「同一文件不要反复整读」已经进入实际请求。
-5. ~~**事件保留策略**~~ ✅ **已实现 compact-on-write（对齐 DSH）**：`reasoning.delta` 按轮合并成一条 `reasoning.done`（保留全文与首帧 seq，`coalesced: true`）；`tool_call.delta` 只走实时通道，落库靠带完整参数的 `tool_call.done`；`turn/step/tool` 轨迹事件改为逐条落库（生成中可见）。`text.delta` 仍逐条（这个会话只有 3k 行/2MB，暂不动）。旧库不会自动缩，需要一次迁移/VACUUM。
+5. ~~**事件保留策略**~~ ✅ **已实现无损 compact-on-write（对齐 DSH）**：每轮模型尝试把 `text.delta`/`reasoning.delta`/`tool_call.delta` 打包成一条 `assistant.stream`，记录 `dt[] + texts[]/args[]`，原始分片边界与时间间隔都可展开；实时 SSE 仍逐片下发。旧库用 `scripts/compact-session-events.py` 迁移（`--backup --vacuum`），迁移后旧 delta 行删除、文件空间回收。
 6. ~~**bash heredoc / 脚本写文件无法识别**~~ ✅ **已识别（2026-12-15）**：bash 执行前后各拍一次工作区快照（size/mtime），diff 出修改/新增/删除并写进 `meta`；写文件、新建文件都会计入停滞看门狗的「进度」，命令文本启发式只作为快照不可用时的兜底。提示词也明确要求「不要用重定向/heredoc 改工作区文件，改用 write/edit」。真正「禁止」写入需要 overlayfs/文件审计，未做。
 
 ### P2（后续）
 
-1. ~~**持久化 job**~~ ✅ **已实现 turn 级自动续跑（对齐 DSH 的 session-auto-resume）**：`agent.auto_resume = off | ask | resume`；重启对账时先补未完成工具调用的 error result（已开始 → outcome unknown，未开始 → not started），再按策略排一条「服务端在上一轮执行中被重启，请检查工具结果后继续」的新 user 消息，由 runner 开新轮。**不重放半截流、不重放已执行工具**；默认 `ask`，只处理 `auto_resume_max_age_s`（默认 24h）内的中断轮，最多 3 个。
+1. ~~**持久化 job**~~ ✅ **已实现 turn 级自动续跑（对齐 DSH 的 session-auto-resume 全量）**：`session_auto_resume` marker（turn.start 写入 / turn.end 删除）、`settled` 标志（区分普通重启与崩溃循环）、`off | ask | resume` 策略、`unsettled` 策略、恢复卡（`GET/POST /auto-resume` + Web 卡片）、`auto_resume_concurrency` 并发限制、每次重启的报告持久化。恢复方式是补工具 error result + 关轮 + 排一条新 user 消息开新轮；**不重放半截流、不重放已执行工具**。
 2. **跨端恢复**：iOS 原生客户端复用 `/status` + 同步流 + `running_turn_start_seq`，不再各自实现一套。
 3. **成本可视化**：`/status` 带当前轮已花 token/费用，掉线时在通知里提示「后台仍在跑，按掉线预算」。
 
@@ -138,8 +138,9 @@
 - bash 用 heredoc 新建/修改文件时，工具结果 `meta.created_files/changed_files` 能识别，并计入进度（不依赖命令文本）。
 - 生成中 `/status.progress` 有 `round/tool_calls/written_files/stall_rounds`，前端顶部实时显示；事件流保留推理审计（按轮合并），step 边界逐条落库。
 - 生成中 `GET /events` 已能看到 `turn.start/step.start`（不再等轮末）。
-- 推理分片按轮合并成一条 `reasoning.done`，`tool_call.delta` 不再落库；`tool_call.done` 仍保留完整参数。
+- 每轮只落一条 `assistant.stream`，`text/reasoning/tool_call` 三类 delta 都带 `dt[] + texts[]/args[]`，`expand_stream_records` 能还原每个原始分片与时间。
 - 重启后：悬空工具调用补 `function_call_output`（已开始→结果未知、未开始→未开始），并有 `step.end`/`turn.end{interrupted}`；`auto_resume=resume` 时自动排一条续跑消息开新轮。
+- 重启恢复卡：marker 残留时 `GET /auto-resume` 列出会话；`ask` 下 `POST /auto-resume/decide` 才会续跑；`resume` 直接排队；`settled=0`（崩溃循环）时走 `auto_resume_unsettled`。
 - 全量 `pytest`、`ruff`、`tsc`、`vitest`、`build` 通过；Playwright 按 AGENTS.md 跑（无浏览器则注明未跑）。
 
 ## 7. 本次实现的边界与遗留
@@ -147,4 +148,6 @@
 - 掉线不设 TTL 是用户明确选择；停滞看门狗会在连续 24 个无进展回合（第 12 回合先提醒）后停下，但**这 24 个回合本身仍会消耗 token**；阈值可调，`stall_reminder_rounds=0` 可关闭。
 - 进程崩溃仍会丢内存中的轮次与半截流；现在做的是 **turn 级**自动续跑：补工具 error result、关轮、再排一条续跑消息，不重放已执行的工具。真正的「从第 N 步精确续跑」仍需持久化 job + 工具幂等，未做。
 - 慢读者会被踢掉（>1024 帧积压），需要靠同步流补齐；这是用「不阻塞生成」换「极端慢网可能丢一段 POST 流」。
-- 新写入已按 compact 方式落库（推理按轮合并、工具参数分片不落库），但**已有的 1.8 GB 不会自动缩**：旧行还在，SQLite 删行也只回收页；需要一次迁移 + `VACUUM` 才能降文件大小。
+- 新写入已按**无损 compact** 落库；已有 1.8 GB 需要一次性迁移：
+  `PYTHONPATH=src .venv/bin/python scripts/compact-session-events.py --db <api_v1.db> --backup --vacuum`。
+  迁移会删旧 delta 行并替换为 `assistant.stream`；先停服务、先 dry-run。

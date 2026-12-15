@@ -320,6 +320,15 @@ class SettingsWriter:
         auto_age = int(cleaned.get("auto_resume_max_age_s") if cleaned.get("auto_resume_max_age_s") is not None else 86400)
         if auto_age < 0:
             raise SettingsError("auto_resume_max_age_s 必须是 0（不按时间过滤）或正整数")
+        settle_ms = int(cleaned.get("auto_resume_settle_ms") if cleaned.get("auto_resume_settle_ms") is not None else 60000)
+        if settle_ms < 0:
+            raise SettingsError("auto_resume_settle_ms 必须是 0 或正整数")
+        concurrency = int(cleaned.get("auto_resume_concurrency") if cleaned.get("auto_resume_concurrency") is not None else 2)
+        if concurrency < 1:
+            raise SettingsError("auto_resume_concurrency 至少为 1")
+        selection = int(cleaned.get("auto_resume_selection_limit") if cleaned.get("auto_resume_selection_limit") is not None else 10)
+        if selection < 1:
+            raise SettingsError("auto_resume_selection_limit 至少为 1")
 
 
         raw = self._read_yaml(self._config_path)

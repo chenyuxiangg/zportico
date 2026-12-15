@@ -219,6 +219,32 @@ describe('streamReducer', () => {
     })
     expect(state.text).toBe('你好')
   })
+
+  it('assistant.stream 展开无损 compact records', () => {
+    const state = applyEvent(initialStreamState, {
+      type: 'assistant.stream',
+      data: {
+        request_id: 'req_1',
+        start_seq: 3,
+        records: [
+          { type: 'text-chunks', time0: 1, index: 0, dt: [2], texts: ['你', '好'] },
+          { type: 'reasoning-chunks', time0: 4, index: 0, dt: [], texts: ['想'] },
+          {
+            type: 'tool-call-chunks',
+            time0: 5,
+            index: 1,
+            dt: [1],
+            id: 'c1',
+            name: 'bash',
+            args: ['{"comm', 'and":"ls"}'],
+          },
+        ],
+      },
+    })
+    expect(state.text).toBe('你好')
+    expect(state.reasoning).toBe('想')
+    expect(state.tools[0]).toMatchObject({ call_id: 'c1', name: 'bash', arguments: '{"command":"ls"}' })
+  })
 })
 
 it('tool.start 把工具标记为 running，结果后收敛', () => {

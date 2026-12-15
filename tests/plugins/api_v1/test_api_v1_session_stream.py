@@ -17,6 +17,7 @@ import pytest
 
 from portico.kernel.app import create_app
 from portico.kernel.harness import FakeLLMProvider
+from portico.kernel.stream_compact import expand_stream_records
 from portico.kernel.types import StreamEvent, Usage
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -80,6 +81,18 @@ def parse_frames(raw: bytes) -> list[dict]:
     return frames
 
 
+def stream_text(frames: list[dict]) -> str:
+    """同步流里的正文来自 assistant.stream；从 compact records 展开。"""
+    text = ""
+    for frame in frames:
+        if frame.get("event") != "assistant.stream":
+            continue
+        for chunk in expand_stream_records(frame["data"].get("records") or []):
+            if chunk["type"] == "text.delta":
+                text += chunk["text"]
+    return text
+
+
 async def test_stream_replays_by_cursor_and_resumes(client):
     http, _ = client
     session = (await http.post("/api/v1/sessions", json={})).json()
@@ -96,7 +109,7 @@ async def test_stream_replays_by_cursor_and_resumes(client):
     assert frames[0]["event"] == "stream.ready"
     ids = [int(f["id"]) for f in frames[1:]]
     assert ids == sorted(ids) and len(set(ids)) == len(ids)
-    assert "".join(f["data"].get("text", "") for f in frames if f["event"] == "text.delta") == "你好"
+    assert stream_text(frames) == "你好"
 
     # 从中间续接：只拿到游标之后的事件，正文不重复
     mid = ids[len(ids) // 2]
@@ -107,7 +120,7 @@ async def test_stream_replays_by_cursor_and_resumes(client):
     ).content
     tail = parse_frames(raw)
     assert all(int(f["id"]) > mid for f in tail[1:])
-    assert "".join(f["data"].get("text", "") for f in tail if f["event"] == "text.delta") == ""
+    assert stream_text(tail) == ""
 
 
 async def test_stream_ready_reports_cursor_and_types_filter(client):

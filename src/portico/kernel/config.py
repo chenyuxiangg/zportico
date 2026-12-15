@@ -111,6 +111,14 @@ class AgentConfig(BaseModel):
     auto_resume: Literal["off", "ask", "resume"] = "ask"
     #: 只自动续跑最近这么多秒内开始的中断轮；0 = 不按时间过滤。
     auto_resume_max_age_s: int = 86400
+    #: 上一进程在 settleMs 内就退出（疑似崩溃循环）时使用的策略。
+    auto_resume_unsettled: Literal["off", "ask", "resume"] = "ask"
+    #: 进程启动后多久算「稳定运行」；用于区分普通重启与崩溃循环。
+    auto_resume_settle_ms: int = 60000
+    #: 同时恢复多少个会话。
+    auto_resume_concurrency: int = 2
+    #: 恢复卡一次最多列多少个未决会话。
+    auto_resume_selection_limit: int = 10
     command_timeout_s: int = 120
     max_output_chars: int = 20000
     #: zgraph-tool-exec 辅助二进制路径；留空走 PATH，找不到则 fail-closed。

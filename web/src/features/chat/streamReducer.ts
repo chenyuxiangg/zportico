@@ -182,6 +182,31 @@ export function applyEvent(state: StreamState, event: StreamEvent): StreamState 
         generationId: event.data.generation_id ?? state.generationId,
       }
 
+    case 'assistant.stream': {
+      // 同步通道补历史时拿到的是无损 compact stream：一次把这一轮的分片展开。
+      let text = state.text
+      let reasoning = state.reasoning
+      let tools = state.tools
+      for (const record of event.data.records ?? []) {
+        if (record.type === 'text-chunks') {
+          text += record.texts.join('')
+        } else if (record.type === 'reasoning-chunks') {
+          reasoning += record.texts.join('')
+        } else if (record.type === 'tool-call-chunks') {
+          for (const chunk of record.args) {
+            const existing = tools.find((tool) => tool.call_id === record.id)
+            tools = upsertTool(tools, {
+              call_id: record.id,
+              name: record.name ?? existing?.name ?? '',
+              arguments: (existing?.arguments ?? '') + chunk,
+              requires_approval: existing?.requires_approval ?? false,
+            })
+          }
+        }
+      }
+      return { ...state, status: 'streaming', text, reasoning, tools }
+    }
+
     case 'text.delta':
       return { ...state, status: 'streaming', text: state.text + (event.data.text ?? '') }
 

@@ -24,6 +24,7 @@ import {
   clampSidebarWidth,
 } from '../../lib/layout'
 import { useViewportWidth } from '../../lib/useViewportWidth'
+import { AutoResumeCard } from './AutoResumeCard'
 import { Composer } from './Composer'
 import { GraphPanel } from './GraphPanel'
 import { TrajectoryView } from './TrajectoryView'
@@ -1023,6 +1024,7 @@ export function ChatPage() {
 
   return (
     <div className="flex h-dvh w-full overflow-hidden bg-bg text-ink">
+      <AutoResumeCard />
       {sidebarOpen && isMobile ? (
         <div className="fixed inset-0 z-40">
           <button

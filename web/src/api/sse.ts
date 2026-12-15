@@ -6,6 +6,7 @@
  */
 
 import type {
+  AssistantStreamEvent,
   CitationEvent,
   DoneEvent,
   ErrorEvent,
@@ -153,6 +154,8 @@ export function decodeFrame(frame: SSEFrame): StreamEvent | null {
   switch (frame.event) {
     case 'session.started':
       return { type: 'session.started', data: data as unknown as SessionStartedEvent }
+    case 'assistant.stream':
+      return { type: 'assistant.stream', data: data as unknown as AssistantStreamEvent }
     case 'text.delta':
       return { type: 'text.delta', data: data as unknown as TextDeltaEvent }
     case 'reasoning.delta':
