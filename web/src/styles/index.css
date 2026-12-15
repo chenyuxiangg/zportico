@@ -388,6 +388,40 @@ select:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
+/* ============ 一次性提示条：渐显 / 渐隐 ============
+   组件见 web/src/features/chat/NoticeBar.tsx，时序常量见 noticeTiming.ts。
+   只动 opacity + transform（不动 layout，避免下面的内容跟着抖两下），
+   时长 160ms ≤ 设计规范的 200ms；reduced-motion 由上面全局规则压到 0.01ms。 */
+.ade-notice {
+  animation: ade-notice-in 160ms ease-out both;
+}
+
+.ade-notice-leaving {
+  animation: ade-notice-out 200ms ease-out both;
+}
+
+@keyframes ade-notice-in {
+  from {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ade-notice-out {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+}
+
 /* ============ 移动端（<768px，设计 §4.7） ============ */
 
 .ade-safe-bottom {

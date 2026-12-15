@@ -33,6 +33,8 @@ import { MessageList } from './MessageList'
 import { mergeEarlierMessages } from './messagePaging'
 import { ModelMenu } from './ModelMenu'
 import { messageText } from './MessageBubble'
+import { NoticeBar } from './NoticeBar'
+import { useTransientNotice } from './useTransientNotice'
 import { RightPanel } from './RightPanel'
 import { ResizeHandle } from './ResizeHandle'
 import { SessionOverridePanel } from './SessionOverridePanel'
@@ -90,12 +92,14 @@ export function ChatPage() {
   const setDraft = useUiStore((state) => state.setDraft)
 
   const [restError, setRestError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<string | null>(null)
+  // 一次性提示（同步结果、续行开关、停止请求…）：渐显→保持→渐隐→自动消失。
+  // 生命周期在 NoticeBar 里推进，这里只持有「当前是哪一条 + 自增 id」。
+  const [notice, setNotice] = useTransientNotice()
   // 从后台回来时强制重订阅同步流（从这一轮开头重放）。
   const [syncResyncKey, setSyncResyncKey] = useState(0)
   const localStreamingRef = useRef(false)
+  const [syncNotice, setSyncNotice] = useTransientNotice()
   // 生成期间用户发的消息进服务端收件箱（落库、刷新不丢），由网关自己派出。
-  const [syncNotice, setSyncNotice] = useState<string | null>(null)
   const [pendingUser, setPendingUser] = useState<string | null>(null)
   const [view, setView] = useState<MainView>(() => {
     // ?view=events|usage 深链（验收/分享用）
@@ -1152,9 +1156,8 @@ export function ChatPage() {
               </div>
             ) : null}
             {notice ? (
-              <div role="status" className="border-b border-line bg-surface-2 px-4 py-1.5 text-13 text-ok">
-                {notice}
-              </div>
+              // key=id：同一句提示再次触发也会重新渐显（文案相同但 id 不同）
+              <NoticeBar key={notice.id} text={notice.text} onDismiss={() => setNotice(null)} />
             ) : null}
             {inboxItems.length > 0 ? (
               <div
@@ -1284,9 +1287,11 @@ export function ChatPage() {
               </button>
             ) : null}
             {syncNotice ? (
-              <div role="status" className="border-b border-line bg-surface-2 px-4 py-1.5 text-13 text-ok">
-                {syncNotice}
-              </div>
+              <NoticeBar
+                key={syncNotice.id}
+                text={syncNotice.text}
+                onDismiss={() => setSyncNotice(null)}
+              />
             ) : null}
             {healthHint ? (
               <p className="border-b border-line bg-surface px-4 py-1 text-[11px] text-warn">{healthHint}</p>

@@ -19,7 +19,14 @@ test('创建项目并同步主仓', async ({ page }) => {
   const sync = page.getByRole('button', { name: `同步项目 ${name} 的代码` })
   await expect(sync).toBeVisible()
   await sync.click()
-  await expect(page.getByRole('status')).toContainText('项目已同步到')
+  const notice = page.getByRole('status').filter({ hasText: '项目已同步到' })
+  await expect(notice).toBeVisible()
+  await expect(notice).toContainText('新建会话使用新基线')
+  // 渐显动画挂在 .ade-notice 上（web/src/styles/index.css）：确认走的是新提示条
+  await expect(notice).toHaveClass(/ade-notice/)
+  // 提示条是一次性的：渐显 → 保持 → 渐隐 → 自动消失（见 NoticeBar/noticeTiming.ts）。
+  // 以前它会一直挂在页面顶部，只能被下一次操作顶掉。
+  await expect(notice).toBeHidden({ timeout: 20_000 })
 })
 
 test('项目 Agent 配置：在项目名旁编辑 AGENTS.md 并立即保存', async ({ page }) => {
