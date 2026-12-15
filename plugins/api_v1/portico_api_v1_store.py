@@ -120,6 +120,19 @@ def _item_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _inbox_items(row: sqlite3.Row) -> list[dict[str, Any]] | None:
+    """收件箱条目里存的完整 items（迁移 012 之前的老行没有这一列）。"""
+    keys = row.keys()
+    raw = row["items_json"] if "items_json" in keys else None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    return data if isinstance(data, list) else None
+
+
 def _event_dict(row: sqlite3.Row) -> dict[str, Any]:
     keys = row.keys()
     raw_stream = row["stream_seq"] if "stream_seq" in keys else None
@@ -702,9 +715,18 @@ class SessionStore:
     # ---------- 收件箱（对齐 DSH inbox） ----------
 
     def enqueue_inbox(
-        self, *, session_id: str, target: str, text: str
+        self,
+        *,
+        session_id: str,
+        target: str,
+        text: str,
+        items: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """把一条消息放进会话收件箱；返回落库后的条目。"""
+        """把一条消息放进会话收件箱；返回落库后的条目。
+
+        `items` 是完整的规范条目（带附件引用时不能只存 text，否则排队那一轮
+        的图片/文件会凭空消失）。派发时优先用 items，为 None 才退回 text。
+        """
         if target not in ("next_turn", "next_step"):
             raise InvalidRequest(f"未知的收件箱类别：{target}")
         now = utcnow_iso()
@@ -713,14 +735,23 @@ class SessionStore:
             (session_id,),
         ).fetchone()
         item_id = new_id("inbox")
+        payload = json.dumps(items, ensure_ascii=False) if items else None
         with self._conn:
             self._conn.execute(
-                "INSERT INTO session_inbox (id, session_id, target, text, seq, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (item_id, session_id, target, text, int(row["next"]), now),
+                "INSERT INTO session_inbox"
+                " (id, session_id, target, text, seq, created_at, items_json)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (item_id, session_id, target, text, int(row["next"]), now, payload),
             )
-        return {"id": item_id, "session_id": session_id, "target": target, "text": text,
-                "seq": int(row["next"]), "created_at": now}
+        return {
+            "id": item_id,
+            "session_id": session_id,
+            "target": target,
+            "text": text,
+            "seq": int(row["next"]),
+            "created_at": now,
+            "items": list(items) if items else None,
+        }
 
     def list_inbox(self, session_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
@@ -735,6 +766,7 @@ class SessionStore:
                 "text": row["text"],
                 "seq": int(row["seq"]),
                 "created_at": row["created_at"],
+                "items": _inbox_items(row),
             }
             for row in rows
         ]
@@ -757,6 +789,7 @@ class SessionStore:
             "text": row["text"],
             "seq": int(row["seq"]),
             "created_at": row["created_at"],
+            "items": _inbox_items(row),
         }
 
     def claim_all(self, session_id: str, *, target: str = "next_step") -> list[dict[str, Any]]:
@@ -773,8 +806,15 @@ class SessionStore:
                 (session_id, target),
             )
         return [
-            {"id": row["id"], "session_id": session_id, "target": target,
-             "text": row["text"], "seq": int(row["seq"]), "created_at": row["created_at"]}
+            {
+                "id": row["id"],
+                "session_id": session_id,
+                "target": target,
+                "text": row["text"],
+                "seq": int(row["seq"]),
+                "created_at": row["created_at"],
+                "items": _inbox_items(row),
+            }
             for row in rows
         ]
 

@@ -28,11 +28,20 @@ from dataclasses import field as dc_field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
+from urllib.parse import quote as _url_quote
+from urllib.parse import unquote as _url_unquote
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
+from portico_api_v1_attachments import (
+    INLINE_IMAGE_MIMES,
+    AttachmentStore,
+    Limits,
+    expand_items,
+    has_attachment_refs,
+)
 from portico_api_v1_graph import register_graph_routes
 from portico_api_v1_store import SessionStore, new_id, utcnow_iso
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
@@ -1073,6 +1082,8 @@ class InboxItemOut(BaseModel):
     text: str
     seq: int
     created_at: str
+    #: 完整的规范条目（排队时带了附件才有；老行没有）。
+    items: list[dict[str, Any]] | None = None
 
 
 class InboxListOut(BaseModel):
@@ -1447,6 +1458,52 @@ class FileDiffOut(BaseModel):
     truncated: bool = False
 
 
+def _attachment_out(session_id: str, row: dict[str, Any]) -> AttachmentOut:
+    """附件行 → 对外结构（带上浏览器可直接用的 url）。"""
+    return AttachmentOut(
+        **{key: row[key] for key in ("id", "session_id", "filename", "mime_type", "kind",
+                                     "size", "sha256", "created_at")},
+        url=f"{PREFIX}/sessions/{_url_quote(session_id)}/attachments/{_url_quote(row['id'])}",
+    )
+
+
+def _decode_filename(raw: str) -> str:
+    """请求头里的文件名走 RFC 5987 的 filename* 或百分号编码；两种都认。"""
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    if value.lower().startswith("utf-8''"):
+        return _url_unquote(value[7:])
+    return _url_unquote(value) if "%" in value else value
+
+
+def _quote_filename(name: str) -> str:
+    return _url_quote(name or "attachment")
+
+
+class AttachmentOut(BaseModel):
+    """一个已上传的附件（对齐 DSH 的 attachment）。"""
+
+    id: str
+    session_id: str
+    filename: str
+    mime_type: str
+    #: image / text / file：决定请求里怎么展开（data URL / 内联正文 / file 分段）。
+    kind: str
+    size: int
+    sha256: str = ""
+    created_at: str = ""
+    #: 浏览器可直接用的地址；图片才能内联显示，其它一律按下载处理。
+    url: str = ""
+
+
+class AttachmentListOut(BaseModel):
+    items: list[AttachmentOut] = Field(default_factory=list)
+    #: 限额（字节）：界面据此在选文件前就拦一次。
+    max_bytes: int = 0
+    max_inline_image_bytes: int = 0
+
+
 class TurnUsageOut(BaseModel):
     turn_id: str
     input_tokens: int = 0
@@ -1605,6 +1662,14 @@ class Config(BaseModel):
     max_page_size: int = 200
     default_session_limit: int = 20
     default_message_limit: int = 100
+    #: 附件限额（对齐 DSH 的 attachment）。上限按「单个文件」算，流式落盘时超了立刻中止。
+    attachment_max_mb: int = 32
+    #: 一次请求里内联图片的总预算：超出后旧图退化成占位文字（image-offload）。
+    attachment_image_budget_mb: int = 20
+    #: 文本附件内联进 prompt 的上限。
+    attachment_text_kb: int = 200
+    #: 非文本非图片附件（PDF 等）随请求上传的上限。
+    attachment_file_mb: int = 8
 
 
 class SessionRunner:
@@ -1651,7 +1716,9 @@ class SessionRunner:
                 if item is None:
                     return
                 try:
-                    await plugin._run_inbox_turn(session_id, item["text"])
+                    await plugin._run_inbox_turn(
+                        session_id, item["text"], item.get("items")
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - 一轮失败不该卡住队列
@@ -1763,6 +1830,8 @@ class Plugin(PluginBase):
         self._waiters: dict[str, set[asyncio.Event]] = {}
         #: resume 抢占：call_id → 抢到的设备标识（内存即可，进程重启后挂起轮本就要重新审批）。
         self._resume_claims: dict[str, str] = {}
+        #: 附件表与磁盘（setup 里按 storage.files 建）。
+        self._attachments: AttachmentStore | None = None
 
     # ---------- 生命周期 ----------
 
@@ -1784,6 +1853,8 @@ class Plugin(PluginBase):
             raise
         self._conn = conn
         self._store = SessionStore(conn)
+        # 附件：库里只存元数据，字节落在 storage.files 下（不进 content_json）。
+        self._attachments = AttachmentStore(conn, ctx.storage.files_dir())
         # 所有写入路径（事件、消息）都从这里广播，不需要逐个改调用点。
         self._store.on_append = self._notify_session
         agent_cfg = getattr(ctx.runtime.config, "agent", None)
@@ -1990,6 +2061,22 @@ class Plugin(PluginBase):
         if self._store is None:
             raise GatewayError("会话存储尚未初始化", code="not_ready", status=503)
         return self._store
+
+    @property
+    def attachments(self) -> AttachmentStore:
+        if self._attachments is None:
+            raise GatewayError("附件存储尚未初始化", code="not_ready", status=503)
+        return self._attachments
+
+    def _attachment_limits(self) -> Limits:
+        """配置里的 MB/KB 数字 → 字节限额（界面上的说明也走这一份）。"""
+        cfg: Config = self._ctx.config
+        return Limits(
+            max_bytes=max(1, cfg.attachment_max_mb) * 1024 * 1024,
+            max_inline_image_bytes=max(1, cfg.attachment_image_budget_mb) * 1024 * 1024,
+            inline_text_bytes=max(1, cfg.attachment_text_kb) * 1024,
+            max_inline_file_bytes=max(1, cfg.attachment_file_mb) * 1024 * 1024,
+        )
 
     def _default_model(self) -> str | None:
         routing = self._ctx.runtime.registry.routing()
@@ -2768,6 +2855,123 @@ class Plugin(PluginBase):
             )
             return FileDiffOut(**data)
 
+        # ---------- 附件（对齐 DSH 的 attachment） ----------
+        #
+        # 上传走「原始字节 + 头里带文件名」，不用 multipart：FastAPI 的 UploadFile
+        # 需要额外依赖 python-multipart，而这里要的只是「边收边落盘」。前端也不必
+        # 造 FormData，直接把 File 当 body 发过来即可。
+
+        @router.get(
+            "/sessions/{session_id}/attachments",
+            response_model=AttachmentListOut,
+            summary="会话附件列表",
+            responses=ERROR_RESPONSES,
+        )
+        async def list_attachments(
+            request: Request,
+            session_id: str,
+            limit: int = Query(default=100, ge=1, le=500),
+        ) -> AttachmentListOut:
+            del request
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            limits = self._attachment_limits()
+            rows = self.attachments.list(session_id)[:limit]
+            return AttachmentListOut(
+                items=[_attachment_out(session_id, row) for row in rows],
+                max_bytes=limits.max_bytes,
+                max_inline_image_bytes=limits.max_inline_image_bytes,
+            )
+
+        @router.post(
+            "/sessions/{session_id}/attachments",
+            response_model=AttachmentOut,
+            status_code=201,
+            summary="上传附件（原始字节流式落盘）",
+            responses=ERROR_RESPONSES,
+        )
+        async def upload_attachment(
+            request: Request,
+            session_id: str,
+            filename: str | None = Query(default=None, description="文件名（也可用请求头）"),
+        ) -> Response:
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            # 和写设置同类：上传会落盘，只允许本机界面直接发起。
+            _require_local_origin(request)
+            raw_name = filename or _decode_filename(
+                request.headers.get("x-portico-filename") or ""
+            )
+            if not raw_name:
+                raise InvalidRequest("缺少文件名（query 的 filename 或请求头 X-Portico-Filename）")
+            mime = (
+                request.headers.get("x-portico-mime")
+                or request.headers.get("content-type")
+                or "application/octet-stream"
+            )
+            saved = await self.attachments.save(
+                session_id=session_id,
+                filename=raw_name,
+                mime_type=mime,
+                chunks=request.stream(),
+                limits=self._attachment_limits(),
+            )
+            return JSONResponse(
+                status_code=201, content=_attachment_out(session_id, saved).model_dump()
+            )
+
+        @router.get(
+            "/sessions/{session_id}/attachments/{attachment_id}",
+            summary="读取附件字节（图片可内联显示）",
+            responses=ERROR_RESPONSES,
+        )
+        async def get_attachment(
+            request: Request,
+            session_id: str,
+            attachment_id: str,
+            download: bool = Query(default=False, description="强制按下载返回"),
+        ) -> FileResponse:
+            del request
+            row = self.attachments.get(session_id, attachment_id)
+            if row is None:
+                raise NotFound(f"未知附件：{attachment_id}")
+            target = self.attachments.file_path(session_id, attachment_id)
+            if not target.is_file():
+                raise NotFound(f"附件文件已丢失：{attachment_id}")
+            # 只有白名单里的图片允许内联：同源下渲染任意 MIME 等于允许上传 HTML 跑脚本。
+            inline = not download and row["mime_type"] in INLINE_IMAGE_MIMES
+            return FileResponse(
+                path=target,
+                media_type=row["mime_type"] or "application/octet-stream",
+                filename=None if inline else row["filename"],
+                headers={
+                    "content-disposition": (
+                        "inline" if inline else f'attachment; filename*=UTF-8'''
+                        f"{_quote_filename(row['filename'])}"
+                    ),
+                    "x-content-type-options": "nosniff",
+                    "cache-control": "private, max-age=31536000, immutable",
+                },
+            )
+
+        @router.delete(
+            "/sessions/{session_id}/attachments/{attachment_id}",
+            status_code=204,
+            summary="删除附件",
+            responses=ERROR_RESPONSES,
+        )
+        async def delete_attachment(
+            request: Request,
+            session_id: str,
+            attachment_id: str,
+        ) -> Response:
+            _require_local_origin(request)
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            if not self.attachments.delete(session_id, attachment_id):
+                raise NotFound(f"未知附件：{attachment_id}")
+            return Response(status_code=204)
+
         @router.get(
             "/sessions/{session_id}/download",
             summary="下载工作区文件（present 交付卡片）",
@@ -2979,6 +3183,9 @@ class Plugin(PluginBase):
                     )
             if not self.store.delete_session(session_id):
                 raise NotFound(f"未知会话：{session_id}")
+            # 会话没了，磁盘上的附件字节也要清（库里靠外键级联，文件得自己扫）。
+            with contextlib.suppress(Exception):
+                self.attachments.delete_session(session_id)
             tool_runtime = self._ctx.capabilities.get("tool_runtime")
             if tool_runtime is not None:
                 with contextlib.suppress(Exception):
@@ -3893,16 +4100,27 @@ class Plugin(PluginBase):
         task = (entry or {}).get("task")
         return bool(entry and task is not None and not task.done())
 
-    async def _run_inbox_turn(self, session_id: str, text: str) -> None:
+    async def _run_inbox_turn(
+        self,
+        session_id: str,
+        text: str,
+        items: list[dict[str, Any]] | None = None,
+    ) -> None:
         """后台跑一轮（收件箱派发）：与 HTTP 入口共用 _prepare_turn 与事件落库。"""
         runtime = self._ctx.runtime
         request_id = new_request_id()
         session = self.store.get_session(session_id)
         if session is None:
             return
+        queued_items: list[Item] = []
+        for entry in items or []:
+            with contextlib.suppress(Exception):
+                # 老行（迁移 012 之前）或坏数据：退回纯文本，别让整轮派发失败。
+                queued_items.append(Item(**entry))
         body = ChatRequest(
             session_id=session_id,
-            items=[
+            items=queued_items
+            or [
                 Item(
                     type="message",
                     role="user",
@@ -3943,6 +4161,29 @@ class Plugin(PluginBase):
             entry = self._running.get(session_id)
             if entry is not None and entry.get("request_id") == request_id:
                 self._running.pop(session_id, None)
+
+    def _check_attachment_refs(self, session_id: str, items: list[Item]) -> None:
+        """校验请求里的附件引用都属于这个会话（跨会话引用直接拒绝）。
+
+        比「悄悄当占位文字」好：用户看到的是明确的 400，而不是模型说它看不见图。
+        """
+        for item in items:
+            for part in item.content:
+                reference = (part.vendor or {}).get("attachment_id")
+                if not reference:
+                    continue
+                if self.attachments.get(session_id, str(reference)) is None:
+                    raise InvalidRequest(f"未知附件或不属于本会话：{reference}")
+
+    def _first_attachment_name(self, session_id: str, item: Item) -> str:
+        for part in item.content:
+            reference = (part.vendor or {}).get("attachment_id")
+            if not reference:
+                continue
+            row = self.attachments.get(session_id, str(reference))
+            if row is not None and row["filename"]:
+                return str(row["filename"])
+        return ""
 
     async def _prepare_turn(
         self,
@@ -3989,6 +4230,8 @@ class Plugin(PluginBase):
                 ],
             )
         parent_id = self.store.last_message_id(session_id)
+        # 附件引用先校验：未知 / 别的会话的 id 直接报错，别让它到模型那儿变成占位文字。
+        self._check_attachment_refs(session_id, body.items)
         first_user: Item | None = None
         for item in body.items:
             if item.type == "message" and item.role == "user":
@@ -4004,6 +4247,9 @@ class Plugin(PluginBase):
                 parent_id = message["id"]
         if first_user is not None and not session.get("title"):
             text = first_user.text().strip()
+            if not text:
+                # 只发了附件的会话也要有标题：用第一个附件的文件名。
+                text = self._first_attachment_name(session_id, first_user)
             if text:
                 self.store.update_session(session_id, title=text[:40])
 
@@ -4119,6 +4365,19 @@ class Plugin(PluginBase):
             items = [*context_items, *items]
         if compaction_item is not None:
             items = [compaction_item, *items]
+        # 附件引用 → 厂商可读分段（图片转 data URL、文本内联、其它走 file）：
+        # 落库时只存引用，真正发给模型前才现读现展开（对齐 DSH 的 attachment）。
+        limits = self._attachment_limits()
+        # 这里同步展开：一次请求最多几十 MB 的读盘 + base64，单用户网关下是毫秒级；
+        # 而会话库的连接是线程绑定的（sqlite3 默认 check_same_thread），丢到线程池里
+        # 会直接 ProgrammingError，所以不图这个「异步」。
+        items = expand_items(
+            items, store=self.attachments, session_id=session_id, limits=limits
+        )
+        required_caps = set(body.required_caps)
+        if any(part.type == "image" for item in items for part in item.content):
+            # 有图就必须路由到声明了 vision 的部署，否则上游会 400 得莫名其妙。
+            required_caps.add("vision")
         message_id = new_message_id()
         self._pending[request_id] = {
             "session_id": session_id,
@@ -4136,7 +4395,7 @@ class Plugin(PluginBase):
             tools=request_tools,
             params=body.params,
             stream=True,
-            required_caps=set(body.required_caps),
+            required_caps=required_caps,
             metadata=metadata,
             system_blocks=default_blocks,
             deployment_override=resolved.deployment,
@@ -4208,9 +4467,13 @@ class Plugin(PluginBase):
                 for item in body.items
                 if item.type == "message" and item.role == "user" and item.text().strip()
             )
-            if queued_text:
+            if queued_text or any(has_attachment_refs(item.content) for item in body.items):
                 item = self.store.enqueue_inbox(
-                    session_id=session_id, target="next_turn", text=queued_text
+                    session_id=session_id,
+                    target="next_turn",
+                    text=queued_text or "（附件）",
+                    # 带附件的排队消息必须整条留着：只存正文会把图丢掉。
+                    items=[entry.model_dump(exclude_none=True) for entry in body.items],
                 )
                 self._runner.resume(session_id)
                 self._runner.kick(session_id)

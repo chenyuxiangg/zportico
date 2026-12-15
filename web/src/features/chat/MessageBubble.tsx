@@ -1,5 +1,6 @@
 import type { ApprovalDecision, Message } from '../../api/types'
 import { Markdown } from '../../components/Markdown'
+import { attachmentUrl, referencedAttachments } from './attachments'
 import { ErrorBar } from './ErrorBar'
 import { ReasoningBlock } from './ReasoningBlock'
 import { ToolCallCard } from './ToolCallCard'
@@ -16,7 +17,70 @@ export function messageText(message: Message): string {
 /** 这条消息在界面上有没有东西可显示（工具条目要按 item_type 单独渲染）。 */
 export function isRenderable(message: Message): boolean {
   if (message.item_type && message.item_type !== 'message') return true
-  return message.content.some((part) => part.type === 'text' || part.type === 'reasoning')
+  return message.content.some(
+    (part) =>
+      part.type === 'text' ||
+      part.type === 'reasoning' ||
+      // 只有附件、没有正文的消息（截图直发）也得显示
+      referencedAttachments([part]).length > 0,
+  )
+}
+
+/**
+ * 历史消息里的附件（对齐 DSH 的 attachment）。
+ *
+ * 库里只存引用，所以这里按 session + id 拼地址去取；图片显示缩略图（点开原图），
+ * 其它按文件名 + 大小做成可点的胶囊。取不到的（已删除）退化成一行说明。
+ */
+function MessageAttachments({
+  message,
+  sessionId,
+}: {
+  message: Message
+  sessionId?: string | null
+}) {
+  const refs = referencedAttachments(message.content)
+  if (refs.length === 0) return null
+  const sid = sessionId ?? message.session_id
+  const images = refs.filter((ref) => ref.isImage)
+  const files = refs.filter((ref) => !ref.isImage)
+  return (
+    <div className="flex flex-col gap-1.5">
+      {images.length > 0 ? (
+        <div className="flex flex-wrap gap-1.5">
+          {images.map((ref) => (
+            <a
+              key={ref.id}
+              href={attachmentUrl(sid, ref.id)}
+              target="_blank"
+              rel="noreferrer"
+              title={ref.filename}
+              className="block overflow-hidden rounded-[10px] border border-line focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+            >
+              <img
+                src={attachmentUrl(sid, ref.id)}
+                alt={ref.filename}
+                loading="lazy"
+                className="max-h-56 max-w-full object-contain"
+              />
+            </a>
+          ))}
+        </div>
+      ) : null}
+      {files.map((ref) => (
+        <a
+          key={ref.id}
+          href={attachmentUrl(sid, ref.id)}
+          target="_blank"
+          rel="noreferrer"
+          title={ref.filename}
+          className="inline-flex max-w-[16rem] items-center gap-1.5 rounded-[var(--radius-control)] border border-line bg-surface-2 px-2 py-1 text-[11.5px] text-ink-2 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        >
+          <span className="min-w-0 truncate">{ref.filename}</span>
+        </a>
+      ))}
+    </div>
+  )
 }
 
 interface MessageBubbleProps {
@@ -54,11 +118,15 @@ export function MessageBubble({
         </div>
       )
     }
+    const refs = referencedAttachments(message.content)
     return (
-      <div className="flex justify-end">
-        <div className="ade-wrap-text max-w-[80%] rounded-[14px] rounded-br-[4px] bg-accent px-3.5 py-2 text-14 leading-relaxed text-white">
-          {text}
-        </div>
+      <div className="flex flex-col items-end gap-1">
+        {refs.length > 0 ? <MessageAttachments message={message} sessionId={sessionId} /> : null}
+        {text ? (
+          <div className="ade-wrap-text max-w-[80%] rounded-[14px] rounded-br-[4px] bg-accent px-3.5 py-2 text-14 leading-relaxed text-white">
+            {text}
+          </div>
+        ) : null}
       </div>
     )
   }
@@ -120,6 +188,8 @@ export function MessageBubble({
             }}
           />
         ))}
+
+      <MessageAttachments message={message} sessionId={sessionId} />
 
       {message.content.some((part) => part.type === 'text') ? (
         <div className="w-full text-14 leading-relaxed text-ink">

@@ -81,7 +81,7 @@ H-4 的请求级配置都要挂在事件流上，所以 H-1 是地基。
 |---|---|
 | `feat/auth-session` | 单用户登录、会话 Cookie、CSRF 头与 Origin 校验、命令行长令牌 |
 | `feat/tools-approval` | `tool_provider` 能力、工具调用状态机、确认卡片与"本会话始终允许" |
-| `feat/attachments` | 上传流式落盘、大小 / 类型限制、图片进入多模态请求 |
+| `feat/attachments` | ✅ 上传流式落盘（`POST /sessions/{id}/attachments`，裸字节 + 边收边算 sha256）、大小 / 类型限制（默认 32 MiB，可配）、图片进多模态请求（data URL + `required_caps=vision`）、文本附件内联进 prompt、其它走 `file` 分段、图片按「最近优先」预算 offload、会话删除连带清盘、收件箱排队消息保留附件 |
 | `feat/stream-resume` | 断线续传：重连宽限窗口、`Last-Event-ID`、`stream_expired` |
 | `feat/failover` | 健康检查、熔断、退避重试、首字节前透明故障转移 |
 | `feat/policy-budget` | 预算预检 / 提交、软硬阈值、reject / downgrade / cancel、告警 |

@@ -7,6 +7,8 @@
 
 import type {
   AgentSettingsResponse,
+  Attachment,
+  AttachmentListResponse,
   AutoResumeResponse,
   AuthStatus,
   Project,
@@ -251,6 +253,41 @@ export const api = {
     request<TurnIndexResponse>(`/sessions/${encodeURIComponent(id)}/turns`),
 
   /** 会话收件箱：正在生成时排队的消息（落库，刷新不丢）。 */
+  // ---------- 附件（对齐 DSH 的 attachment） ----------
+
+  listAttachments: (sessionId: string) =>
+    request<AttachmentListResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/attachments`,
+    ),
+
+  /**
+   * 上传附件：原始字节直接当 body，文件名与类型走请求头。
+   *
+   * 不用 FormData：网关那边收的是裸流（边收边落盘），这样几 MB 的图也不需要在
+   * 服务端先拼成完整 multipart 再解析。
+   */
+  uploadAttachment: (sessionId: string, file: File) =>
+    request<Attachment>(
+      `/sessions/${encodeURIComponent(sessionId)}/attachments?filename=${encodeURIComponent(
+        file.name,
+      )}`,
+      {
+        method: 'POST',
+        body: file,
+        headers: {
+          'content-type': file.type || 'application/octet-stream',
+          'x-portico-filename': encodeURIComponent(file.name),
+          'x-portico-mime': file.type || 'application/octet-stream',
+        },
+      },
+    ),
+
+  deleteAttachment: (sessionId: string, attachmentId: string) =>
+    request<void>(
+      `/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      { method: 'DELETE' },
+    ),
+
   listInbox: (sessionId: string) =>
     request<{ items: InboxItem[] }>(`/sessions/${encodeURIComponent(sessionId)}/inbox`),
 

@@ -5,6 +5,7 @@ import { decodeFrame } from '../../api/sse'
 import { streamChatWithResume, type StreamCursor } from '../../api/stream'
 import type {
   ApprovalDecision,
+  ChatRequestContent,
   ChatStreamRequest,
   RequestOverrides,
   StreamEvent,
@@ -15,6 +16,8 @@ import { initialStreamState, streamReducer } from './streamReducer'
 
 export interface SendOptions {
   text: string
+  /** 附件引用（已上传完成的）；没有就不带。 */
+  attachments?: ChatRequestContent[]
   sessionId?: string | null
   model?: string | null
   /** 本次请求带上哪些工具（网关已注册的）。 */
@@ -154,15 +157,20 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
   )
 
   const send = useCallback(
-    async ({ text, sessionId, model, tools, overrides }: SendOptions) => {
+    async ({ text, attachments, sessionId, model, tools, overrides }: SendOptions) => {
       const controller = new AbortController()
       controllerRef.current = controller
+      // 附件引用排在内联正文之后：`type: text` 只有一段时网关仍按纯文本处理。
+      const content: ChatRequestContent[] = [
+        ...(text ? [{ type: 'text' as const, text }] : []),
+        ...(attachments ?? []),
+      ]
       const request: ChatStreamRequest = {
         ...(sessionId ? { session_id: sessionId } : {}),
         ...(model ? { model } : {}),
         ...(tools && tools.length > 0 ? { tools } : {}),
         ...(overrides ? { overrides } : {}),
-        items: [{ type: 'message', role: 'user', content: [{ type: 'text', text }] }],
+        items: [{ type: 'message', role: 'user', content }],
       }
       await run(request, controller)
     },
