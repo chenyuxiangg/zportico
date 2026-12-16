@@ -21,13 +21,26 @@ function roomFor(viewportWidth: number, otherWidth: number) {
   return viewportWidth - otherWidth - CENTER_MIN - RESIZER_TOTAL
 }
 
+/**
+ * 左栏最大宽度。`panelWidth` 传当前右栏实际占位：右栏收起时传 0，
+ * 左栏就能一直拖到 SIDEBAR_MAX（不再为看不见的右栏留空间）。
+ */
+export function maxSidebarWidth(viewportWidth: number, panelWidth: number = PANEL_DEFAULT): number {
+  return Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, roomFor(viewportWidth, panelWidth)))
+}
+
+/** 右栏最大宽度；`sidebarWidth` 同理，左栏收起时传 0。 */
+export function maxPanelWidth(viewportWidth: number, sidebarWidth: number = SIDEBAR_DEFAULT): number {
+  return Math.max(PANEL_MIN, Math.min(PANEL_MAX, roomFor(viewportWidth, sidebarWidth)))
+}
+
 /** 左栏宽度：默认/拖动值经视口与右栏宽度约束后返回。 */
 export function clampSidebarWidth(
   value: number,
   viewportWidth: number,
   panelWidth: number = PANEL_DEFAULT,
 ): number {
-  const max = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, roomFor(viewportWidth, panelWidth)))
+  const max = maxSidebarWidth(viewportWidth, panelWidth)
   return clamp(value, SIDEBAR_MIN, max)
 }
 
@@ -37,6 +50,6 @@ export function clampPanelWidth(
   viewportWidth: number,
   sidebarWidth: number = SIDEBAR_DEFAULT,
 ): number {
-  const max = Math.max(PANEL_MIN, Math.min(PANEL_MAX, roomFor(viewportWidth, sidebarWidth)))
+  const max = maxPanelWidth(viewportWidth, sidebarWidth)
   return clamp(value, PANEL_MIN, max)
 }

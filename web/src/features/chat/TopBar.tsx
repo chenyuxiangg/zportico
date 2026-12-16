@@ -1,4 +1,4 @@
-import { Settings } from 'lucide-react'
+import { PanelRightClose, PanelRightOpen, Settings } from 'lucide-react'
 
 import type { ReactNode } from 'react'
 
@@ -14,6 +14,9 @@ interface TopBarProps {
   onViewChange: (view: MainView) => void
   sidebarOpen: boolean
   onToggleSidebar: () => void
+  /** 右栏（文件/Worktree）是否展开；只在桌面端渲染对应按钮。 */
+  panelOpen: boolean
+  onTogglePanel: () => void
   onOpenSettings: () => void
   /** 手机端：打开右栏（文件/Worktree）抽屉。 */
   mobile?: boolean
@@ -67,6 +70,8 @@ export function TopBar({
   onViewChange,
   sidebarOpen,
   onToggleSidebar,
+  panelOpen,
+  onTogglePanel,
   onOpenSettings,
   mobile = false,
   onOpenPanel,
@@ -103,17 +108,34 @@ export function TopBar({
         <div className="ml-auto flex shrink-0 items-center gap-2">
           {turnNav}
           {mobile ? null : <Tabs view={view} onViewChange={onViewChange} />}
-          {mobile && onOpenPanel ? (
+          {mobile ? (
+            onOpenPanel ? (
+              <button
+                type="button"
+                onClick={onOpenPanel}
+                aria-label="打开文件与 Worktree"
+                title="文件与 Worktree"
+                className="flex h-9 w-9 items-center justify-center rounded-[8px] text-ink-3 hover:bg-surface-2 hover:text-ink"
+              >
+                <PanelRightOpen className="h-[20px] w-[20px]" strokeWidth={1.5} aria-hidden="true" />
+              </button>
+            ) : null
+          ) : (
             <button
               type="button"
-              onClick={onOpenPanel}
-              aria-label="打开文件与 Worktree"
-              title="文件与 Worktree"
-              className="rounded p-1.5 text-ink-3 hover:bg-surface-2 hover:text-ink"
+              onClick={onTogglePanel}
+              aria-label={panelOpen ? '收起文件栏' : '展开文件栏'}
+              aria-expanded={panelOpen}
+              title={panelOpen ? '收起文件栏' : '展开文件栏'}
+              className="flex h-9 w-9 items-center justify-center rounded-[8px] text-ink-3 hover:bg-surface-2 hover:text-ink"
             >
-              ▤
+              {panelOpen ? (
+                <PanelRightClose className="h-[20px] w-[20px]" strokeWidth={1.5} aria-hidden="true" />
+              ) : (
+                <PanelRightOpen className="h-[20px] w-[20px]" strokeWidth={1.5} aria-hidden="true" />
+              )}
             </button>
-          ) : null}
+          )}
           <button
             type="button"
             onClick={onOpenSettings}
