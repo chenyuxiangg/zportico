@@ -65,6 +65,25 @@ async def test_vendor_without_key_has_no_models() -> None:
     assert vendors[0].models == []
 
 
+async def test_vendor_without_key_requirement_still_lists_models() -> None:
+    """不要求密钥的厂商（`key` 留空）：目录照常列型号，available 为真。
+
+    与「有 key 引用但解析不到」是两种情况：后者调不了，列出来只是噪音；
+    前者本来就不需要密钥，型号该列还是要列（E2E 夹具走的就是这条）。
+    """
+    catalog = ModelCatalog()
+    client = httpx.AsyncClient(transport=_transport([]))
+    vendors = await catalog.discover(
+        [_vendor(provider="minimax", key="", extra_models=["MiniMax-M4"])],
+        keys={},
+        client=client,
+    )
+    await client.aclose()
+    assert vendors[0].available is True
+    assert vendors[0].error is None
+    assert "MiniMax-M4" in {model.model_id for model in vendors[0].models}
+
+
 async def test_chat_only_hides_non_chat_models() -> None:
     """向量/视频/语音等类别不进选择器；关掉 chat_only 才放出来。"""
     model_map = {
@@ -200,7 +219,7 @@ async def test_probe_keeps_empty_provider_to_hide_all_models(tmp_path: Path) -> 
     catalog = ModelCatalog()
     catalog._model_map = {}  # noqa: SLF001
     client = httpx.AsyncClient(
-        transport=_transport(["glm-4.7"], {"glm-4.7": (402, {"error": "no balance"})})
+        transport=_transport(["glm-4.7"], {"glm-4.7": (403, {"error": "no access"})})
     )
     path = tmp_path / KEEP_LIST_FILENAME
     await catalog.probe([_vendor()], keys={"zhipu": "sk-test"}, path=path, client=client)
@@ -209,6 +228,59 @@ async def test_probe_keeps_empty_provider_to_hide_all_models(tmp_path: Path) -> 
     loaded = load_keep_list(path)
     assert loaded is not None
     assert loaded.providers == {"zhipu": set()}
+
+
+async def test_probe_keeps_transient_unavailable_models(tmp_path: Path) -> None:
+    """余额不足/限流/厂商故障属于「暂时不可用」：型号在售，不能被清单剔除。
+
+    充值或恢复后照常能用——把它们当确定不可用，用户充了钱也看不见型号回来。
+    """
+    catalog = ModelCatalog()
+    catalog._model_map = {}  # noqa: SLF001
+    client = httpx.AsyncClient(
+        transport=_transport(
+            ["glm-5.4"],
+            {"glm-5.4": (429, {"error": {"message": "余额不足或无可用资源包,请充值。"}})},
+        )
+    )
+    path = tmp_path / KEEP_LIST_FILENAME
+    report = await catalog.probe(
+        [_vendor()], keys={"zhipu": "sk-test"}, path=path, client=client
+    )
+    await client.aclose()
+
+    assert report["usable"] == []
+    assert report["failed"] == {}
+    assert "HTTP 429" in report["skipped"]["zhipu/glm-5.4"]
+    # 保留在清单的 providers 段里：没被判定为不可用
+    loaded = load_keep_list(path)
+    assert loaded is not None
+    assert loaded.providers == {"zhipu": {"glm-5.4"}}
+
+
+async def test_keep_list_does_not_hide_transient_unavailable_models(
+    tmp_path: Path,
+) -> None:
+    """暂时不可用的型号在下一轮目录发现里仍然可见（充值即用，不能消失）。"""
+    path = tmp_path / KEEP_LIST_FILENAME
+    save_keep_list(
+        path,
+        probed_at="t",
+        providers={"zhipu": {"glm-5.4", "glm-4.7"}},
+        failed={},
+        skipped={"zhipu/glm-5.4": "HTTP 429（限流，或额度/资源包不足）"},
+    )
+    catalog = ModelCatalog(keep_list_path=path)
+    catalog._model_map = {  # noqa: SLF001
+        "zai/glm-5.4": {"mode": "chat"},
+        "zai/glm-4.7": {"mode": "chat"},
+        "zai/glm-5.3": {"mode": "chat"},
+    }
+    client = httpx.AsyncClient(transport=_transport([]))
+    vendors = await catalog.discover([_vendor()], keys={"zhipu": "sk-test"}, client=client)
+    await client.aclose()
+    # glm-5.4（余额不足）保留；glm-5.3 没进清单 → 确定不可用 → 剔除
+    assert {model.model_id for model in vendors[0].models} == {"glm-5.4", "glm-4.7"}
 
 
 async def test_partial_probe_merges_previous_keep_list(tmp_path: Path) -> None:
@@ -272,7 +344,12 @@ async def test_probe_reports_timeout(tmp_path: Path) -> None:
     )
     await client.aclose()
 
-    assert "超时" in report["failed"]["zhipu/glm-4.7"]
+    assert "超时" in report["skipped"]["zhipu/glm-4.7"]
+    assert report["failed"] == {}
+    # 超时是厂商侧临时问题：型号保留，清单不会把它剔掉
+    loaded = load_keep_list(path)
+    assert loaded is not None
+    assert loaded.providers == {"zhipu": {"glm-4.7"}}
 
 
 async def test_probe_dry_run_does_not_write(tmp_path: Path) -> None:
@@ -353,13 +430,54 @@ def test_cli_models_probe_prints_report(monkeypatch, tmp_path: Path, capsys) -> 
     )
     assert cli_module.main(["models", "probe", "-c", str(config)]) == 0
     out = capsys.readouterr().out
-    assert "可用 1 / 失败 1 / 跳过 0" in out
+    assert "可用 1 / 暂时不可用 0 / 确定不可用 1" in out
     assert "zhipu/glm-5" in out
     assert str(tmp_path / KEEP_LIST_FILENAME) in out
 
 
-@pytest.mark.parametrize("status", [401, 402, 429, 500])
-async def test_probe_marks_http_failures(status: int, tmp_path: Path) -> None:
+def test_cli_models_probe_separates_transient_from_definite(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    """命令行把「暂时不可用」与「确定不可用」分开讲：前者保留，后者剔除。"""
+    from portico import cli as cli_module
+
+    async def fake_discover(self, vendors, *, keys, client=None):
+        return []
+
+    async def fake_probe(self, **kwargs):
+        return {
+            "probed_at": "2026-12-16T09:00:00+08:00",
+            "path": str(tmp_path / KEEP_LIST_FILENAME),
+            "total": 3,
+            "usable": ["zhipu/glm-4.7"],
+            "failed": {"zhipu/glm-5": "HTTP 404（型号不存在或未开通）"},
+            "skipped": {"zhipu/glm-5.4": "HTTP 429（限流，或额度/资源包不足）"},
+        }
+
+    monkeypatch.setattr(cli_module.Kernel, "vendor_keys", lambda self: {"zhipu": "sk"})
+    monkeypatch.setattr(ModelCatalog, "discover", fake_discover)
+    monkeypatch.setattr(ModelCatalog, "probe", fake_probe)
+
+    config = tmp_path / "portico.yaml"
+    config.write_text(
+        "vendors:\n"
+        "  - provider: zhipu\n"
+        "    base_url: https://open.bigmodel.cn/api/paas/v4\n"
+        "    key: ${secret:TEST_KEY}\n",
+        encoding="utf-8",
+    )
+    assert cli_module.main(["models", "probe", "-c", str(config)]) == 0
+    out = capsys.readouterr().out
+    assert "可用 1 / 暂时不可用 1 / 确定不可用 1" in out
+    assert "暂时不可用的型号（保留在选择器里，充值或恢复后照常可用）" in out
+    assert "zhipu/glm-5.4" in out
+    assert "确定不可用的型号（已从选择器剔除）" in out
+    assert "zhipu/glm-5" in out
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+async def test_probe_marks_definite_failures(status: int, tmp_path: Path) -> None:
+    """密钥无效/无权限/型号不存在或未开通：确定不可用，进 failed 并被剔除。"""
     catalog = ModelCatalog()
     catalog._model_map = {}  # noqa: SLF001
     client = httpx.AsyncClient(
@@ -371,4 +489,30 @@ async def test_probe_marks_http_failures(status: int, tmp_path: Path) -> None:
     )
     await client.aclose()
     assert report["usable"] == []
+    assert report["skipped"] == {}
     assert f"HTTP {status}" in report["failed"]["zhipu/glm-4.7"]
+    # 确定不可用的型号不进保留集合 → 目录发现时会被剔除
+    loaded = load_keep_list(path)
+    assert loaded is not None
+    assert loaded.providers == {"zhipu": set()}
+
+
+@pytest.mark.parametrize("status", [402, 429, 500])
+async def test_probe_marks_transient_unavailable(status: int, tmp_path: Path) -> None:
+    """余额不足/限流/厂商故障：暂时不可用，进 skipped 并被保留。"""
+    catalog = ModelCatalog()
+    catalog._model_map = {}  # noqa: SLF001
+    client = httpx.AsyncClient(
+        transport=_transport(["glm-4.7"], {"glm-4.7": (status, {"error": "nope"})})
+    )
+    path = tmp_path / KEEP_LIST_FILENAME
+    report = await catalog.probe(
+        [_vendor()], keys={"zhipu": "sk-test"}, path=path, client=client
+    )
+    await client.aclose()
+    assert report["usable"] == []
+    assert report["failed"] == {}
+    assert f"HTTP {status}" in report["skipped"]["zhipu/glm-4.7"]
+    loaded = load_keep_list(path)
+    assert loaded is not None
+    assert loaded.providers == {"zhipu": {"glm-4.7"}}

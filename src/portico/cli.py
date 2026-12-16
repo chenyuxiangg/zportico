@@ -135,16 +135,20 @@ async def _models_probe(config, args) -> int:
     skipped = report.get("skipped") or {}
     usable = report.get("usable") or []
     print(
-        f"实测完成：可用 {len(usable)} / 失败 {len(failed)} / 跳过 {len(skipped)}"
-        f"（共 {report.get('total', 0)}）"
+        f"实测完成：可用 {len(usable)} / 暂时不可用 {len(skipped)}"
+        f" / 确定不可用 {len(failed)}（共 {report.get('total', 0)}）"
     )
     if report.get("path"):
         print(f"可用清单：{report['path']}（{report.get('probed_at', '')}）")
         print("网关下次重载目录（POST /api/v1/catalog/reload）后按清单展示型号。")
     else:
         print("没有可写清单的路径（未配置 models_file），本次只输出报告。")
+    if skipped:
+        print("暂时不可用的型号（保留在选择器里，充值或恢复后照常可用）：")
+        for key, detail in skipped.items():
+            print(f"  {key}  {detail}")
     if failed:
-        print("失败的型号：")
+        print("确定不可用的型号（已从选择器剔除）：")
         for key, detail in failed.items():
             print(f"  {key}  {detail}")
     return 0

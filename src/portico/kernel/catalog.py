@@ -63,6 +63,13 @@ _HTTP_HINTS: dict[int, str] = {
     429: "限流，或额度/资源包不足",
 }
 
+#: 「暂时不可用」的状态码：厂商没说这个型号不存在，只说现在接不了。
+#:
+#: 余额不足、限流、厂商侧故障都属于此类——型号本身是在售的，充值或恢复后
+#: 照常能用。把它们当「不可用」剔除，用户充了钱也看不见型号回来（必须记得
+#: 重跑探针），等于把临时状态固化成永久消失。
+_TRANSIENT_STATUS: frozenset[int] = frozenset({402, 429})
+
 # 名字里带这些片段就是对应类别（LiteLLM 表里没有时用）
 _NAME_HINTS: tuple[tuple[str, str], ...] = (
     ("embed", CATEGORY_EMBEDDING),
@@ -171,6 +178,10 @@ class ProbeResult:
 @dataclass
 class KeepList:
     """`portico models probe` 写出的实测可用清单。
+
+    `providers` 记的是「没有被判定为不可用」的型号：实测 200 的，加上本次
+    暂时不可用的（余额不足、限流、厂商故障）——后者是在售的型号，充值或
+    恢复后照常能用。确定不可用的（401/403/404）不在集合里，会被剔除。
 
     只裁剪清单里出现过的厂商：清单里没有的厂商（新加的、还没探过的）不裁剪，
     避免一份旧清单把所有新厂商都藏起来。
@@ -611,13 +622,23 @@ class ModelCatalog:
             for result in results
             if result.status == "skipped"
         }
-        # 探过的厂商一定要留下条目（哪怕可用集合为空），否则清单管不住「一个都不通」的厂商。
+        # 清单的 providers 段记的是「没有被判定为不可用」的型号：实测 200 的，
+        # 加上本次暂时不可用的（余额不足、限流、厂商故障）——后者是在售的型号，
+        # 充值或恢复后照常能用，不能被清单永久剔除。确定不可用的（401/403/404）
+        # 不进集合。
+        # 只有真发过请求的型号算数：非对话型号与没配密钥的厂商是「没测」，
+        # 不是「测了能用」，不能进保留集合。
+        probed_keys = {model.key for model in candidates}
         providers: dict[str, set[str]] = {}
         for result in results:
-            if result.status in ("ok", "failed"):
+            if result.status == "failed":
+                # 探过但确定不可用的厂商也要留条目（哪怕集合是空的），
+                # 否则清单管不住「一个都不通」的厂商。
                 providers.setdefault(result.provider, set())
-            if result.status == "ok":
-                providers[result.provider].add(result.model_id)
+            elif result.status == "ok":
+                providers.setdefault(result.provider, set()).add(result.model_id)
+            elif result.status == "skipped" and result.key in probed_keys:
+                providers.setdefault(result.provider, set()).add(result.model_id)
 
         probed_at = datetime.now().astimezone().isoformat(timespec="seconds")
         target = Path(path).expanduser() if path else self._keep_list_path
@@ -634,6 +655,11 @@ class ModelCatalog:
                 merged_failed = dict(previous.failed)
                 for result in results:
                     if result.status == "ok":
+                        merged.setdefault(result.provider, set()).add(result.model_id)
+                        merged_failed.pop(result.key, None)
+                    elif result.status == "skipped" and result.key in probed_keys:
+                        # 暂时不可用：并入保留集合；当前观测不再支持「确定不可用」
+                        # 这个结论，所以也要从 failed 里销案。
                         merged.setdefault(result.provider, set()).add(result.model_id)
                         merged_failed.pop(result.key, None)
                     elif result.status == "failed":
@@ -690,14 +716,14 @@ class ModelCatalog:
                 return ProbeResult(
                     model.provider,
                     model.model_id,
-                    "failed",
+                    "skipped",
                     f"超时（{timeout:g}s）",
                 )
-            except Exception as exc:  # noqa: BLE001 - 网络问题按不可用处理
+            except Exception as exc:  # noqa: BLE001 - 网络问题按暂时不可用处理
                 return ProbeResult(
                     model.provider,
                     model.model_id,
-                    "failed",
+                    "skipped",
                     f"请求失败：{str(exc)[:160]}",
                 )
         latency_ms = int((time.perf_counter() - started) * 1000)
@@ -711,6 +737,17 @@ class ModelCatalog:
                 latency_ms,
             )
         detail, status = _failure_detail(response)
+        # 余额不足、限流、厂商侧故障：型号是在售的，只是现在接不了——算暂时不可用，
+        # 不进 failed，清单不会把它剔除（充值或恢复后照常能用）。
+        if status is not None and (status in _TRANSIENT_STATUS or status >= 500):
+            return ProbeResult(
+                model.provider,
+                model.model_id,
+                "skipped",
+                detail,
+                status,
+                latency_ms,
+            )
         return ProbeResult(
             model.provider,
             model.model_id,
