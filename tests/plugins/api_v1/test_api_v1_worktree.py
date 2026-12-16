@@ -114,6 +114,59 @@ def test_status_includes_uncommitted_and_untracked_changes(repo: Path):
     assert [f["path"] for f in status.files] == sorted(by_path)
 
 
+def test_status_paths_are_raw_not_git_quoted(repo: Path):
+    """中文文件名的改动要原样列出来。
+
+    git 默认把非 ASCII 路径加引号并转义成八进制（"doc/\\345\\206\\213..."），
+    界面拿到这种路径就跟磁盘上的真路径对不上：按它查 diff 只会得到空白
+    （线上真实案例：zos 项目的会话里四个中文文件名的改动一个都看不到）。
+    """
+    svc = WorktreeService()
+    info = svc.create(repo=repo, session_id="sess_cn")
+    worktree = Path(info.worktree)
+    doc = worktree / "doc"
+    doc.mkdir()
+    (doc / "内核架构重构设计方案.html").write_text("<p>初稿</p>\n", encoding="utf-8")
+    (doc / "未跟踪的说明.md").write_text("一行\n两行\n", encoding="utf-8")
+    git("add", ".", cwd=worktree)
+    git("commit", "-qm", "写设计文档", cwd=worktree)
+
+    status = svc.status(repo=repo, session_id="sess_cn", branch=info.branch, base_ref=info.base_ref)
+    by_path = {f["path"]: f for f in status.files}
+    # 路径是原样的中文，不是 git 转义过的形式。
+    assert set(by_path) == {"doc/内核架构重构设计方案.html", "doc/未跟踪的说明.md"}
+    for path in by_path:
+        assert not path.startswith('"')
+        assert "\\3" not in path
+    assert by_path["doc/内核架构重构设计方案.html"]["added"] == 1
+    # 未跟踪文件按真实行数计（转义路径读不到文件时这里会是 0）。
+    assert by_path["doc/未跟踪的说明.md"]["added"] == 2
+
+
+def test_diff_file_for_non_ascii_path(repo: Path):
+    """按中文路径查 diff 要拿得到内容：转义过的路径查出来是空白。"""
+    (repo / "任务管理模块详细设计.html").write_text("<p>一</p>\n", encoding="utf-8")
+    git("add", ".", cwd=repo)
+    git("commit", "-qm", "写任务文档", cwd=repo)
+
+    svc = WorktreeService()
+    info = svc.create(repo=repo, session_id="sess_cn_diff")
+    worktree = Path(info.worktree)
+    (worktree / "任务管理模块详细设计.html").write_text("<p>二</p>\n", encoding="utf-8")
+
+    data = svc.diff_file(
+        workspace=worktree,
+        path="任务管理模块详细设计.html",
+        repo=repo,
+        branch=info.branch,
+        base_ref=info.base_ref,
+    )
+    assert data["diff"]
+    assert data["added"] == 1 and data["removed"] == 1
+    # diff 头里的路径也是原样的中文，不是八进制转义（core.quotePath 关掉了）。
+    assert "任务管理模块详细设计.html" in data["diff"]
+
+
 def test_merge_no_ff_and_branch_retained(repo: Path):
     svc = WorktreeService()
     info = svc.create(repo=repo, session_id="sess_e")
@@ -325,6 +378,37 @@ async def test_session_lifecycle_with_worktree(client):
     # 合并后删除会话不再需要确认
     resp = await http.delete(f"/api/v1/sessions/{session['id']}")
     assert resp.status_code == 204
+
+
+async def test_worktree_status_and_diff_with_non_ascii_path(client):
+    """右栏 Worktree 的变更文件：中文路径要原样返回，按它查 diff 要有内容。
+
+    这条链路就是界面上「改了哪些文件 → 点开看 diff」的那条：
+    路径被 git 转义过时，列表里的名字是乱码，点开 diff 是空白。
+    """
+    http, code_root = client
+    repo = await _repo_under(code_root, "nonascii")
+    (repo / "doc").mkdir()
+    (repo / "doc" / "内存管理模块详细设计.html").write_text("<p>一</p>\n", encoding="utf-8")
+    git("add", ".", cwd=repo)
+    git("commit", "-qm", "写内存文档", cwd=repo)
+
+    session = (await http.post("/api/v1/sessions", json={"workspace": str(repo)})).json()
+    worktree = Path(session["workspace"])
+    (worktree / "doc" / "内存管理模块详细设计.html").write_text("<p>二</p>\n", encoding="utf-8")
+
+    status = (await http.get(f"/api/v1/sessions/{session['id']}/worktree")).json()
+    paths = [f["path"] for f in status["files"]]
+    assert paths == ["doc/内存管理模块详细设计.html"]
+
+    diff = (
+        await http.get(
+            f"/api/v1/sessions/{session['id']}/diff",
+            params={"path": paths[0]},
+        )
+    ).json()
+    assert diff["diff"]
+    assert diff["added"] == 1 and diff["removed"] == 1
 
 
 async def test_delete_unmerged_requires_confirm(client):
