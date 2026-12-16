@@ -9,7 +9,6 @@ import type {
   GraphSnapshot,
   Message,
   Project,
-  RequestOverrides,
 } from '../../api/types'
 import { draftKey, useUiStore } from '../../lib/uiStore'
 import { useMediaQuery, MOBILE_QUERY } from '../../lib/useMediaQuery'
@@ -52,17 +51,6 @@ import { NoticeBar } from './NoticeBar'
 import { useTransientNotice } from './useTransientNotice'
 import { RightPanel } from './RightPanel'
 import { ResizeHandle } from './ResizeHandle'
-import { SessionOverridePanel } from './SessionOverridePanel'
-import {
-  draftFromOverrides,
-  emptyDraft,
-  loadOverride,
-  migratePending,
-  overridesFromDraft,
-  saveOverride,
-  validateDraft,
-  type OverrideDraft,
-} from './sessionOverrides'
 import { ProjectAgentsDialog } from './ProjectAgentsDialog'
 import { ProjectDialog } from './ProjectDialog'
 import { SessionSidebar } from './SessionSidebar'
@@ -135,12 +123,7 @@ export function ChatPage() {
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('settings') === '1',
   )
-  const [toolsOn, setToolsOn] = useState(true)
   const [decidingTool, setDecidingTool] = useState(false)
-  const [overrideOpen, setOverrideOpen] = useState(false)
-  const [overrideDraft, setOverrideDraft] = useState<OverrideDraft>(emptyDraft())
-  const [overrideError, setOverrideError] = useState<string | null>(null)
-  const [activeOverride, setActiveOverride] = useState<RequestOverrides | null>(null)
   const isMobile = useMediaQuery(MOBILE_QUERY)
   const [panelOpen, setPanelOpen] = useState(false)
   const [graphModelId, setGraphModelId] = useState('')
@@ -268,8 +251,6 @@ export function ChatPage() {
   const allPending = (allApprovalsQuery.data?.items ?? []).filter((item) =>
     (sessionsQuery.data?.items ?? []).some((session) => session.id === item.session_id),
   )
-  const settingsQuery = useQuery({ queryKey: ['settings'], queryFn: api.settings })
-  const secretNames = (settingsQuery.data?.secrets ?? []).map((secret) => secret.name)
 
   const { state, send, decideTool, stop, reset, dispatchEvent, isStreaming, isLocalStreaming } =
     useChatStream({
@@ -389,8 +370,10 @@ export function ChatPage() {
     () => mergeEarlierMessages(earlierMessages, latestMessages),
     [earlierMessages, latestMessages],
   )
-  const tools = toolsQuery.data?.items ?? []
-  const activeTools = toolsOn ? tools : []
+  // 工具恒开：每一轮都带上已注册的工具表，没有「关掉工具」这个开关。
+  // 固定数组身份，免得每次渲染都让 send/decide 的 useCallback 依赖失效。
+  const toolItems = toolsQuery.data?.items
+  const tools = useMemo(() => toolItems ?? [], [toolItems])
   const activeSession = useMemo(
     () => sessions.find((session) => session.id === activeSessionId),
     [sessions, activeSessionId],
@@ -623,29 +606,6 @@ export function ChatPage() {
     if (sessionId && sessionId !== activeSessionId) setActiveSessionId(sessionId)
   }, [state.sessionId, activeSessionId, setActiveSessionId])
 
-  // 切会话时载入这个会话存着的覆盖
-  const storage = typeof window === 'undefined' ? null : window.localStorage
-  useEffect(() => {
-    const saved = loadOverride(storage, activeSessionId)
-    setActiveOverride(saved)
-    setOverrideDraft(draftFromOverrides(saved))
-    setOverrideError(null)
-    // storage 每次渲染都是同一个对象，这里只需要在换会话时重读
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSessionId])
-
-  // 会话刚建出来：把「还没会话时」暂存的覆盖挪到它名下
-  useEffect(() => {
-    const sessionId = state.sessionId
-    if (!sessionId) return
-    const migrated = migratePending(storage, sessionId)
-    if (migrated) {
-      setActiveOverride(migrated)
-      setOverrideDraft(draftFromOverrides(migrated))
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.sessionId])
-
   // 历史里已经出现这条用户消息了，就把本地那份撤掉
   useEffect(() => {
     if (!pendingUser) return
@@ -820,8 +780,7 @@ export function ChatPage() {
         text: '继续推进当前目标。先核对 goal 状态和已有证据，再执行下一步；不要重复已完成的工作。',
         sessionId: activeSessionId,
         model: selectedModel,
-        tools: activeTools,
-        overrides: activeOverride,
+        tools,
         params: requestParams,
       })
     })()
@@ -829,8 +788,7 @@ export function ChatPage() {
     activeSessionId,
     isStreaming,
     selectedModel,
-    activeTools,
-    activeOverride,
+    tools,
     requestParams,
     send,
     queryClient,
@@ -973,8 +931,7 @@ export function ChatPage() {
       attachments: parts,
       sessionId,
       model: selectedModel,
-      tools: activeTools,
-      overrides: activeOverride,
+      tools,
       params: requestParams,
     })
   }, [
@@ -983,8 +940,7 @@ export function ChatPage() {
     isStreaming,
     activeSessionId,
     selectedModel,
-    activeTools,
-    activeOverride,
+    tools,
     requestParams,
     setDraft,
     send,
@@ -1056,11 +1012,10 @@ export function ChatPage() {
       text,
       sessionId: activeSessionId,
       model: selectedModel,
-      tools: activeTools,
-      overrides: activeOverride,
+      tools,
       params: requestParams,
     })
-  }, [draft, messages, isStreaming, activeSessionId, selectedModel, activeTools, activeOverride, requestParams, send])
+  }, [draft, messages, isStreaming, activeSessionId, selectedModel, tools, requestParams, send])
 
   const handleDecideTool = useCallback(
     async (callId: string, decision: ApprovalDecision) => {
@@ -1071,8 +1026,7 @@ export function ChatPage() {
         await decideTool(callId, decision, {
           sessionId: activeSessionId ?? state.sessionId,
           model: selectedModel,
-          tools: activeTools,
-          overrides: activeOverride,
+          tools,
           params: requestParams,
         })
         await queryClient.invalidateQueries({ queryKey: ['tool-approvals'] })
@@ -1089,31 +1043,11 @@ export function ChatPage() {
       activeSessionId,
       state.sessionId,
       selectedModel,
-      activeTools,
-      activeOverride,
+      tools,
       requestParams,
       queryClient,
     ],
   )
-
-  const handleApplyOverride = useCallback(() => {
-    const problem = validateDraft(overrideDraft)
-    if (problem) {
-      setOverrideError(problem)
-      return
-    }
-    const overrides = overridesFromDraft(overrideDraft)
-    setOverrideError(null)
-    setActiveOverride(overrides)
-    saveOverride(storage, activeSessionId, overrides)
-  }, [overrideDraft, activeSessionId, storage])
-
-  const handleClearOverride = useCallback(() => {
-    setOverrideError(null)
-    setActiveOverride(null)
-    setOverrideDraft(emptyDraft())
-    saveOverride(storage, activeSessionId, null)
-  }, [activeSessionId, storage])
 
   // 上下文环：有目录窗口信息时按最近一次请求的输入 token 计算（DSH 的 context meter）
   const contextWindow = useMemo(() => {
@@ -1444,19 +1378,6 @@ export function ChatPage() {
 
             <GraphPanel sessionId={activeSessionId} />
 
-            {overrideOpen ? (
-              <SessionOverridePanel
-                draft={overrideDraft}
-                onChange={setOverrideDraft}
-                onApply={handleApplyOverride}
-                onClear={handleClearOverride}
-                onClose={() => setOverrideOpen(false)}
-                error={overrideError}
-                catalog={catalogQuery.data}
-                secretNames={secretNames}
-              />
-            ) : null}
-
             {view === 'chat' ? (
               <div className="@container relative flex min-h-0 min-w-0 flex-1 flex-col">
               <MessageList
@@ -1524,11 +1445,6 @@ export function ChatPage() {
                 </div>
               }
               contextRatio={contextRatio}
-              toolsCount={tools.length}
-              toolsOn={toolsOn}
-              onToggleTools={() => setToolsOn((on) => !on)}
-              overrideActive={activeOverride !== null || overrideOpen}
-                onToggleOverride={() => setOverrideOpen((open) => !open)}
               approvalMode={agentSettingsQuery.data?.approval_mode ?? 'manual'}
               onChangeApprovalMode={(mode) => void changeApprovalMode(mode)}
               compact={isMobile}
