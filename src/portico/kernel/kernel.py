@@ -16,7 +16,7 @@ from typing import Any
 import pluggy
 
 from .capabilities import CapabilityRegistry
-from .catalog import ModelCatalog
+from .catalog import KEEP_LIST_FILENAME, ModelCatalog
 from .config import KernelConfig, load_config
 from .errors import Conflict
 from .events import EventBus
@@ -84,7 +84,11 @@ class Kernel:
         )
         self.hooks.bind(is_active=self.plugins.is_active)
         self.pipeline = ChatPipeline(self)
-        self.catalog = ModelCatalog(logger=self.logger)
+        self.catalog = ModelCatalog(
+            logger=self.logger,
+            chat_only=config.catalog.chat_only,
+            keep_list_path=self._keep_list_path(config),
+        )
         self._install_default_prompt_sections()
         self._vendor_keys: dict[str, str] = {}
         self._settings: SettingsWriter | None = None
@@ -177,15 +181,44 @@ class Kernel:
                 keys[vendor.provider] = value
         return keys
 
+    def vendor_keys(self) -> dict[str, str]:
+        """厂商密钥（已解析）。`portico models probe` 与目录发现共用同一条路径。"""
+        return self._resolve_vendor_keys()
+
+    @staticmethod
+    def _keep_list_path(config: KernelConfig) -> Path | None:
+        """实测可用清单的位置：默认与 models.yaml 同目录。"""
+        configured = (config.catalog.keep_list or "").strip()
+        models_file = (
+            Path(config.models_file).expanduser()
+            if config.models_file is not None
+            else None
+        )
+        if configured:
+            candidate = Path(configured).expanduser()
+            if not candidate.is_absolute():
+                base = models_file.parent if models_file is not None else config.base_dir
+                candidate = base / candidate
+            return candidate
+        if models_file is None:
+            return None
+        return models_file.parent / KEEP_LIST_FILENAME
+
     async def refresh_catalog(self) -> dict[str, Any]:
         """重新发现各厂商的型号：动态目录的核心动作。"""
         self._vendor_keys = self._resolve_vendor_keys()
-        vendors = await self.catalog.discover(self.config.vendors, keys=self._vendor_keys)
-        return {"vendors": [v.to_dict() for v in vendors]}
+        await self.catalog.discover(self.config.vendors, keys=self._vendor_keys)
+        return self.catalog_snapshot()
 
     def catalog_snapshot(self) -> dict[str, Any]:
-        """当前目录的快照。"""
-        return {"vendors": [v.to_dict() for v in self.catalog.vendors]}
+        """当前目录的快照（已按 chat_only 与实测清单裁剪）。"""
+        payload: dict[str, Any] = {
+            "vendors": [v.to_dict() for v in self.catalog.vendors]
+        }
+        info = self.catalog.keep_list_info()
+        if info is not None:
+            payload["keep_list"] = info
+        return payload
 
     async def shutdown(self) -> None:
         await self.plugins.stop_all()

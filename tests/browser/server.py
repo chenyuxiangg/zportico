@@ -194,14 +194,16 @@ async def prepare() -> tuple[PluginHarness, object]:
     harness.fake_llm = E2EFakeLLM()
     harness.kernel.config.models_file = models
     harness.kernel.config_path = config
-    # 一个不配密钥的厂商：目录里仍有型号（extra_models），用来验「模型菜单」
+    # 一个「不要求密钥」的厂商：目录里仍有型号（extra_models），用来验「模型菜单」
     # 与「思考强度档位选择器」的界面。配置是代码装配的，portico.yaml 不参与。
+    # 这里不能写「有 key 引用但解析不到」：那种厂商现在按目录语义不列型号
+    # （查了也调不了），菜单会是空的，档位选择器就没东西可验。
     harness.kernel.config.vendors = [
         VendorConfig(
             provider="minimax",
             name="MiniMax",
             base_url="https://api.minimax.cn/v1",
-            key="${secret:MINIMAX_API_KEY}",
+            key="",
             extra_models=["MiniMax-M4", "MiniMax-M3"],
         )
     ]

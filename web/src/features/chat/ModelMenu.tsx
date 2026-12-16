@@ -41,7 +41,8 @@ function modelHint(model: CatalogModel): string {
 function buildGroups(catalog: CatalogResponse | undefined): Group[] {
   const groups: Group[] = []
   for (const vendor of catalog?.vendors ?? []) {
-    if (!vendor.models.length) continue
+    // 没配密钥 / 型号列表接口不可达的厂商调不了，不进选择器。
+    if (!vendor.available || !vendor.models.length) continue
     groups.push({
       key: vendor.provider,
       title: vendor.name || vendor.provider,

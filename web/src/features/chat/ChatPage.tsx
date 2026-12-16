@@ -577,7 +577,9 @@ export function ChatPage() {
       setSelectedModel(`${deployment.provider}/${deployment.model}`)
       return
     }
-    const vendor = catalogQuery.data?.vendors.find((item) => item.models.length)
+    const vendor = catalogQuery.data?.vendors.find(
+      (item) => item.available && item.models.length,
+    )
     if (vendor) setSelectedModel(`${vendor.provider}/${vendor.models[0].id}`)
   }, [modelsQuery.data, catalogQuery.data, selectedModel, setSelectedModel])
 
