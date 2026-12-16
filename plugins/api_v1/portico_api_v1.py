@@ -762,6 +762,32 @@ def _clone_failed(repo_url: str, exc: InvalidRequest, mirror: str) -> InvalidReq
     )
 
 
+def _failure_meta(error: Any, *, status: str = "") -> dict[str, Any]:
+    """失败/取消的一轮要写进消息 meta 的原因信息。
+
+    界面靠它显示「这一轮为什么失败」——正文是空的，光有状态用户只看到
+    「什么都没发生」。``meta.error`` 的形状与网关的错误体一致：
+    ``{code, message, retryable}``。
+    """
+    detail = error if isinstance(error, dict) else {}
+    code = str(detail.get("code") or "").strip()
+    message = str(detail.get("message") or "").strip()
+    if not code and not message:
+        # 厂商没给原因时至少说清是哪种失败，别让界面空着。
+        if status == "cancelled":
+            return {"error": {"code": "cancelled", "message": "这一轮被取消了。", "retryable": True}}
+        if status == "stalled":
+            return {"error": {"code": "stalled", "message": "这一轮停住了，没能生成完。", "retryable": True}}
+        return {"error": {"code": "upstream_error", "message": "这一轮生成失败，没拿到结果。", "retryable": True}}
+    return {
+        "error": {
+            "code": code or "upstream_error",
+            "message": message or code,
+            "retryable": bool(detail.get("retryable")),
+        }
+    }
+
+
 async def _clone_repo(repo_url: str, workspace: Path, mirror: str = "") -> None:
     """克隆仓库：配了镜像就先走镜像（仅 GitHub），失败再回退直连。
 
@@ -2350,11 +2376,16 @@ class Plugin(PluginBase):
                 if kind == "message":
                     ident = pending["message_id"] if not pending.get("assistant_written") else None
                     pending["assistant_written"] = True
+                    content = list(raw.get("content") or [])
                     self.store.add_item(
                         session_id=pending["session_id"],
                         item_type="message",
                         role=str(raw.get("role") or "assistant"),
-                        content=list(raw.get("content") or []),
+                        content=content,
+                        # 正文为空的一轮（失败/取消）也要带上原因：界面显示得出来。
+                        meta=_failure_meta(payload.get("error"), status=message_status)
+                        if not content and message_status != "completed"
+                        else {},
                         parent_id=parent_id,
                         usage=usage,
                         status=message_status,
@@ -2382,11 +2413,14 @@ class Plugin(PluginBase):
             if not written:
                 # 取消或失败的一轮可能一个条目都没产出，但仍然要留一条记录：
                 # 否则「这一轮开始了却没结果」在会话里完全看不见。
+                # 记录里带上失败原因：界面据此告诉用户到底出了什么事
+                # （正文是空的，光有一条记录用户只看到「什么都没发生」）。
                 self.store.add_item(
                     session_id=pending["session_id"],
                     item_type="message",
                     role="assistant",
                     content=[],
+                    meta=_failure_meta(payload.get("error"), status=message_status),
                     parent_id=parent_id,
                     usage=usage,
                     status=message_status,
