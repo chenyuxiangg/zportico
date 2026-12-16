@@ -1584,7 +1584,13 @@ class ChatPipeline:
                 alias=req.model or None,
                 provider=deployment.provider if deployment else None,
                 model=deployment.model if deployment else None,
-                items=turn.items if status != "failed" else [],
+                # 失败的一轮也要带上已经产生的条目：那些正文、工具调用与工具结果
+                # 都是真的发生过的事（文件也真的改了），清空等于把用户这一轮的工作
+                # 从记录里抹掉——界面上的「本轮产出」也跟着空了（线上真实案例：
+                # 一轮跑了 172 圈、改了 4 个文件，撞上厂商预算上限失败后，
+                # 会话里只剩一句报错，改过的文件一个都看不到）。
+                # 轮次级的失败原因由 api.v1 另外落一条标记消息，不靠条目本身。
+                items=turn.items,
                 usage=turn.usage,
                 finish_reason=finish_reason or (None if completed else status),
                 status=status,  # type: ignore[arg-type]
