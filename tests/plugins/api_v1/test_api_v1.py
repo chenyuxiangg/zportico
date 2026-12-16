@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,10 @@ from portico.kernel.types import StreamEvent, Usage
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PLUGIN_DIR = REPO_ROOT / "plugins" / "api_v1"
 SSE_DIR = REPO_ROOT / "plugins" / "stream_sse"
+
+sys.path.insert(0, str(PLUGIN_DIR))
+
+from portico_api_v1_trace import digest_text  # noqa: E402
 
 INJECT_PLUGIN_CODE = """
 from portico.kernel.types import CanonicalRequest
@@ -277,18 +282,30 @@ async def test_request_side_records_what_the_model_saw(client):
     assert request["requested_model"] == "smart"
     assert request["model"] == "fake/fake-model"
     assert request["deployment"]["provider"] == "fake"
-    # 模型收到的消息条目也要留着（逐字正文，正文表里另有一份）
+    # 模型收到的条目留引用：类型 / 角色 / 字符数 / 摘要。逐字正文在 messages 里另有一份，
+    # 每个模型回合不再复制一遍完整历史（实测单行 331 KB、单轮 91 MB）。
     roles = [item["role"] for item in request["items"]]
     assert "user" in roles
-    assert request["items"][-1]["parts"][0]["text"]
+    text = USER_ITEMS[0]["content"][0]["text"]
+    last_item = request["items"][-1]
+    assert last_item["type"] == "message"
+    assert last_item["chars"] == len(text)
+    assert last_item["truncated"] is False
+    assert last_item["digest"] == digest_text(text)
+    assert "parts" not in last_item
+    # header：本会话的第一份 header 带全量，后续同摘要的各行只留 ref。
+    assert request["header"]["full"] is True
+    assert request["header"]["ref"] is None
+    assert "system_blocks" in request
+    assert "tools" in request
 
-    # 按轮回放拿到的是完整载荷
+    # 按轮回放拿到的也是同一份引用：两个接口都不再给逐字正文。
     turn = (
         await http.get(f"/api/v1/sessions/{session['id']}/turns/{context['turn_id']}")
     ).json()
     full = turn["events"][0]["payload"]
 
-    assert full["request"]["items"][-1]["parts"][0]["text"] == USER_ITEMS[0]["content"][0]["text"]
+    assert full["request"]["items"] == request["items"]
 
 
 async def test_compaction_trace_is_auditable(client):
@@ -352,8 +369,15 @@ async def test_hook_injected_context_is_auditable(client):
 
 
 async def test_event_list_returns_brief_payload(client):
-    """列表接口给瘦身载荷，完整载荷留给按轮回放。"""
-    http, _ = client
+    """列表接口给瘦身载荷，完整载荷留给按轮回放；请求留痕两边都已是引用形式。"""
+    http, harness = client
+    long_text = "答" * 400
+    harness.fake_llm.script = [
+        StreamEvent(type="start", model="fake-model", provider="fake"),
+        StreamEvent(type="text.delta", index=0, text=long_text),
+        StreamEvent(type="usage", usage=Usage(input_tokens=7, output_tokens=3)),
+        StreamEvent(type="end", finish_reason="stop"),
+    ]
     session = (await http.post("/api/v1/sessions", json={})).json()
     response = await http.post(
         "/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS}
@@ -361,15 +385,24 @@ async def test_event_list_returns_brief_payload(client):
     turn_id = parse_sse(response.content)[0]["data"]["generation_id"]
 
     listed = (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()["items"]
-    context = listed[0]
-    # 瘦身：正文被截断成一小段
-    brief_text = context["payload"]["request"]["items"][-1]["parts"][0]["text"]
-    assert len(brief_text) <= 200
+    full = (await http.get(f"/api/v1/sessions/{session['id']}/turns/{turn_id}")).json()["events"]
 
-    full = (
-        await http.get(f"/api/v1/sessions/{session['id']}/turns/{turn_id}")
-    ).json()["events"][0]["payload"]
-    assert full["request"]["items"][-1]["parts"][0]["text"] == USER_ITEMS[0]["content"][0]["text"]
+    # 正文类载荷仍然「列表瘦身、按轮全量」：assistant.stream 的文本在列表里被截断。
+    listed_stream = json.dumps(
+        next(e for e in listed if e["type"] == "assistant.stream")["payload"], ensure_ascii=False
+    )
+    full_stream = json.dumps(
+        next(e for e in full if e["type"] == "assistant.stream")["payload"], ensure_ascii=False
+    )
+    assert len(listed_stream) < len(full_stream)
+    assert long_text not in listed_stream
+    assert long_text in full_stream
+
+    # 请求留痕两边是同一份引用：不再有「列表截断、回合完整」的差别。
+    listed_request = next(e for e in listed if e["type"] == "turn.context")["payload"]["request"]
+    full_request = next(e for e in full if e["type"] == "turn.context")["payload"]["request"]
+    assert listed_request["items"] == full_request["items"]
+    assert "parts" not in listed_request["items"][-1]
 
 
 async def test_catalog_lists_vendors_and_models(client):
