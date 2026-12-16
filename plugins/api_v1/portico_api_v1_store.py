@@ -935,6 +935,20 @@ class SessionStore:
         ).fetchone()
         return None if row is None else _event_dict(row)["payload"]
 
+    def latest_request_trace(self, session_id: str) -> dict[str, Any] | None:
+        """最近一行请求留痕（`turn.context` 或 `request.bound`）。
+
+        进程重启后用它播种「上一份 header 是哪一行」，否则每个会话重启后的第一个回合
+        都要重写一次全量 header。只读一行，代价可以忽略。
+        """
+        row = self._conn.execute(
+            "SELECT * FROM session_events"
+            " WHERE session_id = ? AND type IN ('turn.context', 'request.bound')"
+            " ORDER BY stream_seq DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        return None if row is None else _event_dict(row)
+
     def message_after_seq(
         self, session_id: str, *, after_seq: int, limit: int = 200
     ) -> list[dict[str, Any]]:

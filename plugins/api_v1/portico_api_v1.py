@@ -44,6 +44,7 @@ from portico_api_v1_attachments import (
 )
 from portico_api_v1_graph import register_graph_routes
 from portico_api_v1_store import SessionStore, new_id, utcnow_iso
+from portico_api_v1_trace import header_digest, is_slim, slim_request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from starlette.exceptions import HTTPException
 
@@ -1693,6 +1694,10 @@ class Config(BaseModel):
     max_page_size: int = 200
     default_session_limit: int = 20
     default_message_limit: int = 100
+    #: 请求侧留痕是否逐字落库。默认关：每个模型回合只留引用（类型 / call_id / 字符数 /
+    #: 摘要），header（工具集 + 系统块）只在变化时写全量。打开后新写入的行回到完整载荷，
+    #: 用于需要逐字回放「模型当时看到的原文」的排查；历史行不会因此变回完整。
+    request_trace_full: bool = False
     #: 附件限额（对齐 DSH 的 attachment）。上限按「单个文件」算，流式落盘时超了立刻中止。
     attachment_max_mb: int = 32
     #: 一次请求里内联图片的总预算：超出后旧图退化成占位文字（image-offload）。
@@ -1846,6 +1851,10 @@ class Plugin(PluginBase):
         self._store: SessionStore | None = None
         self._conn: sqlite3.Connection | None = None
         self._pending: dict[str, dict[str, Any]] = {}
+        #: 会话 → 最近一次写了全量 header 的那一行（摘要 + 位置）：header 只在变化时写全量。
+        self._trace_headers: dict[str, dict[str, Any]] = {}
+        #: 已经从库里播种过 header 缓存的会话：避免每个回合都去读最近一行。
+        self._trace_seeded: set[str] = set()
         #: 会话 → 正在跑的请求（request_id 与承载它的 asyncio.Task），供 /chat/stop 用。
         self._running: dict[str, dict[str, Any]] = {}
         #: 生成轮 → 运行态（读者集合）。断连后仍留在这里，供 resume/status 查。
@@ -4749,9 +4758,10 @@ class Plugin(PluginBase):
                 "request": bounds[0] if bounds else None,
                 "compactions": list(pending.get("compactions") or []),
             }
-            store.append_event(
+            row = store.append_event(
                 session_id=session_id, turn_id=turn_id, seq=0, type="turn.context", payload=payload
             )
+            self._trace_note(session_id, bounds[0] if bounds else None, row)
             pending["context_written"] = True
             # 之前排队的 turn.start/step.start 在上下文之后补写，保持 seq 0 在最前。
             self._flush_trajectory(pending)
@@ -4903,12 +4913,86 @@ class Plugin(PluginBase):
             )
         }
 
+    def _trace_request(self, session_id: str, summary: Any) -> Any:
+        """把内核发来的完整请求摘要换成落库用的形式。
+
+        默认写瘦身引用：items 只留类型 / call_id / 字符数 / 摘要，header（工具集 + 系统块）
+        只在摘要首次出现时写全量，其余各行用 `ref` 指向那一行。`request_trace_full`
+        打开时原样返回（逐字回放）。
+        """
+        if not isinstance(summary, dict):
+            return summary
+        if bool(getattr(self._ctx.config, "request_trace_full", False)):
+            return summary
+        digest = header_digest(
+            list(summary.get("tools") or []), list(summary.get("system_blocks") or [])
+        )
+        last = self._trace_headers.get(session_id)
+        if last is None:
+            last = self._seed_trace_header(session_id)
+        if last is not None and last.get("digest") == digest:
+            return slim_request(summary, header_full=False, header_ref=last.get("ref"))
+        return slim_request(summary, header_full=True)
+
+    def _seed_trace_header(self, session_id: str) -> dict[str, Any] | None:
+        """进程重启后从库里最近一行播种 header 缓存。
+
+        不播种的话，每个会话重启后的第一个回合都要重写一次全量 header；读一行就够。
+        """
+        if session_id in self._trace_seeded:
+            return None
+        self._trace_seeded.add(session_id)
+        try:
+            row = self.store.latest_request_trace(session_id)
+        except Exception as exc:  # noqa: BLE001 - 播种失败只是多写一次全量 header
+            LOGGER.warning("读取最近一次请求留痕失败：%s", exc)
+            return None
+        if row is None:
+            return None
+        request = (row.get("payload") or {}).get("request")
+        if not is_slim(request):
+            return None
+        header = request["header"]
+        if header.get("full"):
+            ref: Any = {
+                "turn_id": row["turn_id"],
+                "seq": row["seq"],
+                "stream_seq": row["stream_seq"],
+            }
+        else:
+            ref = header.get("ref")
+        if not isinstance(ref, dict):
+            return None
+        seeded = {"digest": header.get("digest"), "ref": ref}
+        self._trace_headers[session_id] = seeded
+        return seeded
+
+    def _trace_note(self, session_id: str, traced: Any, row: dict[str, Any]) -> None:
+        """这一行带了全量 header：记下它的位置，供后续同摘要的各行引用。"""
+        if not is_slim(traced):
+            return
+        header = traced["header"]
+        if not header.get("full"):
+            return
+        self._trace_headers[session_id] = {
+            "digest": header.get("digest"),
+            "ref": {
+                "turn_id": row["turn_id"],
+                "seq": row["seq"],
+                "stream_seq": row["stream_seq"],
+            },
+        }
+
     def _on_request_bound(self, name: str, payload: dict[str, Any]) -> None:
         """收下管线发来的「模型这一轮实际收到什么」。
 
         工具循环会跑好几轮模型回合，每轮发一次。第一轮并进 `turn.context`；
         之后的各轮单独落一行 `request.bound`（seq 取负数，排在响应事件之前），
         否则回放时只看得到其中一轮，排查「模型到底看没看到工具结果」就无从下手。
+
+        落库前换成瘦身引用（见 `_trace_request`）：一轮几百个回合时，完整摘要既撑爆库
+        也撑爆内存（实测单行 331 KB、单轮 91 MB），而判别「看没看到那条工具结果」
+        只需要 call_id。行本身、round 与 seq 一律保留。
         """
         request_id = payload.get("request_id")
         if not request_id:
@@ -4916,20 +5000,22 @@ class Plugin(PluginBase):
         pending = self._pending.get(request_id)
         if pending is None:
             return
-        bound = payload.get("request")
+        session_id = str(pending["session_id"])
+        bound = self._trace_request(session_id, payload.get("request"))
         bounds = pending.setdefault("bound", [])
         bounds.append(bound)
         if not pending.get("context_written"):
             return
         try:
             # turn.context 占了 seq 0，响应事件从 1 开始；后续各轮排在响应之后。
-            self.store.append_event(
-                session_id=pending["session_id"],
+            row = self.store.append_event(
+                session_id=session_id,
                 turn_id=pending["turn_id"],
                 seq=LATE_EVENT_SEQ_BASE + len(bounds),
                 type="request.bound",
                 payload={"round": len(bounds), "request": bound},
             )
+            self._trace_note(session_id, bound, row)
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("写入请求留痕失败：%s", exc)
 
