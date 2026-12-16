@@ -21,7 +21,7 @@ export interface UiState {
   setDraft: (sessionId: string | null, text: string) => void
   toggleSidebar: () => void
   setSidebarOpen: (open: boolean) => void
-  /** 右栏（文件/Worktree）展开收起：桌面端按钮与快捷键共用。 */
+  /** 右栏（文件/Worktree）展开收起：桌面端顶栏按钮写入，刷新后恢复。 */
   togglePanel: () => void
   setPanelOpen: (open: boolean) => void
   setSidebarWidth: (width: number) => void
