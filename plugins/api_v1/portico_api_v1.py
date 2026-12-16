@@ -2368,10 +2368,21 @@ class Plugin(PluginBase):
         message_status = "stalled" if finish_reason == "stalled" else status
         parent_id = pending.get("parent_id")
         written = False
+        raw_items = [raw for raw in (payload.get("items") or []) if isinstance(raw, dict)]
+        # 已经产生的条目本身是「已完成」的：正文、工具调用、工具结果都真的发生过，
+        # 文件也真的改了。轮次级的失败/取消/停滞另由一条标记消息承担——
+        # 否则界面上每一条正文都会挂一个同样的错误条（一轮几百条时没法看）。
+        item_status = "completed"
+        # 停滞的一轮：结尾那条报告消息就是这一轮的收尾（它带正文，说明为什么停），
+        # 状态留给它，其余条目按已完成落。
+        tail_index = -1
+        if message_status == "stalled":
+            for index in range(len(raw_items) - 1, -1, -1):
+                if str(raw_items[index].get("type") or "message") == "message":
+                    tail_index = index
+                    break
         try:
-            for raw in payload.get("items") or []:
-                if not isinstance(raw, dict):
-                    continue
+            for index, raw in enumerate(raw_items):
                 kind = str(raw.get("type") or "message")
                 if kind == "message":
                     ident = pending["message_id"] if not pending.get("assistant_written") else None
@@ -2388,7 +2399,7 @@ class Plugin(PluginBase):
                         else {},
                         parent_id=parent_id,
                         usage=usage,
-                        status=message_status,
+                        status="stalled" if index == tail_index else item_status,
                         message_id=ident,
                         turn_id=pending.get("turn_id"),
                     )
@@ -2406,10 +2417,30 @@ class Plugin(PluginBase):
                             "vendor": raw.get("vendor") or {},
                         },
                         parent_id=parent_id,
-                        status=status,
+                        status=item_status,
                         turn_id=pending.get("turn_id"),
                     )
                     written = True
+            if message_status in ("failed", "cancelled"):
+                # 失败/取消的一轮：已经产生的条目留在上面（那是这一轮做过的事），
+                # 这里补一条「失败标记」——正文是空的，只带原因：
+                # 界面据此告诉用户到底出了什么事（光有状态用户只看到「什么都没发生」）。
+                # 这条消息不带任何信息，下次请求时会被历史过滤丢掉（严格厂商
+                # 遇到「既没有正文、也没有 tool_calls」的助手消息直接 400）。
+                self.store.add_item(
+                    session_id=pending["session_id"],
+                    item_type="message",
+                    role="assistant",
+                    content=[],
+                    meta=_failure_meta(payload.get("error"), status=message_status),
+                    parent_id=parent_id,
+                    usage=usage,
+                    status=message_status,
+                    # 整轮一条正文都没产出时，这条标记顶替待生成气泡的位置。
+                    message_id=None if pending.get("assistant_written") else pending["message_id"],
+                    turn_id=pending.get("turn_id"),
+                )
+                written = True
             if not written:
                 # 取消或失败的一轮可能一个条目都没产出，但仍然要留一条记录：
                 # 否则「这一轮开始了却没结果」在会话里完全看不见。
