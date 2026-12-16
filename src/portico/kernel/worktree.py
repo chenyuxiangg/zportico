@@ -80,7 +80,11 @@ class WorktreeService:
         env: dict[str, str] | None = None,
     ) -> str:
         proc = subprocess.run(
-            [self._git, *args],
+            # core.quotePath=false：git 默认把非 ASCII 路径加引号并转义成八进制
+            # （"doc/\345\206\213..."）。界面拿到这种路径就跟磁盘上的真路径对不上，
+            # 按它查 diff 只会得到空白（线上真实案例：中文文件名的改动一个都看不到）。
+            # 关掉它，输出就是原样的 UTF-8。
+            [self._git, "-c", "core.quotePath=false", *args],
             cwd=str(cwd) if cwd else None,
             capture_output=True,
             text=True,
@@ -237,23 +241,19 @@ class WorktreeService:
         # 用「主分支」而不是 base_ref 做基线，第二轮开发才不会把上一轮已发布的改动
         # 重复算进变更列表。
         base = "HEAD" if merged else self._merge_base(repo, target, branch)
-        numstat = self._run("diff", "--numstat", base, cwd=worktree, check=False)
+        numstat = self._run("diff", "--numstat", "-z", base, cwd=worktree, check=False)
         files: dict[str, dict[str, Any]] = {}
-        for line in numstat.strip().splitlines():
-            parts = line.split("\t")
-            if len(parts) == 3:
-                added, removed, file_path = parts
-                files[file_path] = {
-                    "path": file_path,
-                    "added": int(added) if added.isdigit() else 0,
-                    "removed": int(removed) if removed.isdigit() else 0,
-                }
+        for added, removed, file_path in _numstat_entries(numstat):
+            files[file_path] = {
+                "path": file_path,
+                "added": int(added) if added.isdigit() else 0,
+                "removed": int(removed) if removed.isdigit() else 0,
+            }
         # `git diff` 不包含未跟踪文件，单独补上（gitignore 内的不算）。
         untracked = self._run(
-            "ls-files", "--others", "--exclude-standard", cwd=worktree, check=False
+            "ls-files", "--others", "--exclude-standard", "-z", cwd=worktree, check=False
         )
-        for file_path in untracked.splitlines():
-            file_path = file_path.strip()
+        for file_path in untracked.split("\0"):
             if not file_path or file_path in files:
                 continue
             files[file_path] = {
@@ -472,6 +472,38 @@ class WorktreeService:
 
 #: 统计新文件行数时最多读这么多字节；更大的文件只按已读部分计。
 _LINE_COUNT_LIMIT = 4 * 1024 * 1024
+
+
+def _numstat_entries(numstat: str) -> list[tuple[str, str, str]]:
+    """`git diff --numstat -z` 的输出 → (added, removed, path) 列表。
+
+    用 ``-z`` 是为了让路径原样出来：默认格式会给非 ASCII 路径加引号并转义成
+    八进制（``"doc/\\345\\206\\213..."``），界面拿它跟磁盘上的真路径对不上。
+    ``-z`` 用 NUL 分隔，路径不加引号、不转义。
+
+    重命名/复制时表头只有两列（没有路径），两个路径紧跟在后面：旧路径、新路径。
+    """
+    fields = numstat.split("\0")
+    entries: list[tuple[str, str, str]] = []
+    index = 0
+    while index < len(fields):
+        head = fields[index]
+        index += 1
+        if not head:
+            continue
+        parts = head.split("\t")
+        if len(parts) == 3:
+            added, removed, file_path = parts
+        elif len(parts) == 2:
+            added, removed = parts
+            old_path = fields[index] if index < len(fields) else ""
+            new_path = fields[index + 1] if index + 1 < len(fields) else ""
+            index += 2
+            file_path = new_path or old_path
+        else:
+            continue
+        entries.append((added, removed, file_path))
+    return entries
 
 
 def _count_lines(path: Path) -> int:
