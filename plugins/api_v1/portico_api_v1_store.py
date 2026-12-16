@@ -120,6 +120,33 @@ def _item_dict(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
+def _is_empty_assistant_message(row: sqlite3.Row) -> bool:
+    """这一行是不是「空助手消息」：正文为空、也没有工具调用。
+
+    失败轮次会落一条这样的助手消息（失败也要让界面看得到），它不带任何信息，
+    而且严格厂商（Moonshot/kimi）会因为它直接 400。工具调用条目不算空——
+    它们的载荷在 ``arguments`` 里，助手正文本来就是空的。
+    """
+    keys = row.keys()
+    item_type = row["item_type"] if "item_type" in keys else "message"
+    if item_type != "message" or row["role"] != "assistant":
+        return False
+    try:
+        content = json.loads(row["content_json"] or "[]")
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(content, list):
+        return False
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if (part.get("text") or "").strip():
+            return False
+        if part.get("url") or part.get("data"):
+            return False
+    return True
+
+
 def _inbox_items(row: sqlite3.Row) -> list[dict[str, Any]] | None:
     """收件箱条目里存的完整 items（迁移 012 之前的老行没有这一列）。"""
     keys = row.keys()
@@ -933,6 +960,13 @@ class SessionStore:
 
         ``after_seq`` 是手动 compaction 的 cutoff：只取 cutoff 之后的新消息，
         之前的旧消息由 compacted_summary 代表。
+
+        空助手消息不进历史：失败轮次会落一条 ``role=assistant`` 且正文为空的消息，
+        而严格厂商（Moonshot/kimi）不接受「既没有正文、也没有 tool_calls」的
+        助手消息，会直接 400（线上真实案例：会话里留了一条失败轮次的空消息，
+        换到 kimi-k3 就再也发不出去）。这类消息不带任何信息，丢掉即可。
+        工具调用条目（``item_type=function_call``）不受影响——它们的载荷在
+        ``arguments`` 里，助手正文本来就是空的。
         """
         sql = "SELECT * FROM messages WHERE session_id = ?"
         params: list[Any] = [session_id]
@@ -941,7 +975,9 @@ class SessionStore:
             params.append(after_seq)
         sql += " ORDER BY seq ASC, id ASC"
         rows = self._conn.execute(sql, params).fetchall()
-        return [_item_dict(row) for row in rows]
+        return [
+            _item_dict(row) for row in rows if not _is_empty_assistant_message(row)
+        ]
 
     def turn_items(self, session_id: str, turn_id: str) -> list[dict[str, Any]]:
         """某一轮落库的消息条目（按 seq 升序；对账用）。"""

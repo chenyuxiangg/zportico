@@ -2,6 +2,7 @@ import type { ApprovalDecision, Message } from '../../api/types'
 import { Markdown } from '../../components/Markdown'
 import { attachmentUrl, referencedAttachments } from './attachments'
 import { ErrorBar } from './ErrorBar'
+import { isFailedMessage, messageError } from './messageFailure'
 import { ReasoningBlock } from './ReasoningBlock'
 import { ToolCallCard } from './ToolCallCard'
 import { UsageBadge } from './UsageBadge'
@@ -12,18 +13,6 @@ export function messageText(message: Message): string {
     .filter((part) => part.type === 'text')
     .map((part) => part.text ?? '')
     .join('')
-}
-
-/** 这条消息在界面上有没有东西可显示（工具条目要按 item_type 单独渲染）。 */
-export function isRenderable(message: Message): boolean {
-  if (message.item_type && message.item_type !== 'message') return true
-  return message.content.some(
-    (part) =>
-      part.type === 'text' ||
-      part.type === 'reasoning' ||
-      // 只有附件、没有正文的消息（截图直发）也得显示
-      referencedAttachments([part]).length > 0,
-  )
 }
 
 /**
@@ -164,6 +153,8 @@ export function MessageBubble({
     )
   }
 
+  const failure = messageError(message)
+
   return (
     <div className="flex flex-col gap-1">
       {message.content
@@ -197,11 +188,11 @@ export function MessageBubble({
         </div>
       ) : null}
 
-      {message.status === 'error' ? (
+      {isFailedMessage(message) ? (
         <ErrorBar
-          code="message_error"
-          message="这条消息没有完成。"
-          retryable
+          code={failure?.code ?? 'message_error'}
+          message={failure?.message ?? '这条消息没有完成。'}
+          retryable={failure?.retryable ?? true}
           onRetry={onRetry}
         />
       ) : null}
