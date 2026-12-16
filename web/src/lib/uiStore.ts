@@ -14,6 +14,8 @@ export interface UiState {
   panelWidth: number
   activeSessionId: string | null
   selectedModel: string | null
+  /** 思考强度档位；null = 用厂商默认。 */
+  reasoningEffort: string | null
   setDraft: (sessionId: string | null, text: string) => void
   toggleSidebar: () => void
   setSidebarOpen: (open: boolean) => void
@@ -21,6 +23,7 @@ export interface UiState {
   setPanelWidth: (width: number) => void
   setActiveSessionId: (id: string | null) => void
   setSelectedModel: (model: string | null) => void
+  setReasoningEffort: (effort: string | null) => void
 }
 
 /** 草稿按会话分开存；还没建会话时用这个键。 */
@@ -38,6 +41,7 @@ export const useUiStore = create<UiState>()(
       panelWidth: PANEL_DEFAULT,
       activeSessionId: null,
       selectedModel: null,
+      reasoningEffort: null,
       setDraft: (sessionId, text) =>
         set((state) => ({ drafts: { ...state.drafts, [draftKey(sessionId)]: text } })),
       toggleSidebar: () => set((state) => ({ sidebarOpen: !state.sidebarOpen })),
@@ -46,12 +50,14 @@ export const useUiStore = create<UiState>()(
       setPanelWidth: (width) => set({ panelWidth: width }),
       setActiveSessionId: (id) => set({ activeSessionId: id }),
       setSelectedModel: (model) => set({ selectedModel: model }),
+      setReasoningEffort: (effort) => set({ reasoningEffort: effort }),
     }),
     {
       name: UI_STORAGE_KEY,
       partialize: (state) => ({
         activeSessionId: state.activeSessionId,
         selectedModel: state.selectedModel,
+        reasoningEffort: state.reasoningEffort,
         sidebarOpen: state.sidebarOpen,
         sidebarWidth: state.sidebarWidth,
         panelWidth: state.panelWidth,

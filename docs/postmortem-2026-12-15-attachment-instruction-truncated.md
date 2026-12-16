@@ -147,9 +147,13 @@ B 在真实现场上的效果（默认 512KB 总量预算）：**7 份内联**�
      volcengine/deepseek-v4-1-flash-261017: 1048576
    ```
 
-   `registry._with_window` 会把它填进 `caps.context_window`，压缩器的窗口来源随之从
+   `registry._with_capabilities` 会把它填进 `caps.context_window`，压缩器的窗口来源随之从
    `fallback` 变成 `caps`。**顺序要求**：先上代码（B 的总量预算），再登记窗口，
    否则会出现「不再截断但也没省 token」的窗口期。
+
+   补记（`feat/model-capabilities` 批次）：网关现在内置了这批型号的能力表，
+   方舟的 `deepseek-v4-1-flash` 窗口（1024K）与思考档位直接来自内置表，
+   上面这段 `context_windows` 登记变成可选（仍可用于覆盖内置值）。
 2. **压缩留痕对用户不可见**：裁剪记录只挂在 `turn.context` 事件的 `compactions` 里，
    界面上看不到「这条消息被压缩过」。可另开一批做消息气泡上的提示与展开明细。
 3. **结构性方案（E，另开台账）**：附件统一走「文件引用 + 工具读取」，不做全文内联。

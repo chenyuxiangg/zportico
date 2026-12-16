@@ -414,6 +414,8 @@ export interface ModelsResponse {
   default?: string
   /** models.yaml 顶层按型号配的上下文窗口（provider/model → tokens）。 */
   context_windows?: Record<string, number>
+  /** models.yaml 顶层按型号配的能力覆盖（provider/model → 能力字段）。 */
+  model_caps?: Record<string, Record<string, unknown>>
 }
 
 /** 插件信息（GET /api/v1/plugins、重载端点都返回这个形状）。 */
@@ -438,6 +440,14 @@ export interface CatalogModel {
   context_window: number | null
   max_output_tokens: number | null
   capabilities: string[]
+  /** 思考强度档位（低→高）；空 = 该型号不支持档位。 */
+  reasoning_efforts?: string[]
+  /** 厂商默认档位（只展示，不主动发）。 */
+  default_reasoning_effort?: string | null
+  /** 思考模式：always（强制思考）/ optional（可开可关）/ off（不支持）。 */
+  thinking?: string | null
+  /** 能力数据出处：vendor（厂商文档）/ probe（线上实测）/ litellm。 */
+  capability_source?: string | null
   input_cost_per_token: number | null
   output_cost_per_token: number | null
   /** 来源：api = 厂商在售，static = 仅 LiteLLM 已知，extra = 手动补充 */

@@ -1,0 +1,102 @@
+# 模型注册表：别名 → 部署列表（按 priority 排序）
+#
+# 这份文件是模型注册表的源头：改完要同步到 ali_hy 的
+# /opt/zportico/config/models.yaml（同步后调一次 POST /api/v1/models/reload）。
+#
+# 【思考强度档位与上下文窗口】不写在这里：网关内置了能力表
+# （src/portico/kernel/model_caps.py，来源与核对方式见 docs/model-capabilities.md），
+# 按型号自动生效，目录里新发现的型号也覆盖得到。确实要改某个型号时，在这里加
+# 顶层 model_caps 段覆盖内置值即可。
+#
+# 【2026-12 整理】剔除了用不了的部署：kimi-k2.5（厂商已下线）、
+# deepseek-v3.2（厂商只认 deepseek-flash 与 deepseek-v4-pro）、
+# openai（没有密钥且端点不可达）。
+#
+# provider 取 LiteLLM 认的厂商名：deepseek / kimi(=moonshot) / minimax / openai / zhipu(=zai) / qwen(=dashscope)
+# base_url 可省，省了就用 LiteLLM 内置默认值。下面的值都指向【国内】站点；
+# 海外账号要换成 api.moonshot.ai/v1 与 api.minimax.io/v1，否则会 401。
+# 密钥区域必须和域名区域一致（国内 key 不能发到国际站）。
+#
+# 【MiniMax 两种密钥不能混用】
+#   订阅 Key（sk-cp-…，在 platform.minimax.cn/console/plan 取）：走 M Plan 套餐额度与积分包，
+#     套餐只覆盖 M4 与 M3.1 Flash 两款语言模型。
+#   按量 API Key（sk-api-…）：扣开放平台账户余额，M3 / M2.x 这些非套餐型号只能用这把。
+#   把订阅 Key 填进按量 Key 的位置，会报 402 insufficient_balance（1008 余额不足）。
+#
+# 【智谱 GLM 同样分两种密钥，端点也不同】
+#   标准 API Key：扣开放平台账户余额，端点 /api/paas/v4（别名 glm，密钥名 ZHIPUAI_API_KEY）。
+#   Coding Plan 订阅 Key：走订阅额度，端点 /api/coding/paas/v4（别名 glm-coding，密钥名 ZAI_API_KEY）。
+#   用错端点同样会报余额不足；国际站把域名换成 api.z.ai。
+#
+# 一个别名下可以放多个部署：按 priority 依次选，第一个满足能力要求的胜出。
+# 需要"备用模型"时用 routing.failover（M1 才放开自动故障转移，M0 固定 max_attempts=1）。
+# 界面（顶栏模型选择器）会把下面每一个部署都列出来，可以直接选具体的厂商与模型。
+
+models:
+  # 日常对话：当前优先走 MiniMax
+  smart:
+    - { provider: minimax, model: MiniMax-M4, priority: 1, base_url: "https://api.minimax.cn/v1" }
+    - { provider: minimax, model: MiniMax-M3.1-Flash, priority: 2, base_url: "https://api.minimax.cn/v1" }
+    - { provider: deepseek, model: deepseek-chat, priority: 3, base_url: "https://api.deepseek.com" }
+    - { provider: kimi, model: kimi-latest, priority: 4, base_url: "https://api.moonshot.cn/v1" }
+    - { provider: minimax, model: MiniMax-M3, priority: 5, base_url: "https://api.minimax.cn/v1" }
+
+  # 推理 / 长上下文：会返回 reasoning_content，界面显示推理折叠块
+  reasoning:
+    - { provider: minimax, model: MiniMax-M4, priority: 1, base_url: "https://api.minimax.cn/v1" }
+    - { provider: deepseek, model: deepseek-v4-pro, priority: 2, base_url: "https://api.deepseek.com" }
+    - { provider: kimi, model: kimi-k3, priority: 3, base_url: "https://api.moonshot.cn/v1" }
+    - { provider: minimax, model: MiniMax-M3, priority: 4, base_url: "https://api.minimax.cn/v1" }
+
+  # 多模态：MiniMax-M4 与 Kimi 都有视觉能力（deepseek 目前模型表里没有视觉型号，故不列）
+  vision:
+    - { provider: minimax, model: MiniMax-M4, priority: 1, base_url: "https://api.minimax.cn/v1" }
+    - { provider: kimi, model: kimi-k3, priority: 2, base_url: "https://api.moonshot.cn/v1" }
+    - { provider: zhipu, model: glm-5.3-flash, priority: 3, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+
+  # 智谱 GLM · 文本型号全量（21 款，逐个实测可调用；按「快/便宜 → 旗舰」排序）
+  glm:
+    - { provider: zhipu, model: glm-4.7-flash, priority: 1, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4-flash, priority: 2, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4-air, priority: 3, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4.5-air, priority: 4, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4.5-flash, priority: 5, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4.5-airx, priority: 6, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4.6, priority: 7, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4.7, priority: 8, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4.7-flashx, priority: 9, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4.5, priority: 10, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-5.3-flash, priority: 11, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-5.3-flashx, priority: 12, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-5.3-flashx-legal, priority: 13, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-5, priority: 14, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-5-turbo, priority: 15, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-5.1, priority: 16, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-5.2, priority: 17, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-5.3, priority: 18, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-5.4, priority: 19, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4, priority: 20, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4-plus, priority: 21, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+
+  # 智谱 GLM · 视觉型号（9 款，均已用图片实测可识别）
+  glm-vision:
+    - { provider: zhipu, model: glm-5v-turbo, priority: 1, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4.5v, priority: 2, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4.6v, priority: 3, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4.6v-flash, priority: 4, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4v, priority: 5, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4v-plus, priority: 6, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-4v-flash, priority: 7, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-5.3-flash, priority: 8, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+    - { provider: zhipu, model: glm-5.3-flashx, priority: 9, base_url: "https://open.bigmodel.cn/api/paas/v4" }
+
+  # 智谱 GLM · Coding Plan 订阅 Key（走订阅额度，端点不同）
+  glm-coding:
+    - { provider: zhipuai, model: glm-4.7, priority: 1, base_url: "https://open.bigmodel.cn/api/coding/paas/v4" }
+    - { provider: zhipuai, model: glm-5.2, priority: 2, base_url: "https://open.bigmodel.cn/api/coding/paas/v4" }
+    - { provider: zhipuai, model: glm-5.4, priority: 3, base_url: "https://open.bigmodel.cn/api/coding/paas/v4" }
+    - { provider: zhipuai, model: glm-4.6, priority: 4, base_url: "https://open.bigmodel.cn/api/coding/paas/v4" }
+    - { provider: zhipuai, model: glm-4.5-air, priority: 5, base_url: "https://open.bigmodel.cn/api/coding/paas/v4" }
+
+routing:
+  default: smart

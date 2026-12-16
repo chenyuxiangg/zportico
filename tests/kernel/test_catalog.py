@@ -161,3 +161,40 @@ def test_static_lookup_falls_back_to_normalized_snapshot() -> None:
     model_map = {"deepseek/deepseek-v4-1-flash": {"max_input_tokens": 1048576}}
     info = _static_info(model_map, "deepseek", "deepseek-v4-1-flash-261017")
     assert info["max_input_tokens"] == 1048576
+
+
+async def test_catalog_model_carries_capability_data() -> None:
+    """目录里的型号要带上窗口与思考档位（界面档位选择器的数据源）。"""
+    catalog = ModelCatalog()
+    client = _client({"data": [{"id": "glm-5.4"}, {"id": "glm-4"}]})
+    vendors = await catalog.discover([_vendor()], keys={"zhipu": "sk-test"}, client=client)
+    await client.aclose()
+
+    models = {m.model_id: m for m in vendors[0].models}
+    glm54 = models["glm-5.4"]
+    assert glm54.context_window == 1_000_000
+    assert glm54.max_output_tokens == 131_072
+    assert glm54.reasoning_efforts == ["max", "high", "low"]
+    assert glm54.default_reasoning_effort == "max"
+    assert glm54.thinking == "always"
+    assert glm54.capability_source == "vendor"
+    # 不支持思考的型号：档位为空，界面不给选项。
+    glm4 = models["glm-4"]
+    assert glm4.reasoning_efforts == []
+    assert glm4.thinking == "off"
+
+
+async def test_catalog_to_dict_exposes_effort_fields() -> None:
+    """目录接口的 JSON 里要能看到档位。"""
+    catalog = ModelCatalog()
+    client = _client({"data": [{"id": "MiniMax-M4"}]})
+    vendors = await catalog.discover(
+        [_vendor(provider="minimax")], keys={"minimax": "sk-test"}, client=client
+    )
+    await client.aclose()
+
+    payload = vendors[0].to_dict()
+    model = payload["models"][0]
+    assert model["reasoning_efforts"] == ["low", "medium", "high", "xhigh", "max"]
+    assert model["default_reasoning_effort"] == "max"
+    assert model["thinking"] == "always"

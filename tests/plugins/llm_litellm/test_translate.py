@@ -191,7 +191,10 @@ def test_params_map_to_litellm(provider: LiteLLMProvider) -> None:
     assert kwargs["max_tokens"] == 256
     assert kwargs["stop"] == ["\n\n"]
     assert kwargs["response_format"] == {"type": "json_object"}
-    assert kwargs["reasoning_effort"] == "high"
+    # 档位走 extra_body，不走顶层参数：LiteLLM 按厂商白名单过滤顶层参数，
+    # 顶层发出去有的厂商收不到（等于用户以为在高强度档位上跑，其实没生效）。
+    assert "reasoning_effort" not in kwargs
+    assert kwargs["extra_body"]["reasoning_effort"] == "high"
 
 
 def test_vendor_fields_go_to_extra_body(provider: LiteLLMProvider) -> None:
