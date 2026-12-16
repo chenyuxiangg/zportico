@@ -65,6 +65,20 @@ class WebConfig(BaseModel):
     dist: str = "web/dist"
 
 
+class CatalogConfig(BaseModel):
+    """模型目录的可见性策略：只把「能对话、实测可用」的型号摆给用户。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: 只保留能对话的类别（text / multimodal）。向量、图像、视频、语音、重排
+    #: 选中了也发不出 chat/completions，只会把选择器撑满噪音。
+    chat_only: bool = True
+    #: `portico models probe` 写出的实测可用清单。
+    #: 留空 = 与 models.yaml 同目录的 `models.usable.yaml`。
+    #: 清单存在时只展示清单里的型号；清单里没出现过的厂商不裁剪。
+    keep_list: str = ""
+
+
 #: 已移除的 agent 字段：读到就忽略并告警，避免升级后 extra=forbid 起不来。
 _REMOVED_AGENT_FIELDS = {
     "max_rounds": "改用单轮预算与 goal 轮次上限",
@@ -195,6 +209,7 @@ class KernelConfig(BaseModel):
     agent: AgentConfig = Field(default_factory=AgentConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
     web: WebConfig = Field(default_factory=WebConfig)
+    catalog: CatalogConfig = Field(default_factory=CatalogConfig)
     models_file: Path | None = None
     budgets_file: Path | None = None
     workflows_dir: Path | None = None

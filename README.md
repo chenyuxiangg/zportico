@@ -12,6 +12,7 @@
 - zgraph（graph_framework）复用评估：[`docs/zgraph-assessment.md`](docs/zgraph-assessment.md)
 - zgraph 直接集成方案：[`docs/zgraph-integration.md`](docs/zgraph-integration.md)
 - Token 成本治理（窗口/压缩/单轮预算/定价）：[`docs/token-cost.md`](docs/token-cost.md)
+- 模型目录裁剪（只展示实测可用的型号）：[`docs/model-catalog.md`](docs/model-catalog.md)
 - 线上「只思考不写代码」复盘与生成解耦方案：[`docs/postmortem-2026-12-15-stalled-turn.md`](docs/postmortem-2026-12-15-stalled-turn.md)
 
 ## 部署（Docker / Linux）
@@ -30,6 +31,7 @@
 uv sync
 uv run portico serve            # 默认 127.0.0.1:8787
 uv run portico plugin check     # 校验清单、钩子签名、权限与依赖环
+uv run portico models probe     # 实测哪些型号真能调，写出可用清单（见 docs/model-catalog.md）
 ```
 
 PyPI 较慢时可以让 uv 走镜像：`UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple uv sync`。
