@@ -70,6 +70,9 @@ class CompactionResult:
     trigger: CompactionTrigger = "pressure"
     #: 模型生成的摘要 checkpoint；为空表示走裁剪或未压缩。
     summary_text: str | None = None
+    #: 窗口这个数字的来源：`caps` / `catalog` / `config` / `fallback`。
+    #: `fallback` 表示是猜的——猜的窗口不拿它当裁内容的依据。
+    context_window_source: str = ""
 
     @property
     def compacted(self) -> bool:
@@ -84,6 +87,7 @@ class CompactionResult:
             "estimated_tokens_before": self.estimated_tokens_before,
             "estimated_tokens_after": self.estimated_tokens_after,
             "context_window": self.context_window,
+            "context_window_source": self.context_window_source,
             "summarized": bool(self.summary_text),
             "summary_chars": len(self.summary_text or ""),
             "dropped": self.dropped,
@@ -263,6 +267,108 @@ def dropped_records(items: list[Item], start: int) -> list[dict[str, Any]]:
     return records
 
 
+#: 短于这个长度的文本分段算「次要短段」（顺手的备注，值得多留一会儿）；
+#: 长于此的是载荷（附件正文），削减量优先由它们承担。
+#: 与 pipeline 请求摘要每段留 8000 字符的口径一致。
+_SHORT_PART_CHARS = 8000
+
+#: 被压缩过的正文都带这个尾巴，模型和用户都能看出这里被裁过。
+_TRUNCATED_MARK = "…（内容已被压缩截断）"
+
+
+def _text_indexes(item: Item) -> list[int]:
+    """一条消息里带正文的分段下标。"""
+    return [
+        index
+        for index, part in enumerate(item.content)
+        if part.type == "text" and part.text
+    ]
+
+
+def split_message_tiers(item: Item) -> tuple[list[int], list[int], list[int]]:
+    """把一条消息的正文分段分成三层。
+
+    - **主锚点**：第一个文本分段。api.v1 里用户手打的指令永远排在附件前面，
+      它是「这条消息要干什么」，最该活下来；
+    - **次要短段**：其余不超过 `_SHORT_PART_CHARS` 的分段（顺手的备注也值得留）；
+    - **载荷**：其余的大段正文，通常是附件展开出来的材料——削减量由它们承担。
+
+    线上踩过的坑：一条用户消息 = 20 字指令 + 20 份 HTML 时，按「整条一个
+    比例」截断会把指令砍到只剩 3 个字，而几百 KB 的材料只砍掉 15%——
+    保留下来的全是材料，丢掉的恰好是任务本身。
+    """
+    indexes = _text_indexes(item)
+    if not indexes:
+        return [], [], []
+    primary = [indexes[0]]
+    secondary: list[int] = []
+    payload: list[int] = []
+    for index in indexes[1:]:
+        text = item.content[index].text or ""
+        if len(text) <= _SHORT_PART_CHARS:
+            secondary.append(index)
+        else:
+            payload.append(index)
+    return primary, secondary, payload
+
+
+def _cut_tier(
+    item: Item,
+    tier: list[int],
+    source: dict[int, str],
+    need_tokens: int,
+) -> None:
+    """按比例削掉这一层，直到总量进预算（或这一层被清空）。
+
+    保留长度**单调递减**：每次都按上一次的长度再乘一个比例，而不是回到原文
+    重切（那样每轮都会把内容撑回去，在「刚好差一点」的预算上反复震荡）。
+    每次都从原始文本切，所以不会把上一轮的截断标记叠进去。
+    """
+    kept = {index: len(source[index]) for index in tier}
+    for _ in range(6):
+        cost = estimate_item_tokens(item)
+        excess = cost - need_tokens
+        if excess <= 0:
+            return
+        tier_cost = sum(estimate_part_tokens(item.content[index]) for index in tier)
+        if tier_cost <= 0:
+            return
+        ratio = max(0.0, 1.0 - excess / tier_cost)
+        for index in tier:
+            new_len = int(kept[index] * ratio)
+            text = source[index][:new_len]
+            item.content[index].text = (
+                text + _TRUNCATED_MARK if new_len < len(source[index]) else text
+            )
+            kept[index] = new_len
+
+
+def shrink_message(item: Item, need_tokens: int) -> tuple[Item, int] | None:
+    """把一条消息压到 `need_tokens` 以内：先砍载荷，锚点留到最后。
+
+    分层顺序是「载荷 → 次要短段 → 主锚点」：任务指令只有在别的都削光
+    还装不下时才会被动，且按比例削（长任务描述不会被一刀切掉）。
+
+    返回 `(压过的新消息, 实际减掉的 token 数)`；没法压时返回 None。
+    """
+    primary, secondary, payload = split_message_tiers(item)
+    if not (primary or secondary or payload):
+        return None
+    new_item = item.model_copy(deep=True)
+    source = {
+        index: new_item.content[index].text or ""
+        for index in (*primary, *secondary, *payload)
+    }
+    before = estimate_item_tokens(new_item)
+    for tier in (payload, secondary, primary):
+        if estimate_item_tokens(new_item) <= need_tokens:
+            break
+        if tier:
+            _cut_tier(new_item, tier, source, need_tokens)
+    after = estimate_item_tokens(new_item)
+    return new_item, before - after
+
+
 def truncate_oversized_items(
     items: list[Item],
     *,
@@ -275,6 +381,10 @@ def truncate_oversized_items(
     单条消息可能比整个窗口还大（用户贴了一大段、工具返回了巨量输出）。
     这时再怎么丢历史也装不下，只能把那条消息的正文截短——对应 dsh 的
     `compaction-tool-result-pruner`。
+
+    截断是分层的：任务指令（第一个文本分段）优先保留，削减量主要由附件
+    之类的载荷承担。保护区里的条目也不是绝对不动的——别的都削完还装不下
+    时照样削它，但走的还是分层规则，指令不会因此消失。
 
     返回 `(裁剪后的条目, 截断留痕)`。留痕说明哪条被截了多少。
     """
@@ -293,14 +403,19 @@ def truncate_oversized_items(
         for index in range(len(items))
         if costs[index] > 0 and index not in protected
     ]
-    if not candidates:
-        return items, []
+    # 保护区里的条目最后才动：先看别的能不能腾出空间。
+    reserve = [
+        (index, costs[index])
+        for index in range(len(items))
+        if costs[index] > 0 and index in protected
+    ]
 
     truncated: list[dict[str, Any]] = []
     result = list(items)
     # 先截旧的、再截长的：越久远的内容越该让位给用户刚说的话。
     protected_from = max(0, len(items) - keep_tail_items)
     ordered = sorted(candidates, key=lambda pair: (pair[0] >= protected_from, -pair[1]))
+    ordered.extend(sorted(reserve, key=lambda pair: (pair[0] >= protected_from, -pair[1])))
     for index, _cost in ordered:
         over = total - budget
         if over <= 0:
@@ -309,23 +424,15 @@ def truncate_oversized_items(
         # 只截文本正文；工具调用与结果不截（截了会破坏配对语义）。
         if item.type != "message":
             continue
-        text_parts = [part for part in item.content if part.type == "text"]
-        if not text_parts:
-            continue
         current = estimate_item_tokens(item)
         if current <= 0:
             continue
-        # 要削掉的量：略多削一点，留出余量。
-        ratio = max(0.0, min(1.0, (current - over) / current))
-        keep_ratio = max(0.0, ratio - 0.05)
-        new_item = item.model_copy(deep=True)
-        for part in new_item.content:
-            if part.type != "text" or not part.text:
-                continue
-            keep_chars = int(len(part.text) * keep_ratio)
-            part.text = part.text[:keep_chars] + "…（内容已被压缩截断）"
-        new_cost = estimate_item_tokens(new_item)
-        if new_cost >= current:
+        target = max(0, current - over)
+        shrunk = shrink_message(item, target)
+        if shrunk is None:
+            continue
+        new_item, saved = shrunk
+        if saved <= 0:
             continue
         result[index] = new_item
         truncated.append(
@@ -337,7 +444,7 @@ def truncate_oversized_items(
                 "chars_before": len(item.text()),
                 "chars_after": len(new_item.text()),
                 "estimated_tokens_before": current,
-                "estimated_tokens_after": new_cost,
+                "estimated_tokens_after": estimate_item_tokens(new_item),
             }
         )
         total = sum(estimate_item_tokens(i) for i in result)

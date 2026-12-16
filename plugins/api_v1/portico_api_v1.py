@@ -1668,6 +1668,9 @@ class Config(BaseModel):
     attachment_image_budget_mb: int = 20
     #: 文本附件内联进 prompt 的上限。
     attachment_text_kb: int = 200
+    #: 一次请求里内联文本附件的**总量**上限：超出后旧附件退化成占位文字。
+    #: 单文件上限管不住总量——20 份 60KB 的文档就是 1.2MB，一次就把上下文撑爆。
+    attachment_text_total_kb: int = 512
     #: 非文本非图片附件（PDF 等）随请求上传的上限。
     attachment_file_mb: int = 8
 
@@ -2075,6 +2078,7 @@ class Plugin(PluginBase):
             max_bytes=max(1, cfg.attachment_max_mb) * 1024 * 1024,
             max_inline_image_bytes=max(1, cfg.attachment_image_budget_mb) * 1024 * 1024,
             inline_text_bytes=max(1, cfg.attachment_text_kb) * 1024,
+            max_inline_text_bytes_total=max(1, cfg.attachment_text_total_kb) * 1024,
             max_inline_file_bytes=max(1, cfg.attachment_file_mb) * 1024 * 1024,
         )
 
@@ -4849,6 +4853,8 @@ class Plugin(PluginBase):
                 "estimated_tokens_before": payload.get("estimated_tokens_before"),
                 "estimated_tokens_after": payload.get("estimated_tokens_after"),
                 "context_window": payload.get("context_window"),
+                # 窗口这个数字从哪来：`fallback` 表示是猜的（查不到型号窗口）。
+                "context_window_source": payload.get("context_window_source"),
                 "summarized": bool(payload.get("summarized")),
                 "summary_chars": int(payload.get("summary_chars") or 0),
                 "dropped": payload.get("dropped") or [],

@@ -248,6 +248,84 @@ def test_truncate_oversized_items_keeps_recent_turn_intact():
     assert out[-1].text() == "这个问题请认真回答"
 
 
+# ---------- 内核：分层截断（任务锚点 vs 载荷） ----------
+
+
+def _attachment_item(instruction: str, *, count: int = 20, size: int = 40000) -> Item:
+    """线上那条用户消息的形状：20 字指令 + 一堆大附件正文。"""
+    parts = [ContentPart(type="text", text=instruction)]
+    for index in range(count):
+        parts.append(
+            ContentPart(
+                type="text",
+                text=f'<attachment name="doc{index}.html">\n{"x" * size}\n</attachment>',
+            )
+        )
+    return Item(type="message", role="user", content=parts)
+
+
+def test_truncate_keeps_task_instruction_and_cuts_attachment_payload():
+    """任务指令要活下来：削减量由附件正文承担。
+
+    线上踩过：一条消息 = 20 字指令 + 20 份 HTML 时，按「整条一个比例」截断
+    会把指令砍到只剩 3 个字（「将这些…」），几百 KB 的材料却只砍掉 15%——
+    留下的全是材料，丢掉的恰好是任务本身。
+    """
+    instruction = "将这些文档归档到doc目录下的合适路径下"
+    items = [_attachment_item(instruction)]
+    out, truncated = truncate_oversized_items(items, budget=1000, keep_tail_items=2)
+    assert truncated, "超长消息应当被截断"
+    assert out[0].content[0].text == instruction, "任务指令必须原样保留"
+    assert len(out[0].content[1].text or "") < len(items[0].content[1].text or ""), "载荷要被砍"
+    assert estimate_request_tokens(make_request(items=out)) <= 1000
+
+
+def test_truncate_keeps_short_notes_next_to_the_instruction():
+    """指令旁边的短备注也值得留（它比附件便宜得多）。"""
+    items = [
+        Item(
+            type="message",
+            role="user",
+            content=[
+                ContentPart(type="text", text="把这些文档归档"),
+                ContentPart(type="text", text="顺带看看版本号"),
+                ContentPart(type="text", text="x" * 40000),
+            ],
+        )
+    ]
+    out, _ = truncate_oversized_items(items, budget=1000, keep_tail_items=2)
+    assert out[0].content[0].text == "把这些文档归档"
+    assert out[0].content[1].text == "顺带看看版本号"
+
+
+def test_protected_item_is_shrunk_only_as_last_resort():
+    """保护区里的条目最后才动；动的时候走的还是分层规则，指令不丢。"""
+    instruction = "把这些文档归档"
+    items = [_attachment_item(instruction, count=5)]
+    out, truncated = truncate_oversized_items(
+        items, budget=1000, keep_tail_items=2, protected_indexes={0}
+    )
+    assert truncated, "装不下时保护区里的条目也得让位"
+    assert out[0].content[0].text == instruction
+
+
+def test_long_task_description_is_not_cut_while_payload_can_absorb():
+    """长任务描述不该在还有余量时被砍：载荷够吸收时就不动它。"""
+    instruction = "任务：" + "详情" * 10000  # 两万字的任务描述
+    items = [_attachment_item(instruction, count=3, size=40000)]
+    out, _ = truncate_oversized_items(items, budget=20000, keep_tail_items=2)
+    assert out[0].content[0].text == instruction, "任务描述必须原样保留"
+    assert estimate_request_tokens(make_request(items=out)) <= 20000
+
+
+def test_single_huge_message_still_fits_the_budget():
+    """只有一条超长消息（没有载荷可砍）时，也必须压进预算。"""
+    items = [_msg("user", "旧" * 50000)]
+    out, truncated = truncate_oversized_items(items, budget=1000, keep_tail_items=2)
+    assert truncated
+    assert estimate_request_tokens(make_request(items=out)) <= 1000
+
+
 # ---------- 插件：按预算裁剪 ----------
 
 
@@ -461,6 +539,67 @@ async def test_plugin_falls_back_when_window_unknown(tmp_path):
         req = make_request(items=[_msg("user", "你好")])
         result = await compactor.compact(req, deployment=deployment, trigger="pressure")
         assert result.context_window == 64000
+    finally:
+        await harness.stop()
+
+
+async def test_plugin_reports_where_the_window_came_from(tmp_path):
+    """窗口这个数字的来源要能查：查得到的与猜的，处置方式不一样。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        deployment = Deployment(provider="fake", model="fake-small", caps=ModelCaps(context_window=1000))
+        req = make_request(items=[_msg("user", "你好")])
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.context_window == 1000
+        assert result.context_window_source == "caps"
+    finally:
+        await harness.stop()
+
+
+async def test_unknown_window_does_not_truncate_on_pressure(tmp_path):
+    """窗口查不到时（兜底值是猜的），不拿猜的阈值去裁用户的内容。
+
+    线上踩过：新型号查不到窗口 → 兜底 128K → 38 万 token 的请求被判成超窗
+    三倍 → 20 字的指令被砍到只剩 3 个字。窗口是猜的就不能据此销毁内容，
+    等上游真的报装不下（overflow）再压。
+    """
+    harness, compactor = await _boot(tmp_path, fallback_context_window=1000)
+    try:
+        deployment = Deployment(provider="mystery", model="unknown-model")
+        items = [_msg("user", "任务：把文档归档" + "旧" * 50000)]
+        req = make_request(items=items)
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted is False
+        assert result.context_window_source == "fallback"
+        assert result.request.items[0].text() == items[0].text()
+    finally:
+        await harness.stop()
+
+
+async def test_unknown_window_still_compacts_on_overflow_and_keeps_the_task(tmp_path):
+    """上游真的说装不下时才压；压完任务指令还在。"""
+    harness, compactor = await _boot(tmp_path, fallback_context_window=1000)
+    try:
+        deployment = Deployment(provider="mystery", model="unknown-model")
+        items = [_msg("user", "任务：把文档归档" + "旧" * 50000)]
+        req = make_request(items=items)
+        result = await compactor.compact(req, deployment=deployment, trigger="context-overflow")
+        assert result.compacted is True
+        assert result.request.items[0].text().startswith("任务：把文档归档")
+    finally:
+        await harness.stop()
+
+
+async def test_compaction_keeps_task_instruction_when_attachments_are_huge(tmp_path):
+    """线上那条消息的形状：20 字指令 + 20 份大文档。压完指令必须还在。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [_attachment_item("将这些文档归档到doc目录下的合适路径下")]
+        req = make_request(items=items)
+        deployment = Deployment(provider="fake", model="fake-small", caps=ModelCaps(context_window=1000))
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted is True
+        assert result.request.items[0].content[0].text == "将这些文档归档到doc目录下的合适路径下"
     finally:
         await harness.stop()
 

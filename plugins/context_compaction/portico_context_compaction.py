@@ -133,13 +133,23 @@ class ContextCompactor:
     # ---------- 上下文窗口 ----------
 
     def _context_window(self, deployment: Deployment | None) -> int:
-        """这个部署的上下文窗口。
+        """这个部署的上下文窗口（只看数字，不看来源）。"""
+        window, _source = self._resolve_window(deployment)
+        return window
+
+    def _resolve_window(self, deployment: Deployment | None) -> tuple[int, str]:
+        """这个部署的上下文窗口，以及这个数字**从哪来**。
 
         优先用注册表里显式声明的 `caps.context_window`；其次查模型目录
         （目录是动态发现的，LiteLLM 表里有的型号都有）；都没有就用兜底值。
+
+        来源要跟着窗口一起用：兜底值是**猜的**，拿猜的阈值去裁用户的内容
+        等于按猜测销毁上下文（线上踩过：新型号查不到窗口，兜底 128K，
+        38 万 token 的请求被判成超窗三倍，20 字的指令被砍到只剩 3 个字）。
+        所以来源是 `fallback` 时不主动裁，交给上游真的报溢出再说。
         """
         if deployment is None:
-            return self._cfg.fallback_context_window
+            return self._cfg.fallback_context_window, "fallback"
         key = f"{deployment.provider}/{deployment.model}"
         override = self._cfg.context_windows.get(key)
         if override is None:
@@ -147,13 +157,13 @@ class ContextCompactor:
             if normalized != deployment.model:
                 override = self._cfg.context_windows.get(f"{deployment.provider}/{normalized}")
         if override:
-            return override
+            return override, "config"
         if deployment.caps and deployment.caps.context_window:
-            return deployment.caps.context_window
+            return deployment.caps.context_window, "caps"
         found = self._catalog_window(deployment)
         if found:
-            return found
-        return self._cfg.fallback_context_window
+            return found, "catalog"
+        return self._cfg.fallback_context_window, "fallback"
 
     def _catalog_window(self, deployment: Deployment) -> int | None:
         """从模型目录里查这个型号的上下文窗口。"""
@@ -312,7 +322,7 @@ class ContextCompactor:
         if not self._cfg.enabled:
             return CompactionResult(request=req, trigger=trigger)
 
-        window = self._context_window(deployment)
+        window, window_source = self._resolve_window(deployment)
         policy = CompactionPolicy(
             pressure_ratio=self._cfg.pressure_ratio,
             output_reserve_ratio=self._cfg.output_reserve_ratio,
@@ -320,6 +330,23 @@ class ContextCompactor:
             min_kept_items=self._cfg.min_kept_items,
         )
         before = estimate_request_tokens(req)
+        if trigger == "pressure" and window_source == "fallback":
+            # 窗口是猜的：不拿猜出来的阈值去裁用户的内容。
+            # 等上游真的报装不下（context-overflow）再压——那条路照样按分层
+            # 规则压，任务指令不会因此消失。
+            LOGGER.info(
+                "上下文窗口未知（兜底 %d），这次不按压力裁剪：等上游报溢出再压",
+                window,
+            )
+            return CompactionResult(
+                request=req,
+                kept_items=len(req.items),
+                estimated_tokens_before=before,
+                estimated_tokens_after=before,
+                context_window=window,
+                context_window_source=window_source,
+                trigger=trigger,
+            )
         if trigger == "pressure" and not policy.should_compact(before, window):
             return CompactionResult(
                 request=req,
@@ -327,6 +354,7 @@ class ContextCompactor:
                 estimated_tokens_before=before,
                 estimated_tokens_after=before,
                 context_window=window,
+                context_window_source=window_source,
                 trigger=trigger,
             )
         if (
@@ -342,6 +370,7 @@ class ContextCompactor:
                 estimated_tokens_before=before,
                 estimated_tokens_after=before,
                 context_window=window,
+                context_window_source=window_source,
                 trigger=trigger,
             )
 
@@ -383,6 +412,7 @@ class ContextCompactor:
                 estimated_tokens_before=before,
                 estimated_tokens_after=before,
                 context_window=window,
+                context_window_source=window_source,
                 trigger=trigger,
             )
 
@@ -456,12 +486,15 @@ class ContextCompactor:
                         estimated_tokens_before=before,
                         estimated_tokens_after=after,
                         context_window=window,
+                        context_window_source=window_source,
                         trigger=trigger,
                         summary_text=summary,
                     )
 
         # 丢掉历史还是装不下（单条消息就比窗口还大）：截断过长消息的正文。
-        # 用户消息是任务锚点，宁可超预算也不能截断成“内容已被压缩截断”。
+        # 用户消息是任务锚点：整条先不裁（留着它当兜底），真到了装不下的
+        # 份上再动它——动的时候走分层规则，任务指令优先活下来，不会被截成
+        # 「内容已被压缩截断」那种只剩几个字的空壳。
         protected_user_indexes = (
             {
                 index
@@ -488,6 +521,7 @@ class ContextCompactor:
                 estimated_tokens_before=before,
                 estimated_tokens_after=before,
                 context_window=window,
+                context_window_source=window_source,
                 trigger=trigger,
             )
 
@@ -495,13 +529,15 @@ class ContextCompactor:
         compacted = req.model_copy(update={"items": kept_items})
         after = estimate_request_tokens(compacted)
         LOGGER.info(
-            "压缩历史：触发 %s，裁掉 %d 条（其中 %d 条截断），估算 %d → %d token（窗口 %d）",
+            "压缩历史：触发 %s，裁掉 %d 条（其中 %d 条截断），估算 %d → %d token"
+            "（窗口 %d，来源 %s）",
             trigger,
             len(dropped),
             len(truncated),
             before,
             after,
             window,
+            window_source,
         )
         return CompactionResult(
             request=compacted,
@@ -510,6 +546,7 @@ class ContextCompactor:
             estimated_tokens_before=before,
             estimated_tokens_after=after,
             context_window=window,
+            context_window_source=window_source,
             trigger=trigger,
         )
 
