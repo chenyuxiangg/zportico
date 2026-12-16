@@ -13,16 +13,14 @@ import type {
 import { draftKey, useUiStore } from '../../lib/uiStore'
 import { useMediaQuery, MOBILE_QUERY } from '../../lib/useMediaQuery'
 import {
-  CENTER_MIN,
   PANEL_DEFAULT,
-  PANEL_MAX,
   PANEL_MIN,
-  RESIZER_TOTAL,
   SIDEBAR_DEFAULT,
-  SIDEBAR_MAX,
   SIDEBAR_MIN,
   clampPanelWidth,
   clampSidebarWidth,
+  maxPanelWidth,
+  maxSidebarWidth,
 } from '../../lib/layout'
 import { useViewportWidth } from '../../lib/useViewportWidth'
 import { useVisualViewportHeight } from '../../lib/useVisualViewportHeight'
@@ -84,6 +82,9 @@ export function ChatPage() {
   const setSidebarOpen = useUiStore((state) => state.setSidebarOpen)
   const sidebarOpen = useUiStore((state) => state.sidebarOpen)
   const toggleSidebar = useUiStore((state) => state.toggleSidebar)
+  /** 桌面端右栏（文件/Worktree）的展开状态；手机端走抽屉，不受它影响。 */
+  const panelOpen = useUiStore((state) => state.panelOpen)
+  const togglePanel = useUiStore((state) => state.togglePanel)
   const storedSidebarWidth = useUiStore((state) => state.sidebarWidth)
   const storedPanelWidth = useUiStore((state) => state.panelWidth)
   const setSidebarWidth = useUiStore((state) => state.setSidebarWidth)
@@ -125,13 +126,15 @@ export function ChatPage() {
   )
   const [decidingTool, setDecidingTool] = useState(false)
   const isMobile = useMediaQuery(MOBILE_QUERY)
-  const [panelOpen, setPanelOpen] = useState(false)
+  /** 手机端右栏抽屉的开关（桌面端右栏用 uiStore 的 panelOpen）。 */
+  const [panelDrawerOpen, setPanelDrawerOpen] = useState(false)
   const [graphModelId, setGraphModelId] = useState('')
   const [graphModelsOpen, setGraphModelsOpen] = useState(false)
 
   // 手机上会话列表是抽屉：进入窄屏时先收起（桌面偏好可能把它持久化成 true）
   useEffect(() => {
     if (isMobile) setSidebarOpen(false)
+    else setPanelDrawerOpen(false)
   }, [isMobile, setSidebarOpen])
 
   const sessionsQuery = useQuery({
@@ -1100,16 +1103,19 @@ export function ChatPage() {
       : '网关状态未知'
 
   // 视口变窄时按「正文至少 CENTER_MIN」重新收窄，拖拽范围也用同一套约束。
-  const panelWidth = clampPanelWidth(storedPanelWidth, viewportWidth, storedSidebarWidth)
-  const sidebarWidth = clampSidebarWidth(storedSidebarWidth, viewportWidth, panelWidth)
-  const panelMax = Math.min(
-    PANEL_MAX,
-    Math.max(PANEL_MIN, viewportWidth - (sidebarOpen ? sidebarWidth : 0) - CENTER_MIN - RESIZER_TOTAL),
+  // 收起的那一侧按 0 占位，这样剩下那栏能拖到自己的最大值。
+  const panelWidth = clampPanelWidth(
+    storedPanelWidth,
+    viewportWidth,
+    sidebarOpen ? storedSidebarWidth : 0,
   )
-  const sidebarMax = Math.min(
-    SIDEBAR_MAX,
-    Math.max(SIDEBAR_MIN, viewportWidth - panelWidth - CENTER_MIN - RESIZER_TOTAL),
+  const sidebarWidth = clampSidebarWidth(
+    storedSidebarWidth,
+    viewportWidth,
+    panelOpen ? storedPanelWidth : 0,
   )
+  const panelMax = maxPanelWidth(viewportWidth, sidebarOpen ? sidebarWidth : 0)
+  const sidebarMax = maxSidebarWidth(viewportWidth, panelOpen ? panelWidth : 0)
 
   return (
     <div className="ade-app-shell flex w-full overflow-hidden bg-bg text-ink">
@@ -1192,7 +1198,9 @@ export function ChatPage() {
             value={sidebarWidth}
             min={SIDEBAR_MIN}
             max={sidebarMax}
-            onChange={(next) => setSidebarWidth(clampSidebarWidth(next, viewportWidth, panelWidth))}
+            onChange={(next) =>
+              setSidebarWidth(clampSidebarWidth(next, viewportWidth, panelOpen ? panelWidth : 0))
+            }
             onReset={() => setSidebarWidth(SIDEBAR_DEFAULT)}
             testId="sidebar-resizer"
           />
@@ -1212,9 +1220,11 @@ export function ChatPage() {
               onViewChange={setView}
               sidebarOpen={sidebarOpen}
               onToggleSidebar={toggleSidebar}
+              panelOpen={panelOpen}
+              onTogglePanel={togglePanel}
               onOpenSettings={() => setSettingsOpen(true)}
               mobile={isMobile}
-              onOpenPanel={() => setPanelOpen(true)}
+              onOpenPanel={() => setPanelDrawerOpen(true)}
               turnNav={
                 view === 'chat' && turns.length > 0 ? (
                   <TurnNav
@@ -1475,7 +1485,7 @@ export function ChatPage() {
 
       <GraphModelsDialog open={graphModelsOpen} onClose={() => setGraphModelsOpen(false)} />
 
-      {!settingsOpen && !isMobile ? (
+      {!settingsOpen && !isMobile && panelOpen ? (
         <>
           <ResizeHandle
             label="文件栏"
@@ -1483,19 +1493,21 @@ export function ChatPage() {
             value={panelWidth}
             min={PANEL_MIN}
             max={panelMax}
-            onChange={(next) => setPanelWidth(clampPanelWidth(next, viewportWidth, sidebarWidth))}
+            onChange={(next) =>
+              setPanelWidth(clampPanelWidth(next, viewportWidth, sidebarOpen ? sidebarWidth : 0))
+            }
             onReset={() => setPanelWidth(PANEL_DEFAULT)}
             testId="panel-resizer"
           />
           <RightPanel width={panelWidth} session={activeSession} />
         </>
       ) : null}
-      {!settingsOpen && isMobile && panelOpen ? (
+      {!settingsOpen && isMobile && panelDrawerOpen ? (
         <div className="fixed inset-0 z-40">
           <button
             type="button"
             aria-label="关闭文件与 Worktree"
-            onClick={() => setPanelOpen(false)}
+            onClick={() => setPanelDrawerOpen(false)}
             className="absolute inset-0 bg-black/30"
           />
           <div className="ade-drawer [&>aside]:w-full absolute inset-y-0 right-0 w-[86%] max-w-[340px] shadow-pop">

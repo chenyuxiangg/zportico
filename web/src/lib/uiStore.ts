@@ -8,6 +8,8 @@ export interface UiState {
   /** 输入框草稿（按会话切换时各自保留）。 */
   drafts: Record<string, string>
   sidebarOpen: boolean
+  /** 右文件栏是否展开（桌面端）；收起后正文吃满，顶栏按钮可再展开。 */
+  panelOpen: boolean
   /** 左会话栏宽度（px）；拖拽条写入，刷新后恢复。 */
   sidebarWidth: number
   /** 右文件栏宽度（px）；拖拽条写入，刷新后恢复。 */
@@ -19,6 +21,9 @@ export interface UiState {
   setDraft: (sessionId: string | null, text: string) => void
   toggleSidebar: () => void
   setSidebarOpen: (open: boolean) => void
+  /** 右栏（文件/Worktree）展开收起：桌面端按钮与快捷键共用。 */
+  togglePanel: () => void
+  setPanelOpen: (open: boolean) => void
   setSidebarWidth: (width: number) => void
   setPanelWidth: (width: number) => void
   setActiveSessionId: (id: string | null) => void
@@ -37,6 +42,7 @@ export const useUiStore = create<UiState>()(
     (set) => ({
       drafts: {},
       sidebarOpen: true,
+      panelOpen: true,
       sidebarWidth: SIDEBAR_DEFAULT,
       panelWidth: PANEL_DEFAULT,
       activeSessionId: null,
@@ -46,6 +52,8 @@ export const useUiStore = create<UiState>()(
         set((state) => ({ drafts: { ...state.drafts, [draftKey(sessionId)]: text } })),
       toggleSidebar: () => set((state) => ({ sidebarOpen: !state.sidebarOpen })),
       setSidebarOpen: (open) => set({ sidebarOpen: open }),
+      togglePanel: () => set((state) => ({ panelOpen: !state.panelOpen })),
+      setPanelOpen: (open) => set({ panelOpen: open }),
       setSidebarWidth: (width) => set({ sidebarWidth: width }),
       setPanelWidth: (width) => set({ panelWidth: width }),
       setActiveSessionId: (id) => set({ activeSessionId: id }),
@@ -59,6 +67,7 @@ export const useUiStore = create<UiState>()(
         selectedModel: state.selectedModel,
         reasoningEffort: state.reasoningEffort,
         sidebarOpen: state.sidebarOpen,
+        panelOpen: state.panelOpen,
         sidebarWidth: state.sidebarWidth,
         panelWidth: state.panelWidth,
       }),
