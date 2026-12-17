@@ -254,6 +254,8 @@ class _Turn:
     stalled: bool = False
     #: 本 turn 累计工具调用数（进度展示用）。
     tool_calls: int = 0
+    #: 连续多少次「没有工具调用、但 todo 未完成」的自动续行。
+    unfinished_rounds: int = 0
 
 
 @dataclass
@@ -755,6 +757,59 @@ class ChatPipeline:
             self._k.logger.warning("goal round 决策失败：%s", exc)
             return None
         return plan if isinstance(plan, dict) else None
+
+    def _unfinished_todo_round(
+        self,
+        turn: _Turn,
+        req: CanonicalRequest,
+        *,
+        graph_bound: bool,
+    ) -> str | None:
+        """没有 goal、模型却以纯文字收尾时，用未完成 todo 把它拉回来继续。
+
+        对齐 DSH 的「turn 不因为一条计划句就结束」：只要 todo 还有
+        pending / in_progress，就注入一条系统提醒，让模型在同一个 turn
+        里立刻调用工具；提醒本身不进 `turn.items`，不污染用户历史。
+        同一 turn 连续续行有上限（`agent.auto_continue_rounds`），避免
+        模型一直不推进时无限烧 token。
+        """
+        if graph_bound:
+            # 图会话由图控制器拥有 turn，不在这里插续行。
+            return None
+        agent = getattr(self._k.config, "agent", None)
+        limit = int(getattr(agent, "auto_continue_rounds", 8) or 0)
+        if limit <= 0 or turn.unfinished_rounds >= limit:
+            return None
+        session_id = req.conversation_id or ""
+        state = self._k.capabilities.get("agent_state")
+        list_todos = getattr(state, "list_todos", None)
+        if not session_id or not callable(list_todos):
+            return None
+        try:
+            todos = list_todos(session_id)
+        except Exception as exc:  # noqa: BLE001 - 读 todo 失败不该打断主流程
+            self._k.logger.warning("读取 todo 失败，跳过未完成续行：%s", exc)
+            return None
+        pending = [
+            todo
+            for todo in todos or []
+            if str(getattr(todo, "status", "")) in ("pending", "in_progress")
+        ]
+        if not pending:
+            return None
+        lines = [
+            f"[未完成提醒] 这一轮没有调用工具就结束了，但待办里还有 "
+            f"{len(pending)} 项未完成（自动续行 {turn.unfinished_rounds + 1}/{limit}）：",
+            *[
+                f"- {getattr(todo, 'status', 'pending')}: {getattr(todo, 'content', '')}"
+                for todo in pending
+            ],
+            "",
+            "不要只描述下一步；立刻调用工具执行最前面的未完成项。",
+            "如果任务确实已经完成，先用 todo_write 把所有条目改成 completed，再给出最终结论。",
+            "如果确实需要用户决定，直接提出一个具体问题。",
+        ]
+        return "\n".join(lines)
 
     async def _publish_compaction(
         self,
@@ -1386,6 +1441,9 @@ class ChatPipeline:
                 if item.type == "function_call" and item.call_id
             ]
             turn.tool_calls += len(calls)
+            if calls:
+                # 这一轮真的动手了，重置「纯文字收尾」的连续计数。
+                turn.unfinished_rounds = 0
             await self._publish_turn_event(
                 "step.end",
                 req,
@@ -1464,6 +1522,34 @@ class ChatPipeline:
                         },
                     )
                     continue
+                if plan is None and runtime is not None:
+                    reminder = self._unfinished_todo_round(
+                        turn, req, graph_bound=graph_bound
+                    )
+                    if reminder is not None:
+                        # 只放进下一轮请求，不放进 turn.items：这是系统提醒，
+                        # 不该出现在用户可见的会话历史里。
+                        item = Item(
+                            type="message",
+                            role="system",
+                            content=[ContentPart(type="text", text=reminder)],
+                        )
+                        bound = _append_items(bound, [*round_items, item])
+                        turn.bound = bound
+                        turn.unfinished_rounds += 1
+                        self._k.logger.info(
+                            "模型在未完成 todo 上收尾，自动续行：session=%s round=%s "
+                            "continue=%s/%s",
+                            req.conversation_id,
+                            round_no,
+                            turn.unfinished_rounds,
+                            getattr(
+                                getattr(self._k.config, "agent", None),
+                                "auto_continue_rounds",
+                                8,
+                            ),
+                        )
+                        continue
                 return
 
             phase = _ToolPhase()
