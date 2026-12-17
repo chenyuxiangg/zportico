@@ -506,3 +506,26 @@ assistant 才撤流式块（user/tool 命中不撤）。
 - `session_inbox` 旧表仍未 DROP（阶段 2 的取舍）；投影全量重放未做增量折叠。
 - `session_events` 与 `session_log_events` 两张表并存（分工见 §12 第 1 条）。
 - 写者租约只在单进程内被 runner 与 HTTP 泵使用，多进程并发未实测。
+
+## 16. 与 main 的合并（阶段 4/6 之后）
+
+本分支最后一步是把 `origin/main` 合进来（main 上已到 0.1.95，带来「未完成 todo
+自动续行」与「真实窗口/压缩压力窗口拆分」两条线）。
+
+**踩过的坑**：第一次合并误把分支自己的提交 `b2617cb` 当作合并基（真正的共同祖先
+是 `c2d258c`）。后果是 `plugins/api_v1/portico_api_v1_inbox.py` 被判定成「main 删除
+了这个文件」，整个阶段 2 的收件箱事件化眼看要被反向回滚。教训：**三方合并的 base
+必须是 `git merge-base`**，用错会把「一方新增」误判成「另一方删除」。
+
+重做后只剩一处冲突：`src/portico/kernel/pipeline.py` 的两段，都是两线在相邻位置
+各自新增：
+
+1. `_Turn` 字段——本分支的 `pending_claim`（插话领取号）与 main 的
+   `unfinished_rounds`（未完成续行计数）都保留。
+2. 轮次收尾分支——main 的「纯文字收尾但 todo 未完成 → 塞 system 提醒续行」与本分支
+   的「收尾前排空插话」都保留，顺序定为**插话优先于续行**。理由：用户刚说的话必须
+   先被处理；system 提醒只是「没有新输入时把模型拉回来」的兜底，排在后头才不会被
+   续行循环饿死。
+
+合并后完整质量门：`pytest` 1063 passed / 5 skipped（两侧用例同时通过，零回归）、
+ruff 通过、`tsc --noEmit` 通过、`vitest` 31 文件 254 passed。
