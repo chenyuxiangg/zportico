@@ -131,3 +131,28 @@ class UpstreamTimeout(GatewayError):
 class RequestCancelled(GatewayError):
     code = "cancelled"
     status = 499
+
+
+class ToolSetInconsistent(GatewayError):
+    """提示词宣传了工具，请求里却没有。
+
+    「提示词说有这个工具、请求里没有」是最危险的一种不一致：模型会以为自己
+    能调工具，于是把调用写成文本标记（线上真实案例：收件箱派发的一轮没带工具
+    定义，DeepSeek 在正文里吐了一整段 `<｜｜DSML｜｜ calls>`，内核当成正常正文
+    收下、这一轮还报了 completed）。宁可炸，不可静默降级——这种请求一律不发。
+    """
+
+    code = "tool_set_inconsistent"
+    status = 500
+
+
+class ToolCallMarkup(GatewayError):
+    """模型把工具调用写成了文本标记，这一轮不能算完成。
+
+    解析成真正的 tool_call 是后续的事；本批先判失败并写明原因，让用户看到
+    「这一轮作废」而不是一坨标记被当成回答。
+    """
+
+    code = "tool_call_markup"
+    status = 502
+

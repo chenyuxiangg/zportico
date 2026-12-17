@@ -3322,12 +3322,11 @@ class Plugin(PluginBase):
                 raise InvalidRequest("没有可压缩的历史")
             all_history = [Item(**entry) for entry in self.store.history_items(session_id)]
             old_items = all_history[: len(old_rows)]
-            tool_names: list[str] = []
-            with contextlib.suppress(Exception):
-                tool_names = [spec.name for spec in self._tool_runtime().list_tools()]
+            # 压缩这一轮不要工具：请求里 tools=[]，提示词也就不能宣传 tool:* 块
+            # （同源不变量）。以前两边不一致，压缩模型同样可能被诱导吐文本标记。
             prompt_plan = build_prompt_plan(
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
-                tools=tool_names or None,
+                tools=None,
                 instruction_root=self._instruction_root(session),
             )
             meta: dict[str, Any] = {}
@@ -4371,7 +4370,11 @@ class Plugin(PluginBase):
         metadata = dict(body.metadata)
         # 用户直接发起的轮次：goal 工具据此放行 create/edit/pause/resume。
         metadata["human"] = True
-        request_tools = list(body.tools)
+        # 工具集由服务端按步骤捕获（对齐 DSH 的 ToolStep）：客户端传什么都不算数。
+        # 以前这里用的是 `body.tools`——收件箱派发那条内部路径不传 tools，请求就
+        # 变成「提示词宣传 39 个工具、请求里 0 个」，模型只好把调用写成文本标记
+        # （线上真实案例见 docs/dsh-alignment-spec.md）。
+        request_tools: list[ToolDef] = []
         if resuming:
             metadata["tool_resume"] = True
         # 工具执行的会话上下文：workspace 只认会话记录里的这份，客户端传的不算数
@@ -4384,9 +4387,28 @@ class Plugin(PluginBase):
         default_blocks: list[SystemBlock] = []
         context_items = []
         if not metadata.get("skip_default_prompt"):
-            tool_names: list[str] = []
+            tool_specs = []
             with contextlib.suppress(Exception):
-                tool_names = [spec.name for spec in self._tool_runtime().list_tools()]
+                tool_specs = list(self._tool_runtime().list_tools())
+            tool_names: list[str] = [spec.name for spec in tool_specs]
+            # 提示词与请求工具同源：同一个列表派生出 tool:* 块与 req.tools，
+            # 内核的 `_check_tool_consistency` 再兜一道底。
+            request_tools = [
+                ToolDef(
+                    name=spec.name,
+                    description=spec.description,
+                    parameters=spec.parameters,
+                    requires_approval=spec.requires_approval,
+                    vendor={**spec.vendor, "provider": spec.provider},
+                )
+                for spec in tool_specs
+            ]
+            if body.tools:
+                unknown = sorted({tool.name for tool in body.tools} - set(tool_names))
+                if unknown:
+                    LOGGER.warning(
+                        "客户端声明了未注册的工具，已忽略：%s", ", ".join(unknown)
+                    )
             prompt_plan = build_prompt_plan(
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
                 tools=tool_names or None,
