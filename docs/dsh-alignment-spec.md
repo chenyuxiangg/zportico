@@ -1,6 +1,6 @@
 # Portico 对齐 DSH 规格：收件箱 / turn-step 状态机 / 工具捕获 / 消息标识
 
-- 状态：**阶段 1、2 已实现**（阶段 1 已合入 main；阶段 2 在 `feat/dsh-align-stage2`）；阶段 3–6 未开工
+- 状态：**阶段 1、2、3 已实现**（阶段 1 已合入本地 main；阶段 2 与 keepInbox 补丁在 `feat/dsh-align-stage2`；阶段 3 在 `feat/dsh-align-stage3`）；阶段 4–6 未开工
 - 范围：全量对齐——含 turn/step 持久状态机、会话事件库、工具按步骤捕获、消息标识化、失败收口、**前端一起改**
 - 参照物：DeepSeek Harness 桌面版 **0.3.0-rc.2**（本机 `/Applications/DeepSeek Harness.app/Contents/Resources/app.asar`，2026-12-17 读取包级 README 与 `dsh/docs/subsystems/*.zh.md`；标注「源码」的条目取自归档内 TypeScript 源码）
 - 起因：线上 riscv_sim「部署分析」会话的插入消息响应失败（收件箱派发不带工具定义 → 模型吐 DSML 文本标记），以及插话链路的五个缺陷
@@ -319,3 +319,34 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
 6. **`body.tools` 传了就 400**（含空数组）：前端已不再发送，`/inbox/claim` 已移除。
 7. **同步通道**新增 `agent/inbox/*` 六种事件（`SYNC_DEFAULT_TYPES` + `SYNC_RAW_TYPES` +
    前端 `syncFold.ts` 的 `REFRESH_ONLY`）。
+
+---
+
+## 11. 阶段 3 实现记录（消息标识化 + 落库归账 + 工具结构化错误）
+
+阶段 3 = 判据 5、11。落地时的取舍：
+
+1. **只有 `role=assistant` 的条目能占用助手气泡 id 与 usage**。以前 `_on_llm_completed`
+   取「第一条 `message` 型条目」，不看 role——注入进来的 user 消息（插话 / goal round）
+   会顶掉这一轮的回答气泡，还把整轮 usage 挂在自己头上。现在按 role 判。
+2. **注入的 user 消息带自己的标识**：插话用收件箱条目 id（`inbox_xxx`），goal round 用
+   `goal_<uuid>`，老式能力（只给文本）用 `steer_<uuid>`。一条入队条目拆出多条时用
+   `<entry_id>:<序号>`，避免多条落库撞成同一个消息 id。
+3. **工具错误结构化**：`ToolOutcome.error` 从字符串改成 `ToolFailure{name, code, reason?}`；
+   `tool_result_item` 把它写进条目的 `vendor.error`，SSE 的 `tool_result` 帧也带上。
+   码表：DSH 对齐的 `APPROVAL_REJECTED|APPROVAL_CANCELLED|APPROVAL_UNAVAILABLE`、
+   `ABORTED|ABORTED_BEFORE_DISPATCH`、`TOOL_TIMEOUT`、`UNKNOWN_TOOL`、
+   `TOOL_CONTEXT_UNAVAILABLE`，加 Portico 自己扩展的两个 `INVALID_ARGUMENTS`（参数不合
+   schema）与 `TOOL_FAILED`（工具执行抛异常）——DSH 把这两类放在工具实现内部消化，
+   但 Portico 的运行时必须把失败回灌给模型。
+4. **provider 自己的 `[code]` 前缀不再只活在文本里**：运行时把它提取到
+   `meta.provider_code`（工具自己的码不进网关的 outcome 码表）。
+5. **对账补的条目补上 `vendor`**：以前它没有 `vendor`，界面按 `vendor.status ?? 'ok'`
+   会把「崩溃后结果未知 / 还没开始执行」显示成**已完成**。现在带
+   `vendor.error.code`（`ABORTED` / `ABORTED_BEFORE_DISPATCH`）与 `status=error`。
+6. **界面按码判别**：新增纯函数模块 `web/src/features/chat/toolFailure.ts`（码→中文 +
+   从 `vendor` 读结构化错误），工具卡用它显示失败原因；历史气泡（刷新后）也读同一份
+   `vendor.error`，不再只靠 `vendor.status`。
+7. **没做：用户消息的 rpcId 幂等**（重试按 `requestId` 判重、已提交直接返回原接受结果）。
+   `ChatRequest` 现在没有幂等标识，重发会多落一条用户消息。要判重就得有独立的
+   「已提交请求」存储，留给阶段 5 的事件库一起做（事件日志天然能按 rpcId 查重）。

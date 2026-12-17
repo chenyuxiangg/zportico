@@ -38,6 +38,7 @@ from portico.kernel.tooling import (
     ToolApproval,
     ToolCall,
     ToolDecision,
+    ToolFailure,
     ToolOutcome,
     ToolResult,
     ToolSpec,
@@ -57,6 +58,21 @@ WORKSPACE_DIR = Path("workspace")
 
 def utcnow_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _provider_code(text: str) -> str:
+    """工具自己的错误码：各 provider 沿用 `[code] message` 约定。
+
+    提取出来放进 `meta.provider_code`，让它不再只活在错误文本里（界面与日志都能
+    按码判别），但不进 DSH 的 outcome 码表——那是网关层的失败分类。
+    """
+    if not text.startswith("["):
+        return ""
+    end = text.find("]")
+    if end <= 1:
+        return ""
+    code = text[1:end]
+    return code if code.replace("_", "").isalnum() else ""
 
 
 class Config(BaseModel):
@@ -423,7 +439,7 @@ class ToolRuntime:
                 name=call.name,
                 status="error",
                 output=f"工具 {call.name} 未在网关注册，无法执行。",
-                error="unregistered",
+                error=ToolFailure(name=call.name, code="UNKNOWN_TOOL"),
             )
 
         approval = self._store.get(call.call_id)
@@ -434,7 +450,12 @@ class ToolRuntime:
                 name=call.name,
                 status="denied",
                 output=reason,
-                error=approval.status,
+                error=ToolFailure(
+                    name=call.name,
+                    # 过期 = 用户没管就作废了：审批不可用，不是「被拒绝」。
+                    code="APPROVAL_REJECTED" if approval.status == "denied" else "APPROVAL_UNAVAILABLE",
+                    reason=reason,
+                ),
             )
 
         errors = validate_arguments(spec.parameters, call.arguments)
@@ -445,7 +466,7 @@ class ToolRuntime:
                 name=call.name,
                 status="invalid",
                 output=f"参数校验未通过：{detail}。请按 schema 修正后重试。",
-                error=detail,
+                error=ToolFailure(name=call.name, code="INVALID_ARGUMENTS", reason=detail),
             )
 
         provider = self._provider_for(spec)
@@ -455,7 +476,7 @@ class ToolRuntime:
                 name=call.name,
                 status="error",
                 output=f"工具 {call.name} 的提供者不可用。",
-                error="provider_unavailable",
+                error=ToolFailure(name=call.name, code="TOOL_CONTEXT_UNAVAILABLE"),
             )
 
         started = time.monotonic()
@@ -472,18 +493,27 @@ class ToolRuntime:
                 name=call.name,
                 status="timeout",
                 output=f"工具 {call.name} 执行超过 {timeout:g} 秒，已中止。",
-                error="timeout",
+                error=ToolFailure(
+                    name=call.name, code="TOOL_TIMEOUT", reason=f"超过 {timeout:g} 秒"
+                ),
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
         except Exception as exc:  # noqa: BLE001 - 工具出错要回灌给模型，不能打断整轮
             LOGGER.warning("工具 %s 执行失败：%s", call.name, exc)
+            text = str(exc)
+            meta: dict[str, Any] = {}
+            provider_code = _provider_code(text)
+            if provider_code:
+                # 工具自己的码（`[code] message` 约定）不再只活在文本里。
+                meta["provider_code"] = provider_code
             return ToolOutcome(
                 call_id=call.call_id,
                 name=call.name,
                 status="error",
                 output=f"工具 {call.name} 执行失败：{exc}",
-                error=str(exc),
+                error=ToolFailure(name=call.name, code="TOOL_FAILED", reason=text),
                 duration_ms=int((time.monotonic() - started) * 1000),
+                meta=meta,
             )
 
         # 提供者可以返回包装过的 ToolResult（value 回灌模型、meta 只给界面），

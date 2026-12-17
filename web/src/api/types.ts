@@ -693,6 +693,13 @@ export interface ToolCallDoneEvent {
   requires_approval: boolean
 }
 
+/** 工具失败的结构化错误 `{ name, code, reason? }`（判据 11）。 */
+export interface ToolFailure {
+  name: string
+  code: string
+  reason?: string
+}
+
 export interface ToolResultEvent {
   call_id: string
   name?: string
@@ -700,6 +707,8 @@ export interface ToolResultEvent {
   status: string
   /** 展示元数据（path / diff / exit_code / duration_ms），只给界面。 */
   meta?: Record<string, unknown>
+  /** 失败时的结构化错误；界面按 code 判别，不解析错误文本。 */
+  error?: ToolFailure | null
 }
 
 /** 工具开始执行（宿主工具或沙箱工具）。 */

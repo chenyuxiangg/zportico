@@ -12,6 +12,7 @@ import itertools
 import json
 import re
 import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -743,6 +744,8 @@ class ChatPipeline:
                     type="message",
                     role="user",
                     content=[ContentPart(type="text", text=str(text))],
+                    # 注入的 user 消息也要带标识：落库时靠它归账（判据 5）。
+                    id=f"steer_{uuid.uuid4().hex[:12]}",
                 )
                 for text in batch or []
                 if str(text).strip()
@@ -1269,6 +1272,9 @@ class ChatPipeline:
             )
             if delegated and outcome.status == "denied":
                 outcome.output = DELEGATION_DENIED_REASON
+                if outcome.error is not None:
+                    # 子 Agent 越权被自动拒绝：原因换成越权说明，码仍是审批拒绝。
+                    outcome.error.reason = DELEGATION_DENIED_REASON
             item = tool_result_item(outcome)
             phase.outputs.append(item)
             if outcome.status == "ok":
@@ -1297,6 +1303,7 @@ class ChatPipeline:
                 output=outcome.output,
                 status=outcome.status,
                 meta=outcome.meta or None,
+                error=outcome.error.model_dump(exclude_none=True) if outcome.error else None,
             )
 
     async def _run_rounds(
@@ -1500,6 +1507,8 @@ class ChatPipeline:
                         type="message",
                         role="user",
                         content=[ContentPart(type="text", text=prompt)],
+                        # 带标识：落库时按 role 归账，不会占用助手气泡（判据 5）。
+                        id=f"goal_{uuid.uuid4().hex[:12]}",
                     )
                     # 落进 turn.items：goal round 也是一条真实的对用户/历史可见的 user 消息
                     # （对齐 DSH 把 `<goal_round>` 留在会话历史里的做法）。

@@ -243,6 +243,8 @@ class StreamEvent(BaseModel):
     status: str | None = None
     #: 工具结果的展示元数据（path / diff / exit_code …），只给界面，不回灌模型。
     meta: dict[str, Any] | None = None
+    #: 工具失败时的结构化错误 `{ name, code, reason? }`（判据 11）。
+    error: dict[str, Any] | None = None
     finish_reason: str | None = None
     code: str | None = None
     message: str | None = None

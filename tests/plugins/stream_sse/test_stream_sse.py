@@ -99,6 +99,29 @@ async def test_tool_and_citation_events(tmp_path):
     await h.stop()
 
 
+async def test_tool_result_frame_carries_the_structured_error(tmp_path):
+    """工具失败帧带 `{ name, code, reason? }`：界面按 code 判别（判据 11）。"""
+    h, encoder = await _encoder(tmp_path)
+    events = [
+        StreamEvent(
+            type="tool_result",
+            seq=1,
+            call_id="c1",
+            name="bash",
+            output="工具 bash 执行失败：炸了",
+            status="error",
+            error={"name": "bash", "code": "TOOL_FAILED", "reason": "炸了"},
+        ),
+    ]
+    frames = [
+        json.loads(f.split("data: ", 1)[1])
+        for f in (await _drain(encoder, events)).decode().split("\n\n")
+        if f
+    ]
+    assert frames[0]["error"] == {"name": "bash", "code": "TOOL_FAILED", "reason": "炸了"}
+    await h.stop()
+
+
 async def test_error_event_mapping(tmp_path):
     h, encoder = await _encoder(tmp_path)
     events = [

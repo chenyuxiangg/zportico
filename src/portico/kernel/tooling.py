@@ -33,6 +33,36 @@ ApprovalStatus = Literal["pending", "approved", "denied", "expired"]
 #: 一次工具执行的结果状态。
 ToolStatus = Literal["ok", "error", "invalid", "denied", "timeout"]
 
+#: 工具失败的结构化错误码（判据 11）。前半段与 DSH 的码表逐项对齐；后半段是
+#: Portico 侧自己的扩展——DSH 把「参数不合 schema」「工具自己抛异常」放在工具实现
+#: 内部消化，不作为 outcome 码，但 Portico 的运行时必须把这两类回灌给模型。
+ToolErrorCode = Literal[
+    # —— 与 DSH 对齐 ——
+    "APPROVAL_REJECTED",
+    "APPROVAL_CANCELLED",
+    "APPROVAL_UNAVAILABLE",
+    "ABORTED",
+    "ABORTED_BEFORE_DISPATCH",
+    "TOOL_TIMEOUT",
+    "UNKNOWN_TOOL",
+    "TOOL_CONTEXT_UNAVAILABLE",
+    # —— Portico 扩展 ——
+    "INVALID_ARGUMENTS",
+    "TOOL_FAILED",
+]
+
+
+class ToolFailure(BaseModel):
+    """一次工具失败的结构化错误：`{ name, code, reason? }`（判据 11）。
+
+    `name` 是工具名（同一个码在不同工具上含义不同），`reason` 是给人看的补充说明。
+    落库与事件流都带这份结构，界面按 `code` 判别失败原因，不再解析错误文本。
+    """
+
+    name: str
+    code: ToolErrorCode
+    reason: str | None = None
+
 #: 网关对一次调用采取的动作。
 ToolAction = Literal["execute", "suspend", "passthrough"]
 
@@ -75,7 +105,8 @@ class ToolOutcome(BaseModel):
     name: str
     status: ToolStatus = "ok"
     output: str = ""
-    error: str | None = None
+    #: 失败时的结构化错误（`{ name, code, reason? }`）；成功时为 None。
+    error: ToolFailure | None = None
     duration_ms: int = 0
     truncated: bool = False
     meta: dict[str, Any] = Field(default_factory=dict)
@@ -342,8 +373,8 @@ def tool_result_item(outcome: ToolOutcome) -> Item:
     `meta` 只进条目的 `vendor`（给界面与事件流），不进正文——模型不需要 diff。
     """
     vendor: dict[str, Any] = {"status": outcome.status}
-    if outcome.error:
-        vendor["error"] = outcome.error
+    if outcome.error is not None:
+        vendor["error"] = outcome.error.model_dump(exclude_none=True)
     if outcome.meta:
         vendor["meta"] = outcome.meta
     return Item(
@@ -355,11 +386,17 @@ def tool_result_item(outcome: ToolOutcome) -> Item:
     )
 
 
-def denied_item(call: ToolCall, reason: str) -> Item:
+def denied_item(
+    call: ToolCall, reason: str, *, code: ToolErrorCode = "APPROVAL_REJECTED"
+) -> Item:
     """调用被拒绝时回填的条目：模型要知道「没执行」，否则会一直重试。"""
     return tool_result_item(
         ToolOutcome(
-            call_id=call.call_id, name=call.name, status="denied", output=reason, error=reason
+            call_id=call.call_id,
+            name=call.name,
+            status="denied",
+            output=reason,
+            error=ToolFailure(name=call.name, code=code, reason=reason),
         )
     )
 
@@ -381,17 +418,20 @@ def pending_calls(items: list[Item]) -> list[ToolCall]:
     ]
 
 
-def close_dangling_calls(items: list[Item], *, reason: str) -> tuple[list[Item], list[ToolCall]]:
+def close_dangling_calls(
+    items: list[Item], *, reason: str, code: ToolErrorCode = "ABORTED_BEFORE_DISPATCH"
+) -> tuple[list[Item], list[ToolCall]]:
     """给没拿到结果的调用补上「已取消」的结果，返回（新条目列表，被收口的调用）。
 
     模型侧不接受「有 tool_calls 却没有 tool 结果」的历史——厂商会直接 400。
     用户没管审批就发了新消息时，必须先把悬空的调用收口，否则整段历史作废。
+    默认码是 `ABORTED_BEFORE_DISPATCH`：这些调用一次都没派发出去。
     """
     dangling = pending_calls(items)
     if not dangling:
         return list(items), []
     out = list(items)
-    out.extend(denied_item(call, reason) for call in dangling)
+    out.extend(denied_item(call, reason, code=code) for call in dangling)
     return out, dangling
 
 
@@ -405,6 +445,8 @@ __all__ = [
     "ToolApproval",
     "ToolCall",
     "ToolDecision",
+    "ToolErrorCode",
+    "ToolFailure",
     "ToolOutcome",
     "ToolResult",
     "ToolSpec",

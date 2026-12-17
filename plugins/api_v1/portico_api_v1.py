@@ -1825,9 +1825,13 @@ class SessionInboxService:
         items: list[Item] = []
         for entry in claim.entries:
             # 带附件的插话必须整条走 items，只取 text 会把图丢掉（判据 6）。
-            for raw in entry.items or []:
+            for offset, raw in enumerate(entry.items or []):
                 with contextlib.suppress(Exception):
-                    items.append(Item(**raw))
+                    item = Item(**raw)
+                    # 注入的 user 消息带标识：落库时按它归账（判据 5），
+                    # 一条入队条目拆出多条时补序号，避免撞成同一个消息 id。
+                    item.id = item.id or (entry.id if offset == 0 else f"{entry.id}:{offset}")
+                    items.append(item)
             if not entry.items:
                 text = str(entry.text).strip()
                 if text:
@@ -1836,6 +1840,7 @@ class SessionInboxService:
                             type="message",
                             role="user",
                             content=[ContentPart(type="text", text=text)],
+                            id=entry.id,
                         )
                     )
         if not items:
@@ -2085,6 +2090,10 @@ class Plugin(PluginBase):
                         meta = dict(known["payload"].get("meta") or {})
                         meta["synthesized"] = True
                         meta["reason"] = "startup_reconcile"
+                        vendor: dict[str, Any] = {"status": status, "meta": meta}
+                        known_error = known["payload"].get("error")
+                        if isinstance(known_error, dict):
+                            vendor["error"] = known_error
                     elif call.call_id in started:
                         output = (
                             "工具已经开始执行，但服务进程中断，结果未知。"
@@ -2092,10 +2101,27 @@ class Plugin(PluginBase):
                         )
                         status = "error"
                         meta = {"synthesized": True, "reason": "tool_outcome_unknown"}
+                        # 结构化错误：已开始执行、结果未知（判据 11）。
+                        # 以前这里没有 vendor，界面按 `vendor.status ?? 'ok'` 会把
+                        # 这类条目显示成「已完成」。
+                        vendor = {
+                            "status": status,
+                            "meta": meta,
+                            "error": {"name": call.name, "code": "ABORTED", "reason": output},
+                        }
                     else:
                         output = "工具还没有开始执行，服务进程就中断了。需要的话请重新调用。"
                         status = "error"
                         meta = {"synthesized": True, "reason": "tool_not_started"}
+                        vendor = {
+                            "status": status,
+                            "meta": meta,
+                            "error": {
+                                "name": call.name,
+                                "code": "ABORTED_BEFORE_DISPATCH",
+                                "reason": output,
+                            },
+                        }
                     extra = Item(
                         type="function_call_output",
                         call_id=call.call_id,
@@ -2111,6 +2137,7 @@ class Plugin(PluginBase):
                             "call_id": call.call_id,
                             "name": call.name,
                             "arguments": call.arguments,
+                            "vendor": vendor,
                             **meta,
                         },
                         parent_id=self.store.last_message_id(session_id),
@@ -2132,6 +2159,7 @@ class Plugin(PluginBase):
                                 "output": output,
                                 "status": status,
                                 "meta": meta,
+                                "error": vendor.get("error"),
                             },
                         )
                         next_seq += 1
@@ -2514,20 +2542,31 @@ class Plugin(PluginBase):
             for index, raw in enumerate(raw_items):
                 kind = str(raw.get("type") or "message")
                 if kind == "message":
-                    ident = pending["message_id"] if not pending.get("assistant_written") else None
-                    pending["assistant_written"] = True
+                    role = str(raw.get("role") or "assistant")
+                    if role == "assistant":
+                        # 只有助手条目能占用这一轮的气泡 id 与 usage（判据 5）。
+                        ident = (
+                            pending["message_id"] if not pending.get("assistant_written") else None
+                        )
+                        pending["assistant_written"] = True
+                        item_usage = usage
+                    else:
+                        # 注入的 user 消息（插话 / goal round）：带自己的标识落库，
+                        # 不占助手气泡、不带 usage——否则一条插话会顶掉这一轮的回答。
+                        ident = str(raw.get("id") or "") or None
+                        item_usage = None
                     content = list(raw.get("content") or [])
                     self.store.add_item(
                         session_id=pending["session_id"],
                         item_type="message",
-                        role=str(raw.get("role") or "assistant"),
+                        role=role,
                         content=content,
                         # 正文为空的一轮（失败/取消）也要带上原因：界面显示得出来。
                         meta=_failure_meta(payload.get("error"), status=message_status)
                         if not content and message_status != "completed"
                         else {},
                         parent_id=parent_id,
-                        usage=usage,
+                        usage=item_usage,
                         status="stalled" if index == tail_index else item_status,
                         message_id=ident,
                         turn_id=pending.get("turn_id"),
@@ -4246,7 +4285,9 @@ class Plugin(PluginBase):
         用户没管审批就发了新消息时必须这么做：模型侧不接受「有 tool_calls 却没有
         tool 结果」的历史，厂商会直接 400，整段会话就废了。
         """
-        closed, dangling = close_dangling_calls(items, reason=DANGLING_REASON)
+        closed, dangling = close_dangling_calls(
+            items, reason=DANGLING_REASON, code="APPROVAL_CANCELLED"
+        )
         if not dangling:
             return closed
         runtime = self._ctx.capabilities.get(TOOL_RUNTIME_CAPABILITY)
