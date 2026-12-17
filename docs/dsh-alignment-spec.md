@@ -272,7 +272,8 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
 ## 8. 需要拍板的未决项
 
 > 阶段 2 开工前已拍板（2026-12-17）：第 1–5 项按「只留 segments 表结构，其余不做」执行；
-> 第 6 项定为**传了就 400**；第 7 项定为**移除**。停止时的队列语义（`keep_inbox`）另见 §10。
+> 第 6 项定为**传了就 400**；第 7 项定为**移除**。停止时的队列语义也已拍板：`keep_inbox`
+> 省略即丢弃（对齐 DSH），见 §10 第 5 条。
 
 1. **segments / segment_paths 与 fork**：DSH 有，Portico 无 fork 需求。建议表结构照搬、起步只有一个 segment，fork 后续启用——是否同意？
 2. **值压缩与归档**（zstd ≥1024 字符、`coldAfterDays=30`）：本批是否做？线上 `api_v1.db` 已 153MB。
@@ -310,8 +311,11 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
    「用户消息落库前失败 → 放回」，落库后即落定。
 4. **轮次边界只领一条 next-turn**，next-step 在步骤边界与轮次收尾时领取。
    DSH 的「轮次边界原子领取全部 next-step + 一条 next-turn」留给阶段 4（turn 持久状态机）。
-5. **停止语义**：`POST /chat/stop` 新增 `keep_inbox`；省略 = 保留队列（保持现状），
-   `false` = 清空排队输入并逐条记 `agent/inbox/discarded`。默认值是否改成 DSH 的「丢弃」待拍板。
+5. **停止语义**（已拍板）：`POST /chat/stop` 的 `keep_inbox` **省略即丢弃**——用户主动停止默认
+   丢弃排队输入，逐条记 `agent/inbox/discarded`；`keep_inbox=true` 才保留队列。丢弃时已经在
+   某一轮手里的领取**落定**而不是放回（`settle_all_claimed`，DSH：清空队列的取消会落定领取），
+   并在承载轮次的任务结束前不再领新的插话、放回一律改成落定——否则取消后的「放回」会把用户
+   明确不要的输入塞回队首。意图随被取消的任务结束而清掉，不影响之后的正常放回。
 6. **`body.tools` 传了就 400**（含空数组）：前端已不再发送，`/inbox/claim` 已移除。
 7. **同步通道**新增 `agent/inbox/*` 六种事件（`SYNC_DEFAULT_TYPES` + `SYNC_RAW_TYPES` +
    前端 `syncFold.ts` 的 `REFRESH_ONLY`）。

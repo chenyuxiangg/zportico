@@ -215,16 +215,20 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
    *
    * 只 abort 本地请求是不够的：网关仍在跑模型与工具，刷新过页面后本地连
    * controller 都没有。服务端 `/chat/stop` 才是真正的取消入口。
+   *
+   * 返回服务端丢掉的排队条数（省略 keep_inbox 时默认丢弃），供界面提示。
    */
-  const stop = useCallback(async (sessionId?: string | null) => {
+  const stop = useCallback(async (sessionId?: string | null): Promise<number> => {
+    let discarded = 0
     if (sessionId) {
       try {
-        await api.stopChat(sessionId)
+        discarded = (await api.stopChat(sessionId)).discarded ?? 0
       } catch {
         /* 服务端没在跑（或已结束）时不用打扰用户，继续本地 abort */
       }
     }
     controllerRef.current?.abort()
+    return discarded
   }, [])
 
   const reset = useCallback(() => {

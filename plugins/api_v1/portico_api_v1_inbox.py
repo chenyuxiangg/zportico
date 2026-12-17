@@ -448,6 +448,18 @@ class SessionInbox:
         self._sync(session_id)
         return len(entries)
 
+    def settle_all_claimed(self, session_id: str, *, reason: str = "") -> int:
+        """把当前所有「已领取未落定」的条目落定（用户停止并丢弃队列时用）。
+
+        DSH：清空队列的取消会**落定**领取，而不是放回——用户已经明确表示这些输入
+        不要了。落定之后，持有这次领取的轮次再调 `release()` 是幂等空转，不会把
+        已经丢掉的条目变回排队。
+        """
+        settled = 0
+        for claim_id in {entry.claim_id for entry in self.claimed_entries(session_id) if entry.claim_id}:
+            settled += self.settle(session_id, str(claim_id), reason=reason)
+        return settled
+
     def release(self, session_id: str, claim_id: str, *, reason: str = "") -> int:
         """放回一次领取：整批按领取顺序回到 next-turn 队首。幂等。"""
         entries = self._claimed_for(session_id, claim_id)

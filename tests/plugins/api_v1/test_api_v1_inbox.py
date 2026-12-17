@@ -3,7 +3,7 @@
 - 生成中发消息进收件箱而不是 409；条目有序、可删、可提升为插话；
 - 领取**不删行**：已领取未落定的条目仍能在 `/inbox` 里看到（state=claimed）；
 - `/inbox/claim` 已移除（领取只发生在服务端的轮次/步骤边界）；
-- 停掉当前轮后队列仍在（对应 DSH 的 keepInbox）。
+- 停止默认丢弃排队输入（DSH 的 keepInbox）；`keep_inbox=true` 才保留队列。
 """
 
 from __future__ import annotations
@@ -102,8 +102,10 @@ async def test_inbox_accepts_messages_while_running(client):
     assert steered.status_code == 200
     assert steered.json()["target"] == "next_step"
 
-    # 停止当前轮后队列还在
-    await http.post("/api/v1/chat/stop", json={"session_id": session["id"]})
+    # 停止当前轮后队列还在：显式 keep_inbox=true（省略时默认丢弃，见 test_api_v1_stop_inbox.py）
+    await http.post(
+        "/api/v1/chat/stop", json={"session_id": session["id"], "keep_inbox": True}
+    )
     await asyncio.wait_for(task, timeout=10)
     remaining = (await http.get(f"/api/v1/sessions/{session['id']}/inbox")).json()["items"]
     assert [item["text"] for item in remaining] == ["第二个问题", "第三个问题"]
@@ -205,14 +207,16 @@ async def test_runner_dispatches_queue_without_client(client):
 
 
 async def test_stop_pauses_runner_until_next_user_action(client):
-    """停止后队列保住且不再自动派发；下一次入队才重新唤醒。"""
+    """keep_inbox=true 时队列保住且不再自动派发；下一次入队才重新唤醒。"""
     http, slow, harness = client
     session = (await http.post("/api/v1/sessions", json={})).json()
     base = f"/api/v1/sessions/{session['id']}/inbox"
     task = await _start_turn(http, slow, session["id"])
 
     await http.post(base, json={"text": "停止后应该保留"})
-    await http.post("/api/v1/chat/stop", json={"session_id": session["id"]})
+    await http.post(
+        "/api/v1/chat/stop", json={"session_id": session["id"], "keep_inbox": True}
+    )
     await asyncio.wait_for(task, timeout=10)
     await asyncio.sleep(0.5)
     slow.hang = False  # 之后排队的消息要能真的跑完
@@ -237,6 +241,7 @@ async def test_busy_session_queues_instead_of_conflict(client):
     """会话正忙时 /chat/stream 不再 409：消息进收件箱，回 queued 事件。"""
     http, slow, _ = client
     session = (await http.post("/api/v1/sessions", json={})).json()
+    base = f"/api/v1/sessions/{session['id']}/inbox"
     task = await _start_turn(http, slow, session["id"])
 
     response = await http.post(
@@ -255,8 +260,13 @@ async def test_busy_session_queues_instead_of_conflict(client):
     assert [item["text"] for item in items] == ["忙时发的"]
 
     slow.hang = False
-    await http.post("/api/v1/chat/stop", json={"session_id": session["id"]})
+    stopped = (
+        await http.post("/api/v1/chat/stop", json={"session_id": session["id"]})
+    ).json()
+    # 停止默认丢弃排队输入：这条「忙时发的」不会再被 runner 跑掉。
+    assert stopped["discarded"] == 1
     await asyncio.wait_for(task, timeout=10)
+    assert (await http.get(base)).json()["items"] == []
     # 停止会让 runner 暂停；再来一条新入队（用户动作）把它唤醒，队列被跑完
     await http.post(
         f"/api/v1/sessions/{session['id']}/inbox", json={"text": "唤醒"}

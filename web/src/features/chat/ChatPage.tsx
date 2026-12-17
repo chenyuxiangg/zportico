@@ -991,8 +991,11 @@ export function ChatPage() {
   ])
 
   const handleStop = useCallback(() => {
-    void stop(activeSessionId)
-    setNotice('已请求停止')
+    void stop(activeSessionId).then((discarded) => {
+      // 停止默认丢弃排队输入（DSH 的 keepInbox 语义）：丢了几条要说出来，
+      // 否则用户以为排队的消息还在。
+      setNotice(discarded > 0 ? `已请求停止，已丢弃 ${discarded} 条排队消息` : '已请求停止')
+    })
   }, [stop, activeSessionId])
 
   const handleRetry = useCallback(() => {

@@ -1149,8 +1149,9 @@ class StopRequest(BaseModel):
     session_id: str | None = None
     #: 谁点的停止：用于多端提示「已停止（来自 iPhone）」。
     requested_by: str | None = None
-    #: 停止时要不要丢掉排队中的消息（DSH 的 keepInbox 语义）。
-    #: 省略 = 保留队列（当前行为）；false = 清空排队输入并记 discarded 事件。
+    #: 停止时要不要保留排队中的消息（DSH 的 keepInbox 语义）。
+    #: 省略 = 丢弃（对齐 DSH：用户主动停止即丢弃排队输入，逐条记 discarded 事件）；
+    #: true = 保留队列，等下一次用户动作再派发。
     keep_inbox: bool | None = None
 
 
@@ -1789,12 +1790,12 @@ class SessionRunner:
                 try:
                     await plugin._run_inbox_turn(session_id, claim)
                 except asyncio.CancelledError:
-                    plugin.inbox.release(session_id, claim.claim_id, reason="cancelled")
+                    plugin._release_inbox_claim(session_id, claim.claim_id, "cancelled")  # noqa: SLF001
                     raise
                 except Exception as exc:  # noqa: BLE001 - 一轮失败不该卡住队列
                     LOGGER.warning("收件箱派发失败（%s）：%s", session_id, exc, exc_info=True)
                     # 幂等：_run_inbox_turn 已经放回过的话这里什么也不做。
-                    plugin.inbox.release(session_id, claim.claim_id, reason="dispatch_failed")
+                    plugin._release_inbox_claim(session_id, claim.claim_id, "dispatch_failed")  # noqa: SLF001
                     return
         finally:
             self._tasks.pop(session_id, None)
@@ -1811,7 +1812,8 @@ class SessionInboxService:
         self._plugin = plugin
 
     def take_steering(self, session_id: str) -> InboxClaim | None:
-        if not session_id:
+        if not session_id or session_id in self._plugin._stop_discards:  # noqa: SLF001
+            # 停止并丢弃队列期间不再领新的插话：领了也只会被落定，白白让这一轮收尾。
             return None
         try:
             claim = self._plugin.inbox.claim(session_id, target="next_step")
@@ -1838,7 +1840,7 @@ class SessionInboxService:
                     )
         if not items:
             # 一条都构造不出来：这次领取不能白拿，放回队首。
-            self._plugin.inbox.release(session_id, claim.claim_id, reason="empty_items")
+            self._plugin._release_inbox_claim(session_id, claim.claim_id, "empty_items")  # noqa: SLF001
             return None
         return InboxClaim(items=items, claim_id=claim.claim_id)
 
@@ -1848,7 +1850,7 @@ class SessionInboxService:
 
     def release_steering(self, session_id: str, claim_id: str, reason: str = "turn_ended") -> None:
         with contextlib.suppress(Exception):
-            self._plugin.inbox.release(session_id, claim_id, reason=reason)
+            self._plugin._release_inbox_claim(session_id, claim_id, reason)  # noqa: SLF001
 
 
 class ReleaseToolProvider:
@@ -1944,6 +1946,9 @@ class Plugin(PluginBase):
         self._attachments: AttachmentStore | None = None
         #: 收件箱（事件 + 投影；setup 里建）。
         self._inbox: SessionInbox | None = None
+        #: 用户刚点了「停止并丢弃队列」的会话：这一轮收尾时的放回改成落定
+        #: （对齐 DSH「清空队列的取消会落定领取」），意图随承载轮次的任务结束而清掉。
+        self._stop_discards: set[str] = set()
 
     # ---------- 生命周期 ----------
 
@@ -2187,6 +2192,17 @@ class Plugin(PluginBase):
         if self._inbox is None:
             raise GatewayError("收件箱尚未初始化", code="not_ready", status=503)
         return self._inbox
+
+    def _release_inbox_claim(self, session_id: str, claim_id: str, reason: str) -> None:
+        """放回一次领取；用户刚点了「停止并丢弃队列」时改成落定。
+
+        停止时队列已经被丢弃了，这一轮收尾再把在飞的领取放回队首，等于把用户
+        明确不要的输入又塞回队列（DSH：清空队列的取消会落定领取）。
+        """
+        if session_id in self._stop_discards:
+            self.inbox.settle(session_id, claim_id, reason=f"stop_discarded:{reason}")
+            return
+        self.inbox.release(session_id, claim_id, reason=reason)
 
     def _recover_inbox_claims(self) -> None:
         """进程重启：把「已领取未落定」的收件箱条目放回 next-turn 队首。
@@ -3724,39 +3740,48 @@ class Plugin(PluginBase):
             客户端断开（点停止后前端也会 abort）只是让响应停止写入，服务端仍会
             把整轮跑完；刷新过页面时前端连 abort 都没有。所以停止必须由服务端
             真正 cancel 掉那次执行，管线会把它记为 cancelled 并落库。
+
+            队列按 DSH 的 keepInbox 处理：省略 `keep_inbox` = 丢弃排队输入（默认），
+            `keep_inbox=true` = 保留队列。
             """
             del request
             session_id = (body.session_id or "").strip()
             if not session_id:
                 raise InvalidRequest("session_id 不能为空")
-            # keep_inbox=false：显式清空排队输入（每条记一条 discarded 事件，可追溯）。
-            # 省略或 true：保留队列，等下一次用户动作再派发。
+            # 对齐 DSH 的 keepInbox：用户主动停止**默认丢弃**排队输入（每条记一条
+            # discarded 事件，可追溯）；keep_inbox=true 才保留队列，等下一次用户动作。
+            discarding = body.keep_inbox is not True
             discarded = 0
-            if body.keep_inbox is False:
+            if discarding:
+                self._stop_discards.add(session_id)
                 discarded = self.inbox.discard_all(session_id, outcome="canceled")
+                # 已经在某一轮手里的领取也一并落定：这一轮收尾时再放回，等于把用户
+                # 明确不要的输入塞回队列（DSH：清空队列的取消会落定领取）。
+                self.inbox.settle_all_claimed(session_id, reason="stop_discarded")
+            else:
+                self._stop_discards.discard(session_id)
             running = self._running.get(session_id)
-            if running is None:
+            task = (running or {}).get("task")
+            if running is None or task is None or task.done():
+                if running is not None:
+                    self._running.pop(session_id, None)
+                # 没有在跑的轮次：没有谁会再放回，意图用完即弃。
+                self._stop_discards.discard(session_id)
                 return {
                     "stopped": False,
                     "session_id": session_id,
-                    "request_id": None,
+                    "request_id": (running or {}).get("request_id"),
                     "discarded": discarded,
                 }
-            task = running.get("task")
             request_id = running.get("request_id")
-            if task is None or task.done():
-                self._running.pop(session_id, None)
-                return {
-                    "stopped": False,
-                    "session_id": session_id,
-                    "request_id": request_id,
-                    "discarded": discarded,
-                }
             if request_id:
                 self._user_stops.add(str(request_id))
             task.cancel()
-            # 对齐 DSH 的 keepInbox：停止只取消当前轮，剩下的排队消息等下一次用户动作
+            # 停止只取消当前轮；剩下的排队消息等下一次用户动作（keep_inbox=true 时）
             self._runner.pause(session_id)
+            if discarding:
+                # 意图活到这一轮真正收尾：收尾里的放回会被改成落定，之后清掉意图。
+                task.add_done_callback(lambda _task: self._stop_discards.discard(session_id))
             # 多端：其他设备靠这条状态事件把本地流状态收起来
             with contextlib.suppress(Exception):
                 self.store.append_state_event(
@@ -4352,7 +4377,7 @@ class Plugin(PluginBase):
         request_id = new_request_id()
         session = self.store.get_session(session_id)
         if session is None:
-            self.inbox.release(session_id, claim.claim_id, reason="session_missing")
+            self._release_inbox_claim(session_id, claim.claim_id, "session_missing")
             return
         entry = claim.entries[0]
         queued_items: list[Item] = []
@@ -4389,7 +4414,7 @@ class Plugin(PluginBase):
                 path="/api/v1/sessions/{session_id}/inbox",
             )
         except BaseException:
-            self.inbox.release(session_id, claim.claim_id, reason="prepare_failed")
+            self._release_inbox_claim(session_id, claim.claim_id, "prepare_failed")
             raise
         self.inbox.settle(
             session_id, claim.claim_id, reason="turn_started", turn_id=generation_id
