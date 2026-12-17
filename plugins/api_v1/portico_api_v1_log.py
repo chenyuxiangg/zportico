@@ -43,6 +43,8 @@ CORE_EVENT_TYPES = frozenset(
     {
         "turn/start",
         "turn/end",
+        # 挂起：轮次还开着，只是等人工确认（判据 9）。恢复后再补 turn/end。
+        "turn/suspended",
         "step/start",
         "step/end",
         "user/message",

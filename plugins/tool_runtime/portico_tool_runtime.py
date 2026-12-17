@@ -293,12 +293,27 @@ class ToolRuntime:
         capabilities: Any,
         store: ApprovalStore,
         agent_config: Callable[[], Any] | None = None,
+        on_approval: Callable[[str, ToolApproval], None] | None = None,
     ) -> None:
         self._cfg = config
         self._caps = capabilities
         self._store = store
         #: 取「当前」agent 配置（设置页改完立即生效，不能只在 setup 时读一次）。
         self._agent_config = agent_config
+        #: 审批状态变化的观察者 `on_approval(kind, approval)`：`kind` 是
+        #: `asked` / `decided`。api_v1 用它把审批写进会话日志（判据 9 的成对审计）。
+        #: 同步调用，实现方不得 await；抛异常也不能影响审批本身。
+        self._on_approval = on_approval
+
+    def _announce(self, kind: str, approval: ToolApproval | None) -> None:
+        """通知审批状态变化；观察者出错只记日志，不影响审批语义。"""
+        hook = self._on_approval
+        if hook is None or approval is None:
+            return
+        try:
+            hook(kind, approval)
+        except Exception as exc:  # noqa: BLE001 - 审计失败不能反过来搞坏审批
+            LOGGER.warning("审批事件通知失败（%s/%s）：%s", kind, approval.call_id, exc)
 
     def _approval_policy(self) -> tuple[str, list[str]]:
         """审批策略：agent 段的当前值优先于插件配置。"""
@@ -393,6 +408,7 @@ class ToolRuntime:
             return ToolDecision(action="execute", reason="无需审批")
 
         approval = self._store.get(call.call_id)
+        created = False
         if approval is None:
             approval = self._store.create(
                 call_id=call.call_id,
@@ -401,7 +417,12 @@ class ToolRuntime:
                 name=call.name,
                 arguments=call.arguments,
             )
+            created = approval is not None
         if approval.status == "pending":
+            # 只在**首次**创建时记 asked：重复判定（同一轮重跑）不该产生多条
+            # asked 而没有对应 decided，那会让审计配不成对（判据 9）。
+            if created:
+                self._announce("asked", approval)
             return ToolDecision(action="suspend", reason="等待人工确认", approval=approval)
         # approved / denied / expired 都走 execute：由 execute 决定执行还是回填拒绝，
         # 这样模型一定能拿到一条配对的结果，历史不会留下悬空的 tool_calls。
@@ -417,6 +438,63 @@ class ToolRuntime:
         return self._store.has_grant(session_id, tool_name)
 
     # ----- 执行 -----
+
+    def _approval_block(self, call: ToolCall, *, session_id: str) -> ToolOutcome | None:
+        """审批结果 fail-closed 判定（判据 10）：不能确定「已批准」就不可用。
+
+        只有 `status == "approved"` 且属于**本会话**的审批记录才放行；其余一律
+        拦下，且区分「用户拒绝」与「审批不可用」两种码：
+
+        * `denied` → `APPROVAL_REJECTED`（用户明确说不）；
+        * 记录缺失 / 属于别的会话 / 状态不明 / 决定值不合规 / 查询抛异常 /
+          `expired`（用户没管就作废）→ `APPROVAL_UNAVAILABLE`。
+
+        为什么缺失也算不可用而不是「没要求审批」：调用方只在管线判定为
+        `suspend` 之后才会带着同一个 call_id 走到这里，此时期望存在一条审批
+        记录。查不到说明记录丢了、被清了、或跨会话串了——任何一种都不能让
+        工具真的执行（fail-closed），否则「审批」就成了摆设。
+        """
+        try:
+            approval = self._store.get(call.call_id)
+        except Exception as exc:  # noqa: BLE001 - 查询异常也必须 fail-closed
+            LOGGER.warning("查询审批记录失败（%s），按不可用处理：%s", call.call_id, exc)
+            return self._unavailable(call, "审批记录查询失败，无法确认是否已批准。")
+        if approval is None:
+            return self._unavailable(call, "找不到这次调用的审批记录，无法确认是否已批准。")
+        if approval.session_id != session_id:
+            return self._unavailable(call, "这次调用的审批记录不属于本会话，无法确认是否已批准。")
+        if approval.status == "denied":
+            return ToolOutcome(
+                call_id=call.call_id,
+                name=call.name,
+                status="denied",
+                output=DENIED_REASON,
+                error=ToolFailure(
+                    name=call.name, code="APPROVAL_REJECTED", reason=DENIED_REASON
+                ),
+            )
+        if approval.status == "expired":
+            return self._unavailable(call, EXPIRED_REASON)
+        if approval.status == "approved":
+            # 决定值必须合规：状态说批准、决定却是别的值，说明记录被写坏了。
+            if approval.decision not in (None, "approve", "always"):
+                return self._unavailable(
+                    call, f"审批决定不合规（{approval.decision}），按不可用处理。"
+                )
+            return None
+        # 其余状态（pending 走到这里说明判定逻辑串了、未知状态）一律不可用。
+        return self._unavailable(call, f"审批状态不明（{approval.status}），按不可用处理。")
+
+    @staticmethod
+    def _unavailable(call: ToolCall, reason: str) -> ToolOutcome:
+        """审批不可用：模型拿到一条配对的结果，历史不会留悬空的 tool_calls。"""
+        return ToolOutcome(
+            call_id=call.call_id,
+            name=call.name,
+            status="denied",
+            output=reason,
+            error=ToolFailure(name=call.name, code="APPROVAL_UNAVAILABLE", reason=reason),
+        )
 
     async def execute(
         self,
@@ -442,21 +520,14 @@ class ToolRuntime:
                 error=ToolFailure(name=call.name, code="UNKNOWN_TOOL"),
             )
 
-        approval = self._store.get(call.call_id)
-        if approval is not None and approval.status in ("denied", "expired"):
-            reason = DENIED_REASON if approval.status == "denied" else EXPIRED_REASON
-            return ToolOutcome(
-                call_id=call.call_id,
-                name=call.name,
-                status="denied",
-                output=reason,
-                error=ToolFailure(
-                    name=call.name,
-                    # 过期 = 用户没管就作废了：审批不可用，不是「被拒绝」。
-                    code="APPROVAL_REJECTED" if approval.status == "denied" else "APPROVAL_UNAVAILABLE",
-                    reason=reason,
-                ),
-            )
+        # 判据 10 的 fail-closed 只对**走过审批**的调用生效：没要求审批的工具
+        # 本来就没有审批记录，把「查不到记录」当不可用会把所有工具都拦死。
+        # 调用方（管线）把「这次是否被判定为需要审批」显式传进来。
+        approval_required = bool((context or {}).get("approval_required"))
+        if approval_required or self._store.get(call.call_id) is not None:
+            block = self._approval_block(call, session_id=session_id)
+            if block is not None:
+                return block
 
         errors = validate_arguments(spec.parameters, call.arguments)
         if errors:
@@ -567,7 +638,10 @@ class ToolRuntime:
         if decision == "always":
             self._store.grant(session_id, approval.name)
         status = "denied" if decision == "deny" else "approved"
-        return self._store.set_status(call_id, status=status, decision=decision)  # type: ignore[return-value]
+        decided = self._store.set_status(call_id, status=status, decision=decision)
+        # 用户决定落库后立刻通知：日志里 asked 与 decided 必须成对（判据 9）。
+        self._announce("decided", decided)
+        return decided  # type: ignore[return-value]
 
     def close_approval(self, call_id: str, *, session_id: str) -> None:
         """悬空的调用被收口（用户没管就发了新消息）时，把记录标成过期。"""
@@ -575,7 +649,9 @@ class ToolRuntime:
         if approval is None or approval.session_id != session_id:
             return
         if approval.status == "pending":
-            self._store.set_status(call_id, status="expired", decision=None)
+            expired = self._store.set_status(call_id, status="expired", decision=None)
+            # 过期也是「这次审批有结论了」：记 decided，与 asked 成对（判据 9）。
+            self._announce("decided", expired)
 
 
 # ---------- 插件 ----------
@@ -632,8 +708,32 @@ class Plugin(PluginBase):
             agent_config=lambda: getattr(
                 getattr(getattr(ctx, "runtime", None), "config", None), "agent", None
             ),
+            # 审批状态变化要能进会话日志（判据 9 的成对审计）：事件总线在这里
+            # 拿到，运行时本身不依赖内核事件类型。
+            on_approval=self._publish_approval,
         )
         ctx.capabilities.provide(TOOL_RUNTIME_CAPABILITY, self._runtime, priority=10)
+
+    def _publish_approval(self, kind: str, approval: Any) -> None:
+        """把审批状态变化交给观察者（api_v1 负责写进会话日志，判据 9）。
+
+        这里只转发事实，不决定日志写不写、写什么。走的是**同步调用链**而不是
+        异步事件总线：审批状态必须在 `decide()` / `decide_approval()` 返回之前
+        就落进日志，否则「asked 与 decided 成对」会出现时序窗口——挂起刚建立、
+        日志里还没有 asked，配对检查就会漏判。
+        """
+        ctx = self._ctx
+        handler = None
+        if ctx is not None:
+            # api.v1 在 setup 里把自己注册成审计观察者：审批发生在运行时，
+            # 但日志属于会话库，两边通过这个可选钩子连接，避免硬依赖。
+            registry = getattr(getattr(ctx, "runtime", None), "approval_audit", None)
+            if registry is not None:
+                handler = registry
+        if handler is None:
+            return
+        event_name = "tool.approval_asked" if kind == "asked" else "approval.decided"
+        handler(event_name, approval)
 
     async def teardown(self) -> None:
         self._runtime = None

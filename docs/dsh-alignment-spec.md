@@ -415,3 +415,94 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
 - **`session_inbox` 旧表仍未 DROP**（阶段 2 的取舍，为回滚安全）。
 - **投影每次变更全量重放**（阶段 2 的取舍，量级几十条，未做增量折叠）。
 - **本批未合并、未推送、未发布**，线上仍是 0.1.93 的旧行为。
+
+---
+
+## 13. 阶段 4 实现记录（审批在轮次内存活，判据 9、10）
+
+1. **审批事件落到会话日志，且成对**。`ToolRuntime` 新增 `on_approval(kind, approval)`
+   观察者：首次创建审批记录 → `asked`，用户决定 → `decided`，被新消息顶掉而过期
+   → `decided`（带 `status=expired`）。api.v1 把它写进 `session_log_events` 的
+   `approval/asked` / `approval/decided`。只发一次 `asked`：同一轮重跑时的重复判定
+   不再产生孤儿 asked。
+2. **同步审计，不走异步总线**。审批状态必须在 `decide()` / `decide_approval()`
+   返回之前就落库；走异步事件总线会有「挂起已建立、日志里还没有 asked」的窗口，
+   配对检查会漏判。所以 api.v1 在 `ctx.runtime.approval_audit` 上注册一个同步钩子，
+   事件总线仍订阅一份作为保底，两条路径靠 `(call_id, type, status)` 幂等去重。
+3. **挂起期间 turn 保持打开**。管线在挂起时仍会发一条 `turn.end`
+   （`suspended=True`），那条**不算轮次结束**：不删 resume marker、不注销轮次归属，
+   并在日志里补一条 `turn/suspended{reason: awaiting_approval}`。于是「这一轮还开着」
+   可以纯靠日志判定：有 `turn/suspended`、没有收口的 `turn/end`。
+4. **审批事件的轮次归属**。`_approval_turn` 记「会话 → 当前打开的轮次」，
+   审批事件按它归档到同一轮（不是 `state` 合成轮次），所以审计能按轮次查。
+   轮次真正收口（completed/failed）时清掉。
+5. **fail-closed 判定集中在 `_approval_block()`**（判据 10）。只有
+   `status=approved` 且属于**本会话**、决定值合规的记录才放行；其余一律拦下并区分码：
+   `denied` → `APPROVAL_REJECTED`（用户明确说不）；记录缺失 / 跨会话 / 查询异常 /
+   状态不明 / 决定值不合规 / `expired` → `APPROVAL_UNAVAILABLE`。
+6. **只对走过审批的调用 fail-closed**。这是实现时踩到的坑：第一版对所有调用都要求
+   审批记录，结果 10 个测试红——没要求审批的工具本来就没有记录，把「查不到」当
+   不可用会把所有工具拦死。现在由管线通过 `context["approval_required"]` 显式告诉
+   执行侧「这次调用是否经过审批判定」。**没有用新的 kwargs**：`context` 是既有的
+   dict 参数，外部 runtime 实现（测试里的假 runtime）不会因为多一个 kwargs 就崩。
+
+### 测试
+
+`tests/plugins/api_v1/test_api_v1_approval_audit.py` 15 例：
+
+- 判据 9：挂起写 asked 且无 decided、批准后 asked/decided 成对、每条 asked 最多
+  一条 decided 且 call_id 能对上、挂起在日志里留 `turn/suspended` 且审批事件与该轮
+  同 turn、轮次归属登记与收口清除。
+- 判据 10：approved 放行、记录缺失不可用、跨会话不可用、查询异常不可用、
+  denied 是 rejected 不是 unavailable、expired 是 unavailable、决定值不合规不可用、
+  状态不明不可用、未走审批的调用照常执行、标记需要审批却无记录时执行侧拦下。
+
+## 14. 阶段 6 实现记录（前端对齐）
+
+1. **状态四字段**（`web/src/features/chat/sessionStatus.ts`）：`running` /
+   `pendingInteraction` / `completionUnread` / `completionFailed` 四个正交字段，
+   `busyKind()` 把「等人确认」与「正在生成」分开——单靠 `isStreaming` 会把审批挂起
+   显示成「正在生成」，用户以为模型还在想，其实是在等你点按钮。四字段都是纯函数
+   派生，可独立单测（判据要有独立观测点）。
+2. **气泡按 role 归账**（`bubbleLedger.ts`）：流式块只有在「id 命中且
+   `role === 'assistant'`」时才撤。以前只按 id 命中就撤，注入的 user 消息（插话、
+   goal round）会让正在流式生成的回答被整块撤掉、界面变空。这是阶段 3 后端 id 归属
+   修复的前端对应一半。
+3. **插话降级语义**（`inboxSemantics.ts`）：`next_step` 只在轮次还活着时才能插进
+   当前轮；轮次已结束时它实际等同于 `next_turn`。界面把「提交时的意图」与「现在的
+   实际行为」分开表达，降级条目单独标色并提示「本轮已结束，改为下一轮」。
+   摘要文案由 `inboxSummary()` 生成，不再写死「本轮结束后自动发送」。
+4. **同步折叠已覆盖收件箱事件**（阶段 2 起就有，本阶段确认）：`syncFold.ts` 的
+   `REFRESH_ONLY` 含 `agent/inbox/spliced|claimed|settled|released` 等。
+
+### 测试
+
+`web/src/features/chat/sessionStatus.test.ts` 16 例 + `bubbleLedger.test.ts` 6 例：
+四字段正交性、审批挂起不显示成生成中、未读/失败/取消的互斥、插话降级与摘要文案、
+assistant 才撤流式块（user/tool 命中不撤）。
+
+## 15. 全阶段完成状态
+
+| 阶段 | 判据 | 状态 |
+|---|---|---|
+| 1 止血 + 硬不变量 | 1、2、8 | 已完成（早前批次） |
+| 2 队列事件化 | 3–7 | 已完成（早前批次） |
+| 3 消息标识化 + 结构化错误 | 5、11 | 已完成（早前批次） |
+| 4 turn 持久状态机 + 审批在轮次存活 | 9、10 | **本批完成** |
+| 5 会话事件库 | 12、13、14 | 已完成（上一批） |
+| 6 前端对齐 | — | **本批完成** |
+
+14 条判据全部有实现与独立观测点。
+
+### 仍未做（明确留待后续）
+
+- `_Turn` 仍是内存 dataclass：挂起期间「轮次打开」目前靠 `_approval_turn` 映射 +
+  日志里的 `turn/suspended` 表达，**没有**把 turn 本体持久化到库；进程重启后
+  靠 resume marker 与重启对账恢复，不是「turn 记录自己还在」。完整的持久 turn
+  （含跨请求原子领取 next-step）是规格 §2.3 的更大工程，本批只做到「挂起不结束轮次
+  并留下可判定的痕迹」。
+- `pre-step` 决策点、`request-error` 监听器可 retry、`model/selection` 投影、
+  工具级并发（`parallel`/`exclusive`）仍未做。
+- `session_inbox` 旧表仍未 DROP（阶段 2 的取舍）；投影全量重放未做增量折叠。
+- `session_events` 与 `session_log_events` 两张表并存（分工见 §12 第 1 条）。
+- 写者租约只在单进程内被 runner 与 HTTP 泵使用，多进程并发未实测。

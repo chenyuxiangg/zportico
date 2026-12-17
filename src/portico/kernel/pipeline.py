@@ -1253,6 +1253,13 @@ class ChatPipeline:
             phase.suspended = True
             return
 
+        # 走过审批判定的调用（决定里带 approval 记录）：执行侧的 fail-closed 只认它们
+        # （判据 10）。没经过审批的工具不在此列，查不到记录是正常状态，不能拦。
+        approval_required = {
+            call.call_id
+            for call, decision in decisions
+            if getattr(decision, "approval", None) is not None
+        }
         for call, decision in decisions:
             if decision.action == "passthrough":
                 continue  # 上面已经整批返回了，这里只是防御
@@ -1267,8 +1274,13 @@ class ChatPipeline:
                 arguments=call.arguments,
                 status="running",
             )
+            # 「这次调用是否经过审批判定」通过 context 传给执行侧：那是已有的
+            # dict 参数，外部 runtime 实现不会因为多一个 kwargs 就崩（判据 10 的
+            # fail-closed 只对走过审批的调用生效）。
+            call_context = dict(context or {})
+            call_context["approval_required"] = call.call_id in approval_required
             outcome = await runtime.execute(
-                call, session_id=session_id, request_id=req.id, context=context
+                call, session_id=session_id, request_id=req.id, context=call_context
             )
             if delegated and outcome.status == "denied":
                 outcome.output = DELEGATION_DENIED_REASON

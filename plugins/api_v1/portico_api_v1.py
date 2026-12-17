@@ -1954,6 +1954,12 @@ class Plugin(PluginBase):
         #: 用户刚点了「停止并丢弃队列」的会话：这一轮收尾时的放回改成落定
         #: （对齐 DSH「清空队列的取消会落定领取」），意图随承载轮次的任务结束而清掉。
         self._stop_discards: set[str] = set()
+        #: 会话 → 当前挂起中的轮次 id：审批事件按它归档（判据 9）。
+        #: 挂起期间 turn 保持打开，所以这个映射比 `_running` 活得久。
+        self._approval_turn: dict[str, str] = {}
+        #: 已落日志的审批事件 `(call_id, type, status)`：同步钩子与事件总线
+        #: 双通道都会调 `_on_approval_event`，靠它做幂等（判据 9 的配对不能重复）。
+        self._approval_logged: set[tuple[str, str, str]] = set()
 
     # ---------- 生命周期 ----------
 
@@ -2015,6 +2021,15 @@ class Plugin(PluginBase):
         for event_name in TURN_EVENT_TYPES:
             ctx.events.subscribe(event_name, self._on_turn_event)
         ctx.events.subscribe("turn.progress", self._on_turn_progress)
+        # 审批审计（判据 9）：asked / decided 成对写进会话日志。
+        # 注册成**同步**钩子：审批状态必须在运行时返回前就落库，否则「挂起已建立、
+        # 日志里还没有 asked」这个窗口会让配对检查漏判。
+        runtime_obj = getattr(ctx, "runtime", None)
+        if runtime_obj is not None:
+            runtime_obj.approval_audit = self._on_approval_event
+        # 事件总线也订阅一份：运行时若在别的进程/未接钩子，仍能从总线补记。
+        ctx.events.subscribe("tool.approval_asked", self._on_approval_event)
+        ctx.events.subscribe("approval.decided", self._on_approval_event)
         # 压缩留痕：被裁掉的内容模型这一轮没看到，但要能查到
         ctx.events.subscribe("context.compacted", self._on_context_compacted)
         # 进程重启对账：有 turn.context 没有 turn.end 的轮次补 interrupted
@@ -5233,6 +5248,83 @@ class Plugin(PluginBase):
                 with contextlib.suppress(BaseException):
                     await close()
 
+    def _on_approval_event(self, name: str, payload: Any) -> None:
+        """审批状态变化 → 会话日志（判据 9：`approval/asked` 与 `approval/decided` 成对）。
+
+        `asked` 在运行时首次创建审批记录时发出，`decided` 在用户决定（或被新消息
+        顶掉而过期）时发出。两者都带 `call_id`，配对检查据此进行：
+        每一条 asked 都必须有同 call_id 的 decided，否则这轮审批没有结论。
+
+        审计失败**不能**反过来搞坏审批——这里全部吞异常并记日志。
+        """
+        try:
+            session_id = str(getattr(payload, "session_id", "") or "")
+            call_id = str(getattr(payload, "call_id", "") or "")
+            if not session_id or not call_id:
+                return
+            event_type = "approval/asked" if name in (
+                "tool.approval_asked",
+                "approval/asked",
+            ) else "approval/decided"
+            status = str(getattr(payload, "status", "") or "")
+            # 幂等：同一个 (call_id, type, status) 只记一条。同步钩子与事件总线
+            # 都会调到这儿（双通道保底），重复记录会让「成对」判据失去意义。
+            key = (call_id, event_type, status)
+            if key in self._approval_logged:
+                return
+            self._approval_logged.add(key)
+            if len(self._approval_logged) > 4096:
+                # 防止长跑进程无限增长：只保留最近的一批。
+                self._approval_logged = set(list(self._approval_logged)[-2048:])
+            body: dict[str, Any] = {
+                "call_id": call_id,
+                "name": getattr(payload, "name", ""),
+                "request_id": getattr(payload, "request_id", ""),
+                "status": status,
+                "decision": getattr(payload, "decision", None),
+                "created_at": getattr(payload, "created_at", None),
+                "decided_at": getattr(payload, "decided_at", None),
+            }
+            # 轮次归属：审批可能发生在挂起轮次里，日志按该轮次归档；
+            # 找不到挂起轮次就落到 state 合成轮次（轨迹页按类型过滤看不到）。
+            turn_id = self._approval_turn.get(session_id) or STATE_TURN
+            # 复用当前已持有的租约：审批发生在整轮生成期间，那一轮已经持着
+            # 会话写租约；这里再取一把不同 owner 的会自撞（判据 13 会拒掉自己）。
+            with self.store.log.lease(session_id, owner=self.store.log.current_owner):
+                self.store.log.append(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    type=event_type,
+                    payload=body,
+                )
+        except Exception as exc:  # noqa: BLE001 - 审计失败不影响审批
+            LOGGER.warning("审批事件落日志失败（%s）：%s", name, exc)
+
+    def _mark_turn_suspended(self, session_id: str, turn_id: str) -> None:
+        """在会话日志里记一条 `turn/suspended`：轮次还开着，只是等人工确认（判据 9）。
+
+        这条事件让「turn 是否打开」可以被纯日志判定：
+        `turn/start` 之后没有 `turn/end`/`turn/failed`，但有 `turn/suspended`，
+        就说明这一轮挂在审批上。恢复时再补真正的收口事件。
+
+        重复记录是幂等的：同一轮只记一条。
+        """
+        try:
+            existing = self.store.log.events(session_id, types=("turn/suspended",))
+            if any(event["turn_id"] == turn_id for event in existing):
+                return
+            with self.store.log.lease(session_id, owner=self.store.log.current_owner):
+                self.store.log.append(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    type="turn/suspended",
+                    payload={"reason": "awaiting_approval"},
+                )
+            # 保持轮次归属：后续的审批事件仍归这一轮。
+            self._approval_turn[session_id] = turn_id
+        except Exception as exc:  # noqa: BLE001 - 审计失败不影响生成
+            LOGGER.warning("记录 turn/suspended 失败（%s）：%s", turn_id, exc)
+
     def _on_turn_event(self, name: str, payload: dict[str, Any]) -> None:
         """轨迹事件（turn / step / tool）逐条落库：生成中就能看到步骤进度。"""
         request_id = payload.get("request_id")
@@ -5245,6 +5337,9 @@ class Plugin(PluginBase):
         session_id = str(pending["session_id"])
         turn_id = str(pending["turn_id"])
         if event_type == "turn.start":
+            # 挂起期间 turn 保持打开（判据 9）：登记这一轮的归属，审批事件按它
+            # 归档到同一轮，而不是落到 state 合成轮次。
+            self._approval_turn[session_id] = turn_id
             session = self.store.get_session(session_id)
             self.store.set_resume_marker(
                 session_id=session_id,
@@ -5254,7 +5349,15 @@ class Plugin(PluginBase):
         elif event_type == "turn.end":
             status = str(payload.get("status") or "")
             request_id = str(payload.get("request_id") or turn_id.rsplit(":", 1)[-1])
-            if status in ("completed", "failed"):
+            suspended = bool(payload.get("suspended"))
+            # 判据 9：审批挂起期间 turn 必须保持打开。管线在挂起时仍会发一条
+            # turn.end（suspended=True）——那条**不算轮次结束**：不删 resume
+            # marker、不注销轮次归属，并在日志里补一条 turn/suspended 标记
+            # 「这一轮还在跑，只是等人」。
+            if suspended:
+                self._mark_turn_suspended(session_id, turn_id)
+            elif status in ("completed", "failed"):
+                self._approval_turn.pop(session_id, None)
                 self.store.delete_resume_marker(session_id)
             elif status == "cancelled":
                 # /chat/stop 是用户主动停：删 marker；进程 dispose/停机则保留
