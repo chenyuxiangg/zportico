@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import json
 import logging
 import sqlite3
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from typing import Any
 
@@ -145,19 +146,6 @@ def _is_empty_assistant_message(row: sqlite3.Row) -> bool:
         if part.get("url") or part.get("data"):
             return False
     return True
-
-
-def _inbox_items(row: sqlite3.Row) -> list[dict[str, Any]] | None:
-    """收件箱条目里存的完整 items（迁移 012 之前的老行没有这一列）。"""
-    keys = row.keys()
-    raw = row["items_json"] if "items_json" in keys else None
-    if not raw:
-        return None
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return None
-    return data if isinstance(data, list) else None
 
 
 def _event_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -351,7 +339,8 @@ class SessionStore:
             self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             self._conn.execute("DELETE FROM session_events WHERE session_id = ?", (session_id,))
             self._conn.execute("DELETE FROM session_context WHERE session_id = ?", (session_id,))
-            self._conn.execute("DELETE FROM session_inbox WHERE session_id = ?", (session_id,))
+            # 收件箱的真相在 session_events（上面已删）；投影表跟着清掉。
+            self._conn.execute("DELETE FROM inbox_projection WHERE session_id = ?", (session_id,))
             self._conn.execute("DELETE FROM quality_gates WHERE session_id = ?", (session_id,))
             self._conn.execute(
                 "DELETE FROM session_auto_resume WHERE session_id = ?", (session_id,)
@@ -739,133 +728,42 @@ class SessionStore:
             for row in rows
         ]
 
-    # ---------- 收件箱（对齐 DSH inbox） ----------
+    # ---------- 收件箱事件（对齐 DSH inbox） ----------
 
-    def enqueue_inbox(
-        self,
-        *,
-        session_id: str,
-        target: str,
-        text: str,
-        items: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        """把一条消息放进会话收件箱；返回落库后的条目。
+    def inbox_events(self, session_id: str) -> list[dict[str, Any]]:
+        """一个会话的全部 `agent/inbox/*` 事件，按 stream_seq 升序、载荷原样返回。
 
-        `items` 是完整的规范条目（带附件引用时不能只存 text，否则排队那一轮
-        的图片/文件会凭空消失）。派发时优先用 items，为 None 才退回 text。
+        折叠需要完整载荷（`list_events` 会把长文本截断，不能用来重建队列）。
         """
-        if target not in ("next_turn", "next_step"):
-            raise InvalidRequest(f"未知的收件箱类别：{target}")
-        now = utcnow_iso()
-        row = self._conn.execute(
-            "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM session_inbox WHERE session_id = ?",
-            (session_id,),
-        ).fetchone()
-        item_id = new_id("inbox")
-        payload = json.dumps(items, ensure_ascii=False) if items else None
-        with self._conn:
-            self._conn.execute(
-                "INSERT INTO session_inbox"
-                " (id, session_id, target, text, seq, created_at, items_json)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (item_id, session_id, target, text, int(row["next"]), now, payload),
-            )
-        return {
-            "id": item_id,
-            "session_id": session_id,
-            "target": target,
-            "text": text,
-            "seq": int(row["next"]),
-            "created_at": now,
-            "items": list(items) if items else None,
-        }
-
-    def list_inbox(self, session_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT * FROM session_inbox WHERE session_id = ? ORDER BY seq ASC",
+            "SELECT * FROM session_events WHERE session_id = ? AND type LIKE 'agent/inbox/%'"
+            " ORDER BY stream_seq ASC",
             (session_id,),
         ).fetchall()
-        return [
-            {
-                "id": row["id"],
-                "session_id": row["session_id"],
-                "target": row["target"],
-                "text": row["text"],
-                "seq": int(row["seq"]),
-                "created_at": row["created_at"],
-                "items": _inbox_items(row),
-            }
-            for row in rows
-        ]
+        return [_event_dict(row) for row in rows]
 
-    def claim_inbox(self, session_id: str, *, target: str = "next_turn") -> dict[str, Any] | None:
-        """原子取走最早的一条（默认下一轮）；没有则返回 None。"""
-        row = self._conn.execute(
-            "SELECT * FROM session_inbox WHERE session_id = ? AND target = ?"
-            " ORDER BY seq ASC LIMIT 1",
-            (session_id, target),
+    def legacy_inbox_rows(self) -> list[dict[str, Any]] | None:
+        """旧 `session_inbox` 表里的存量行；表已经不存在时返回 None。"""
+        exists = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_inbox'"
         ).fetchone()
-        if row is None:
+        if not exists:
             return None
-        with self._conn:
-            self._conn.execute("DELETE FROM session_inbox WHERE id = ?", (row["id"],))
-        return {
-            "id": row["id"],
-            "session_id": session_id,
-            "target": target,
-            "text": row["text"],
-            "seq": int(row["seq"]),
-            "created_at": row["created_at"],
-            "items": _inbox_items(row),
-        }
-
-    def claim_all(self, session_id: str, *, target: str = "next_step") -> list[dict[str, Any]]:
-        """取走某一类的全部条目（steering 用）：先读出、再删除。"""
         rows = self._conn.execute(
-            "SELECT * FROM session_inbox WHERE session_id = ? AND target = ? ORDER BY seq ASC",
-            (session_id, target),
+            "SELECT * FROM session_inbox ORDER BY session_id ASC, seq ASC"
         ).fetchall()
-        if not rows:
-            return []
-        with self._conn:
-            self._conn.execute(
-                "DELETE FROM session_inbox WHERE session_id = ? AND target = ?",
-                (session_id, target),
-            )
-        return [
-            {
-                "id": row["id"],
-                "session_id": session_id,
-                "target": target,
-                "text": row["text"],
-                "seq": int(row["seq"]),
-                "created_at": row["created_at"],
-                "items": _inbox_items(row),
-            }
-            for row in rows
-        ]
+        return [dict(row) for row in rows]
 
-    def remove_inbox(self, session_id: str, item_id: str) -> bool:
+    def clear_legacy_inbox(self) -> None:
+        """清空旧收件箱表（迁移完成后调用；表本身保留，便于回滚到上一版）。"""
         with self._conn:
-            cursor = self._conn.execute(
-                "DELETE FROM session_inbox WHERE id = ? AND session_id = ?",
-                (item_id, session_id),
-            )
-        return cursor.rowcount > 0
+            self._conn.execute("DELETE FROM session_inbox")
 
-    def promote_inbox(self, session_id: str, item_id: str) -> dict[str, Any] | None:
-        """把一条 next_turn 提升为 next_step（插话）。"""
+    @contextlib.contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        """一个事务：收件箱投影按事件整体覆盖时用。"""
         with self._conn:
-            cursor = self._conn.execute(
-                "UPDATE session_inbox SET target = 'next_step' WHERE id = ? AND session_id = ?",
-                (item_id, session_id),
-            )
-        if cursor.rowcount == 0:
-            return None
-        for item in self.list_inbox(session_id):
-            if item["id"] == item_id:
-                return item
-        return None
+            yield self._conn
 
     def message_stats(self, session_id: str) -> tuple[int, str | None]:
         """消息条数与最后一轮的 turn_id（前端据此判断有没有新内容）。"""

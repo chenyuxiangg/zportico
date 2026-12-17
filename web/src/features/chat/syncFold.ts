@@ -20,6 +20,13 @@ const REFRESH_ONLY = new Set([
   'resume.claimed',
   'turn.cancelled',
   'session.deleted',
+  // 收件箱（阶段 2 起事件化）：队列/领取状态变了就刷新，不折叠成流状态。
+  'agent/inbox/spliced',
+  'agent/inbox/claimed',
+  'agent/inbox/settled',
+  'agent/inbox/released',
+  'agent/inbox/discarded',
+  'agent/inbox/promoted',
 ])
 
 export interface SyncDecision {

@@ -4,7 +4,7 @@
 
 线上真实案例：收件箱派发那一轮没带工具定义（提示词宣传 39 个工具、请求 0 个），
 模型只好把调用写成文本标记。根因是工具集来自 `body.tools`——内部派发路径不传就空了。
-现在工具集来自工具运行时的注册表，客户端传什么都不算数。
+现在工具集来自工具运行时的注册表；客户端再传 `tools` 直接 400（阶段 2 起）。
 """
 
 from __future__ import annotations
@@ -106,16 +106,17 @@ async def test_http_entry_gets_the_registry_tool_set(client):
     _assert_same_source(llm.requests[-1], expected)
 
 
-async def test_client_declared_tools_do_not_decide_the_tool_set(client):
-    """客户端不传、传空、传未注册的工具：请求工具集都一样。"""
+async def test_client_declared_tools_are_rejected(client):
+    """客户端再声明工具集：直接 400，一个字节都不发给模型。
+
+    阶段 1 是「忽略」，阶段 2 起改成显式拒绝——第二个真相来源不该被静默吞掉。
+    """
     http, harness = client
     llm: ScriptedLLM = harness.fake_llm  # type: ignore[assignment]
-    llm.scripts = [text_script("好的"), text_script("好的"), text_script("好的")]
-    expected = await _registry_tool_names(http)
+    llm.scripts = [text_script("好的")]
 
     session = (await http.post("/api/v1/sessions", json={})).json()
     for body in (
-        {"session_id": session["id"], "items": USER_ITEMS},
         {"session_id": session["id"], "items": USER_ITEMS, "tools": []},
         {
             "session_id": session["id"],
@@ -123,8 +124,10 @@ async def test_client_declared_tools_do_not_decide_the_tool_set(client):
             "tools": [{"name": "ghost_tool", "description": "客户端自己编的"}],
         },
     ):
-        await http.post("/api/v1/chat/stream", json=body)
-        _assert_same_source(llm.requests[-1], expected)
+        response = await http.post("/api/v1/chat/stream", json=body)
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "invalid_request"
+    assert llm.requests == [], "被拒绝的请求不能发给模型"
 
 
 async def test_inbox_dispatch_gets_the_same_tool_set(client):

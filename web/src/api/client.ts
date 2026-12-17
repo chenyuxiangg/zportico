@@ -311,12 +311,6 @@ export const api = {
       { method: 'POST' },
     ),
 
-  /** 原子取走最早的一条下一轮消息（派发前领取，避免重复发送）。 */
-  claimInbox: (sessionId: string) =>
-    request<InboxItem | null>(`/sessions/${encodeURIComponent(sessionId)}/inbox/claim`, {
-      method: 'POST',
-    }),
-
   /** 服务端停止这一轮生成（取消执行，不只是断开连接）。 */
   stopChat: (sessionId: string) =>
     request<{ stopped: boolean; session_id: string; request_id: string | null }>('/chat/stop', {

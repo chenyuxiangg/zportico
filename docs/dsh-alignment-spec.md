@@ -1,6 +1,6 @@
 # Portico 对齐 DSH 规格：收件箱 / turn-step 状态机 / 工具捕获 / 消息标识
 
-- 状态：**草案，待确认后实现**（本文件只定规格，不含代码改动）
+- 状态：**阶段 1、2 已实现**（阶段 1 已合入 main；阶段 2 在 `feat/dsh-align-stage2`）；阶段 3–6 未开工
 - 范围：全量对齐——含 turn/step 持久状态机、会话事件库、工具按步骤捕获、消息标识化、失败收口、**前端一起改**
 - 参照物：DeepSeek Harness 桌面版 **0.3.0-rc.2**（本机 `/Applications/DeepSeek Harness.app/Contents/Resources/app.asar`，2026-12-17 读取包级 README 与 `dsh/docs/subsystems/*.zh.md`；标注「源码」的条目取自归档内 TypeScript 源码）
 - 起因：线上 riscv_sim「部署分析」会话的插入消息响应失败（收件箱派发不带工具定义 → 模型吐 DSML 文本标记），以及插话链路的五个缺陷
@@ -271,13 +271,16 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
 
 ## 8. 需要拍板的未决项
 
+> 阶段 2 开工前已拍板（2026-12-17）：第 1–5 项按「只留 segments 表结构，其余不做」执行；
+> 第 6 项定为**传了就 400**；第 7 项定为**移除**。停止时的队列语义（`keep_inbox`）另见 §10。
+
 1. **segments / segment_paths 与 fork**：DSH 有，Portico 无 fork 需求。建议表结构照搬、起步只有一个 segment，fork 后续启用——是否同意？
 2. **值压缩与归档**（zstd ≥1024 字符、`coldAfterDays=30`）：本批是否做？线上 `api_v1.db` 已 153MB。
 3. **PTC 根注册表（`run_code`）**：与本次缺陷无关，建议不做。
 4. **spill**：建议不做（已有 `tool_result_pruner`），或作为阶段 3 的可选项。
 5. **阅读记录不持久化**：DSH 存宿主内存、重启即丢。Portico 是否照搬（还是持久化到会话库）？
-6. **`body.tools` 的处置**：直接移除字段，还是保留但传了就 400（便于老客户端显式报错）？
-7. **`/inbox/claim` 端点**：移除，还是改成只读查询？
+6. **`body.tools` 的处置**：直接移除字段，还是保留但传了就 400（便于老客户端显式报错）？→ **已定：保留字段但传了就 400**（含空数组）。
+7. **`/inbox/claim` 端点**：移除，还是改成只读查询？→ **已定：移除**。
 
 ---
 
@@ -290,3 +293,25 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
 - `dsh-session-store` 的 `validateSessionLog` 行为未通读；`dsh-tool-registry-ptc` 只读了前 45 行。
 - DSH 压缩对 surface 的替换、subagent 目录投递等相邻机制未纳入本规格。
 - Portico 侧「工具级并发」目前完全缺失，引入 `parallel`/`exclusive` 的实际影响面未评估。
+
+---
+
+## 10. 阶段 2 实现记录（与规格的偏离与取舍）
+
+阶段 2 = 队列事件化（判据 3、4、6、7）。落地时的取舍：
+
+1. **旧表 `session_inbox` 保留、不 DROP**。存量行在启动时转成 `agent/inbox/spliced` 事件后清空；
+   新代码不再读写它。理由是回滚安全：回滚到上一版时老代码会 `DELETE FROM session_inbox`，
+   表没了会让「会话正忙时发消息」整条路径 500。真正 DROP 留到新队列稳定上线之后。
+2. **投影表 `inbox_projection` 是纯缓存**：每次变更先追加事件，再按事件折叠整体覆盖投影；
+   `list()` 直接读事件折叠结果。代价是每次变更都要重放该会话的收件箱事件（量级：几十条）。
+3. **「放回」的判据比 DSH 早一步**：DSH 在 `step/start` 提交时才把领取的输入写进历史；
+   Portico 的用户消息在 `_prepare_turn` 就落库了，所以 runner 那条路径的判据是
+   「用户消息落库前失败 → 放回」，落库后即落定。
+4. **轮次边界只领一条 next-turn**，next-step 在步骤边界与轮次收尾时领取。
+   DSH 的「轮次边界原子领取全部 next-step + 一条 next-turn」留给阶段 4（turn 持久状态机）。
+5. **停止语义**：`POST /chat/stop` 新增 `keep_inbox`；省略 = 保留队列（保持现状），
+   `false` = 清空排队输入并逐条记 `agent/inbox/discarded`。默认值是否改成 DSH 的「丢弃」待拍板。
+6. **`body.tools` 传了就 400**（含空数组）：前端已不再发送，`/inbox/claim` 已移除。
+7. **同步通道**新增 `agent/inbox/*` 六种事件（`SYNC_DEFAULT_TYPES` + `SYNC_RAW_TYPES` +
+   前端 `syncFold.ts` 的 `REFRESH_ONLY`）。

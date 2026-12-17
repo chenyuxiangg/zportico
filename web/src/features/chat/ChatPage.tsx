@@ -229,13 +229,6 @@ export function ChatPage() {
   const [earlierMessages, setEarlierMessages] = useState<Message[]>([])
   const [earlierCursor, setEarlierCursor] = useState<string | null>(null)
   const [loadingEarlier, setLoadingEarlier] = useState(false)
-  // 没装 tool.runtime 插件时这个接口返回 501：不当错误处理，只是没有工具可用。
-  const toolsQuery = useQuery({
-    queryKey: ['tools'],
-    queryFn: api.tools,
-    staleTime: 60_000,
-    retry: false,
-  })
   // 还在等确认的工具调用：刷新页面后历史里的卡片也要能批准，所以单独轮询。
   const approvalsQuery = useQuery({
     queryKey: ['tool-approvals', activeSessionId],
@@ -373,10 +366,7 @@ export function ChatPage() {
     () => mergeEarlierMessages(earlierMessages, latestMessages),
     [earlierMessages, latestMessages],
   )
-  // 工具恒开：每一轮都带上已注册的工具表，没有「关掉工具」这个开关。
-  // 固定数组身份，免得每次渲染都让 send/decide 的 useCallback 依赖失效。
-  const toolItems = toolsQuery.data?.items
-  const tools = useMemo(() => toolItems ?? [], [toolItems])
+  // 工具集由服务端按步骤捕获（DSH 的 ToolStep）：前端不再声明 tools，传了会被 400。
   const activeSession = useMemo(
     () => sessions.find((session) => session.id === activeSessionId),
     [sessions, activeSessionId],
@@ -785,7 +775,6 @@ export function ChatPage() {
         text: '继续推进当前目标。先核对 goal 状态和已有证据，再执行下一步；不要重复已完成的工作。',
         sessionId: activeSessionId,
         model: selectedModel,
-        tools,
         params: requestParams,
       })
     })()
@@ -793,7 +782,6 @@ export function ChatPage() {
     activeSessionId,
     isStreaming,
     selectedModel,
-    tools,
     requestParams,
     send,
     queryClient,
@@ -936,7 +924,6 @@ export function ChatPage() {
       attachments: parts,
       sessionId,
       model: selectedModel,
-      tools,
       params: requestParams,
     })
   }, [
@@ -945,7 +932,6 @@ export function ChatPage() {
     isStreaming,
     activeSessionId,
     selectedModel,
-    tools,
     requestParams,
     setDraft,
     send,
@@ -1017,10 +1003,9 @@ export function ChatPage() {
       text,
       sessionId: activeSessionId,
       model: selectedModel,
-      tools,
       params: requestParams,
     })
-  }, [draft, messages, isStreaming, activeSessionId, selectedModel, tools, requestParams, send])
+  }, [draft, messages, isStreaming, activeSessionId, selectedModel, requestParams, send])
 
   const handleDecideTool = useCallback(
     async (callId: string, decision: ApprovalDecision) => {
@@ -1031,7 +1016,6 @@ export function ChatPage() {
         await decideTool(callId, decision, {
           sessionId: activeSessionId ?? state.sessionId,
           model: selectedModel,
-          tools,
           params: requestParams,
         })
         await queryClient.invalidateQueries({ queryKey: ['tool-approvals'] })
@@ -1048,7 +1032,6 @@ export function ChatPage() {
       activeSessionId,
       state.sessionId,
       selectedModel,
-      tools,
       requestParams,
       queryClient,
     ],
@@ -1256,7 +1239,11 @@ export function ChatPage() {
                 className="flex flex-col gap-1 border-b border-line bg-surface-2 px-4 py-1.5 text-12 text-ink-2"
               >
                 <span className="text-[11px] text-ink-3">
-                  收件箱 · {inboxItems.length} 条排队（本轮结束后自动发送）
+                  收件箱 · 排队 {inboxItems.filter((item) => item.state === 'queued').length} 条
+                  {inboxItems.some((item) => item.state === 'claimed')
+                    ? `，派发中 ${inboxItems.filter((item) => item.state === 'claimed').length} 条`
+                    : ''}
+                  （下一轮自动发送；插话在下一个步骤边界插进当前轮）
                 </span>
                 {inboxItems.map((item) => (
                   <div key={item.id} className="flex items-center gap-2">
@@ -1264,40 +1251,51 @@ export function ChatPage() {
                       {item.target === 'next_step' ? '插话：' : ''}
                       {item.text}
                     </span>
-                    {item.target === 'next_turn' ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void api
-                            .steerInbox(item.session_id, item.id)
-                            .then(() =>
-                              queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] }),
-                            )
-                            .catch((err: unknown) =>
-                              setRestError(err instanceof Error ? err.message : '插话失败'),
-                            )
-                        }
-                        className="shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[11px] text-ink-3 hover:bg-surface"
-                      >
-                        改为插话
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void api
-                          .deleteInbox(item.session_id, item.id)
-                          .then(() =>
-                            queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] }),
-                          )
-                          .catch((err: unknown) =>
-                            setRestError(err instanceof Error ? err.message : '移除失败'),
-                          )
-                      }
-                      className="shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[11px] text-ink-3 hover:bg-surface"
-                    >
-                      移除
-                    </button>
+                    {item.state === 'claimed' ? (
+                      // 已被某一轮领走、尚未落定：服务端会拒绝删除/改插话（409）。
+                      <span className="shrink-0 text-[11px] text-ink-3">派发中</span>
+                    ) : (
+                      <>
+                        {item.target === 'next_turn' ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void api
+                                .steerInbox(item.session_id, item.id)
+                                .then(() =>
+                                  queryClient.invalidateQueries({
+                                    queryKey: ['inbox', activeSessionId],
+                                  }),
+                                )
+                                .catch((err: unknown) =>
+                                  setRestError(err instanceof Error ? err.message : '插话失败'),
+                                )
+                            }
+                            className="shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[11px] text-ink-3 hover:bg-surface"
+                          >
+                            改为插话
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void api
+                              .deleteInbox(item.session_id, item.id)
+                              .then(() =>
+                                queryClient.invalidateQueries({
+                                  queryKey: ['inbox', activeSessionId],
+                                }),
+                              )
+                              .catch((err: unknown) =>
+                                setRestError(err instanceof Error ? err.message : '移除失败'),
+                              )
+                          }
+                          className="shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[11px] text-ink-3 hover:bg-surface"
+                        >
+                          移除
+                        </button>
+                      </>
+                    )}
                   </div>
                 ))}
               </div>

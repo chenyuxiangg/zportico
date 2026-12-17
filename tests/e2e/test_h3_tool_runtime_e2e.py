@@ -242,7 +242,7 @@ async def test_end_to_end_tool_is_executed_and_fed_back(gateway):
     session = (await http.post("/api/v1/sessions", json={})).json()
     response = await http.post(
         "/api/v1/chat/stream",
-        json={"session_id": session["id"], "model": "tiny", "items": USER_ITEMS, "tools": tools},
+        json={"session_id": session["id"], "model": "tiny", "items": USER_ITEMS},
     )
     frames = parse_sse(response.content)
 
@@ -272,11 +272,10 @@ async def test_end_to_end_approval_round_trip(gateway, tmp_path):
     workspace.mkdir(parents=True, exist_ok=True)
     (workspace / "notes.md").write_text("会议纪要", encoding="utf-8")
 
-    tools = (await http.get("/api/v1/tools")).json()["items"]
     session = (await http.post("/api/v1/sessions", json={})).json()
     first = await http.post(
         "/api/v1/chat/stream",
-        json={"session_id": session["id"], "model": "tiny", "items": USER_ITEMS, "tools": tools},
+        json={"session_id": session["id"], "model": "tiny", "items": USER_ITEMS},
     )
     frames = parse_sse(first.content)
     pending = events_of(frames, "tool.approval_required")
@@ -301,7 +300,6 @@ async def test_end_to_end_approval_round_trip(gateway, tmp_path):
         json={
             "session_id": session["id"],
             "model": "tiny",
-            "tools": tools,
             "tool_decisions": {"call_e2e_1": "approve"},
         },
     )
@@ -319,11 +317,10 @@ async def test_end_to_end_abandoned_approval_does_not_break_history(gateway):
     """用户没管审批就发新消息：悬空调用必须被收口，否则厂商直接 400。"""
     http, _ = gateway
     NEXT_CALL.update({"name": "read_text_file", "arguments": {"path": "notes.md"}})
-    tools = (await http.get("/api/v1/tools")).json()["items"]
     session = (await http.post("/api/v1/sessions", json={})).json()
     await http.post(
         "/api/v1/chat/stream",
-        json={"session_id": session["id"], "model": "tiny", "items": USER_ITEMS, "tools": tools},
+        json={"session_id": session["id"], "model": "tiny", "items": USER_ITEMS},
     )
     assert len(SEEN) == 1
 
@@ -331,7 +328,7 @@ async def test_end_to_end_abandoned_approval_does_not_break_history(gateway):
     NEXT_CALL.update({"name": "", "arguments": {}})
     response = await http.post(
         "/api/v1/chat/stream",
-        json={"session_id": session["id"], "model": "tiny", "items": USER_ITEMS, "tools": tools},
+        json={"session_id": session["id"], "model": "tiny", "items": USER_ITEMS},
     )
     assert response.status_code == 200
     assert len(SEEN) == 2
