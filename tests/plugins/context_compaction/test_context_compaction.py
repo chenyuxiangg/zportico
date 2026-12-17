@@ -556,6 +556,66 @@ async def test_plugin_reports_where_the_window_came_from(tmp_path):
         await harness.stop()
 
 
+async def test_compaction_window_wins_over_the_full_context_window(tmp_path):
+    """flash 类模型：真实窗口 200K，但压缩按 1K 的保守窗口算。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        deployment = Deployment(
+            provider="fake",
+            model="fake-small",
+            caps=ModelCaps(context_window=200_000, compaction_window=1_000),
+        )
+        items = [_msg("user", "旧" * 200) for _ in range(20)]
+        req = make_request(items=items)
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted is True
+        assert result.context_window == 1_000
+        assert result.context_window_source == "caps.compaction"
+        assert len(result.request.items) < len(items)
+    finally:
+        await harness.stop()
+
+
+async def test_config_override_still_wins_over_compaction_window(tmp_path):
+    """人工覆盖的 context_windows 优先级最高。"""
+    harness, compactor = await _boot(
+        tmp_path, context_windows={"fake/fake-small": 1_000}
+    )
+    try:
+        deployment = Deployment(
+            provider="fake",
+            model="fake-small",
+            caps=ModelCaps(context_window=200_000, compaction_window=5_000),
+        )
+        items = [_msg("user", "旧" * 200) for _ in range(20)]
+        req = make_request(items=items)
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted is True
+        assert result.context_window == 1_000
+        assert result.context_window_source == "config"
+    finally:
+        await harness.stop()
+
+
+async def test_compaction_window_larger_than_context_window_is_clamped(tmp_path):
+    """配置写反（压缩窗口 > 真实窗口）时按真实窗口收敛。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        deployment = Deployment(
+            provider="fake",
+            model="fake-small",
+            caps=ModelCaps(context_window=1_000, compaction_window=2_000),
+        )
+        items = [_msg("user", "旧" * 200) for _ in range(20)]
+        req = make_request(items=items)
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted is True
+        assert result.context_window == 1_000
+        assert result.context_window_source == "caps.compaction"
+    finally:
+        await harness.stop()
+
+
 async def test_unknown_window_does_not_truncate_on_pressure(tmp_path):
     """窗口查不到时（兜底值是猜的），不拿猜的阈值去裁用户的内容。
 

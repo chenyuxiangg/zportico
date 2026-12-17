@@ -166,7 +166,7 @@ def test_static_lookup_falls_back_to_normalized_snapshot() -> None:
 async def test_catalog_model_carries_capability_data() -> None:
     """目录里的型号要带上窗口与思考档位（界面档位选择器的数据源）。"""
     catalog = ModelCatalog()
-    client = _client({"data": [{"id": "glm-5.4"}, {"id": "glm-4"}]})
+    client = _client({"data": [{"id": "glm-5.4"}, {"id": "glm-4"}, {"id": "glm-5.3-flash"}]})
     vendors = await catalog.discover([_vendor()], keys={"zhipu": "sk-test"}, client=client)
     await client.aclose()
 
@@ -178,6 +178,10 @@ async def test_catalog_model_carries_capability_data() -> None:
     assert glm54.default_reasoning_effort == "max"
     assert glm54.thinking == "always"
     assert glm54.capability_source == "vendor"
+    # flash 类长窗口模型带保守的压缩压力窗口。
+    glm53_flash = models["glm-5.3-flash"]
+    assert glm53_flash.context_window == 1_000_000
+    assert glm53_flash.compaction_window == 131_072
     # 不支持思考的型号：档位为空，界面不给选项。
     glm4 = models["glm-4"]
     assert glm4.reasoning_efforts == []
@@ -198,3 +202,4 @@ async def test_catalog_to_dict_exposes_effort_fields() -> None:
     assert model["reasoning_efforts"] == ["low", "medium", "high", "xhigh", "max"]
     assert model["default_reasoning_effort"] == "max"
     assert model["thinking"] == "always"
+    assert model["compaction_window"] is None
