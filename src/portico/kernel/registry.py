@@ -156,6 +156,7 @@ class ModelRegistry:
         caps = deployment.caps or ModelCaps()
         explicit = ModelCapability(
             context_window=caps.context_window,
+            compaction_window=caps.compaction_window,
             max_output_tokens=caps.max_output_tokens,
             reasoning_efforts=tuple(caps.reasoning_efforts),
             default_reasoning_effort=caps.default_reasoning_effort,
@@ -176,6 +177,7 @@ class ModelRegistry:
             updates[field] = value
 
         put("context_window", capability.context_window)
+        put("compaction_window", capability.compaction_window)
         put("max_output_tokens", capability.max_output_tokens)
         put("reasoning_efforts", list(capability.reasoning_efforts))
         put("default_reasoning_effort", capability.default_reasoning_effort)
@@ -227,6 +229,7 @@ class ModelRegistry:
             "model_caps": {
                 key: {
                     "context_window": cap.context_window,
+                    "compaction_window": cap.compaction_window,
                     "max_output_tokens": cap.max_output_tokens,
                     "reasoning_efforts": list(cap.reasoning_efforts),
                     "default_reasoning_effort": cap.default_reasoning_effort,

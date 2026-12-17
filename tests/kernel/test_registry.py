@@ -165,6 +165,7 @@ def test_static_table_fills_capabilities_for_direct_provider_model(tmp_path: Pat
     caps = deployment.caps
     assert caps is not None
     assert caps.context_window == 1_048_576
+    assert caps.compaction_window == 131_072
     assert caps.reasoning_efforts == ["low", "high", "max"]
     assert caps.thinking == "optional"
 
@@ -191,6 +192,32 @@ def test_model_caps_section_overrides_the_static_table(tmp_path: Path) -> None:
     assert caps.reasoning_efforts == ["max", "high"]
     assert caps.default_reasoning_effort == "high"
     assert caps.thinking == "optional"
+
+
+def test_model_caps_section_can_override_compaction_window(tmp_path: Path) -> None:
+    """压缩压力窗口可以按型号覆盖，且不能超过真实窗口。"""
+    path = _write_registry(
+        tmp_path,
+        "models:\n"
+        "  smart:\n"
+        "    - { provider: volcengine, model: deepseek-v4-1-flash-261017, priority: 1 }\n"
+        "model_caps:\n"
+        "  volcengine/deepseek-v4-1-flash-261017:\n"
+        "    compaction_window: 262144\n",
+    )
+    registry = ModelRegistry(path)
+    registry.load()
+
+    [deployment] = registry.resolve("smart")
+    caps = deployment.caps
+    assert caps is not None
+    assert caps.context_window == 1_048_576
+    assert caps.compaction_window == 262_144
+
+    described = registry.describe()
+    assert described["model_caps"]["volcengine/deepseek-v4-1-flash-261017"][
+        "compaction_window"
+    ] == 262_144
 
 
 def test_model_caps_section_rejects_invalid_entries(tmp_path: Path) -> None:
@@ -227,5 +254,6 @@ def test_describe_exposes_effective_capabilities(tmp_path: Path) -> None:
     described = registry.describe()
     caps = described["aliases"]["smart"][0]["caps"]
     assert caps["context_window"] == 1_000_000
+    assert caps["compaction_window"] is None
     assert caps["reasoning_efforts"] == ["low", "medium", "high", "xhigh", "max"]
     assert described["model_caps"] == {}
