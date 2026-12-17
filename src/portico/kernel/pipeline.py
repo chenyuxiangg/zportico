@@ -24,11 +24,14 @@ from .errors import (
     GatewayError,
     InvalidRequest,
     NoCandidate,
+    ToolCallMarkup,
+    ToolSetInconsistent,
     UpstreamError,
 )
 from .graph.capabilities import GRAPH_CONTROLLER_CAPABILITY
 from .hooks import DROP
 from .model_caps import capability_from_caps, effort_error
+from .tool_markup import find_tool_markup
 from .tooling import TOOL_RUNTIME_CAPABILITY, ToolCall, pending_calls, tool_result_item
 from .types import (
     CanonicalRequest,
@@ -373,6 +376,54 @@ class ChatPipeline:
         reason = effort_error(capability_from_caps(deployment.caps), effort)
         if reason:
             raise InvalidRequest(f"{deployment.key} 不支持思考档位「{effort}」：{reason}")
+
+    def _check_tool_consistency(self, req: CanonicalRequest) -> None:
+        """提示词里的 `tool:*` 块与 `req.tools` 必须同源。
+
+        「提示词说有这个工具、请求里没有」是最危险的一种不一致：模型会以为
+        自己能调工具，于是把调用写成文本标记（线上真实案例：收件箱派发的一轮
+        没带工具定义，DeepSeek 吐了一整段 `<｜｜DSML｜｜ calls>`，这一轮还报了
+        completed）。这种请求一律不发，直接失败——静默降级比报错坏得多。
+
+        反方向（请求有工具、提示词没有 per-tool 块）只记日志：图模式的子请求
+        用注册表 assembly 的 sections，本来就不带 per-tool guidance 块。
+        """
+        advertised = {
+            block.name[len("tool:") :]
+            for block in req.system_blocks
+            if block.name.startswith("tool:")
+        }
+        # `tool:generic` 不是某个工具的名字：`build_tool_blocks` 在没拿到工具名单时
+        # 就会发这一块（src/portico/kernel/prompt.py:139），它不宣传任何具体工具。
+        advertised.discard("generic")
+        provided = {tool.name for tool in req.tools}
+        missing = sorted(advertised - provided)
+        if missing:
+            raise ToolSetInconsistent(
+                "提示词宣传了工具，请求里却没有："
+                f"{', '.join(missing)}（请求共 {len(provided)} 个工具）。"
+                "这种请求会让模型把工具调用写成文本标记，已拒绝发送。",
+                details={"advertised": sorted(advertised), "provided": sorted(provided)},
+            )
+        extra = sorted(provided - advertised)
+        if extra:
+            self._k.logger.warning(
+                "请求带工具但提示词没有对应的 tool: 块：%s", ", ".join(extra)
+            )
+
+    @staticmethod
+    def _tool_markup_in(round_items: list[Item]) -> str | None:
+        """这一轮的助手正文里有没有把工具调用写成文本标记。"""
+        for item in round_items:
+            if item.type != "message" or item.role != "assistant":
+                continue
+            for part in item.content:
+                if part.type != "text" or not part.text:
+                    continue
+                hit = find_tool_markup(part.text)
+                if hit is not None:
+                    return hit
+        return None
 
     async def route(self, req: CanonicalRequest) -> Deployment:
         """公开路由：手动压缩等旁路需要与正常请求一致的部署选择。"""
@@ -1282,6 +1333,7 @@ class ChatPipeline:
             turn.bound = bound
             await self._publish_compaction(bound, compaction)
             await self._publish_bound(bound, req)
+            self._check_tool_consistency(bound)
             try:
                 upstream = self._consume_upstream(provider, bound, req, state, seq, started, clock=clock)
                 try:
@@ -1304,6 +1356,7 @@ class ChatPipeline:
                     await self._publish_compaction(bound, retry)
                     await self._publish_bound(bound, req)
                     state.reset()
+                    self._check_tool_consistency(bound)
                     try:
                         upstream = self._consume_upstream(provider, bound, req, state, seq, started, clock=clock)
                         try:
@@ -1345,6 +1398,19 @@ class ChatPipeline:
                 finish_reason=state.finish_reason,
             )
             state.clear_content()
+
+            if not calls:
+                markup = self._tool_markup_in(round_items)
+                if markup is not None:
+                    # 模型把工具调用写成了文本标记：这一轮不能算完成。
+                    # 条目照样留（那是模型真的吐出来的东西），但整轮按失败收口，
+                    # 让用户看到「这一轮作废」而不是一坨标记被当成回答。
+                    turn.items.extend(round_items)
+                    raise ToolCallMarkup(
+                        f"模型把工具调用写成了文本标记（{markup}），这一轮作废："
+                        "本轮没有结构化工具调用，正文里的调用标记不会被执行。",
+                        details={"marker": markup, "round": round_no},
+                    )
 
             if runtime is None or not calls:
                 turn.items.extend(round_items)
@@ -1656,6 +1722,7 @@ class ChatPipeline:
                     bound = compaction.request
                 await self._publish_compaction(bound, compaction)
                 await self._publish_bound(bound, req)
+                self._check_tool_consistency(bound)
                 try:
                     result = await provider.complete(bound)
                 except GatewayError as err:
@@ -1669,6 +1736,7 @@ class ChatPipeline:
                         bound = retry.request
                         await self._publish_compaction(bound, retry)
                         await self._publish_bound(bound, req)
+                        self._check_tool_consistency(bound)
                         try:
                             result = await provider.complete(bound)
                             break

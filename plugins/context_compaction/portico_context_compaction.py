@@ -240,6 +240,11 @@ class ContextCompactor:
             update={
                 "items": [*old_items, instruction],
                 "tools": [],
+                # 摘要这一轮不要工具：请求里 tools=[]，提示词里的 tool:* 块必须一起去掉
+                # （同源不变量）。留着会让模型以为自己能调工具，转而吐文本标记。
+                "system_blocks": [
+                    block for block in req.system_blocks if not block.name.startswith("tool:")
+                ],
                 "stream": False,
                 "params": req.params.model_copy(
                     update={"max_output_tokens": self._cfg.summary_max_tokens}
