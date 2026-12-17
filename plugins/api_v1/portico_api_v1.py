@@ -1166,11 +1166,13 @@ class AutoResumeDecideIn(BaseModel):
 
 
 class GoalActionRequest(BaseModel):
-    """人工控制 goal：resume / pause / clear。"""
+    """人工控制 goal：create / resume / pause / clear。"""
 
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["resume", "pause", "clear"]
+    action: Literal["create", "resume", "pause", "clear"]
+    objective: str | None = None
+    max_goal_rounds: int | None = None
 
 
 class VendorsUpdate(BaseModel):
@@ -1742,6 +1744,10 @@ class SessionRunner:
     def busy(self, session_id: str) -> bool:
         task = self._tasks.get(session_id)
         return task is not None and not task.done()
+
+    def paused(self, session_id: str) -> bool:
+        """这个会话是否被停止按钮暂停了自动派发。"""
+        return session_id in self._paused
 
     async def _loop(self, session_id: str) -> None:
         plugin = self._plugin
@@ -3457,7 +3463,7 @@ class Plugin(PluginBase):
 
         @router.post(
             "/sessions/{session_id}/goal",
-            summary="人工控制 goal（resume / pause / clear）",
+            summary="人工控制 goal（create / resume / pause / clear）",
             responses=ERROR_RESPONSES,
         )
         async def goal_action(request: Request, session_id: str, body: GoalActionRequest) -> dict[str, Any]:
@@ -3471,8 +3477,24 @@ class Plugin(PluginBase):
                     code="not_implemented",
                     status=501,
                 )
-            if body.action == "resume":
+            if body.action == "create":
+                objective = (body.objective or "").strip()
+                if not objective:
+                    raise InvalidRequest("创建 goal 需要非空的 objective")
+                if body.max_goal_rounds is not None and body.max_goal_rounds <= 0:
+                    raise InvalidRequest("max_goal_rounds 必须是正整数")
+                try:
+                    goal = state.create_goal(
+                        session_id,
+                        objective=objective,
+                        max_rounds=body.max_goal_rounds,
+                    )
+                except ValueError as exc:
+                    raise InvalidRequest(str(exc)) from exc
+                self._runner.resume(session_id)
+            elif body.action == "resume":
                 goal = state.resume_for_human(session_id)
+                self._runner.resume(session_id)
             elif body.action == "pause":
                 goal = state.pause_for_human(session_id)
             else:
@@ -4293,6 +4315,212 @@ class Plugin(PluginBase):
                 return str(row["filename"])
         return ""
 
+    @staticmethod
+    def _looks_like_long_task(text: str) -> bool:
+        """粗判用户这句话是不是「多轮长任务」，用于自动建 goal。"""
+        lowered = (text or "").lower()
+        markers = (
+            "全部一次",
+            "一次做完",
+            "全部做完",
+            "把所有",
+            "所有阶段",
+            "接着做",
+            "继续做",
+            "继续开发",
+            "做完",
+            "完成所有",
+            "直到完成",
+            "finish all",
+            "do all",
+            "continue until",
+            "keep going",
+        )
+        return any(marker in lowered for marker in markers)
+
+    def _auto_arm_goal(self, session_id: str, text: str, *, client: str) -> None:
+        """用户直接发起的长任务/带 pending todo 的轮次，自动建 goal 并 arm。
+
+        这不是「替模型判断任务完成」，而是补 DSH 的 goal adoption：
+        模型经常忘记调 create_goal，用户也没有 /goal 入口；只要 todo 里还有
+        多个未完成项，或指令明显是长任务，就先建立一个有轮次预算的 goal，
+        后续由 goal round driver 在 turn 结束后续行。
+        """
+        if client == "runner" or text.startswith("<goal_round>"):
+            return
+        session = self.store.get_session(session_id) if self.store else None
+        if session and session.get("graph_model_id"):
+            # 图会话由图控制器拥有 turn，不插 goal round。
+            return
+        agent = getattr(self._ctx.runtime.config, "agent", None)
+        if agent is None or not bool(getattr(agent, "auto_goal", True)):
+            return
+        state = self._ctx.capabilities.get("agent_state")
+        if state is None:
+            return
+        try:
+            todos = list(state.list_todos(session_id))
+        except Exception as exc:  # noqa: BLE001 - 读 todo 失败不该打断用户请求
+            LOGGER.warning("自动建 goal 读取 todo 失败（%s）：%s", session_id, exc)
+            return
+        pending = [
+            todo
+            for todo in todos
+            if str(getattr(todo, "status", "")) in ("pending", "in_progress")
+        ]
+        threshold = max(1, int(getattr(agent, "auto_goal_min_pending_todos", 2) or 2))
+        if len(pending) < threshold and not self._looks_like_long_task(text):
+            return
+        try:
+            goal = state.get_goal(session_id)
+        except Exception:
+            goal = None
+        if goal is not None:
+            is_armed = getattr(state, "is_armed", None)
+            armed = bool(is_armed(session_id)) if callable(is_armed) else False
+            if goal.phase == "active" and not armed:
+                rearm = getattr(state, "rearm_active", None)
+                if callable(rearm):
+                    with contextlib.suppress(Exception):
+                        rearm(session_id)
+            return
+        objective_parts = [
+            str(getattr(todo, "content", "")).strip() for todo in pending[:8]
+        ]
+        objective = text.strip()
+        if objective_parts:
+            tail = "；".join(part for part in objective_parts if part)
+            objective = f"{objective}\n\n待办：{tail}" if objective else f"完成当前任务：{tail}"
+        objective = objective.strip()[:4000]
+        if not objective:
+            return
+        max_rounds = max(1, int(getattr(agent, "auto_goal_max_rounds", 40) or 40))
+        try:
+            created = state.create_goal(
+                session_id,
+                objective=objective,
+                max_rounds=max_rounds,
+            )
+        except ValueError:
+            return
+        with contextlib.suppress(Exception):
+            self.store.append_state_event(
+                session_id=session_id,
+                type="goal.updated",
+                payload={"goal": created.model_dump(), "armed": True, "source": "auto"},
+            )
+        LOGGER.info(
+            "自动创建 goal：session=%s pending=%s rounds=%s",
+            session_id,
+            len(pending),
+            max_rounds,
+        )
+
+    def _publish_goal_state(self, session_id: str) -> None:
+        state = self._ctx.capabilities.get("agent_state")
+        if state is None:
+            return
+        try:
+            goal = state.get_goal(session_id)
+            armed = bool(state.is_armed(session_id))
+        except Exception:
+            return
+        with contextlib.suppress(Exception):
+            self.store.append_state_event(
+                session_id=session_id,
+                type="goal.updated",
+                payload={
+                    "goal": goal.model_dump() if goal is not None else None,
+                    "armed": armed,
+                },
+            )
+
+    def _maybe_schedule_goal_round(
+        self,
+        session_id: str,
+        *,
+        request_id: str | None,
+        status: str,
+        finish_reason: str | None,
+    ) -> None:
+        """turn 结束后由网关开下一轮 goal round（对齐 DSH 的 idle/new-turn）。
+
+        这里有三个硬条件：
+        - 这一轮正常 completed，且不是 stalled/budget 等止损收尾；
+        - goal 是 active + armed，且还有轮次；
+        - 没有人类消息排在 next_turn（人类优先），runner 没有被停止按钮暂停。
+        """
+        if self._stopping or not session_id:
+            return
+        running = self._running.get(session_id)
+        holder = (running or {}).get("task")
+        if (
+            running is not None
+            and holder is not None
+            and not holder.done()
+            and running.get("request_id") != request_id
+        ):
+            # 已经有另一个前台轮在跑（不是刚结束的这一轮）：等它结束。
+            return
+        session = self.store.get_session(session_id) if self.store else None
+        if session and session.get("graph_model_id"):
+            return
+        state = self._ctx.capabilities.get("agent_state")
+        if state is None:
+            return
+        if status == "cancelled":
+            pause = getattr(state, "pause_on_cancel", None)
+            if callable(pause):
+                with contextlib.suppress(Exception):
+                    pause(session_id)
+                self._publish_goal_state(session_id)
+            return
+        if status != "completed":
+            return
+        reason = (finish_reason or "").strip()
+        if reason in ("stalled", "budget", "cancelled", "error", "degenerate"):
+            return
+        if self._runner.paused(session_id):
+            return
+        try:
+            queued = self.store.list_inbox(session_id)
+        except Exception:
+            queued = []
+        if queued:
+            # 人类排队的消息优先；goal 保持 active，等人类这轮结束后再判。
+            return
+        try:
+            plan = state.next_goal_round(session_id, finish_reason=reason or None)
+        except Exception as exc:  # noqa: BLE001 - 续行决策失败不该影响落库
+            LOGGER.warning("goal round 决策失败（%s）：%s", session_id, exc)
+            return
+        if not plan:
+            return
+        if plan.get("action") == "blocked":
+            self._publish_goal_state(session_id)
+            return
+        prompt = str(plan.get("prompt") or "").strip()
+        if not prompt:
+            return
+        try:
+            self.store.enqueue_inbox(
+                session_id=session_id,
+                target="next_turn",
+                text=prompt,
+            )
+        except Exception as exc:  # noqa: BLE001 - 入队失败就停在原地，等用户
+            LOGGER.warning("goal round 入队失败（%s）：%s", session_id, exc)
+            return
+        self._publish_goal_state(session_id)
+        LOGGER.info(
+            "goal round 入队：session=%s round=%s/%s",
+            session_id,
+            plan.get("round"),
+            plan.get("max_rounds"),
+        )
+        self._runner.resume(session_id)
+        self._runner.kick(session_id)
+
     async def _prepare_turn(
         self,
         *,
@@ -4360,6 +4588,8 @@ class Plugin(PluginBase):
                 text = self._first_attachment_name(session_id, first_user)
             if text:
                 self.store.update_session(session_id, title=text[:40])
+        if first_user is not None:
+            self._auto_arm_goal(session_id, first_user.text().strip(), client=client)
 
         alias = body.model or session.get("model") or self._default_model()
         model = alias or ""
@@ -4369,7 +4599,13 @@ class Plugin(PluginBase):
 
         metadata = dict(body.metadata)
         # 用户直接发起的轮次：goal 工具据此放行 create/edit/pause/resume。
-        metadata["human"] = True
+        is_goal_round = bool(
+            first_user is not None
+            and first_user.text().strip().startswith("<goal_round>")
+        )
+        metadata["human"] = not is_goal_round
+        if is_goal_round:
+            metadata["goal_round"] = True
         # 工具集由服务端按步骤捕获（对齐 DSH 的 ToolStep）：客户端传什么都不算数。
         # 以前这里用的是 `body.tools`——收件箱派发那条内部路径不传 tools，请求就
         # 变成「提示词宣传 39 个工具、请求里 0 个」，模型只好把调用写成文本标记
@@ -4884,6 +5120,12 @@ class Plugin(PluginBase):
                 if request_id in self._user_stops:
                     self._user_stops.discard(request_id)
                     self.store.delete_resume_marker(session_id)
+            self._maybe_schedule_goal_round(
+                session_id,
+                request_id=request_id,
+                status=status,
+                finish_reason=str(payload.get("finish_reason") or ""),
+            )
         pending.setdefault("trajectory_pending", []).append(
             {"type": event_type, "payload": payload}
         )

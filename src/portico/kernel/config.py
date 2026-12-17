@@ -125,9 +125,13 @@ class AgentConfig(BaseModel):
     #: 连续多少个回合没有进度就按 finish_reason=stalled 收尾并输出进度报告；
     #: 0 = 只提醒不停止。默认 24 回合（再给 12 回合机会）。
     stall_stop_rounds: int = 24
-    #: 模型没有工具调用就收尾、但会话 todo 还有未完成项时，自动追加一条
-    #: 「未完成提醒」并继续同一 turn 的最大次数；0 = 关闭。默认 8 次。
-    auto_continue_rounds: int = 8
+    #: 用户直接发起的轮次里，todo 还有多个未完成项（或指令像长任务）时，
+    #: 自动创建并 arm 一个 goal，让 goal round driver 接管后续续行。
+    auto_goal: bool = True
+    #: 自动建 goal 的门槛：todo 里至少有多少个 pending/in_progress。
+    auto_goal_min_pending_todos: int = 2
+    #: 自动建 goal 时的默认轮次上限。
+    auto_goal_max_rounds: int = 40
     #: 进程重启后对中断轮的处理：off（只对账）/ ask（默认，等用户继续）/
     #: resume（自动排一条续跑消息，等价 DSH 的 session-auto-resume）。
     auto_resume: Literal["off", "ask", "resume"] = "ask"

@@ -6,9 +6,10 @@ goal 的语义对齐 DSH 的 `dsh-goal` + `dsh-goal-round-driver`：
   compare-and-set，陈旧视图会被拒绝；
 - 「自动续行」权限是**进程本地**的（armed），插件重载或进程重启后全部 disarmed，
   必须由人在顶层轮次里显式 resume——驱动器不会自行复活工作；
-- 只有 `phase=active` 且 armed、且还有轮次额度时，管线才会在同一会话里自动开
-  下一轮；每轮注入的是 `user` 角色的 `<goal_round>` 指令块（对齐 DSH 的 prompt），
-  不是隐藏的 system 提醒；
+- 只有 `phase=active` 且 armed、且还有轮次额度时，api.v1 才会在 turn.end 后
+  以**新的 user turn** 排入下一轮；每轮注入的是 `user` 角色的
+  `<goal_round>` 指令块（对齐 DSH 的 idle/new-turn driver），不是隐藏的
+  system 提醒；
 - 模型自己报 blocker 需要同一理由连续若干轮（`blocked_after_rounds`，默认 3），
   否则会被机械拒绝，避免一遇到困难就 blocked。
 """
@@ -410,6 +411,20 @@ class AgentState:
         self._armed.add(session_id)
         return updated
 
+    def rearm_active(self, session_id: str) -> Goal | None:
+        """自动续行兜底：只重新 arm 仍 active 的 goal，不复活 paused/blocked。
+
+        用于「用户又发了一条消息，todo 还没做完」：goal 是 active 但进程重启/
+        插件重载后 disarmed，人类这次输入可以重新授权，而不需要再点一次恢复。
+        """
+        goal = self.get_goal(session_id)
+        if goal is None or goal.phase != "active":
+            return None
+        if goal.rounds_started >= goal.max_rounds:
+            return None
+        self._armed.add(session_id)
+        return goal
+
     def pause_for_human(self, session_id: str) -> Goal:
         goal = self.get_goal(session_id)
         if goal is None:
@@ -428,7 +443,8 @@ class AgentState:
     def next_goal_round(self, session_id: str, *, finish_reason: str | None) -> dict[str, Any] | None:
         """turn 结束时的续行决策。
 
-        返回 `{"action": "continue", ...}` 时由管线把 `<goal_round>` 追加进下一轮请求；
+        返回 `{"action": "continue", ...}` 时由 api.v1 在 turn.end 后把
+        `<goal_round>` 作为新的 user turn 排进收件箱；
         返回 `{"action": "blocked", ...}` 只用于留痕（轮次额度用完时写 blocker）；
         返回 None 表示这一轮就结束。
         """
@@ -481,6 +497,24 @@ class AgentState:
             session_id,
             goal.model_copy(update={"phase": "paused", "revision": goal.revision + 1}),
         )
+
+    def block_for_degenerate(self, session_id: str, *, reason: str) -> None:
+        """模型输出退化时把 goal 置为 blocked，避免下一轮继续复制坏输出。"""
+        goal = self.get_goal(session_id)
+        if goal is None or goal.phase != "active":
+            return
+        self._save(
+            session_id,
+            goal.model_copy(
+                update={
+                    "phase": "blocked",
+                    "blocked_code": "output-degenerate",
+                    "blocked_reason": reason,
+                    "revision": goal.revision + 1,
+                }
+            ),
+        )
+        self._armed.discard(session_id)
         self._armed.discard(session_id)
 
 
