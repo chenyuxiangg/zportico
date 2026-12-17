@@ -33,6 +33,7 @@ import {
 } from './attachments'
 import { AutoResumeCard } from './AutoResumeCard'
 import { Composer } from './Composer'
+import { TaskTreePanel } from './TaskTreePanel'
 import { GraphPanel } from './GraphPanel'
 import { TrajectoryView } from './TrajectoryView'
 import { MessageList } from './MessageList'
@@ -170,6 +171,13 @@ export function ChatPage() {
     queryFn: () => api.getGoal(activeSessionId ?? ''),
     enabled: Boolean(activeSessionId),
     refetchInterval: 5_000,
+    retry: false,
+  })
+  const todoQuery = useQuery({
+    queryKey: ['todos', activeSessionId],
+    queryFn: () => api.getTodos(activeSessionId ?? ''),
+    enabled: Boolean(activeSessionId),
+    refetchInterval: 3_000,
     retry: false,
   })
   const workspacesQuery = useQuery({
@@ -762,7 +770,7 @@ export function ChatPage() {
     [activeSessionId, setActiveSessionId, queryClient, reset],
   )
 
-  // 续行由服务端的 goal round driver 在同一个 turn 里推进（对齐 DSH）；
+  // 续行由服务端在 turn.end 之后以新的 goal round user turn 推进（对齐 DSH）；
   // 这里只保留人工入口：重新授权后续跑一轮。
   const handleContinueGoal = useCallback(() => {
     if (!activeSessionId || isStreaming) return
@@ -861,6 +869,26 @@ export function ChatPage() {
     return session.id
   }, [activeSessionId, selectedModel, graphModelId, setActiveSessionId])
 
+  /** 把输入框里的内容设为 goal；没有输入时退回会话标题。 */
+  const handleSetGoal = useCallback(async () => {
+    if (isStreaming) return
+    setRestError(null)
+    try {
+      const sessionId = await ensureSession()
+      if (!sessionId) {
+        setRestError('无法创建会话，目标没有保存')
+        return
+      }
+      const objective =
+        draft.trim() || activeSession?.title?.trim() || '完成当前任务'
+      const result = await api.goalAction(sessionId, 'create', { objective })
+      await queryClient.invalidateQueries({ queryKey: ['goal', sessionId] })
+      setNotice(`已创建目标：第 0/${result.goal?.max_rounds ?? '?'} 轮`)
+    } catch (err) {
+      setRestError(err instanceof Error ? err.message : '创建目标失败')
+    }
+  }, [activeSession?.title, draft, ensureSession, isStreaming, queryClient])
+
   /** 依次上传待发附件，返回可放进请求的引用分段。失败直接抛出（界面报错）。 */
   const uploadPending = useCallback(
     async (sessionId: string, pending: PendingAttachment[]): Promise<ChatRequestContent[]> => {
@@ -897,6 +925,26 @@ export function ChatPage() {
         await queryClient.invalidateQueries({ queryKey: ['sessions'] })
       } catch (err) {
         setRestError(err instanceof Error ? err.message : '压缩失败')
+      }
+      return
+    }
+    if (text === '/goal' || text.startsWith('/goal ')) {
+      setDraft(activeSessionId, '')
+      if (!activeSessionId) {
+        setRestError('先选择一个会话再创建目标')
+        return
+      }
+      const objective = text.slice('/goal'.length).trim()
+      if (!objective) {
+        setRestError('用法：/goal <目标>')
+        return
+      }
+      try {
+        const result = await api.goalAction(activeSessionId, 'create', { objective })
+        await queryClient.invalidateQueries({ queryKey: ['goal', activeSessionId] })
+        setNotice(`已创建目标：第 0/${result.goal?.max_rounds ?? '?'} 轮`)
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '创建目标失败')
       }
       return
     }
@@ -1436,6 +1484,7 @@ export function ChatPage() {
             )}
 
             <div className="ade-safe-bottom">
+              <TaskTreePanel items={todoQuery.data?.items ?? []} />
               <Composer
                 value={draft}
               onChange={(value) => setDraft(activeSessionId, value)}
@@ -1454,6 +1503,15 @@ export function ChatPage() {
                     value={effectiveEffort}
                     onChange={setReasoningEffort}
                   />
+                  <button
+                    type="button"
+                    onClick={() => void handleSetGoal()}
+                    disabled={isStreaming}
+                    title="把当前输入设为目标，允许自动续行"
+                    className="shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[10.5px] text-ink-3 hover:bg-surface disabled:opacity-40"
+                  >
+                    目标
+                  </button>
                 </div>
               }
               contextRatio={contextRatio}

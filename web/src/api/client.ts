@@ -379,11 +379,19 @@ export const api = {
   getGoal: (id: string) =>
     request<import('./types').GoalResponse>(`/sessions/${encodeURIComponent(id)}/goal`),
 
-  /** 人工控制 goal：resume / pause / clear。 */
-  goalAction: (id: string, action: 'resume' | 'pause' | 'clear') =>
+  /** 当前会话任务树。 */
+  getTodos: (id: string) =>
+    request<import('./types').TodosResponse>(`/sessions/${encodeURIComponent(id)}/todos`),
+
+  /** 人工控制 goal：create / resume / pause / clear。 */
+  goalAction: (
+    id: string,
+    action: 'create' | 'resume' | 'pause' | 'clear',
+    extra?: { objective?: string; max_goal_rounds?: number },
+  ) =>
     request<import('./types').GoalResponse>(`/sessions/${encodeURIComponent(id)}/goal`, {
       method: 'POST',
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ action, ...extra }),
     }),
 
   usageTurns: (id: string) =>

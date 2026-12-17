@@ -21,6 +21,7 @@ from .compaction import COMPACTOR_CAPABILITY, CompactionResult, CompactionTrigge
 from .errors import (
     CapabilityNotFound,
     Conflict,
+    DegenerateOutput,
     GatewayError,
     InvalidRequest,
     NoCandidate,
@@ -31,6 +32,7 @@ from .errors import (
 from .graph.capabilities import GRAPH_CONTROLLER_CAPABILITY
 from .hooks import DROP
 from .model_caps import capability_from_caps, effort_error
+from .text_quality import degenerate_output
 from .tool_markup import find_tool_markup
 from .tooling import TOOL_RUNTIME_CAPABILITY, ToolCall, pending_calls, tool_result_item
 from .types import (
@@ -254,8 +256,6 @@ class _Turn:
     stalled: bool = False
     #: 本 turn 累计工具调用数（进度展示用）。
     tool_calls: int = 0
-    #: 连续多少次「没有工具调用、但 todo 未完成」的自动续行。
-    unfinished_rounds: int = 0
 
 
 @dataclass
@@ -729,87 +729,6 @@ class ChatPipeline:
             for text in texts or []
             if str(text).strip()
         ]
-
-    def _goal_round(
-        self,
-        turn: _Turn,
-        req: CanonicalRequest,
-        state: _RunState,
-        *,
-        graph_bound: bool,
-    ) -> dict[str, Any] | None:
-        """这一轮没有任何工具调用、turn 要结束时，问 goal 服务要不要再开一轮。
-
-        策略全在 `agent_state` 能力里（active + armed + 轮次额度 + max-tokens 语义），
-        内核只负责把 `<goal_round>` 追加进请求并继续循环。
-        """
-        if graph_bound:
-            # 图会话由图控制器拥有 turn，不在这里插一轮。
-            return None
-        session_id = req.conversation_id or ""
-        agent_state = self._k.capabilities.get("agent_state")
-        next_round = getattr(agent_state, "next_goal_round", None)
-        if not session_id or not callable(next_round):
-            return None
-        try:
-            plan = next_round(session_id, finish_reason=state.finish_reason)
-        except Exception as exc:  # noqa: BLE001 - 续行判断失败不该打断主流程
-            self._k.logger.warning("goal round 决策失败：%s", exc)
-            return None
-        return plan if isinstance(plan, dict) else None
-
-    def _unfinished_todo_round(
-        self,
-        turn: _Turn,
-        req: CanonicalRequest,
-        *,
-        graph_bound: bool,
-    ) -> str | None:
-        """没有 goal、模型却以纯文字收尾时，用未完成 todo 把它拉回来继续。
-
-        对齐 DSH 的「turn 不因为一条计划句就结束」：只要 todo 还有
-        pending / in_progress，就注入一条系统提醒，让模型在同一个 turn
-        里立刻调用工具；提醒本身不进 `turn.items`，不污染用户历史。
-        同一 turn 连续续行有上限（`agent.auto_continue_rounds`），避免
-        模型一直不推进时无限烧 token。
-        """
-        if graph_bound:
-            # 图会话由图控制器拥有 turn，不在这里插续行。
-            return None
-        agent = getattr(self._k.config, "agent", None)
-        limit = int(getattr(agent, "auto_continue_rounds", 8) or 0)
-        if limit <= 0 or turn.unfinished_rounds >= limit:
-            return None
-        session_id = req.conversation_id or ""
-        state = self._k.capabilities.get("agent_state")
-        list_todos = getattr(state, "list_todos", None)
-        if not session_id or not callable(list_todos):
-            return None
-        try:
-            todos = list_todos(session_id)
-        except Exception as exc:  # noqa: BLE001 - 读 todo 失败不该打断主流程
-            self._k.logger.warning("读取 todo 失败，跳过未完成续行：%s", exc)
-            return None
-        pending = [
-            todo
-            for todo in todos or []
-            if str(getattr(todo, "status", "")) in ("pending", "in_progress")
-        ]
-        if not pending:
-            return None
-        lines = [
-            f"[未完成提醒] 这一轮没有调用工具就结束了，但待办里还有 "
-            f"{len(pending)} 项未完成（自动续行 {turn.unfinished_rounds + 1}/{limit}）：",
-            *[
-                f"- {getattr(todo, 'status', 'pending')}: {getattr(todo, 'content', '')}"
-                for todo in pending
-            ],
-            "",
-            "不要只描述下一步；立刻调用工具执行最前面的未完成项。",
-            "如果任务确实已经完成，先用 todo_write 把所有条目改成 completed，再给出最终结论。",
-            "如果确实需要用户决定，直接提出一个具体问题。",
-        ]
-        return "\n".join(lines)
 
     async def _publish_compaction(
         self,
@@ -1318,7 +1237,6 @@ class ChatPipeline:
         started: float,
         turn: _Turn,
         resume: bool,
-        graph_bound: bool = False,
     ) -> AsyncIterator[StreamEvent]:
         """跑完「模型回合 → 工具回合」的循环。
 
@@ -1441,9 +1359,6 @@ class ChatPipeline:
                 if item.type == "function_call" and item.call_id
             ]
             turn.tool_calls += len(calls)
-            if calls:
-                # 这一轮真的动手了，重置「纯文字收尾」的连续计数。
-                turn.unfinished_rounds = 0
             await self._publish_turn_event(
                 "step.end",
                 req,
@@ -1456,6 +1371,32 @@ class ChatPipeline:
                 finish_reason=state.finish_reason,
             )
             state.clear_content()
+
+            assistant_text = "".join(
+                part.text or ""
+                for item in round_items
+                if item.type == "message" and item.role == "assistant"
+                for part in item.content
+            )
+            degraded = degenerate_output(assistant_text)
+            if degraded is not None:
+                # 退化输出不能自动续行：继续把重复冒号喂回模型只会放大。
+                # 这一轮按失败收口，让用户看到明确原因并换模型/新会话。
+                turn.items.extend(round_items)
+                agent_state = self._k.capabilities.get("agent_state")
+                block = getattr(agent_state, "block_for_degenerate", None)
+                if req.conversation_id and callable(block):
+                    try:
+                        block(
+                            req.conversation_id,
+                            reason=f"模型输出退化（{degraded}）",
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 记录失败别盖住原始错误
+                        self._k.logger.warning("退化时 block goal 失败：%s", exc)
+                raise DegenerateOutput(
+                    f"模型输出退化（{degraded}），本轮已停止，请重试或切换模型。",
+                    details={"reason": degraded, "round": round_no},
+                )
 
             if not calls:
                 markup = self._tool_markup_in(round_items)
@@ -1479,77 +1420,9 @@ class ChatPipeline:
                     and self._budget_gate(turn, deployment, req, started) is not None
                 ):
                     continue
-                # 没有工具运行时续行也没用（模型没法执行下一步），直接结束。
-                plan = (
-                    self._goal_round(turn, req, state, graph_bound=graph_bound)
-                    if runtime is not None
-                    else None
-                )
-                if plan is not None and plan.get("action") == "blocked":
-                    await self._k.events.publish(
-                        "goal.blocked",
-                        {
-                            "request_id": req.id,
-                            "trace_id": req.trace_id,
-                            "conversation_id": req.conversation_id,
-                            "code": plan.get("code"),
-                            "message": plan.get("message"),
-                        },
-                    )
-                    return
-                prompt = str((plan or {}).get("prompt") or "").strip()
-                if plan is not None and prompt:
-                    # 之后这一轮里的所有工具调用都属于 goal round（权限判定用）。
-                    req.metadata["goal_round"] = True
-                    goal_item = Item(
-                        type="message",
-                        role="user",
-                        content=[ContentPart(type="text", text=prompt)],
-                    )
-                    # 落进 turn.items：goal round 也是一条真实的对用户/历史可见的 user 消息
-                    # （对齐 DSH 把 `<goal_round>` 留在会话历史里的做法）。
-                    turn.items.append(goal_item)
-                    bound = _append_items(bound, [*round_items, goal_item])
-                    turn.bound = bound
-                    await self._k.events.publish(
-                        "goal.round",
-                        {
-                            "request_id": req.id,
-                            "trace_id": req.trace_id,
-                            "conversation_id": req.conversation_id,
-                            "round": plan.get("round"),
-                            "max_rounds": plan.get("max_rounds"),
-                        },
-                    )
-                    continue
-                if plan is None and runtime is not None:
-                    reminder = self._unfinished_todo_round(
-                        turn, req, graph_bound=graph_bound
-                    )
-                    if reminder is not None:
-                        # 只放进下一轮请求，不放进 turn.items：这是系统提醒，
-                        # 不该出现在用户可见的会话历史里。
-                        item = Item(
-                            type="message",
-                            role="system",
-                            content=[ContentPart(type="text", text=reminder)],
-                        )
-                        bound = _append_items(bound, [*round_items, item])
-                        turn.bound = bound
-                        turn.unfinished_rounds += 1
-                        self._k.logger.info(
-                            "模型在未完成 todo 上收尾，自动续行：session=%s round=%s "
-                            "continue=%s/%s",
-                            req.conversation_id,
-                            round_no,
-                            turn.unfinished_rounds,
-                            getattr(
-                                getattr(self._k.config, "agent", None),
-                                "auto_continue_rounds",
-                                8,
-                            ),
-                        )
-                        continue
+                # 模型没有任何工具调用，本轮到此结束。goal 续行由 api.v1 在
+                # turn.end 之后以「新的 user turn」形式调度（对齐 DSH 的
+                # goal-round-driver），内核不再在同一 turn 里插续行。
                 return
 
             phase = _ToolPhase()
@@ -1693,7 +1566,6 @@ class ChatPipeline:
                     started=started,
                     turn=turn,
                     resume=runtime is not None and bool(bound.metadata.get("tool_resume")),
-                    graph_bound=graph_run is not None,
                 )
                 try:
                     async for ev in rounds:

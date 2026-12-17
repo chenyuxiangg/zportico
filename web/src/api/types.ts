@@ -255,6 +255,19 @@ export interface GoalResponse {
   armed: boolean
 }
 
+/** 会话任务树（GET /sessions/{id}/todos）。 */
+export interface TodoItem {
+  id: string
+  content: string
+  status: 'pending' | 'in_progress' | 'completed'
+  parent_id: string | null
+  weight: number
+}
+
+export interface TodosResponse {
+  items: TodoItem[]
+}
+
 /** 游标分页的一页。 */
 export interface Page<T> {
   items: T[]

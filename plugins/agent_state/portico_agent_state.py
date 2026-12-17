@@ -6,9 +6,10 @@ goal 的语义对齐 DSH 的 `dsh-goal` + `dsh-goal-round-driver`：
   compare-and-set，陈旧视图会被拒绝；
 - 「自动续行」权限是**进程本地**的（armed），插件重载或进程重启后全部 disarmed，
   必须由人在顶层轮次里显式 resume——驱动器不会自行复活工作；
-- 只有 `phase=active` 且 armed、且还有轮次额度时，管线才会在同一会话里自动开
-  下一轮；每轮注入的是 `user` 角色的 `<goal_round>` 指令块（对齐 DSH 的 prompt），
-  不是隐藏的 system 提醒；
+- 只有 `phase=active` 且 armed、且还有轮次额度时，api.v1 才会在 turn.end 后
+  以**新的 user turn** 排入下一轮；每轮注入的是 `user` 角色的
+  `<goal_round>` 指令块（对齐 DSH 的 idle/new-turn driver），不是隐藏的
+  system 提醒；
 - 模型自己报 blocker 需要同一理由连续若干轮（`blocked_after_rounds`，默认 3），
   否则会被机械拒绝，避免一遇到困难就 blocked。
 """
@@ -44,6 +45,10 @@ class TodoItem(BaseModel):
     id: str
     content: str
     status: TodoStatus = "pending"
+    #: 父任务 id；空表示顶层任务。用于把大任务拆成可检查的子任务。
+    parent_id: str | None = None
+    #: 同一父任务下的相对工作量；只影响进度展示，不影响执行顺序。
+    weight: float = 1.0
 
 
 class Goal(BaseModel):
@@ -79,18 +84,37 @@ class AgentStateStore:
             self._conn.execute("DELETE FROM todos WHERE session_id = ?", (session_id,))
             for position, todo in enumerate(todos):
                 self._conn.execute(
-                    "INSERT INTO todos (session_id, position, id, content, status, updated_at)"
-                    " VALUES (?, ?, ?, ?, ?, datetime('now'))",
-                    (session_id, position, todo.id, todo.content, todo.status),
+                    "INSERT INTO todos"
+                    " (session_id, position, id, content, status, parent_id, weight, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+                    (
+                        session_id,
+                        position,
+                        todo.id,
+                        todo.content,
+                        todo.status,
+                        todo.parent_id,
+                        todo.weight,
+                    ),
                 )
         return todos
 
     def list_todos(self, session_id: str) -> list[TodoItem]:
         rows = self._conn.execute(
-            "SELECT id, content, status FROM todos WHERE session_id = ? ORDER BY position ASC",
+            "SELECT id, content, status, parent_id, weight FROM todos"
+            " WHERE session_id = ? ORDER BY position ASC",
             (session_id,),
         ).fetchall()
-        return [TodoItem(id=row["id"], content=row["content"], status=row["status"]) for row in rows]
+        return [
+            TodoItem(
+                id=row["id"],
+                content=row["content"],
+                status=row["status"],
+                parent_id=row["parent_id"],
+                weight=float(row["weight"] or 1.0),
+            )
+            for row in rows
+        ]
 
     def get_goal(self, session_id: str) -> Goal | None:
         row = self._conn.execute("SELECT * FROM goals WHERE session_id = ?", (session_id,)).fetchone()
@@ -159,7 +183,9 @@ def render_goal_round(goal: Goal, round_no: int) -> str:
         f"Round: {round_no}/{goal.max_rounds}\n\n"
         "Continue working toward the objective in this same session. Treat the current workspace, "
         "tool results, and durable session state as authoritative; inspect them instead of assuming "
-        "earlier narration is still current. Make concrete progress and verify the result. Before "
+        "earlier narration is still current. If the work is still one large item, first split it "
+        "into a task tree with todo_write (parent_id for child tasks); otherwise update the existing "
+        "tree at meaningful checkpoints. Make concrete progress and verify the result. Before "
         "claiming completion, gather evidence that the whole objective is achieved, read the current "
         "goal, and mark it complete. If work remains, leave the goal active for the next round. Follow "
         "the configured goal-tool policy before reporting a blocker.\n"
@@ -189,14 +215,53 @@ class AgentState:
         return self._store.list_todos(session_id)
 
     def write_todos(self, session_id: str, todos: list[TodoItem]) -> list[TodoItem]:
+        self._validate_todo_tree(todos)
         return self._store.replace_todos(session_id, todos)
+
+    @staticmethod
+    def _validate_todo_tree(todos: list[TodoItem]) -> None:
+        """拒绝悬空父任务、自引用、环和非法 weight，避免把坏计划写进库。"""
+        by_id = {todo.id: todo for todo in todos}
+        if len(by_id) != len(todos):
+            raise ValueError("todo id 必须唯一")
+        for todo in todos:
+            if not todo.id.strip() or not todo.content.strip():
+                raise ValueError("todo id/content 不能为空")
+            if not (todo.weight > 0):
+                raise ValueError("todo weight 必须大于 0")
+            if todo.parent_id is None:
+                continue
+            if todo.parent_id == todo.id:
+                raise ValueError(f"todo {todo.id} 不能把自己作为父任务")
+            if todo.parent_id not in by_id:
+                raise ValueError(f"todo {todo.id} 的父任务 {todo.parent_id} 不在列表里")
+            seen = {todo.id}
+            parent = todo.parent_id
+            while parent is not None:
+                if parent in seen:
+                    raise ValueError(f"todo 任务树存在环：{todo.id}")
+                seen.add(parent)
+                parent = by_id[parent].parent_id if parent in by_id else None
 
     def render_todos(self, session_id: str) -> str:
         todos = self.list_todos(session_id)
         if not todos:
             return ""
         marks = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
-        return "\n".join(["## Current todos", *(f"- {marks[t.status]} {t.content}" for t in todos)])
+        children: dict[str | None, list[TodoItem]] = {}
+        for todo in todos:
+            children.setdefault(todo.parent_id, []).append(todo)
+        completed = sum(1 for todo in todos if todo.status == "completed")
+        lines = [f"## Current todos ({completed}/{len(todos)} completed)"]
+
+        def walk(parent_id: str | None, depth: int) -> None:
+            for todo in children.get(parent_id, []):
+                indent = "  " * min(depth, 8)
+                lines.append(f"{indent}- {marks[todo.status]} {todo.content}")
+                walk(todo.id, depth + 1)
+
+        walk(None, 0)
+        return "\n".join(lines)
 
     # ---------- goal：读 ----------
 
@@ -410,6 +475,20 @@ class AgentState:
         self._armed.add(session_id)
         return updated
 
+    def rearm_active(self, session_id: str) -> Goal | None:
+        """自动续行兜底：只重新 arm 仍 active 的 goal，不复活 paused/blocked。
+
+        用于「用户又发了一条消息，todo 还没做完」：goal 是 active 但进程重启/
+        插件重载后 disarmed，人类这次输入可以重新授权，而不需要再点一次恢复。
+        """
+        goal = self.get_goal(session_id)
+        if goal is None or goal.phase != "active":
+            return None
+        if goal.rounds_started >= goal.max_rounds:
+            return None
+        self._armed.add(session_id)
+        return goal
+
     def pause_for_human(self, session_id: str) -> Goal:
         goal = self.get_goal(session_id)
         if goal is None:
@@ -428,7 +507,8 @@ class AgentState:
     def next_goal_round(self, session_id: str, *, finish_reason: str | None) -> dict[str, Any] | None:
         """turn 结束时的续行决策。
 
-        返回 `{"action": "continue", ...}` 时由管线把 `<goal_round>` 追加进下一轮请求；
+        返回 `{"action": "continue", ...}` 时由 api.v1 在 turn.end 后把
+        `<goal_round>` 作为新的 user turn 排进收件箱；
         返回 `{"action": "blocked", ...}` 只用于留痕（轮次额度用完时写 blocker）；
         返回 None 表示这一轮就结束。
         """
@@ -481,6 +561,23 @@ class AgentState:
             session_id,
             goal.model_copy(update={"phase": "paused", "revision": goal.revision + 1}),
         )
+
+    def block_for_degenerate(self, session_id: str, *, reason: str) -> None:
+        """模型输出退化时把 goal 置为 blocked，避免下一轮继续复制坏输出。"""
+        goal = self.get_goal(session_id)
+        if goal is None or goal.phase != "active":
+            return
+        self._save(
+            session_id,
+            goal.model_copy(
+                update={
+                    "phase": "blocked",
+                    "blocked_code": "output-degenerate",
+                    "blocked_reason": reason,
+                    "revision": goal.revision + 1,
+                }
+            ),
+        )
         self._armed.discard(session_id)
 
 
@@ -496,8 +593,10 @@ class AgentStateProvider:
             ToolSpec(
                 name="todo_write",
                 description=(
-                    "Replace this session's todo list. Use for multi-step work; keep one item "
-                    "in_progress at a time, and mark completed only after verification."
+                    "Replace this session's task tree. Before substantive multi-step work, group "
+                    "work by deliverable and split large steps into checkable child tasks; set "
+                    "parent_id to the parent task id. Keep one leaf in_progress at a time, and "
+                    "mark completed only after verification."
                 ),
                 parameters={
                     "type": "object",
@@ -512,6 +611,15 @@ class AgentStateProvider:
                                     "status": {
                                         "type": "string",
                                         "enum": ["pending", "in_progress", "completed"],
+                                    },
+                                    "parent_id": {
+                                        "type": ["string", "null"],
+                                        "description": "Parent task id; null/omitted for a top-level task.",
+                                    },
+                                    "weight": {
+                                        "type": "number",
+                                        "exclusiveMinimum": 0,
+                                        "description": "Relative effort among siblings; default 1.",
                                     },
                                 },
                                 "required": ["id", "content", "status"],
@@ -598,8 +706,6 @@ class AgentStateProvider:
                 todos = [TodoItem.model_validate(item) for item in raw]
             except ValidationError as exc:
                 raise ValueError(f"todos 参数非法：{exc}") from exc
-            if len({todo.id for todo in todos}) != len(todos):
-                raise ValueError("todo id 必须唯一")
             saved = self._state.write_todos(session_id, todos)
             return ToolResult(
                 value=json.dumps([t.model_dump() for t in saved], ensure_ascii=False),

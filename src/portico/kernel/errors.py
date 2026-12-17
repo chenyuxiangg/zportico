@@ -156,3 +156,9 @@ class ToolCallMarkup(GatewayError):
     code = "tool_call_markup"
     status = 502
 
+
+class DegenerateOutput(GatewayError):
+    """模型输出退化成重复字符/分隔符，这一轮不能继续续行。"""
+
+    code = "output_degenerate"
+    status = 502

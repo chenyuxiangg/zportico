@@ -1,7 +1,7 @@
 """契约测试：goal round 自动续行（对齐 DSH 的 goal-round driver）。
 
-- 有 active + armed 的 goal 时，模型 stop 后管线追加一条 user 角色的
-  `<goal_round>` 指令块并继续同一 turn；
+- 有 active + armed 的 goal 时，turn.end 后由网关以新的 user turn 排入
+  `<goal_round>` 指令块（对齐 DSH 的 idle/new-turn driver）；
 - 轮次额度用满 → 写 `round-limit` blocker 并停；
 - max tokens 结束 → 停用续行（disarmed）；
 - 没有授权（paused/disarmed）→ 不续行；
@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -120,6 +121,16 @@ async def _ask(http: httpx.AsyncClient, session_id: str) -> list[dict[str, Any]]
     return parse_sse(response.content)
 
 
+async def _wait_until(predicate, *, timeout: float = 5.0) -> None:
+    """等后台 runner 跑完 goal round（它不在 /chat/stream 的响应体里）。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() > deadline:
+            raise AssertionError("等待 goal round 超时")
+        await asyncio.sleep(0.01)
+
+
 async def test_armed_goal_continues_with_goal_round_prompts(client):
     http, harness = client
     llm = harness.fake_llm
@@ -129,21 +140,19 @@ async def test_armed_goal_continues_with_goal_round_prompts(client):
         text_script("又停一下。"),
         text_script("再停一下。"),
     ]
-    rounds: list[dict[str, Any]] = []
-    blocked: list[dict[str, Any]] = []
-    harness.kernel.events.subscribe("goal.round", lambda name, payload: rounds.append(payload))
-    harness.kernel.events.subscribe("goal.blocked", lambda name, payload: blocked.append(payload))
-
     session = (await http.post("/api/v1/sessions", json={})).json()
     state = harness.kernel.capabilities.require("agent_state")
     state.create_goal(session["id"], objective="把开发做完", max_rounds=2)
 
     await _ask(http, session["id"])
+    await _wait_until(
+        lambda: llm.rounds >= 4
+        and state.get_goal(session["id"]) is not None
+        and state.get_goal(session["id"]).phase == "blocked"
+    )
 
-    # 1 轮工具 + 3 轮 stop；中间自动开了 goal round 1、2，额度用满后 blocker。
+    # 1 轮工具 + 3 轮 stop；goal round 1、2 由 turn.end 驱动，额度用满后 blocker。
     assert llm.rounds == 4
-    assert [item["round"] for item in rounds] == [1, 2]
-    assert blocked and blocked[0]["code"] == "round-limit"
 
     # 每一轮的 goal prompt 都保留在后续请求里（追加式），最后一个请求应当同时带两轮。
     last_user = _user_texts(llm.requests[-1])
@@ -219,76 +228,16 @@ async def test_model_can_complete_goal_in_a_goal_round(client):
     ]
 
     await _ask(http, session["id"])
+    await _wait_until(
+        lambda: llm.rounds >= 4
+        and state.get_goal(session["id"]) is not None
+        and state.get_goal(session["id"]).phase == "complete"
+    )
 
     assert llm.rounds == 4
     updated = state.get_goal(session["id"])
     assert updated is not None and updated.phase == "complete"
     assert state.is_armed(session["id"]) is False
-
-
-async def test_unfinished_todo_continues_after_text_only_stop(client):
-    """没有 goal 时，todo 未完成也能把模型从纯文字收尾拉回来。"""
-    http, harness = client
-    llm = harness.fake_llm
-    todo = {"id": "a", "content": "完成阶段 4", "status": "in_progress"}
-    llm.scripts = [
-        tool_call_script("t1", "todo_write", {"todos": [todo]}),
-        text_script("先停一下。"),
-        tool_call_script(
-            "t2",
-            "todo_write",
-            {"todos": [{**todo, "status": "completed"}]},
-        ),
-        text_script("完成了。"),
-    ]
-
-    session = (await http.post("/api/v1/sessions", json={})).json()
-    await _ask(http, session["id"])
-
-    assert llm.rounds == 4
-    # 第二次模型请求（index 2）应当是「文本 stop」之后被未完成提醒拉回的那一轮。
-    system_texts = _role_texts(llm.requests[2], "system")
-    assert any("未完成提醒" in text for text in system_texts)
-    assert any("完成阶段 4" in text for text in system_texts)
-
-
-async def test_no_unfinished_todo_does_not_continue(client):
-    """todo 都完成（或没有 todo）时，纯文字收尾照旧结束，不额外续行。"""
-    http, harness = client
-    llm = harness.fake_llm
-    llm.scripts = [
-        tool_call_script("t1", "echo", {"text": "a"}),
-        text_script("完成了。"),
-    ]
-
-    session = (await http.post("/api/v1/sessions", json={})).json()
-    await _ask(http, session["id"])
-
-    assert llm.rounds == 2
-    for request in llm.requests:
-        assert not any("未完成提醒" in text for text in _role_texts(request, "system"))
-
-
-async def test_unfinished_continue_respects_the_limit(client):
-    """连续纯文字收尾达到 auto_continue_rounds 后不再续行。"""
-    http, harness = client
-    llm = harness.fake_llm
-    harness.kernel.config.agent.auto_continue_rounds = 1
-    llm.scripts = [
-        tool_call_script(
-            "t1",
-            "todo_write",
-            {"todos": [{"id": "a", "content": "还没做完", "status": "in_progress"}]},
-        ),
-        text_script("第一次停。"),
-        text_script("第二次停。"),
-    ]
-
-    session = (await http.post("/api/v1/sessions", json={})).json()
-    await _ask(http, session["id"])
-
-    # 1 轮工具 + 1 次自动续行 + 最后一轮达到上限后收尾。
-    assert llm.rounds == 3
 
 
 async def test_model_can_create_goal_from_a_human_turn(client):
@@ -305,11 +254,53 @@ async def test_model_can_create_goal_from_a_human_turn(client):
     await _ask(http, session["id"])
 
     state = harness.kernel.capabilities.require("agent_state")
+    await _wait_until(
+        lambda: state.get_goal(session["id"]) is not None
+        and state.get_goal(session["id"]).phase == "blocked"
+    )
     goal = state.get_goal(session["id"])
     assert goal is not None and goal.rounds_started == 1
     # 额度 1 用完后被 blocked（round-limit）
     assert goal.phase == "blocked"
+    # 第一轮 2 次（工具 + stop），goal round 1 再 1 次。
     assert llm.rounds == 3
+
+
+async def test_pending_todos_auto_arm_a_goal(client):
+    """用户下一轮发消息时，pending todo 会自动建 goal 并交给 driver。"""
+    http, harness = client
+    llm = harness.fake_llm
+    harness.kernel.config.agent.auto_goal_max_rounds = 1
+    todos = [
+        {"id": "a", "content": "完成阶段 4", "status": "in_progress"},
+        {"id": "b", "content": "跑质量门", "status": "pending"},
+    ]
+    llm.scripts = [
+        tool_call_script("t1", "todo_write", {"todos": todos}),
+        text_script("先这样。"),
+        text_script("继续做。"),
+        text_script("又停一下。"),
+    ]
+
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    await _ask(http, session["id"])
+    state = harness.kernel.capabilities.require("agent_state")
+    assert state.get_goal(session["id"]) is None
+
+    # 第二轮（用户又发了一句）在 _prepare_turn 里看到 pending todo，自动建 goal。
+    await _ask(http, session["id"])
+    await _wait_until(
+        lambda: llm.rounds >= 3
+        and state.get_goal(session["id"]) is not None
+        and state.get_goal(session["id"]).phase == "blocked"
+    )
+
+    goal = state.get_goal(session["id"])
+    assert goal is not None
+    assert goal.max_rounds == 1
+    assert goal.rounds_started == 1
+    assert "完成阶段 4" in goal.objective
+    assert llm.rounds == 4
 
 
 async def test_goal_api_resume_pause_and_clear(client):
@@ -333,3 +324,81 @@ async def test_goal_api_resume_pause_and_clear(client):
     cleared = (await http.post(f"/api/v1/sessions/{session['id']}/goal", json={"action": "clear"})).json()
     assert cleared["goal"] is None
     assert state.get_goal(session["id"]) is None
+
+
+async def test_goal_api_create(client):
+    http, harness = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    created = (
+        await http.post(
+            f"/api/v1/sessions/{session['id']}/goal",
+            json={"action": "create", "objective": "把阶段 4 做完", "max_goal_rounds": 3},
+        )
+    ).json()
+    assert created["goal"]["objective"] == "把阶段 4 做完"
+    assert created["goal"]["max_rounds"] == 3
+    assert created["goal"]["phase"] == "active"
+    assert created["armed"] is True
+
+
+async def test_todos_api_returns_the_task_tree(client):
+    http, harness = client
+    llm = harness.fake_llm
+    llm.scripts = [
+        tool_call_script(
+            "t1",
+            "todo_write",
+            {
+                "todos": [
+                    {"id": "p", "content": "阶段 4", "status": "in_progress"},
+                    {
+                        "id": "c",
+                        "content": "收件箱列表",
+                        "status": "completed",
+                        "parent_id": "p",
+                    },
+                ]
+            },
+        ),
+        text_script("计划已保存。"),
+    ]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    await _ask(http, session["id"])
+
+    response = await http.get(f"/api/v1/sessions/{session['id']}/todos")
+    assert response.status_code == 200
+    items = response.json()["items"]
+    assert [item["id"] for item in items] == ["p", "c"]
+    assert items[1]["parent_id"] == "p"
+
+
+async def test_degenerate_colon_output_stops_the_turn(client):
+    """模型连续吐冒号时，管线直接失败收口，不再把它喂进下一轮。"""
+    http, harness = client
+    llm = harness.fake_llm
+    llm.scripts = [text_script("现在直接验证测试路径：" + "：" * 200)]
+
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    frames = await _ask(http, session["id"])
+
+    errors = [frame for frame in frames if frame.get("event") == "error"]
+    assert errors, frames
+    assert errors[0]["data"]["code"] == "output_degenerate"
+    assert llm.rounds == 1
+
+
+async def test_degenerate_output_blocks_an_active_goal(client):
+    http, harness = client
+    llm = harness.fake_llm
+    llm.scripts = [text_script("验证：" + "：" * 200)]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    state = harness.kernel.capabilities.require("agent_state")
+    state.create_goal(session["id"], objective="长任务", max_rounds=5)
+
+    await _ask(http, session["id"])
+
+    goal = state.get_goal(session["id"])
+    assert goal is not None
+    assert goal.phase == "blocked"
+    assert goal.blocked_code == "output-degenerate"
+    assert state.is_armed(session["id"]) is False
