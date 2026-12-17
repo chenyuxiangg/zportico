@@ -140,8 +140,10 @@ class ContextCompactor:
     def _resolve_window(self, deployment: Deployment | None) -> tuple[int, str]:
         """这个部署的上下文窗口，以及这个数字**从哪来**。
 
-        优先用注册表里显式声明的 `caps.context_window`；其次查模型目录
-        （目录是动态发现的，LiteLLM 表里有的型号都有）；都没有就用兜底值。
+        优先用显式配置的 `context_windows`；其次用能力表里的
+        `caps.compaction_window`（flash 类长窗口模型的保守阈值），再其次用
+        `caps.context_window`；然后查模型目录（目录是动态发现的，LiteLLM
+        表里有的型号都有）；都没有就用兜底值。
 
         来源要跟着窗口一起用：兜底值是**猜的**，拿猜的阈值去裁用户的内容
         等于按猜测销毁上下文（线上踩过：新型号查不到窗口，兜底 128K，
@@ -158,6 +160,12 @@ class ContextCompactor:
                 override = self._cfg.context_windows.get(f"{deployment.provider}/{normalized}")
         if override:
             return override, "config"
+        if deployment.caps and deployment.caps.compaction_window:
+            # 压缩压力窗口不能比真实窗口还大；配置写反时按真实窗口收敛。
+            window = deployment.caps.compaction_window
+            if deployment.caps.context_window:
+                window = min(window, deployment.caps.context_window)
+            return window, "caps.compaction"
         if deployment.caps and deployment.caps.context_window:
             return deployment.caps.context_window, "caps"
         found = self._catalog_window(deployment)

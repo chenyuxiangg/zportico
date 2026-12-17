@@ -162,6 +162,25 @@ def test_write_models_round_trips(writer: SettingsWriter) -> None:
     assert registry.routing().default == "fast"
 
 
+def test_write_models_keeps_compaction_window(writer: SettingsWriter) -> None:
+    """model_caps 的 compaction_window 不能被写设置时丢掉。"""
+    writer.write_models(
+        {"smart": [{"provider": "zhipu", "model": "glm-5.3-flash", "priority": 1}]},
+        model_caps={
+            "zhipu/glm-5.3-flash": {
+                "context_window": 1_000_000,
+                "compaction_window": 131_072,
+            }
+        },
+    )
+    registry = ModelRegistry(writer._models_path)
+    registry.load()
+    [deployment] = registry.resolve("smart")
+    caps = deployment.caps
+    assert caps is not None
+    assert caps.compaction_window == 131_072
+
+
 def test_write_models_keeps_routing_when_not_given(writer: SettingsWriter) -> None:
     writer.write_models({"only": [{"provider": "zhipu", "model": "glm-4.7"}]})
     registry = ModelRegistry(writer._models_path)

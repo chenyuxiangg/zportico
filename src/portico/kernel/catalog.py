@@ -97,6 +97,9 @@ class CatalogModel:
     category: str = CATEGORY_OTHER
     free: bool | None = None  # None = 未知
     context_window: int | None = None
+    #: 压缩压力窗口（token）：模型真实窗口很大时的保守压缩阈值；None = 跟
+    #: context_window 一致。
+    compaction_window: int | None = None
     max_output_tokens: int | None = None
     capabilities: list[str] = field(default_factory=list)
     #: 思考强度档位（低→高）；空 = 该型号不支持档位。
@@ -144,6 +147,7 @@ class VendorCatalog:
                     "category_label": CATEGORY_LABELS.get(m.category, m.category),
                     "free": m.free,
                     "context_window": m.context_window,
+                    "compaction_window": m.compaction_window,
                     "max_output_tokens": m.max_output_tokens,
                     "capabilities": m.capabilities,
                     "reasoning_efforts": m.reasoning_efforts,
@@ -835,6 +839,7 @@ class ModelCatalog:
                     category=category,
                     free=_is_free(info),
                     context_window=window,
+                    compaction_window=capability.compaction_window if capability else None,
                     max_output_tokens=output,
                     capabilities=capabilities,
                     reasoning_efforts=list(capability.reasoning_efforts) if capability else [],

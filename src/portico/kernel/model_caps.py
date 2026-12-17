@@ -50,6 +50,9 @@ class ModelCapability:
 
     #: 上下文窗口（token）。
     context_window: int | None = None
+    #: 压缩压力窗口（token）：模型最大窗口很大、但长上下文质量会下降时，
+    #: 压缩按这个更小的窗口算；None = 用 context_window。
+    compaction_window: int | None = None
     #: 最大输出（token）。
     max_output_tokens: int | None = None
     #: 支持的思考强度档位，从低到高；空 = 不支持档位。
@@ -85,9 +88,11 @@ def _cap(
     default: str | None = None,
     thinking: str | None = THINKING_OFF,
     source: str = "",
+    compaction_window: int | None = None,
 ) -> ModelCapability:
     return ModelCapability(
         context_window=window,
+        compaction_window=compaction_window,
         max_output_tokens=output,
         reasoning_efforts=efforts,
         default_reasoning_effort=default,
@@ -113,6 +118,32 @@ _GLM53_EFFORTS = ("max", "high", "low")
 #: xhigh→max、none/minimal 是放弃思考 ⇒ 有效档位只有 high 与 max。
 _GLM52_EFFORTS = ("max", "high")
 
+#: flash 类长窗口模型的压缩压力窗口。真实窗口是 1M，但 flash 模型在十几万
+#: token 后容易「只回计划、不调工具」；压缩按 128K 算（0.75 阈值 = 96K），
+#: 避免会话一路涨到几十万 token 才压。Pro / 非 flash 型号不受影响。
+_FLASH_COMPACTION_WINDOW = 131_072
+
+
+def _flash_cap(
+    window: int | None,
+    output: int | None,
+    efforts: tuple[str, ...] = (),
+    default: str | None = None,
+    thinking: str | None = THINKING_OFF,
+    source: str = "",
+) -> ModelCapability:
+    """flash 类长窗口模型：真实窗口照记，压缩压力窗口按 128K 算。"""
+    return _cap(
+        window,
+        output,
+        efforts,
+        default,
+        thinking,
+        source,
+        compaction_window=_FLASH_COMPACTION_WINDOW,
+    )
+
+
 _VENDOR = "厂商官方文档"
 _PROBED = "线上实测"
 _DOCS = "厂商文档 + 线上实测"
@@ -122,16 +153,16 @@ _CAPABILITIES: tuple[tuple[str, str, ModelCapability], ...] = (
     # ---- MiniMax（platform.minimax.io/docs/guides/text-models-matrix）----
     ("minimax", "MiniMax-M4", _cap(1_000_000, 262_144, _MINIMAX_EFFORTS, "max", THINKING_ALWAYS, _VENDOR)),
     ("minimax", "MiniMax-M4-Highspeed", _cap(1_000_000, 262_144, _MINIMAX_EFFORTS, "max", THINKING_ALWAYS, _VENDOR)),
-    ("minimax", "MiniMax-M3.1-Flash", _cap(1_000_000, 524_288, _MINIMAX_EFFORTS, "max", THINKING_ALWAYS, _VENDOR)),
+    ("minimax", "MiniMax-M3.1-Flash", _flash_cap(1_000_000, 524_288, _MINIMAX_EFFORTS, "max", THINKING_ALWAYS, _VENDOR)),
     ("minimax", "MiniMax-M3", _cap(1_000_000, 524_288, (), None, THINKING_OPTIONAL, _VENDOR)),
-    ("minimax", "DeepSeek-Flash", _cap(1_000_000, 393_216, _MINIMAX_EFFORTS, "high", THINKING_OPTIONAL, _VENDOR)),
+    ("minimax", "DeepSeek-Flash", _flash_cap(1_000_000, 393_216, _MINIMAX_EFFORTS, "high", THINKING_OPTIONAL, _VENDOR)),
     # MiniMax 上的其它 M2.x：官方矩阵没给窗口，留空而不是猜。
     ("minimax", "MiniMax-M2", _cap(None, None, (), None, THINKING_OPTIONAL, _VENDOR)),
     ("minimax", "MiniMax-M2.1", _cap(None, None, (), None, THINKING_OPTIONAL, _VENDOR)),
     ("minimax", "MiniMax-M2.5", _cap(None, None, (), None, THINKING_OPTIONAL, _VENDOR)),
     ("minimax", "MiniMax-M2.7", _cap(None, None, (), None, THINKING_OPTIONAL, _VENDOR)),
     # ---- DeepSeek 官方（api-docs.deepseek.com/guides/thinking_mode）----
-    ("deepseek", "deepseek-flash", _cap(1_000_000, 393_216, _DEEPSEEK_EFFORTS, "high", THINKING_OPTIONAL, _DOCS)),
+    ("deepseek", "deepseek-flash", _flash_cap(1_000_000, 393_216, _DEEPSEEK_EFFORTS, "high", THINKING_OPTIONAL, _DOCS)),
     ("deepseek", "deepseek-v4-pro", _cap(1_000_000, 393_216, _DEEPSEEK_EFFORTS, "high", THINKING_OPTIONAL, _DOCS)),
     ("deepseek", "deepseek-chat", _cap(131_072, 8_192, _DEEPSEEK_EFFORTS, "high", THINKING_OPTIONAL, _DOCS)),
     # ---- Kimi / Moonshot（月之暗面 + 线上实测）----
@@ -145,16 +176,16 @@ _CAPABILITIES: tuple[tuple[str, str, ModelCapability], ...] = (
     # ---- 智谱 GLM（docs.bigmodel.cn/cn/guide/capabilities/thinking）----
     ("zai", "glm-5.4", _cap(1_000_000, 131_072, _GLM53_EFFORTS, "max", THINKING_ALWAYS, _VENDOR)),
     ("zai", "glm-5.3", _cap(1_000_000, 131_072, _GLM53_EFFORTS, "max", THINKING_ALWAYS, _VENDOR)),
-    ("zai", "glm-5.3-flash", _cap(1_000_000, 131_072, _GLM53_EFFORTS, "max", THINKING_ALWAYS, _VENDOR)),
-    ("zai", "glm-5.3-flashx", _cap(1_000_000, 131_072, _GLM53_EFFORTS, "max", THINKING_ALWAYS, _DOCS)),
-    ("zai", "glm-5.3-flashx-legal", _cap(1_000_000, 131_072, _GLM53_EFFORTS, "max", THINKING_ALWAYS, _DOCS)),
+    ("zai", "glm-5.3-flash", _flash_cap(1_000_000, 131_072, _GLM53_EFFORTS, "max", THINKING_ALWAYS, _VENDOR)),
+    ("zai", "glm-5.3-flashx", _flash_cap(1_000_000, 131_072, _GLM53_EFFORTS, "max", THINKING_ALWAYS, _DOCS)),
+    ("zai", "glm-5.3-flashx-legal", _flash_cap(1_000_000, 131_072, _GLM53_EFFORTS, "max", THINKING_ALWAYS, _DOCS)),
     ("zai", "glm-5.2", _cap(1_000_000, 131_072, _GLM52_EFFORTS, "max", THINKING_OPTIONAL, _VENDOR)),
     ("zai", "glm-5.1", _cap(200_000, 131_072, (), None, THINKING_OPTIONAL, _VENDOR)),
     ("zai", "glm-5", _cap(200_000, 131_072, (), None, THINKING_OPTIONAL, _VENDOR)),
     ("zai", "glm-5-turbo", _cap(200_000, 131_072, (), None, THINKING_OPTIONAL, _VENDOR)),
     ("zai", "glm-5v-turbo", _cap(200_000, 131_072, (), None, THINKING_OPTIONAL, _VENDOR)),
     ("zai", "glm-4.7", _cap(200_000, 131_072, (), None, THINKING_ALWAYS, _VENDOR)),
-    ("zai", "glm-4.7-flash", _cap(200_000, 131_072, (), None, THINKING_ALWAYS, _VENDOR)),
+    ("zai", "glm-4.7-flash", _flash_cap(200_000, 131_072, (), None, THINKING_ALWAYS, _VENDOR)),
     ("zai", "glm-4.7-flashx", _cap(200_000, 131_072, (), None, THINKING_ALWAYS, _VENDOR)),
     ("zai", "glm-4.6", _cap(128_000, 131_072, (), None, THINKING_OPTIONAL, _VENDOR)),
     ("zai", "glm-4.6v", _cap(128_000, 32_768, (), None, THINKING_OPTIONAL, _VENDOR)),
@@ -173,11 +204,11 @@ _CAPABILITIES: tuple[tuple[str, str, ModelCapability], ...] = (
     ("zai", "glm-4v-flash", _cap(128_000, 16_384, (), None, THINKING_OFF, _VENDOR)),
     ("zai", "glm-4-long", _cap(1_000_000, 4_096, (), None, THINKING_OFF, _VENDOR)),
     # ---- 火山方舟（volcengine.com/docs/ark/deepseek-v4-1-flash）----
-    ("volcengine", "deepseek-v4-1-flash", _cap(1_048_576, 393_216, _DEEPSEEK_EFFORTS, "high", THINKING_OPTIONAL, _DOCS)),
-    ("volcengine", "deepseek-v4-1-flash-1214", _cap(1_048_576, 393_216, _DEEPSEEK_EFFORTS, "high", THINKING_OPTIONAL, _DOCS)),
-    ("volcengine", "deepseek-v4-1-flash-economy", _cap(1_048_576, 393_216, _DEEPSEEK_EFFORTS, "high", THINKING_OPTIONAL, _DOCS)),
+    ("volcengine", "deepseek-v4-1-flash", _flash_cap(1_048_576, 393_216, _DEEPSEEK_EFFORTS, "high", THINKING_OPTIONAL, _DOCS)),
+    ("volcengine", "deepseek-v4-1-flash-1214", _flash_cap(1_048_576, 393_216, _DEEPSEEK_EFFORTS, "high", THINKING_OPTIONAL, _DOCS)),
+    ("volcengine", "deepseek-v4-1-flash-economy", _flash_cap(1_048_576, 393_216, _DEEPSEEK_EFFORTS, "high", THINKING_OPTIONAL, _DOCS)),
     ("volcengine", "deepseek-v4-pro", _cap(1_048_576, 393_216, _DEEPSEEK_EFFORTS, "high", THINKING_OPTIONAL, _DOCS)),
-    ("volcengine", "deepseek-v4-flash", _cap(1_048_576, 393_216, _DEEPSEEK_EFFORTS, "high", THINKING_OPTIONAL, _DOCS)),
+    ("volcengine", "deepseek-v4-flash", _flash_cap(1_048_576, 393_216, _DEEPSEEK_EFFORTS, "high", THINKING_OPTIONAL, _DOCS)),
 )
 
 #: 快照后缀：`-261017`、`-1214`、`-250414`。
@@ -228,13 +259,15 @@ def capability_from_caps(caps: Any) -> ModelCapability | None:
     efforts = tuple(getattr(caps, "reasoning_efforts", ()) or ())
     thinking = getattr(caps, "thinking", None)
     window = getattr(caps, "context_window", None)
+    compaction = getattr(caps, "compaction_window", None)
     output = getattr(caps, "max_output_tokens", None)
     default = getattr(caps, "default_reasoning_effort", None)
     source = getattr(caps, "capability_source", None)
-    if not (efforts or thinking or window or output):
+    if not (efforts or thinking or window or compaction or output):
         return None
     return ModelCapability(
         context_window=window,
+        compaction_window=compaction,
         max_output_tokens=output,
         reasoning_efforts=efforts,
         default_reasoning_effort=default,
@@ -292,6 +325,7 @@ def vendor_payload(effort: str) -> dict[str, Any]:
 #: models.yaml 的 model_caps 段允许写的字段。
 _OVERRIDE_FIELDS = (
     "context_window",
+    "compaction_window",
     "max_output_tokens",
     "reasoning_efforts",
     "default_reasoning_effort",
@@ -318,6 +352,16 @@ def parse_override(name: str, raw: dict[str, Any]) -> ModelCapability:
     if window is not None:
         if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
             raise ValueError(f"model_caps[{name}].context_window 必须是正整数 token 数")
+    compaction = raw.get("compaction_window")
+    if compaction is not None:
+        if not isinstance(compaction, int) or isinstance(compaction, bool) or compaction <= 0:
+            raise ValueError(
+                f"model_caps[{name}].compaction_window 必须是正整数 token 数"
+            )
+        if window is not None and compaction > window:
+            raise ValueError(
+                f"model_caps[{name}].compaction_window 不能大于 context_window"
+            )
     output = raw.get("max_output_tokens")
     if output is not None:
         if not isinstance(output, int) or isinstance(output, bool) or output <= 0:
@@ -354,6 +398,7 @@ def parse_override(name: str, raw: dict[str, Any]) -> ModelCapability:
             )
     return ModelCapability(
         context_window=window,
+        compaction_window=compaction,
         max_output_tokens=output,
         reasoning_efforts=efforts,
         default_reasoning_effort=default,
@@ -371,6 +416,7 @@ def merge_capabilities(*layers: ModelCapability | None) -> ModelCapability:
         # 已经有的值不再被后面的层覆盖：靠前的层优先。
         merged = ModelCapability(
             context_window=merged.context_window or layer.context_window,
+            compaction_window=merged.compaction_window or layer.compaction_window,
             max_output_tokens=merged.max_output_tokens or layer.max_output_tokens,
             reasoning_efforts=merged.reasoning_efforts or layer.reasoning_efforts,
             default_reasoning_effort=(

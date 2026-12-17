@@ -23,6 +23,7 @@
 | 字段 | 含义 |
 | --- | --- |
 | `context_window` | 上下文窗口（token） |
+| `compaction_window` | 压缩压力窗口（token）：真实窗口很大、但长上下文质量会下降时的保守压缩阈值；`None` = 跟 `context_window` 一致 |
 | `max_output_tokens` | 最大输出（token） |
 | `reasoning_efforts` | 支持的思考强度档位，从低到高 |
 | `default_reasoning_effort` | 厂商默认档位（只展示，不主动发） |
@@ -155,3 +156,27 @@ python3 scripts/probe-model-caps.py --config /app/config --secrets /data/secrets
 - 智谱：5.4 / 5.3 / 5.3-Flash / 5.3-FlashX / 5.2 为 1M/128K；5.1 / 4.7 /
   4.7-Flash / 5 / 5-Turbo / 5v-Turbo 为 200K/128K；4.5 全家 128K（4.5-Flash
   96K）；4.6V-Flash 128K/32K；4-Flash 128K/16K；4-Long 1M/4K。
+
+### 压缩压力窗口（`compaction_window`）
+
+`context_window` 是「模型最多能装多少」，`compaction_window` 是「我们希望在
+多大时开始压缩」。两者分开是因为**能装下不等于长上下文质量不下降**：
+线上会话 `sess_6919fb7f6a884494`（方舟 `deepseek-v4-1-flash-261017`）在
+156,701 token、633 条历史时仍没有触发压缩，随后连续 13 轮以「现在……：」
+这种计划句收尾、一次工具调用都没有。回看同一模型的旧会话
+`sess_509af3f49a2845b8`：128K 兜底窗口，116,857 token 时压缩了一次
+（116,857 → 85,819，丢 132 条），之后正常收尾。
+
+所以 flash 类长窗口模型在表里显式登记 `compaction_window = 131072`：
+真实窗口仍是 1M，但压缩按 128K 算（压力阈值 0.75 × 128K = 96K）。
+pro / 非 flash 型号不登记，保持「窗口多大就按多大压」的旧行为。
+
+优先级（`plugins/context_compaction` 的 `_resolve_window`）：
+
+1. 插件配置里的 `context_windows`（人工覆盖，最高）
+2. 能力表里的 `compaction_window`（来源记为 `caps.compaction`）
+3. 能力表里的 `context_window`（来源记为 `caps`）
+4. 模型目录 / 兜底值（来源 `catalog` / `fallback`）
+
+`compaction_window` 写大于 `context_window` 时按 `context_window` 收敛；
+`models.yaml` 的 `model_caps` 段可以按型号覆盖，写法与 `context_window` 相同。

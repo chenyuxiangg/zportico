@@ -441,6 +441,8 @@ export interface CatalogModel {
   /** true = 免费档，false = 收费，null = 未知 */
   free: boolean | null
   context_window: number | null
+  /** 压缩压力窗口：真实窗口很大时的保守压缩阈值；null = 跟 context_window 一致。 */
+  compaction_window?: number | null
   max_output_tokens: number | null
   capabilities: string[]
   /** 思考强度档位（低→高）；空 = 该型号不支持档位。 */

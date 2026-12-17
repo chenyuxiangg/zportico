@@ -88,6 +88,9 @@ class Usage(BaseModel):
 
 class ModelCaps(BaseModel):
     context_window: int | None = None
+    #: 压缩压力窗口（token）：模型真实窗口很大、但长上下文质量会下降时，
+    #: 压缩按这个更小的窗口算；None = 跟 context_window 一致。
+    compaction_window: int | None = None
     max_output_tokens: int | None = None
     streaming: bool = True
     tools: bool = False

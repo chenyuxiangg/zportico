@@ -44,7 +44,35 @@ def test_lookup_strips_snapshot_suffix() -> None:
     cap = lookup_capability("volcengine", "deepseek-v4-1-flash-261017")
     assert cap is not None
     assert cap.context_window == 1_048_576
+    assert cap.compaction_window == 131_072
     assert cap.reasoning_efforts == ("low", "high", "max")
+
+
+def test_flash_models_use_a_conservative_compaction_window() -> None:
+    """flash 类长窗口模型：真实窗口 1M，压缩按 128K 算。"""
+    for provider, model in (
+        ("volcengine", "deepseek-v4-1-flash-261017"),
+        ("volcengine", "deepseek-v4-flash"),
+        ("minimax", "DeepSeek-Flash"),
+        ("deepseek", "deepseek-flash"),
+        ("zhipu", "glm-5.3-flash"),
+    ):
+        cap = lookup_capability(provider, model)
+        assert cap is not None, model
+        assert cap.context_window is not None and cap.context_window > 131_072, model
+        assert cap.compaction_window == 131_072, model
+
+
+def test_pro_models_keep_the_full_context_window_for_compaction() -> None:
+    """pro / 非 flash 型号不登记压缩窗口，保持「窗口多大就按多大压」。"""
+    for provider, model in (
+        ("volcengine", "deepseek-v4-pro"),
+        ("deepseek", "deepseek-v4-pro"),
+        ("minimax", "MiniMax-M4"),
+    ):
+        cap = lookup_capability(provider, model)
+        assert cap is not None, model
+        assert cap.compaction_window is None, model
 
 
 def test_lookup_normalizes_provider_alias() -> None:
@@ -139,23 +167,33 @@ def test_vendor_payload_translates_levels_and_off() -> None:
 def test_capability_from_caps_reads_deployment_caps() -> None:
     caps = ModelCaps(
         context_window=1000,
+        compaction_window=900,
         reasoning_efforts=["low", "high"],
         thinking=THINKING_OPTIONAL,
         capability_source="vendor",
     )
     cap = capability_from_caps(caps)
     assert cap is not None
+    assert cap.compaction_window == 900
     assert cap.reasoning_efforts == ("low", "high")
     assert cap.can_disable_thinking is True
     assert cap.source == "vendor"
     assert capability_from_caps(None) is None
     assert capability_from_caps(ModelCaps()) is None
+    assert capability_from_caps(ModelCaps(compaction_window=131_072)) is not None
 
 
 def test_parse_override_validates_fields() -> None:
     """models.yaml 的覆盖段写错要当场报错，别静默生效。"""
     with pytest.raises(ValueError, match="context_window"):
         parse_override("zhipu/glm-5.4", {"context_window": 0})
+    with pytest.raises(ValueError, match="compaction_window"):
+        parse_override("zhipu/glm-5.4", {"compaction_window": 0})
+    with pytest.raises(ValueError, match="不能大于 context_window"):
+        parse_override(
+            "zhipu/glm-5.4",
+            {"context_window": 1000, "compaction_window": 2000},
+        )
     with pytest.raises(ValueError, match="thinking"):
         parse_override("zhipu/glm-5.4", {"thinking": "sometimes"})
     with pytest.raises(ValueError, match="不在档位列表里"):
@@ -171,23 +209,31 @@ def test_parse_override_accepts_valid_entry() -> None:
         "zhipu/glm-5.4",
         {
             "context_window": 1_000_000,
+            "compaction_window": 131_072,
             "reasoning_efforts": ["max", "high"],
             "default_reasoning_effort": "high",
             "thinking": THINKING_ALWAYS,
         },
     )
     assert cap.context_window == 1_000_000
+    assert cap.compaction_window == 131_072
     assert cap.reasoning_efforts == ("max", "high")
     assert cap.default_reasoning_effort == "high"
 
 
 def test_merge_prefers_the_first_layer_that_has_a_value() -> None:
     """显式配置压过内置表：靠前的层优先。"""
-    explicit = ModelCapability(context_window=131_072, source="config")
-    builtin = ModelCapability(context_window=1_048_576, source="vendor")
+    explicit = ModelCapability(
+        context_window=131_072, compaction_window=65_536, source="config"
+    )
+    builtin = ModelCapability(
+        context_window=1_048_576, compaction_window=131_072, source="vendor"
+    )
     merged = merge_capabilities(explicit, builtin)
     assert merged.context_window == 131_072
+    assert merged.compaction_window == 65_536
     assert merged.source == "config"
     # 内置表里显式配置没写的字段要能顶上。
-    merged = merge_capabilities(explicit, builtin)
+    merged = merge_capabilities(ModelCapability(context_window=131_072), builtin)
     assert merged.max_output_tokens == builtin.max_output_tokens
+    assert merged.compaction_window == 131_072

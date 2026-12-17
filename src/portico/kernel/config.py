@@ -125,6 +125,9 @@ class AgentConfig(BaseModel):
     #: 连续多少个回合没有进度就按 finish_reason=stalled 收尾并输出进度报告；
     #: 0 = 只提醒不停止。默认 24 回合（再给 12 回合机会）。
     stall_stop_rounds: int = 24
+    #: 模型没有工具调用就收尾、但会话 todo 还有未完成项时，自动追加一条
+    #: 「未完成提醒」并继续同一 turn 的最大次数；0 = 关闭。默认 8 次。
+    auto_continue_rounds: int = 8
     #: 进程重启后对中断轮的处理：off（只对账）/ ask（默认，等用户继续）/
     #: resume（自动排一条续跑消息，等价 DSH 的 session-auto-resume）。
     auto_resume: Literal["off", "ask", "resume"] = "ask"

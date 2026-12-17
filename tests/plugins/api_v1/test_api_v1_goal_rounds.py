@@ -104,6 +104,14 @@ def _user_texts(request: Any) -> list[str]:
     ]
 
 
+def _role_texts(request: Any, role: str) -> list[str]:
+    return [
+        "".join(part.text or "" for part in item.content)
+        for item in request.items
+        if item.type == "message" and item.role == role
+    ]
+
+
 async def _ask(http: httpx.AsyncClient, session_id: str) -> list[dict[str, Any]]:
     response = await http.post(
         "/api/v1/chat/stream", json={"session_id": session_id, "items": USER_ITEMS}
@@ -216,6 +224,71 @@ async def test_model_can_complete_goal_in_a_goal_round(client):
     updated = state.get_goal(session["id"])
     assert updated is not None and updated.phase == "complete"
     assert state.is_armed(session["id"]) is False
+
+
+async def test_unfinished_todo_continues_after_text_only_stop(client):
+    """没有 goal 时，todo 未完成也能把模型从纯文字收尾拉回来。"""
+    http, harness = client
+    llm = harness.fake_llm
+    todo = {"id": "a", "content": "完成阶段 4", "status": "in_progress"}
+    llm.scripts = [
+        tool_call_script("t1", "todo_write", {"todos": [todo]}),
+        text_script("先停一下。"),
+        tool_call_script(
+            "t2",
+            "todo_write",
+            {"todos": [{**todo, "status": "completed"}]},
+        ),
+        text_script("完成了。"),
+    ]
+
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    await _ask(http, session["id"])
+
+    assert llm.rounds == 4
+    # 第二次模型请求（index 2）应当是「文本 stop」之后被未完成提醒拉回的那一轮。
+    system_texts = _role_texts(llm.requests[2], "system")
+    assert any("未完成提醒" in text for text in system_texts)
+    assert any("完成阶段 4" in text for text in system_texts)
+
+
+async def test_no_unfinished_todo_does_not_continue(client):
+    """todo 都完成（或没有 todo）时，纯文字收尾照旧结束，不额外续行。"""
+    http, harness = client
+    llm = harness.fake_llm
+    llm.scripts = [
+        tool_call_script("t1", "echo", {"text": "a"}),
+        text_script("完成了。"),
+    ]
+
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    await _ask(http, session["id"])
+
+    assert llm.rounds == 2
+    for request in llm.requests:
+        assert not any("未完成提醒" in text for text in _role_texts(request, "system"))
+
+
+async def test_unfinished_continue_respects_the_limit(client):
+    """连续纯文字收尾达到 auto_continue_rounds 后不再续行。"""
+    http, harness = client
+    llm = harness.fake_llm
+    harness.kernel.config.agent.auto_continue_rounds = 1
+    llm.scripts = [
+        tool_call_script(
+            "t1",
+            "todo_write",
+            {"todos": [{"id": "a", "content": "还没做完", "status": "in_progress"}]},
+        ),
+        text_script("第一次停。"),
+        text_script("第二次停。"),
+    ]
+
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    await _ask(http, session["id"])
+
+    # 1 轮工具 + 1 次自动续行 + 最后一轮达到上限后收尾。
+    assert llm.rounds == 3
 
 
 async def test_model_can_create_goal_from_a_human_turn(client):
