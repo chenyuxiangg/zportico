@@ -379,6 +379,10 @@ export const api = {
   getGoal: (id: string) =>
     request<import('./types').GoalResponse>(`/sessions/${encodeURIComponent(id)}/goal`),
 
+  /** 当前会话任务树。 */
+  getTodos: (id: string) =>
+    request<import('./types').TodosResponse>(`/sessions/${encodeURIComponent(id)}/todos`),
+
   /** 人工控制 goal：create / resume / pause / clear。 */
   goalAction: (
     id: string,

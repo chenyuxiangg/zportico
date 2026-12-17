@@ -81,6 +81,77 @@ async def test_todo_write_rejects_duplicate_ids(tmp_path: Path):
         await harness.stop()
 
 
+async def test_todo_write_builds_and_renders_a_task_tree(tmp_path: Path):
+    harness = await _boot(tmp_path)
+    try:
+        runtime = harness.kernel.capabilities.require("tool_runtime")
+        call = ToolCall(
+            call_id="tree",
+            name="todo_write",
+            arguments={
+                "todos": [
+                    {"id": "phase4", "content": "阶段 4：收件箱", "status": "in_progress"},
+                    {
+                        "id": "4a",
+                        "content": "列表与未读数",
+                        "status": "completed",
+                        "parent_id": "phase4",
+                    },
+                    {
+                        "id": "4b",
+                        "content": "批量操作",
+                        "status": "pending",
+                        "parent_id": "phase4",
+                        "weight": 2,
+                    },
+                ]
+            },
+        )
+        result = await runtime.execute(call, session_id="s1", context={"session_id": "s1"})
+        assert result.status == "ok"
+        state = harness.kernel.capabilities.require("agent_state")
+        items = state.list_todos("s1")
+        assert [item.id for item in items] == ["phase4", "4a", "4b"]
+        assert items[1].parent_id == "phase4"
+        assert items[2].weight == 2
+        rendered = state.render_todos("s1")
+        assert "## Current todos (1/3 completed)" in rendered
+        assert "  - [x] 列表与未读数" in rendered
+        assert "  - [ ] 批量操作" in rendered
+    finally:
+        await harness.stop()
+
+
+async def test_todo_tree_rejects_missing_parent_and_cycles(tmp_path: Path):
+    harness = await _boot(tmp_path)
+    try:
+        runtime = harness.kernel.capabilities.require("tool_runtime")
+
+        async def write(todos: list[dict]):
+            return await runtime.execute(
+                ToolCall(call_id="bad-tree", name="todo_write", arguments={"todos": todos}),
+                session_id="s1",
+                context={"session_id": "s1"},
+            )
+
+        missing = await write(
+            [{"id": "a", "content": "child", "status": "pending", "parent_id": "missing"}]
+        )
+        assert missing.status == "error"
+        assert "父任务" in missing.output
+
+        cycle = await write(
+            [
+                {"id": "a", "content": "a", "status": "pending", "parent_id": "b"},
+                {"id": "b", "content": "b", "status": "pending", "parent_id": "a"},
+            ]
+        )
+        assert cycle.status == "error"
+        assert "环" in cycle.output
+    finally:
+        await harness.stop()
+
+
 async def test_goal_tools_lifecycle_and_prompt(tmp_path: Path):
     harness = await _boot(tmp_path)
     try:

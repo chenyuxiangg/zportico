@@ -44,10 +44,11 @@ class RecordingLLM(FakeLLMProvider):
 
 
 def test_sections_have_dsh_style_order_and_names():
-    blocks = build_system_blocks(workspace="/tmp/demo", tools=["read", "edit"])
+    blocks = build_system_blocks(workspace="/tmp/demo", tools=["read", "edit", "todo_write"])
     names = [block.name for block in blocks]
     assert names[0] == "harness:identity"
     assert names[1] == "deployment:persona-prefix"
+    assert "task:planning" in names
     assert "tool:read" in names and "tool:edit" in names
     orders = [(block.order, block.name) for block in blocks]
     assert orders == sorted(orders)

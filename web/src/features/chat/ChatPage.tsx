@@ -33,6 +33,7 @@ import {
 } from './attachments'
 import { AutoResumeCard } from './AutoResumeCard'
 import { Composer } from './Composer'
+import { TaskTreePanel } from './TaskTreePanel'
 import { GraphPanel } from './GraphPanel'
 import { TrajectoryView } from './TrajectoryView'
 import { MessageList } from './MessageList'
@@ -170,6 +171,13 @@ export function ChatPage() {
     queryFn: () => api.getGoal(activeSessionId ?? ''),
     enabled: Boolean(activeSessionId),
     refetchInterval: 5_000,
+    retry: false,
+  })
+  const todoQuery = useQuery({
+    queryKey: ['todos', activeSessionId],
+    queryFn: () => api.getTodos(activeSessionId ?? ''),
+    enabled: Boolean(activeSessionId),
+    refetchInterval: 3_000,
     retry: false,
   })
   const workspacesQuery = useQuery({
@@ -1476,6 +1484,7 @@ export function ChatPage() {
             )}
 
             <div className="ade-safe-bottom">
+              <TaskTreePanel items={todoQuery.data?.items ?? []} />
               <Composer
                 value={draft}
               onChange={(value) => setDraft(activeSessionId, value)}

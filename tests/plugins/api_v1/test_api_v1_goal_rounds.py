@@ -341,6 +341,37 @@ async def test_goal_api_create(client):
     assert created["armed"] is True
 
 
+async def test_todos_api_returns_the_task_tree(client):
+    http, harness = client
+    llm = harness.fake_llm
+    llm.scripts = [
+        tool_call_script(
+            "t1",
+            "todo_write",
+            {
+                "todos": [
+                    {"id": "p", "content": "阶段 4", "status": "in_progress"},
+                    {
+                        "id": "c",
+                        "content": "收件箱列表",
+                        "status": "completed",
+                        "parent_id": "p",
+                    },
+                ]
+            },
+        ),
+        text_script("计划已保存。"),
+    ]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    await _ask(http, session["id"])
+
+    response = await http.get(f"/api/v1/sessions/{session['id']}/todos")
+    assert response.status_code == 200
+    items = response.json()["items"]
+    assert [item["id"] for item in items] == ["p", "c"]
+    assert items[1]["parent_id"] == "p"
+
+
 async def test_degenerate_colon_output_stops_the_turn(client):
     """模型连续吐冒号时，管线直接失败收口，不再把它喂进下一轮。"""
     http, harness = client

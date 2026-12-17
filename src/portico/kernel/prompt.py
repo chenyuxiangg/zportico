@@ -29,6 +29,7 @@ INSTRUCTION_MAX_BYTES = 65536
 ORDER_IDENTITY = -1000
 ORDER_PERSONA = 0
 ORDER_BEHAVIOR = 500
+ORDER_TASK_PLANNING = 600
 ORDER_RUNTIME_CONTEXT = 9000
 ORDER_TOOL_BASE = 1000
 ORDER_HARNESS_SOURCE = 10000
@@ -118,7 +119,10 @@ def build_behavior_block() -> SystemBlock:
         ORDER_BEHAVIOR,
         (
             "Work like a careful senior engineer. Inspect the relevant files before editing; "
-            "for multi-step work, state a short plan, keep it current with todo_write, and use job_start "
+            "for substantive multi-step work, first split the objective into a task tree with "
+            "todo_write: group work by deliverable, create top-level tasks and checkable child "
+            "tasks with parent_id, keep one leaf in_progress at a time, and update statuses as "
+            "you go. Do not flatten a large task into one long flat list. Use job_start "
             "for long-running commands (poll job_output instead of busy-looping), and subagent/workflow "
             "for independent read-only research. Use the fewest tools "
             "needed, read each result, and do not repeat an identical failing call. Ask the user "
@@ -132,6 +136,22 @@ def build_behavior_block() -> SystemBlock:
             "already have in context. When the user asks for an objective that needs many rounds, "
             "create a goal with create_goal, keep its id/revision for update_goal, and mark it "
             "complete only with verified evidence."
+        ),
+    )
+
+
+def build_task_planning_block() -> SystemBlock:
+    """对齐 DSH Timeline 的任务树指导：先拆分，再执行。"""
+    return _section(
+        "task:planning",
+        ORDER_TASK_PLANNING,
+        (
+            "## Task planning\n"
+            "Before substantive multi-step work, split the objective into a task tree with "
+            "todo_write. Group work by deliverable; create a few top-level tasks and checkable "
+            "child tasks with parent_id, not one long flat list. Keep completed work, mark one "
+            "leaf in_progress at a time, update the tree at meaningful checkpoints, and re-split "
+            "when scope changes."
         ),
     )
 
@@ -166,8 +186,10 @@ def build_system_blocks(
         build_identity_block(),
         build_persona_block(now=now),
         build_behavior_block(),
-        *build_tool_blocks(tools),
     ]
+    if not tools or "todo_write" in tools:
+        blocks.append(build_task_planning_block())
+    blocks.extend(build_tool_blocks(tools))
     blocks.append(
         _section(
             "harness:source",

@@ -1175,6 +1175,18 @@ class GoalActionRequest(BaseModel):
     max_goal_rounds: int | None = None
 
 
+class TodoOut(BaseModel):
+    id: str
+    content: str
+    status: str
+    parent_id: str | None = None
+    weight: float = 1.0
+
+
+class TodosOut(BaseModel):
+    items: list[TodoOut] = Field(default_factory=list)
+
+
 class VendorsUpdate(BaseModel):
     """整体替换厂商表。字段合法性由内核写入器校验。"""
 
@@ -3460,6 +3472,25 @@ class Plugin(PluginBase):
                 "goal": goal.model_dump() if goal is not None else None,
                 "armed": bool(state.is_armed(session_id)) if state is not None else False,
             }
+
+        @router.get(
+            "/sessions/{session_id}/todos",
+            response_model=TodosOut,
+            summary="当前会话任务树",
+            responses=ERROR_RESPONSES,
+        )
+        async def get_todos(request: Request, session_id: str) -> dict[str, Any]:
+            del request
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            state = self._ctx.capabilities.get("agent_state")
+            if state is None:
+                raise GatewayError(
+                    "agent state 插件未启用，无法读取任务树",
+                    code="not_implemented",
+                    status=501,
+                )
+            return {"items": [todo.model_dump() for todo in state.list_todos(session_id)]}
 
         @router.post(
             "/sessions/{session_id}/goal",
