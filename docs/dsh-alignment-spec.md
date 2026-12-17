@@ -350,3 +350,68 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
 7. **没做：用户消息的 rpcId 幂等**（重试按 `requestId` 判重、已提交直接返回原接受结果）。
    `ChatRequest` 现在没有幂等标识，重发会多落一条用户消息。要判重就得有独立的
    「已提交请求」存储，留给阶段 5 的事件库一起做（事件日志天然能按 rpcId 查重）。
+
+---
+
+## 12. 阶段 5 实现记录（会话事件库 + 派生历史 + 单写者 + rpcId 幂等）
+
+阶段 5 = 判据 12（派生重建与容错）、13（每会话单写者）、14（迁移可逆），
+外加阶段 3 遗留的 rpcId 幂等。落地时的取舍：
+
+1. **另起 `session_log_events`，不复用 `session_events`**。两张表的 seq 语义不同：
+   `session_events.seq` 是轮内序号（还混用负数与偏移基数）、`stream_seq` 是同步游标，
+   日志要的是「会话内严格递增的 `log_seq`」。挤进一张表会逼着所有读取方按 `type`
+   猜该用哪列排序，而且 `session_events` 的「未知类型拒绝整份日志」规则会把流式增量
+   也拖进判定。分工是：`session_events` 管同步/回放/轨迹（不动），
+   `session_log_events` 管模型历史。
+2. **`messages` 降级为派生投影，但表名与读取点不改**。写入路径只有 `add_item` 一处，
+   改它「先追加日志、再物化一行」即可；约 20 处读取点（分页、回放、`failure_replay`、
+   历史拼装）继续读 `messages`，语义不变。这样「一份真源」达成了，而没有为了纯粹
+   去动 20 个调用点冒回归风险。`rebuild_messages()` 能随时把投影按日志全量重算，
+   并有 `derived_state.version` 版本戳。
+3. **派生器版本戳放在 `derived_state` 而不是 schema 版本里**。它描述的是**派生结果**
+   的格式：换一版 `derive_messages` 就要重建一次，DDL 可以完全不变。版本不符或缺失
+   → 打开后删除重建（判据 12）；`_derive()` 对单条坏事件只记日志并跳过，绝不抛异常
+   让追加失败（判据 12 的后半句）。
+4. **升级路径不依赖手工脚本**。`setup()` 里的 `_bootstrap_derived()` 会逐会话检查：
+   有 `messages` 没有日志 → 先按 `scripts/migrate-session-log.py` 同一套规则回填成
+   事件，再重建；有新库 → 什么都不做；版本不符 → 重建。所以老库直接升级也能用，
+   脚本只是「停服窗口里想一次做完」的加速通道。
+5. **写者租约是库级的，不是进程内的**。`ConcurrencyGate` 只保证「同一会话只允许
+   一个生成」；`session_writers` 表 + `SessionLog.lease()` 把这条不变量落到库里：
+   第二个写者拿到 `WriterConflict` 而不是静默乱序（判据 13）。租约 30 分钟过期，
+   进程崩溃后可被接管；同 owner 可重入（整轮持锁期间逐条落库不会自撞），
+   异常路径也释放（`finally`）。
+6. **rpcId 幂等落在日志上**。`ChatRequest.metadata.rpc_id` 由客户端给；
+   `session_log_events.rpc_id` 有唯一索引兜住重复。重试时 `_prepare_turn` 查回原事件，
+   **跳过用户消息落库**并沿用原 `turn_id`，`submitted_requests` 记住原接受结果。
+   不带 `rpc_id` 的请求行为完全不变（幂等是可选增强）。
+7. **迁移可逆（判据 14）**：`scripts/migrate-session-log.py forward|backward`。
+   两个方向都只搬运既有字段（`content_json` / `meta_json` / `usage_json` / `created_at`
+   原样保留，不补默认值），因此往返后 `messages` 每一列字节一致——用例
+   `test_migration_roundtrip_is_byte_identical` 逐列比对。
+8. **未知事件类型拒绝整份日志**（对齐 DSH）：`CORE_EVENT_TYPES` 白名单之外的类型，
+   除非载荷带 `ignorable: true`，否则 `events()` 抛 `UnknownEventType` 并带出错
+   `log_seq`。
+
+### 测试
+
+| 文件 | 用例数 | 覆盖 |
+|---|---|---|
+| `tests/plugins/api_v1/test_api_v1_session_log.py` | 21 | 派生/投影一致、版本重建、坏事件跳行、单写者（含重入与过期接管）、未知事件类型、rpcId 幂等、迁移往返字节一致（判据 12/13/14） |
+| `tests/plugins/api_v1/test_api_v1_rpc_idempotency.py` | 4 | 同 rpcId 重试不重复落库、不同 rpcId 各落一条、无 rpcId 行为不变 |
+| `tests/plugins/api_v1/test_api_v1_log_bootstrap.py` | 2 | 老库升级自动回填日志并重建、版本过期启动即重建 |
+
+后端 `pytest` 1035 passed（基线 1010 + 新增 25），`ruff check` 全通过。
+
+### 仍然没做的（阶段 4、6 及本阶段的已知缺口）
+
+- **阶段 4（判据 9、10）未开工**：`approval/asked` 事件还没有真正发出（只在日志层
+  白名单里占位）；`_Turn` 仍是内存 dataclass，审批挂起仍靠 `tool_decisions` +
+  `tool_resume` 重发请求续跑；没有 `pre-step` 决策点，也没有「轮次边界原子领取
+  全部 next-step」。
+- **阶段 6 前端对齐只做了一部分**：`syncFold` 已含 `agent/inbox/*`、收件箱文案已改，
+  但「状态四字段」「按 role 归账的气泡降级」「`next_step → next_turn` 降级」还没做。
+- **`session_inbox` 旧表仍未 DROP**（阶段 2 的取舍，为回滚安全）。
+- **投影每次变更全量重放**（阶段 2 的取舍，量级几十条，未做增量折叠）。
+- **本批未合并、未推送、未发布**，线上仍是 0.1.93 的旧行为。

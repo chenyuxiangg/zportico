@@ -22,7 +22,7 @@ import shutil
 import signal
 import sqlite3
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from datetime import UTC, datetime
@@ -54,7 +54,7 @@ from portico_api_v1_inbox import (
     SessionInbox,
 )
 from portico_api_v1_inbox import Claim as InboxClaimBatch
-from portico_api_v1_store import SessionStore, new_id, utcnow_iso
+from portico_api_v1_store import STATE_TURN, SessionStore, new_id, utcnow_iso
 from portico_api_v1_trace import header_digest, is_slim, slim_request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from starlette.exceptions import HTTPException
@@ -1983,6 +1983,14 @@ class Plugin(PluginBase):
                 LOGGER.info("收件箱旧表存量行已转成事件：%s 条", migrated)
         # 进程重启：领取它们的轮次已经不存在了，已领取未落定的条目放回 next-turn 队首。
         self._recover_inbox_claims()
+        # 派生投影（阶段 5）：`messages` 由会话日志重建。旧库升级上来时既没有
+        # 日志也没有版本戳，这里把存量 messages 行补成日志事件再重建——
+        # 派生器版本不符时同样走这条路径（判据 12）。启动期出错只记日志：
+        # 不能因为一个坏会话让整个网关起不来。
+        try:
+            self._bootstrap_derived()
+        except Exception:  # noqa: BLE001 - 启动期兜底，但不能静默
+            LOGGER.exception("启动期派生投影对齐失败")
         # 附件：库里只存元数据，字节落在 storage.files 下（不进 content_json）。
         self._attachments = AttachmentStore(conn, ctx.storage.files_dir())
         # 所有写入路径（事件、消息）都从这里广播，不需要逐个改调用点。
@@ -2231,6 +2239,119 @@ class Plugin(PluginBase):
             self.inbox.settle(session_id, claim_id, reason=f"stop_discarded:{reason}")
             return
         self.inbox.release(session_id, claim_id, reason=reason)
+
+    @contextlib.contextmanager
+    def _writer_lease(self, session_id: str) -> Iterator[str]:
+        """在一轮生成期间持有会话写租约（判据 13：每会话单写者）。
+
+        `ConcurrencyGate` 只保证「同一会话只允许一个生成」这一进程内语义；
+        写租约是**库级**的——即使将来多进程部署，第二个写者也会被拒绝而不是
+        静默乱序。租约随 with 块释放，进程崩溃则由过期时间接管。
+        """
+        with self.store.log.lease(session_id) as owner:
+            yield owner
+
+    def _bootstrap_derived(self) -> None:
+        """启动期把派生投影对齐到会话日志（阶段 5 的升级路径）。
+
+        三种情况：
+        * 新库：没有会话，什么也不做；
+        * 老库升级上来：`messages` 有行但没有日志——把存量行补成日志事件
+          （与 `scripts/migrate-session-log.py forward` 同一套规则），再重建；
+        * 派生器版本变了：版本戳不符，直接重建（判据 12）。
+        """
+        if self._store is None:
+            return
+        store = self._store
+        sessions = [
+            row["id"] for row in store._conn.execute("SELECT id FROM sessions").fetchall()
+        ]
+        if not sessions:
+            return
+        backfilled = 0
+        for session_id in sessions:
+            # 有派生消息但没日志 = 老库升级（或日志被清空过）：先补日志。
+            has_log = store._conn.execute(
+                "SELECT 1 FROM session_log_events WHERE session_id = ? LIMIT 1", (session_id,)
+            ).fetchone()
+            has_messages = store._conn.execute(
+                "SELECT 1 FROM messages WHERE session_id = ? LIMIT 1", (session_id,)
+            ).fetchone()
+            if has_messages and not has_log:
+                backfilled += self._backfill_log_from_messages(session_id)
+            if store.log.needs_rebuild(session_id):
+                store.rebuild_messages(session_id)
+        if backfilled:
+            LOGGER.info("会话日志回填：%s 条存量消息已转成日志事件", backfilled)
+
+    def _backfill_log_from_messages(self, session_id: str) -> int:
+        """把某会话存量 `messages` 行补成日志事件；返回条数。
+
+        规则与 `scripts/migrate-session-log.py` 的 `_row_payload` 保持一致，
+        保证「先升级再用脚本迁移」与「脚本先迁移」得到同样的日志。
+        """
+        store = self._store
+        if store is None:
+            return 0
+        rows = store._conn.execute(
+            "SELECT id, session_id, parent_id, role, content_json, usage_json, status,"
+            " created_at, item_type, meta_json, seq, turn_id FROM messages"
+            " WHERE session_id = ? ORDER BY seq ASC, id ASC",
+            (session_id,),
+        ).fetchall()
+        moved = 0
+        with store._conn:
+            for row in rows:
+                item_type = row["item_type"] or "message"
+                role = row["role"]
+                meta = json.loads(row["meta_json"] or "{}")
+                if item_type == "function_call":
+                    etype = "tool/call"
+                elif item_type == "function_call_output":
+                    etype = "tool/result"
+                elif role == "user":
+                    etype = "user/message"
+                elif role == "system":
+                    etype = "system/message"
+                else:
+                    etype = "assistant/message"
+                payload: dict[str, Any] = {
+                    "item_id": row["id"],
+                    "role": role,
+                    "content": json.loads(row["content_json"] or "[]"),
+                    "meta": meta,
+                    "parent_id": row["parent_id"],
+                    "usage": json.loads(row["usage_json"]) if row["usage_json"] else None,
+                    "status": row["status"],
+                    "created_at": row["created_at"],
+                    "message_seq": int(row["seq"]) if row["seq"] is not None else 0,
+                }
+                if item_type in ("function_call", "function_call_output"):
+                    payload["call_id"] = meta.get("call_id")
+                    payload["name"] = meta.get("name")
+                    payload["arguments"] = meta.get("arguments")
+                    if item_type == "function_call_output":
+                        if meta.get("vendor") is not None:
+                            payload["vendor"] = meta["vendor"]
+                        content = json.loads(row["content_json"] or "[]")
+                        if len(content) == 1 and content[0].get("type") == "text":
+                            payload["output"] = content[0].get("text", "")
+                store._conn.execute(
+                    "INSERT INTO session_log_events"
+                    " (id, session_id, log_seq, turn_id, type, payload_json, rpc_id, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+                    (
+                        f"log_backfill_{row['id']}",
+                        session_id,
+                        store.log.next_seq(session_id),
+                        row["turn_id"] or STATE_TURN,
+                        etype,
+                        json.dumps(payload, ensure_ascii=False, default=str),
+                        row["created_at"],
+                    ),
+                )
+                moved += 1
+        return moved
 
     def _recover_inbox_claims(self) -> None:
         """进程重启：把「已领取未落定」的收件箱条目放回 next-turn 队首。
@@ -4463,16 +4584,18 @@ class Plugin(PluginBase):
         task = asyncio.current_task()
         self._running[session_id] = {"request_id": request_id, "task": task}
         try:
-            events = runtime.stream_chat(req, rc)
-            recorded = self._record_events(
-                events,
-                session_id=session_id,
-                turn_id=generation_id,
-                context=context,
-                request_id=request_id,
-            )
-            async for _chunk in recorded:
-                pass
+            # 整轮生成期间持有写租约：期间任何第二个写者都会被拒绝（判据 13）。
+            with self._writer_lease(session_id):
+                events = runtime.stream_chat(req, rc)
+                recorded = self._record_events(
+                    events,
+                    session_id=session_id,
+                    turn_id=generation_id,
+                    context=context,
+                    request_id=request_id,
+                )
+                async for _chunk in recorded:
+                    pass
         finally:
             running = self._running.get(session_id)
             if running is not None and running.get("request_id") == request_id:
@@ -4520,6 +4643,24 @@ class Plugin(PluginBase):
         """
         resolved = self._resolve_overrides(body.overrides)
         generation_id = generation_id or body.generation_id or f"{session_id}:{request_id}"
+        # rpcId 幂等（阶段 3 遗留项 ①）：客户端重试带同一个 request_id 时，不再
+        # 重复落库同一条用户消息——以前重发就会多出一条一样的 user 消息，
+        # 模型历史里出现两条重复输入。
+        #
+        # 判重依据是日志（事件日志天然能按 rpcId 查重）；已提交过就沿用原来的
+        # turn_id，并把这次请求标成 duplicate，让调用方知道「这是重试」。
+        rpc_id = str(body.metadata.get("rpc_id") or "").strip() or None
+        duplicate_of: dict[str, Any] | None = None
+        if rpc_id:
+            existing = self.store.log.find_by_rpc(session_id, rpc_id)
+            if existing is not None:
+                duplicate_of = {
+                    "rpc_id": rpc_id,
+                    "turn_id": existing["turn_id"],
+                    "accepted": self.store.log.submitted(session_id, rpc_id) or {},
+                }
+                # 重试不重新落库用户消息，也不改这一轮的标识。
+                generation_id = existing["turn_id"]
         # 历史条目（本次请求之前落库的部分）+ 本次条目。
         # 手动 /compact 的 cutoff 之前不再发送，由 summary 代表。
         compaction = self.store.get_compaction(session_id)
@@ -4552,6 +4693,9 @@ class Plugin(PluginBase):
         for item in body.items:
             if item.type == "message" and item.role == "user":
                 first_user = first_user or item
+                if duplicate_of is not None:
+                    # 重试：这条消息早就落过库了，跳过写入（幂等）。
+                    continue
                 message = self.store.add_message(
                     session_id=session_id,
                     role="user",
@@ -4559,6 +4703,7 @@ class Plugin(PluginBase):
                     parent_id=parent_id,
                     status="completed",
                     turn_id=generation_id,
+                    rpc_id=rpc_id,
                 )
                 parent_id = message["id"]
         if first_user is not None and not session.get("title"):
@@ -4752,6 +4897,8 @@ class Plugin(PluginBase):
             "message_id": self._pending[request_id]["message_id"],
             "generation_id": generation_id,
             "alias": alias or None,
+            # rpcId 幂等：非空表示这次是重试，调用方不要再落库/重复受理。
+            "duplicate_of": duplicate_of,
         }
         return session, session_id, generation_id, request_id, req, rc, context
 
@@ -4853,6 +5000,21 @@ class Plugin(PluginBase):
             resuming=resuming,
         )
         runtime = self._ctx.runtime
+        # 记下「这个 rpcId 已提交」，重试时据此判重（幂等）。只在首次受理时记，
+        # 重试直接沿用原来的 turn_id 与结果。
+        rpc_id = str(body.metadata.get("rpc_id") or "").strip() or None
+        if rpc_id and context.get("duplicate_of") is None:
+            with contextlib.suppress(Exception):
+                self.store.log.record_submitted(
+                    session_id=session_id,
+                    rpc_id=rpc_id,
+                    turn_id=generation_id,
+                    response={
+                        "accepted": True,
+                        "generation_id": generation_id,
+                        "request_id": request_id,
+                    },
+                )
         events = runtime.stream_chat(req, rc)
         recorded = self._record_events(
             events,
@@ -4904,10 +5066,15 @@ class Plugin(PluginBase):
         )
 
     async def _pump(self, run: _TurnStream, frames: Any) -> None:
-        """后台消费编码器：读者在就发，没人看就丢；落库与生成不受连接影响。"""
+        """后台消费编码器：读者在就发，没人看就丢；落库与生成不受连接影响。
+
+        整轮期间持有会话写租约（判据 13）：租约绑定到这条后台任务而不是 HTTP
+        请求——客户端断开后生成仍会跑完，租约必须跟着生成走，不能跟着连接走。
+        """
         try:
-            async for chunk in frames:
-                run.fanout(chunk)
+            with self._writer_lease(run.session_id):
+                async for chunk in frames:
+                    run.fanout(chunk)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - 生成失败已在事件流里体现，这里只记日志

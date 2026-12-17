@@ -18,6 +18,13 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from typing import Any
 
+from portico_api_v1_log import (
+    DERIVE_VERSION,
+    DERIVED_MESSAGES,
+    SessionLog,
+    _derive,
+)
+
 from portico.kernel.errors import InvalidRequest
 
 ROLES = ("system", "user", "assistant", "tool")
@@ -184,11 +191,31 @@ def _brief_value(value: Any, depth: int = 0) -> Any:
     return value
 
 
+def _event_type_for(item_type: str, role: str) -> str:
+    """条目种类 → 日志事件类型（派生历史的唯一依据）。"""
+    if item_type == "function_call":
+        return "tool/call"
+    if item_type == "function_call_output":
+        return "tool/result"
+    if role == "user":
+        return "user/message"
+    if role == "system":
+        return "system/message"
+    return "assistant/message"
+
+
+def _derive_messages(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """`derive_messages` 的带 skipped 版本（重建时要记日志）。"""
+    return _derive(events)
+
+
 class SessionStore:
     """会话与消息的读写。所有方法都是同步的，调用点不得在事务中 await。"""
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
+        #: 会话日志（真源）+ 派生（`messages` 是它的投影）。阶段 5 起历史只有一个来源。
+        self.log = SessionLog(conn)
         #: 写入后的通知钩子 `on_append(session_id)`：同步调用，实现方只许 `set()`
         #: 若干 `asyncio.Event`，绝不能 await（本类所有方法都在事务里同步执行）。
         self.on_append: Callable[[str], None] | None = None
@@ -390,12 +417,6 @@ class SessionStore:
 
     # ---------- 消息与条目 ----------
 
-    def _next_seq(self, session_id: str) -> int:
-        row = self._conn.execute(
-            "SELECT COALESCE(MAX(seq), 0) AS last FROM messages WHERE session_id = ?", (session_id,)
-        ).fetchone()
-        return int(row["last"]) + 1
-
     def add_item(
         self,
         *,
@@ -409,47 +430,146 @@ class SessionStore:
         status: str = "completed",
         message_id: str | None = None,
         turn_id: str | None = None,
+        rpc_id: str | None = None,
     ) -> dict[str, Any]:
-        """追加一条会话条目。条目种类由 `item_type` 区分（message / function_call / …）。"""
+        """追加一条会话条目。条目种类由 `item_type` 区分（message / function_call / …）。
+
+        阶段 5 起 `messages` 是**派生投影**：这里先往 `session_log_events` 追加一条
+        语义事件（唯一真源），再把它物化成一行 `messages`。读取方不用改，
+        但任何直接写 `messages` 的旁路都不再有——历史只有一个来源。
+        """
         ident = message_id or new_id("msg")
         now = utcnow_iso()
-        seq = self._next_seq(session_id)
+        resolved_role = role or "assistant"
+        event_type = _event_type_for(item_type, resolved_role)
+        payload = {
+            "item_id": ident,
+            "role": resolved_role,
+            "content": content or [],
+            "meta": meta or {},
+            "parent_id": parent_id,
+            "usage": usage,
+            "status": status,
+        }
+        if item_type in ("function_call", "function_call_output"):
+            payload["call_id"] = (meta or {}).get("call_id")
+            payload["name"] = (meta or {}).get("name")
+            payload["arguments"] = (meta or {}).get("arguments")
+            if item_type == "function_call_output":
+                vendor = (meta or {}).get("vendor")
+                if vendor is not None:
+                    payload["vendor"] = vendor
+                parts = content or []
+                if len(parts) == 1 and parts[0].get("type") == "text":
+                    payload["output"] = parts[0].get("text", "")
+
+        # 写日志（判据 13）：这次写入要在租约保护下完成。调用方（一轮生成）
+        # 通常已经持着整轮的租约，此时 `lease()` 是同 owner 重入、不重复取；
+        # 没有租约的旁路写入则在这里取一把**短租约**——别人持着就抛
+        # `WriterConflict`，不会静默乱序。租约的「查+取」在同一个事务里，
+        # 不存在先查后取的竞态。
+        # 复用当前已持有的 owner（`self.log._owner`）：整轮租约期间逐条落库时
+        # 内层取的是同一把租约，不会自撞（同 owner 重入）；没有外层租约的旁路
+        # 写入则取一把自己的短租约。
+        with self.log.lease(session_id, owner=self.log.current_owner):
+            event = self.log.append(
+                session_id=session_id,
+                turn_id=turn_id or STATE_TURN,
+                type=event_type,
+                payload=payload,
+                rpc_id=rpc_id,
+            )
+
+        entry = dict(payload)
+        entry.update(
+            {
+                "id": ident,
+                "session_id": session_id,
+                "item_type": item_type,
+                "seq": event["log_seq"],
+                "created_at": now,
+                "turn_id": turn_id,
+            }
+        )
+        self._materialize(entry)
+        self._notify(session_id)
+        return entry
+
+    def _materialize(self, entry: dict[str, Any]) -> None:
+        """把一条派生条目写进 `messages`（派生投影；可被 `rebuild_messages` 覆盖）。"""
         with self._conn:
             self._conn.execute(
-                "INSERT INTO messages"
+                "INSERT OR REPLACE INTO messages"
                 " (id, session_id, parent_id, role, content_json, usage_json, status, created_at,"
                 "  item_type, meta_json, seq, turn_id)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    ident,
-                    session_id,
-                    parent_id,
-                    role or "assistant",
-                    json.dumps(content or [], ensure_ascii=False),
-                    json.dumps(usage, ensure_ascii=False) if usage is not None else None,
-                    status,
-                    now,
-                    item_type,
-                    json.dumps(meta or {}, ensure_ascii=False),
-                    seq,
-                    turn_id,
+                    entry["id"],
+                    entry["session_id"],
+                    entry.get("parent_id"),
+                    entry.get("role") or "assistant",
+                    json.dumps(entry.get("content") or [], ensure_ascii=False),
+                    json.dumps(entry.get("usage"), ensure_ascii=False)
+                    if entry.get("usage") is not None
+                    else None,
+                    entry.get("status") or "completed",
+                    entry["created_at"],
+                    entry.get("item_type") or "message",
+                    json.dumps(entry.get("meta") or {}, ensure_ascii=False),
+                    int(entry.get("seq") or 0),
+                    entry.get("turn_id"),
                 ),
             )
-        entry = {
-            "id": ident,
-            "session_id": session_id,
-            "parent_id": parent_id,
-            "role": role or "assistant",
-            "content": content or [],
-            "usage": usage,
-            "status": status,
-            "created_at": now,
-            "item_type": item_type,
-            "seq": seq,
-            "turn_id": turn_id,
-        }
+
+    def rebuild_messages(self, session_id: str) -> int:
+        """按日志全量重建 `messages` 派生投影，返回行数。
+
+        派生器版本不符或投影缺失时由 `ensure_derived` 触发（判据 12）。
+        派生失败只跳行，不会因为一条坏事件让整个会话不可用。
+        """
+        events = self.log.events(session_id)
+        messages, skipped = _derive_messages(events)
+        with self._conn:
+            self._conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            for message in messages:
+                message["session_id"] = session_id
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO messages"
+                    " (id, session_id, parent_id, role, content_json, usage_json, status,"
+                    "  created_at, item_type, meta_json, seq, turn_id)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        message["id"],
+                        session_id,
+                        message.get("parent_id"),
+                        message.get("role") or "assistant",
+                        json.dumps(message.get("content") or [], ensure_ascii=False),
+                        json.dumps(message.get("usage"), ensure_ascii=False)
+                        if message.get("usage") is not None
+                        else None,
+                        message.get("status") or "completed",
+                        message.get("created_at") or utcnow_iso(),
+                        message.get("item_type") or "message",
+                        json.dumps(message.get("meta") or {}, ensure_ascii=False),
+                        int(message.get("seq") or 0),
+                        message.get("turn_id"),
+                    ),
+                )
+        self.log.mark_derived(
+            session_id=session_id,
+            name=DERIVED_MESSAGES,
+            version=DERIVE_VERSION,
+            row_count=len(messages),
+        )
+        if skipped:
+            LOGGER.warning("会话 %s 重建派生投影时跳过 %s 条坏事件", session_id, len(skipped))
         self._notify(session_id)
-        return entry
+        return len(messages)
+
+    def ensure_derived(self, session_id: str) -> None:
+        """派生投影版本不符或缺失时删除重建（判据 12）。"""
+        if self.log.needs_rebuild(session_id):
+            self.rebuild_messages(session_id)
 
     def add_message(
         self,
@@ -462,6 +582,7 @@ class SessionStore:
         status: str = "completed",
         message_id: str | None = None,
         turn_id: str | None = None,
+        rpc_id: str | None = None,
     ) -> dict[str, Any]:
         return self.add_item(
             session_id=session_id,
@@ -473,6 +594,7 @@ class SessionStore:
             status=status,
             message_id=message_id,
             turn_id=turn_id,
+            rpc_id=rpc_id,
         )
 
     def list_messages(
