@@ -54,6 +54,7 @@ from portico_api_v1_inbox import (
     SessionInbox,
 )
 from portico_api_v1_inbox import Claim as InboxClaimBatch
+from portico_api_v1_log import project_model_selection
 from portico_api_v1_store import STATE_TURN, SessionStore, new_id, utcnow_iso
 from portico_api_v1_trace import header_digest, is_slim, slim_request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
@@ -1957,6 +1958,8 @@ class Plugin(PluginBase):
         #: 会话 → 当前挂起中的轮次 id：审批事件按它归档（判据 9）。
         #: 挂起期间 turn 保持打开，所以这个映射比 `_running` 活得久。
         self._approval_turn: dict[str, str] = {}
+        #: 会话 → 还没落定的模型选择（`model/selection` 的 pending 侧）。回包后清。
+        self._model_pending: dict[str, dict[str, Any]] = {}
         #: 已落日志的审批事件 `(call_id, type, status)`：同步钩子与事件总线
         #: 双通道都会调 `_on_approval_event`，靠它做幂等（判据 9 的配对不能重复）。
         self._approval_logged: set[tuple[str, str, str]] = set()
@@ -5176,6 +5179,12 @@ class Plugin(PluginBase):
                 session_id=session_id, turn_id=turn_id, seq=0, type="turn.context", payload=payload
             )
             self._trace_note(session_id, bounds[0] if bounds else None, row)
+            self._record_model_selection(
+                session_id=session_id,
+                turn_id=turn_id,
+                context=context,
+                request=bounds[0] if bounds else None,
+            )
             pending["context_written"] = True
             # 之前排队的 turn.start/step.start 在上下文之后补写，保持 seq 0 在最前。
             self._flush_trajectory(pending)
@@ -5185,6 +5194,9 @@ class Plugin(PluginBase):
                 if not wrote_context:
                     wrote_context = True
                     write_context()
+                    # 请求真的被接住了：把这一轮的模型选择从 pending 挪到
+                    # lastUsed（对齐 DSH 的「匹配请求头清 pending」）。
+                    self._settle_model_selection(session_id)
                 ev_type = str(getattr(ev, "type", "unknown"))
                 if ev_type in ("text.delta", "reasoning.delta", "tool_call.delta"):
                     # 实时通道照常发 delta；落库只留一条无损 compact stream。
@@ -5520,6 +5532,64 @@ class Plugin(PluginBase):
             self._trace_note(session_id, bound, row)
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("写入请求留痕失败：%s", exc)
+
+    def _record_model_selection(
+        self,
+        *,
+        session_id: str,
+        turn_id: str,
+        context: dict[str, Any],
+        request: dict[str, Any] | None,
+    ) -> None:
+        """把这一轮「谁来做」记成 `model/selection`（规格 §2.3）。
+
+        只记完整选择，**不进模型历史**：它描述的是路由，不是模型看到的内容。
+        挂进会话日志而不是 `messages`，所以派生历史时天然被排除在外
+        （`derive_messages` 只认四类历史事件）。
+        """
+        try:
+            bound = request or {}
+            deployment = bound.get("deployment") or {}
+            payload = {
+                "alias": context.get("alias"),
+                "provider": deployment.get("provider") or bound.get("request_vendor"),
+                "model": bound.get("model"),
+                "deployment": deployment.get("name") or deployment.get("id"),
+                "requested_model": bound.get("requested_model"),
+                "turn_id": turn_id,
+                "status": "pending",
+            }
+            self.store.log.append(
+                session_id=session_id,
+                turn_id=turn_id,
+                type="model/selection",
+                payload=payload,
+            )
+            self._model_pending[session_id] = dict(payload)
+        except Exception as exc:  # noqa: BLE001 - 留痕失败不影响生成
+            LOGGER.warning("记录模型选择失败（%s）：%s", turn_id, exc)
+
+    def _settle_model_selection(self, session_id: str) -> None:
+        """这一轮真正发出去了：把 pending 清掉（对齐 DSH 的匹配清除）。"""
+        pending = self._model_pending.pop(session_id, None)
+        if not pending:
+            return
+        try:
+            self.store.log.append(
+                session_id=session_id,
+                turn_id=str(pending.get("turn_id") or STATE_TURN),
+                type="model/selection",
+                payload={**pending, "status": "settled"},
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("落定模型选择失败（%s）：%s", session_id, exc)
+
+    def model_selection(self, session_id: str) -> dict[str, Any]:
+        """当前模型选择投影（见 `project_model_selection`）。"""
+        try:
+            return project_model_selection(self.store.log.events(session_id))
+        except Exception:  # noqa: BLE001 - 读不到就当没有
+            return {"lastUsed": None, "pending": None}
 
     def _on_context_compacted(self, name: str, payload: dict[str, Any]) -> None:
         """收下压缩留痕：被裁掉的内容模型这一轮没看到，但用户要能查到。"""
