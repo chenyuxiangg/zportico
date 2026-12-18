@@ -359,7 +359,10 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 overflow-y-auto px-5 py-4 pb-[max(16px,env(safe-area-inset-bottom))]">
+    <div
+      data-testid="trajectory-scroll"
+      className="mx-auto flex w-full max-w-3xl min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain px-5 py-4 pb-[max(16px,env(safe-area-inset-bottom))] [&>*]:shrink-0"
+    >
       <div className="flex items-center justify-end gap-1.5 text-[10.5px] text-ink-3">
         <span
           className={`h-1.5 w-1.5 rounded-full ${live ? 'bg-ok' : 'bg-ink-3/40'}`}
