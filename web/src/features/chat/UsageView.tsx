@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
 import { formatCost, formatTokens } from '../../lib/format'
+import { contextPercent } from './usageContext'
 
 interface UsageViewProps {
   sessionId: string | null
@@ -54,10 +55,19 @@ export function UsageView({ sessionId, model }: UsageViewProps) {
     enabled: Boolean(sessionId),
     retry: false,
   })
-  const lastInput = useMemo(() => {
+  // 上下文占用：取最近一轮**最后一次上游调用**的 prompt token。
+  // 不能用这一轮的 input_tokens 合计——工具循环里每圈都会把整段历史重发一次，
+  // 求和会得出「1200%」这种没有意义的数字（线上真实案例）。
+  const lastContext = useMemo(() => {
     const items = usageQuery.data?.items ?? []
-    return items.length ? items[items.length - 1].input_tokens : 0
+    if (!items.length) return null
+    const value = items[items.length - 1].context_input_tokens
+    return typeof value === 'number' && value > 0 ? value : null
   }, [usageQuery.data])
+  const contextInfo = useMemo(
+    () => contextPercent(lastContext, contextWindow),
+    [lastContext, contextWindow],
+  )
 
   if (!sessionId) {
     return <p className="flex flex-1 items-center justify-center text-13 text-ink-3">先选一个会话。</p>
@@ -92,13 +102,13 @@ export function UsageView({ sessionId, model }: UsageViewProps) {
         <StatCell label="费用" value={formatCost(totals?.cost_usd, totals?.currency)} />
       </div>
 
-      {contextWindow && contextWindow > 0 ? (
+      {contextInfo.available ? (
         <div className="flex items-center gap-3 rounded-[var(--radius-card)] border border-line bg-surface px-3 py-2">
-          <ContextRing ratio={lastInput / contextWindow} />
+          <ContextRing ratio={contextInfo.display / 100} />
           <div className="min-w-0">
-            <p className="tnum text-13 text-ink">最近一轮上下文 {Math.round((lastInput / contextWindow) * 100)}%</p>
+            <p className="tnum text-13 text-ink">最近一轮上下文 {contextInfo.display}%</p>
             <p className="tnum text-[11px] text-ink-3">
-              {formatTokens(lastInput)} / {formatTokens(contextWindow)} tokens
+              {formatTokens(lastContext ?? 0)} / {formatTokens(contextWindow ?? 0)} tokens
             </p>
           </div>
         </div>

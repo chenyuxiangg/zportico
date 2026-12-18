@@ -194,10 +194,17 @@ export interface FileListResponse {
 /** 每轮用量（GET /sessions/{id}/usage/turns）。 */
 export interface TurnUsage {
   turn_id: string
+  /** 这一轮所有上游调用的输入之和（账单口径）；不是上下文占用。 */
   input_tokens: number
   output_tokens: number
   reasoning_tokens: number
   cached_tokens: number
+  /**
+   * 最后一次上游调用的 prompt token = 这一刻真实的上下文占用。
+   * 用 `input_tokens` 算百分比会因为工具循环里每次调用都重发整段历史而超过 100%。
+   * null/undefined = 算不出来（多轮但轨迹缺失），此时不要显示百分比。
+   */
+  context_input_tokens?: number | null
   /** 没配价格时为空：界面显示「—」，不是 0。 */
   cost_usd: number | null
   /** cost_usd 的币种；缺省按 USD。 */
