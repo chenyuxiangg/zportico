@@ -5,7 +5,8 @@
  *   ├─ 模型            ← 服务商列表 + 单张编辑器卡片；路由别名单独一页
  *   ├─ Web 搜索        ← 搜索后端、SearXNG 地址、Tavily/Serper/Brave 密钥
  *   ├─ 沙箱与 agent
- *   ├─ 技能
+ *   ├─ 技能            ← 启停 + 上传安装（.zip / SKILL.md）
+ *   ├─ MCP             ← mcp_servers.json：stdio server 与工具发现
  *   ├─ 外观
  *   └─ 高级（原文预览 + 密钥兜底管理）
  *
@@ -13,7 +14,7 @@
  * 同一时间只打开一张编辑器卡片。所有写入仍走网关的唯一写入器。
  */
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
@@ -21,16 +22,18 @@ import type { SettingsRaw, SettingsWriteResponse, VendorSetting } from '../../ap
 import { useThemeStore } from '../../lib/theme'
 import { Button } from '../../components/Button'
 import { ChevronIcon } from '../../components/icons'
+import { McpSettings } from './McpSettings'
 import { WebSearchSettings } from './WebSearchSettings'
 import { draftsFromSnapshot, emptyVendorDraft, vendorsPayload, type VendorDraft } from './settingsDraft'
 
-type Tab = 'models' | 'search' | 'sandbox' | 'skills' | 'appearance' | 'advanced'
+type Tab = 'models' | 'search' | 'sandbox' | 'skills' | 'mcp' | 'appearance' | 'advanced'
 
 const TABS: { key: Tab; label: string }[] = [
   { key: 'models', label: '模型' },
   { key: 'search', label: 'Web 搜索' },
   { key: 'sandbox', label: '沙箱与 agent' },
   { key: 'skills', label: '技能' },
+  { key: 'mcp', label: 'MCP' },
   { key: 'appearance', label: '外观' },
   { key: 'advanced', label: '高级' },
 ]
@@ -197,6 +200,8 @@ export function SettingsPage({
   const [rawOpen, setRawOpen] = useState<'config' | 'models' | null>(null)
   const [raw, setRaw] = useState<SettingsRaw | null>(null)
   const [rawError, setRawError] = useState<string | null>(null)
+  const skillFileRef = useRef<HTMLInputElement | null>(null)
+  const [skillOverwrite, setSkillOverwrite] = useState(false)
   const [secretName, setSecretName] = useState('')
   const [secretValue, setSecretValue] = useState('')
   const [agentDraft, setAgentDraft] = useState<null | {
@@ -288,6 +293,15 @@ export function SettingsPage({
 
   const catalogModels = (provider: string) =>
     (catalogQuery.data?.vendors ?? []).find((item) => item.provider === provider.trim())?.models ?? []
+
+  /** 上传技能：只选一个文件（.zip 装多个，SKILL.md 装单个），走裸流不用 multipart。 */
+  const uploadSkill = (file: File) =>
+    run(async () => {
+      const result = await api.installSkill(file, skillOverwrite)
+      await skillsQuery.refetch()
+      const replaced = result.replaced.length > 0 ? `，覆盖了 ${result.replaced.join('、')}` : ''
+      return `已安装 ${result.installed.join('、')}${replaced} → ${result.dir}`
+    })
 
   const toggleRaw = async (file: 'config' | 'models') => {
     if (rawOpen === file) {
@@ -704,6 +718,8 @@ export function SettingsPage({
               <WebSearchSettings busy={busy} run={run} describe={describe} />
             ) : null}
 
+            {tab === 'mcp' ? <McpSettings busy={busy} run={run} /> : null}
+
             {tab === 'sandbox' ? (
               <section className="flex flex-col gap-3">
                 <SectionHeader title="沙箱与 agent">
@@ -1070,7 +1086,42 @@ export function SettingsPage({
                       ? 'skills 插件未启用'
                       : 'SKILL.md · 目录注入 + 按需加载'
                   }
-                />
+                >
+                  {skillsQuery.data?.available ? (
+                    <>
+                      <input
+                        ref={skillFileRef}
+                        type="file"
+                        accept=".zip,.md"
+                        className="hidden"
+                        data-testid="skill-upload-input"
+                        onChange={(event) => {
+                          const file = event.target.files?.[0]
+                          // 清空 value：同一个文件再选一次也要触发 change
+                          event.target.value = ''
+                          if (file) uploadSkill(file)
+                        }}
+                      />
+                      <label className="flex items-center gap-1.5 text-[11px] text-ink-3">
+                        <input
+                          type="checkbox"
+                          checked={skillOverwrite}
+                          onChange={(event) => setSkillOverwrite(event.target.checked)}
+                          className="h-3.5 w-3.5 accent-[var(--ade-accent)]"
+                        />
+                        覆盖同名
+                      </label>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={busy}
+                        onClick={() => skillFileRef.current?.click()}
+                      >
+                        上传技能
+                      </Button>
+                    </>
+                  ) : null}
+                </SectionHeader>
                 {skillsQuery.isError ? (
                   <p className="text-13 text-bad">读取技能失败：{skillsQuery.error.message}</p>
                 ) : null}
@@ -1086,30 +1137,58 @@ export function SettingsPage({
                       }
                       meta={`${skill.source}${skill.license ? ` · ${skill.license}` : ''}`}
                       actions={
-                        <Button
-                          variant={skill.enabled ? 'secondary' : 'ghost'}
-                          size="sm"
-                          aria-pressed={skill.enabled}
-                          onClick={async () => {
-                            try {
-                              await api.setSkillEnabled(skill.name, !skill.enabled)
-                              await skillsQuery.refetch()
-                            } catch (err) {
-                              setError(err instanceof Error ? err.message : '切换技能失败')
-                            }
-                          }}
-                        >
-                          {skill.enabled ? '已启用' : '已停用'}
-                        </Button>
+                        <>
+                          <Button
+                            variant={skill.enabled ? 'secondary' : 'ghost'}
+                            size="sm"
+                            aria-pressed={skill.enabled}
+                            disabled={busy}
+                            onClick={async () => {
+                              try {
+                                await api.setSkillEnabled(skill.name, !skill.enabled)
+                                await skillsQuery.refetch()
+                              } catch (err) {
+                                setError(err instanceof Error ? err.message : '切换技能失败')
+                              }
+                            }}
+                          >
+                            {skill.enabled ? '已启用' : '已停用'}
+                          </Button>
+                          {skill.removable ? (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={busy}
+                              // 可访问名带技能名：页面上「删除」不止一处，只写两个字无法定位
+                              aria-label={`删除技能 ${skill.name}`}
+                              title={`删除 ${skill.path}`}
+                              onClick={() =>
+                                run(async () => {
+                                  await api.deleteSkill(skill.name)
+                                  await skillsQuery.refetch()
+                                  return `技能 ${skill.name} 已删除`
+                                })
+                              }
+                            >
+                              删除
+                            </Button>
+                          ) : null}
+                        </>
                       }
                     />
                   ))}
                   {skillsQuery.data && skillsQuery.data.items.length === 0 ? (
                     <p className="px-3 py-2 text-13 text-ink-3">
-                      没有发现技能。放到 ~/.ade/skills 或工作区 .ade/skills 下。
+                      没有发现技能。上传 .zip 或 SKILL.md，或放到 ~/.ade/skills、工作区 .ade/skills 下。
                     </p>
                   ) : null}
                 </div>
+                <p className="text-[11px] text-ink-3">
+                  上传的技能装到{' '}
+                  <span className="font-mono">{skillsQuery.data?.upload_dir || '~/.ade/skills'}</span>
+                  ：.zip 里可以是 <span className="font-mono">&lt;name&gt;/SKILL.md</span>
+                  （可多个），也可以直接给单个 SKILL.md。工作区与自带技能只读，不能删除。
+                </p>
               </section>
             ) : null}
 

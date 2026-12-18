@@ -55,6 +55,7 @@ from portico_api_v1_inbox import (
 )
 from portico_api_v1_inbox import Claim as InboxClaimBatch
 from portico_api_v1_log import project_model_selection
+from portico_api_v1_mcp import register_mcp_routes
 from portico_api_v1_store import STATE_TURN, SessionStore, new_id, utcnow_iso
 from portico_api_v1_trace import header_digest, is_slim, slim_request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
@@ -113,6 +114,9 @@ from portico.sdk import (
 PREFIX = "/api/v1"
 PLUGIN_ID = "api.v1"
 LOGGER = logging.getLogger("portico.plugin.api.v1")
+
+#: 技能包上传上限（与 skills 插件的 UPLOAD_MAX_BYTES 一致；这里先按字节短路，别读完再拒）。
+SKILL_UPLOAD_MAX_BYTES = 5 * 1024 * 1024
 
 #: 用户没管审批就发了新消息时，悬空的工具调用收口成这句话。
 DANGLING_REASON = "这次工具调用没有等到确认，已取消。"
@@ -1289,12 +1293,16 @@ class SkillOut(BaseModel):
     path: str = ""
     enabled: bool = True
     license: str = ""
+    #: 只有上传到用户目录的技能能在界面上删除 / 覆盖。
+    removable: bool = False
 
 
 class SkillListOut(BaseModel):
     items: list[SkillOut] = Field(default_factory=list)
     #: 没装 skills 插件时为 false，界面据此给出提示。
     available: bool = True
+    #: 上传落盘的目录（界面提示「放到哪了」）。
+    upload_dir: str = ""
 
 
 class SkillUpdateIn(BaseModel):
@@ -1306,6 +1314,75 @@ class SkillUpdateIn(BaseModel):
 class SkillUpdateOut(BaseModel):
     name: str
     enabled: bool
+
+
+class SkillInstallOut(BaseModel):
+    """一次上传的结果：装了什么、替换了什么、落在哪个目录。"""
+
+    installed: list[str] = Field(default_factory=list)
+    replaced: list[str] = Field(default_factory=list)
+    dir: str = ""
+
+
+class McpToolOut(BaseModel):
+    """一个 MCP server 声明的工具（注册表里的静态声明）。"""
+
+    name: str
+    description: str = ""
+    parameters: dict[str, Any] = Field(default_factory=dict)
+    prompt: str = ""
+
+
+class McpServerOut(BaseModel):
+    """注册表里的一个 server。env 只给键名与占位符，值不回显。"""
+
+    name: str
+    command: str = ""
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    url: str = ""
+    timeout_ms: int = 30_000
+    tools: list[McpToolOut] = Field(default_factory=list)
+    tool_prompts: dict[str, str] = Field(default_factory=dict)
+
+
+class McpListOut(BaseModel):
+    items: list[McpServerOut] = Field(default_factory=list)
+    #: 没装 mcp.runtime 插件时为 false。
+    available: bool = True
+    #: 注册表文件路径（界面提示「改的是哪个文件」）。
+    registry_path: str = ""
+    #: 注册表里的工具是否已进入工具表（插件未启用时为 false）。
+    tool_count: int = 0
+
+
+class McpServerIn(BaseModel):
+    """新增 / 修改一个 server；env 值写 `***` 表示沿用已保存的值。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    command: str = ""
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    url: str = ""
+    timeout_ms: int = 30_000
+    tools: list[McpToolOut] = Field(default_factory=list)
+    tool_prompts: dict[str, str] = Field(default_factory=dict)
+
+
+class McpUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    server: McpServerIn
+
+
+class McpDiscoverOut(BaseModel):
+    """`tools/list` 的结果：server 真正声明的工具。"""
+
+    name: str
+    tools: list[McpToolOut] = Field(default_factory=list)
+    #: true = 已顺手写回注册表。
+    saved: bool = False
 
 
 class AgentUpdate(BaseModel):
@@ -3039,7 +3116,63 @@ class Plugin(PluginBase):
                 if session is None:
                     raise NotFound(f"未知会话：{session_id}")
                 workspace = session.get("workspace")
-            return SkillListOut(items=[SkillOut(**item) for item in service.list(workspace)])
+            return SkillListOut(
+                items=[SkillOut(**item) for item in service.list(workspace)],
+                upload_dir=str(service.user_dir),
+            )
+
+        @router.post(
+            "/skills",
+            response_model=SkillInstallOut,
+            status_code=201,
+            summary="上传安装技能（.zip 或 SKILL.md 原始字节）",
+            responses=ERROR_RESPONSES,
+        )
+        async def install_skill(
+            request: Request,
+            overwrite: bool = Query(default=False, description="允许覆盖同名技能"),
+        ) -> SkillInstallOut:
+            # 上传会往 ~/.ade/skills 落盘，和写设置同类：只允许本机界面直接发起。
+            _require_local_origin(request)
+            service = runtime.capabilities.get(SKILLS_CAPABILITY)
+            if service is None:
+                raise InvalidRequest("skills 插件未启用。")
+            raw_name = _decode_filename(request.headers.get("x-portico-filename") or "")
+            if not raw_name:
+                raise InvalidRequest("缺少文件名（请求头 X-Portico-Filename）")
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > SKILL_UPLOAD_MAX_BYTES:
+                    raise InvalidRequest(
+                        f"技能包超过 {SKILL_UPLOAD_MAX_BYTES // 1024 // 1024} MB 上限"
+                    )
+                chunks.append(chunk)
+            try:
+                result = service.install(raw_name, b"".join(chunks), overwrite=overwrite)
+            except ValueError as exc:
+                raise InvalidRequest(str(exc)) from exc
+            return SkillInstallOut(**result)
+
+        @router.delete(
+            "/skills/{name}",
+            response_model=SkillUpdateOut,
+            summary="删除上传的技能（工作区与自带技能只读）",
+            responses=ERROR_RESPONSES,
+        )
+        async def delete_skill(request: Request, name: str) -> SkillUpdateOut:
+            _require_local_origin(request)
+            service = runtime.capabilities.get(SKILLS_CAPABILITY)
+            if service is None:
+                raise InvalidRequest("skills 插件未启用。")
+            try:
+                # 不开线程：解压/删除都是本地小文件操作，而技能启停表用的是
+                # 单线程 sqlite 连接（跨线程会 ProgrammingError）。
+                result = service.delete(name)
+            except ValueError as exc:
+                raise InvalidRequest(str(exc)) from exc
+            return SkillUpdateOut(name=str(result["name"]), enabled=False)
 
         @router.put(
             "/skills/{name}",
@@ -4465,6 +4598,7 @@ class Plugin(PluginBase):
             return UsageOut(items=summary.get("items") or [], totals=summary.get("totals") or {})
 
         register_graph_routes(router, runtime=runtime)
+        register_mcp_routes(router, runtime=runtime, require_local_origin=_require_local_origin)
         return router
 
     # ---------- 对话流 ----------

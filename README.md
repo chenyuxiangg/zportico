@@ -20,6 +20,7 @@
 - Docker：`mkdir -p config data workspaces && docker compose up -d --build`，见 [docs/docker.md](docs/docker.md)
 - CI：推送 tag 自动构建镜像并推送阿里云 ACR，见 [docs/ci.md](docs/ci.md)
 - 登录鉴权：设置 `PORTICO_AUTH_PASSWORD` 开启，见 [docs/auth.md](docs/auth.md)
+- MCP server 与技能：设置页可直接配 MCP、上传/删除技能，见 [docs/mcp-and-skills.md](docs/mcp-and-skills.md)
 - Linux bash 沙箱：bubblewrap（`apt install bubblewrap`），找不到时 fail-closed（不注册 bash）
 - 沙箱网络：默认放开（`agent.sandbox_network: false` 可关），agent 可在工作区装依赖
 - 联网搜索：宿主侧 `web_search` / `web_fetch`，见 [docs/docker.md](docs/docker.md#沙箱网络与开发工具安装)

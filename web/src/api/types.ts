@@ -339,11 +339,73 @@ export interface SkillInfo {
   path: string
   enabled: boolean
   license: string
+  /** 只有上传到用户目录的技能能删 / 覆盖。 */
+  removable: boolean
 }
 
 export interface SkillListResponse {
   items: SkillInfo[]
   available: boolean
+  /** 上传落盘目录（界面提示「装到哪了」）。 */
+  upload_dir: string
+}
+
+/** POST /api/v1/skills 的结果。 */
+export interface SkillInstallResponse {
+  installed: string[]
+  replaced: string[]
+  dir: string
+}
+
+/** 一个 MCP server 声明的工具。 */
+export interface McpToolInfo {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+  prompt: string
+}
+
+/** GET /api/v1/settings/mcp 的一项；env 值永远是占位符，密钥不回显。 */
+export interface McpServerInfo {
+  name: string
+  command: string
+  args: string[]
+  env: Record<string, string>
+  url: string
+  timeout_ms: number
+  tools: McpToolInfo[]
+  tool_prompts: Record<string, string>
+}
+
+export interface McpListResponse {
+  items: McpServerInfo[]
+  available: boolean
+  registry_path: string
+  /** 注册表里的工具有几个真的进了工具表。 */
+  tool_count: number
+}
+
+export interface McpWriteResponse {
+  server: McpServerInfo
+  write: { path?: string }
+  applied: { reloaded: string[]; skipped: string[] }
+}
+
+export interface McpDiscoverResponse {
+  name: string
+  tools: McpToolInfo[]
+  saved: boolean
+}
+
+/** 写入一个 server 时的请求体（env 用 `***` 表示沿用已保存的值）。 */
+export interface McpServerPayload {
+  command: string
+  args: string[]
+  env: Record<string, string>
+  url: string
+  timeout_ms: number
+  tools: McpToolInfo[]
+  tool_prompts: Record<string, string>
 }
 
 /** GET /api/v1/settings/agent 的响应：agent 段只读视图。 */

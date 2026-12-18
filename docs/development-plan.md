@@ -113,7 +113,7 @@ H-4 的请求级配置都要挂在事件流上，所以 H-1 是地基。
 
 ### M5 平台化与加固（按需）
 
-`feat/usage-dashboard`、`feat/plugin-console`（界面启停与配置表单）、`feat/mcp-host`、`feat/trace-otel`、`feat/tools-sandbox`、`feat/pwa-webpush`、`feat/endpoint-compat`（OpenAI / Anthropic / Responses 兼容入口，默认关闭）、`feat/secrets-hardening`（age / 系统钥匙串）、`feat/backup-restore`（备份与恢复演练）。
+`feat/usage-dashboard`、`feat/plugin-console`（界面启停与配置表单）、~~`feat/mcp-host`~~（已完成：界面配置 + `tools/list` 发现，见 [mcp-and-skills.md](mcp-and-skills.md)）、`feat/trace-otel`、`feat/tools-sandbox`、`feat/pwa-webpush`、`feat/endpoint-compat`（OpenAI / Anthropic / Responses 兼容入口，默认关闭）、`feat/secrets-hardening`（age / 系统钥匙串）、`feat/backup-restore`（备份与恢复演练）。
 
 **M5 验收**：插件可在界面上启停与改配置；外部 MCP 工具可被模型调用；代码类工具在沙箱里执行。
 
