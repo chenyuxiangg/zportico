@@ -363,3 +363,174 @@ async def test_model_loads_skill_body_via_tool(client):
     events = (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()["items"]
     types = [event["type"] for event in events]
     assert "tool.call" in types and "tool.result" in types
+
+
+# ---------- 上传安装 / 删除（设置页） ----------
+
+
+def _zip_bytes(files: dict[str, str]) -> bytes:
+    import io
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, text in files.items():
+            archive.writestr(name, text)
+    return buffer.getvalue()
+
+
+SKILL_MD = "---\nname: {name}\ndescription: {description}\n---\n\n{body}\n"
+
+
+def test_install_single_skill_md(service: SkillService):
+    data = SKILL_MD.format(name="uploaded", description="上传来的", body="步骤").encode()
+    result = service.install("SKILL.md", data)
+    assert result["installed"] == ["uploaded"]
+    skill = service.load("uploaded")
+    assert skill.description == "上传来的"
+    assert skill.source == "user"
+
+
+def test_install_zip_with_folder_prefix(service: SkillService):
+    data = _zip_bytes(
+        {
+            "my-skill/SKILL.md": SKILL_MD.format(
+                name="my-skill", description="打包来的", body="正文"
+            ),
+            "my-skill/references/extra.md": "参考",
+        }
+    )
+    result = service.install("bundle.zip", data)
+    assert result["installed"] == ["my-skill"]
+    directory = Path(service.user_dir) / "my-skill"
+    assert (directory / "references" / "extra.md").is_file()
+    assert "打包来的" in service.catalog()
+
+
+def test_install_zip_multiple_skills(service: SkillService):
+    data = _zip_bytes(
+        {
+            "a-skill/SKILL.md": SKILL_MD.format(name="a-skill", description="甲", body="A"),
+            "b-skill/SKILL.md": SKILL_MD.format(name="b-skill", description="乙", body="B"),
+        }
+    )
+    assert service.install("two.zip", data)["installed"] == ["a-skill", "b-skill"]
+
+
+def test_install_conflict_needs_overwrite(service: SkillService):
+    data = SKILL_MD.format(name="dupe", description="第一版", body="x").encode()
+    service.install("SKILL.md", data)
+    with pytest.raises(SkillError, match="已存在同名技能"):
+        service.install("SKILL.md", data)
+    newer = SKILL_MD.format(name="dupe", description="第二版", body="y").encode()
+    result = service.install("SKILL.md", newer, overwrite=True)
+    assert result["replaced"] == ["dupe"]
+    assert service.load("dupe").description == "第二版"
+
+
+def test_install_rejects_zip_slip(service: SkillService):
+    data = _zip_bytes(
+        {
+            "../escape/SKILL.md": SKILL_MD.format(name="escape", description="逃逸", body="x"),
+            "ok-skill/SKILL.md": SKILL_MD.format(name="ok-skill", description="正常", body="y"),
+        }
+    )
+    result = service.install("evil.zip", data)
+    # 越界条目被丢弃，正常的那个照常装；用户目录之外没有落下任何东西
+    assert result["installed"] == ["ok-skill"]
+    assert not (Path(service.user_dir).parent / "escape").exists()
+
+
+def test_install_rejects_invalid_skill_md(service: SkillService):
+    """description 必填：不合规就整批不落盘，别留下半个技能目录。"""
+    bad = b"---\nname: no-description\n---\nbody\n"
+    with pytest.raises(SkillError, match="不合法"):
+        service.install("SKILL.md", bad)
+    leftovers = [p.name for p in Path(service.user_dir).iterdir() if p.name != "user-skill"]
+    assert leftovers == []
+
+
+def test_install_single_md_names_dir_by_frontmatter(service: SkillService):
+    """单文件上传时目录名取 frontmatter 的 name；文件本身必须是 SKILL.md。"""
+    data = SKILL_MD.format(name="renamed", description="改名", body="x").encode()
+    with pytest.raises(SkillError, match="只接受"):
+        service.install("whatever.md", data)
+    assert service.install("SKILL.md", data)["installed"] == ["renamed"]
+
+
+def test_install_rejects_non_skill_file(service: SkillService):
+    with pytest.raises(SkillError, match="只接受"):
+        service.install("notes.txt", b"hello")
+
+
+def test_install_rejects_oversized(service: SkillService):
+    with pytest.raises(SkillError, match="上限"):
+        service.install("big.zip", b"x" * (5 * 1024 * 1024 + 1))
+
+
+def test_delete_only_user_skills(service: SkillService):
+    data = SKILL_MD.format(name="temp-skill", description="临时", body="x").encode()
+    service.install("SKILL.md", data)
+    assert service.delete("temp-skill")["deleted"] is True
+    assert not (Path(service.user_dir) / "temp-skill").exists()
+
+    with pytest.raises(SkillError, match="只能删除"):
+        service.delete("bundled-skill")
+    with pytest.raises(SkillError, match="未知技能"):
+        service.delete("nope")
+
+
+def test_list_marks_removable(service: SkillService):
+    data = SKILL_MD.format(name="mine", description="我的", body="x").encode()
+    service.install("SKILL.md", data)
+    items = {item["name"]: item for item in service.list()}
+    assert items["mine"]["removable"] is True
+    assert items["bundled-skill"]["removable"] is False
+
+
+async def test_upload_skill_api(client):
+    http, _, _ = client
+    data = SKILL_MD.format(name="api-skill", description="接口上传", body="正文").encode()
+    resp = await http.post(
+        "/api/v1/skills",
+        content=data,
+        headers={"x-portico-filename": "SKILL.md", "content-type": "text/markdown"},
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["installed"] == ["api-skill"]
+
+    listing = (await http.get("/api/v1/skills")).json()
+    names = {item["name"]: item for item in listing["items"]}
+    assert names["api-skill"]["source"] == "user"
+    assert names["api-skill"]["removable"] is True
+    assert listing["upload_dir"].endswith("user")
+
+    # 删掉后列表里就没了
+    deleted = await http.delete("/api/v1/skills/api-skill")
+    assert deleted.status_code == 200, deleted.text
+    again = (await http.get("/api/v1/skills")).json()
+    assert "api-skill" not in {item["name"] for item in again["items"]}
+
+
+async def test_upload_skill_api_requires_filename(client):
+    http, _, _ = client
+    resp = await http.post("/api/v1/skills", content=b"x")
+    assert resp.status_code == 400
+    assert "文件名" in resp.json()["error"]["message"]
+
+
+async def test_upload_skill_api_rejects_bad_skill(client):
+    http, _, _ = client
+    resp = await http.post(
+        "/api/v1/skills",
+        content=b"---\nname: Bad_Name\ndescription: x\n---\n",
+        headers={"x-portico-filename": "SKILL.md"},
+    )
+    assert resp.status_code == 400
+
+
+async def test_delete_bundled_skill_api_is_400(client):
+    http, _, _ = client
+    resp = await http.delete("/api/v1/skills/fake-bundled")
+    assert resp.status_code == 400
+    assert "只能删除" in resp.json()["error"]["message"]

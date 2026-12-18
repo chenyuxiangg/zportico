@@ -15,12 +15,15 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import re
+import shutil
 import sqlite3
+import zipfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
@@ -116,6 +119,56 @@ def truncate_body(body: str, max_chars: int) -> str:
     return f"{body[:head]}\n…[技能正文已截断，共 {len(body)} 字符]…\n{body[-tail:]}"
 
 
+#: 上传技能的限额：单个 zip / SKILL.md 的字节数与解压后的总字节数。
+UPLOAD_MAX_BYTES = 5 * 1024 * 1024
+UNPACKED_MAX_BYTES = 20 * 1024 * 1024
+#: 一个技能目录里最多多少个文件（技能是文档，不该有大包）。
+MAX_FILES_PER_SKILL = 200
+#: 一个 zip 里最多多少条目（多技能包也够用；再多是 zip 炸弹的前兆）。
+MAX_ZIP_ENTRIES = 2000
+
+
+def _zip_members(archive: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, tuple[str, ...]]]:
+    """把 zip 成员名规整成安全的分段路径；危险条目直接抛弃。
+
+    拒绝：绝对路径、`..`、反斜杠、盘符、符号链接之外的怪名。zip slip 是这类
+    「上传后解压」功能的经典坑，所以先在内存里算好目标相对路径再落盘。
+    """
+    out: list[tuple[zipfile.ZipInfo, tuple[str, ...]]] = []
+    for info in archive.infolist():
+        if info.is_dir():
+            continue
+        raw = info.filename.replace("\\", "/")
+        if raw.startswith("/") or ":" in raw.split("/")[0]:
+            continue
+        parts = tuple(part for part in raw.split("/") if part not in ("", "."))
+        if not parts or any(part == ".." for part in parts):
+            continue
+        out.append((info, parts))
+    return out
+
+
+def _frontmatter_name(blob: bytes) -> str:
+    """从 SKILL.md 的 frontmatter 里取 `name`（单文件上传时用来定目录名）。"""
+    try:
+        text = blob.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    if not text.startswith("---"):
+        return ""
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return ""
+    try:
+        loaded = yaml.safe_load(parts[1]) or {}
+    except yaml.YAMLError:
+        return ""
+    if not isinstance(loaded, dict):
+        return ""
+    raw = loaded.get("name")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
 class SkillStore:
     """启停覆盖。同步方法，调用点不得在事务中 await。"""
 
@@ -134,6 +187,11 @@ class SkillStore:
                 " updated_at = excluded.updated_at",
                 (name, 1 if enabled else 0, datetime.now(UTC).isoformat()),
             )
+
+    def forget(self, name: str) -> None:
+        """技能被删除后清掉它的启停覆盖，免得同名技能重新上传时带着旧状态。"""
+        with self._conn:
+            self._conn.execute("DELETE FROM skill_settings WHERE name = ?", (name,))
 
 
 class SkillService:
@@ -199,6 +257,8 @@ class SkillService:
                 "path": str(skill.path),
                 "enabled": skill.enabled,
                 "license": skill.license,
+                # 只有上传到用户目录的才能删/换；工作区与自带技能是只读资产。
+                "removable": skill.source == "user",
             }
             for skill in self.discover(workspace)
         ]
@@ -238,6 +298,175 @@ class SkillService:
             raise SkillError(f"未知技能：{name}")
         self._store.set_enabled(name, enabled)
         return {"name": name, "enabled": enabled}
+
+    # ---------- 安装 / 删除（设置页上传） ----------
+
+    @property
+    def user_dir(self) -> Path:
+        """用户级技能目录：上传落在这里（`agent.skills_dirs` 之外，重启后仍在）。"""
+        return Path(self._cfg.user_dir).expanduser()
+
+    def install(self, filename: str, data: bytes, *, overwrite: bool = False) -> dict[str, Any]:
+        """安装一个技能：接受 `<name>.zip` 或单个 `SKILL.md`。
+
+        zip 里可以有 `<name>/SKILL.md` 前缀（打包整个目录），也可以让 SKILL.md
+        位于根——两种都按「SKILL.md 所在层级」切开，一个 zip 装多个技能也行。
+        解析失败则整批不落盘：先写临时目录、校验通过再换名，避免留下半个技能。
+        """
+        if not data:
+            raise SkillError("上传内容为空")
+        if len(data) > UPLOAD_MAX_BYTES:
+            raise SkillError(f"上传内容超过 {UPLOAD_MAX_BYTES // 1024 // 1024} MB 上限")
+        staging_name = f".upload-{datetime.now(UTC).strftime('%Y%m%d%H%M%S%f')}"
+        staging = self.user_dir / staging_name
+        staging.mkdir(parents=True, exist_ok=True)
+        try:
+            if filename.lower().endswith(".zip"):
+                installed = self._unpack_zip(data, staging)
+            else:
+                installed = self._install_single(filename, data, staging)
+            if not installed:
+                raise SkillError("没有找到合法的技能：需要一个带 name/description 的 SKILL.md")
+            return self._promote(staging, installed, overwrite=overwrite)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+    def _unpack_zip(self, data: bytes, staging: Path) -> list[str]:
+        try:
+            archive = zipfile.ZipFile(io.BytesIO(data))
+        except zipfile.BadZipFile as exc:
+            raise SkillError(f"不是合法的 zip：{exc}") from exc
+        with archive:
+            members = _zip_members(archive)
+            if len(members) > MAX_ZIP_ENTRIES:
+                raise SkillError(f"zip 条目超过 {MAX_ZIP_ENTRIES} 个")
+            total = 0
+            written: dict[tuple[str, ...], bytes] = {}
+            for info, parts in members:
+                blob = archive.read(info)
+                total += len(blob)
+                if total > UNPACKED_MAX_BYTES:
+                    raise SkillError(
+                        f"解压后超过 {UNPACKED_MAX_BYTES // 1024 // 1024} MB 上限（zip 炸弹？）"
+                    )
+                written[parts] = blob
+            return self._write_skills(written, staging)
+
+    def _install_single(self, filename: str, data: bytes, staging: Path) -> list[str]:
+        name = PurePosixPath(filename.replace("\\", "/")).name
+        if name.lower() != "skill.md":
+            raise SkillError("只接受 .zip 或 SKILL.md；其它文件请打包成 zip")
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SkillError("SKILL.md 必须是 UTF-8 文本") from exc
+        return self._write_skills({("SKILL.md",): text.encode("utf-8")}, staging)
+
+    def _write_skills(self, files: dict[tuple[str, ...], bytes], staging: Path) -> list[str]:
+        """把上传内容铺进 staging，按 SKILL.md 所在层级切出每个技能。
+
+        允许两种包结构：`<name>/SKILL.md`（打包整个目录）与根目录 `SKILL.md`
+        （单文件上传）——后者的技能名取 frontmatter 里的 `name`，再套一层目录。
+        """
+        roots: dict[tuple[str, ...], str] = {}
+        for parts, blob in files.items():
+            if parts[-1].lower() != "skill.md":
+                continue
+            folder = parts[:-1]
+            if folder:
+                name = folder[-1]
+            else:
+                name = _frontmatter_name(blob)
+            if not _NAME_RE.match(name):
+                raise SkillError(
+                    f"技能名 {name or '(空)'} 非法：目录名或 frontmatter 的 name 必须 kebab-case"
+                )
+            roots[folder] = name
+        if not roots:
+            raise SkillError("没有找到任何 SKILL.md")
+
+        placed: dict[str, int] = {}
+        for parts, blob in files.items():
+            # 归属最深的那个技能根（多技能包里按路径前缀切分）。
+            owner = max(
+                (root for root in roots if parts[: len(root)] == root),
+                key=len,
+                default=None,
+            )
+            if owner is None:
+                continue
+            name = roots[owner]
+            relative = parts[len(owner) :]
+            target = staging.joinpath(name, *relative)
+            resolved = target.resolve()
+            if resolved != staging.resolve() and staging.resolve() not in resolved.parents:
+                raise SkillError("上传内容里含有越界路径")
+            placed[name] = placed.get(name, 0) + 1
+            if placed[name] > MAX_FILES_PER_SKILL:
+                raise SkillError(f"单个技能文件数超过 {MAX_FILES_PER_SKILL}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(blob)
+        valid: list[str] = []
+        for name in sorted(set(roots.values())):
+            parsed = parse_skill(staging / name / "SKILL.md", source="user")
+            if parsed is None:
+                raise SkillError(
+                    f"技能 {name} 的 SKILL.md 不合法：frontmatter 的 name 必须与目录同名、"
+                    "description 必填且 ≤1024 字"
+                )
+            valid.append(name)
+        return valid
+
+    def _promote(self, staging: Path, names: list[str], *, overwrite: bool) -> dict[str, Any]:
+        """把 staging 里校验过的技能搬到用户目录；冲突时整批回滚。"""
+        self.user_dir.mkdir(parents=True, exist_ok=True)
+        conflicts = [name for name in names if (self.user_dir / name).exists()]
+        if conflicts and not overwrite:
+            raise SkillError(
+                "已存在同名技能：" + "、".join(conflicts) + "（勾选「覆盖」后重试）"
+            )
+        moved: list[Path] = []
+        backups: list[tuple[Path, Path]] = []
+        replaced: list[str] = []
+        try:
+            for name in names:
+                target = self.user_dir / name
+                if target.exists():
+                    backup = self.user_dir / f".backup-{name}"
+                    shutil.rmtree(backup, ignore_errors=True)
+                    target.rename(backup)
+                    backups.append((target, backup))
+                    replaced.append(name)
+                shutil.move(str(staging / name), str(target))
+                moved.append(target)
+        except Exception:
+            for target in moved:
+                shutil.rmtree(target, ignore_errors=True)
+            for target, backup in backups:
+                if backup.exists():
+                    backup.rename(target)
+            raise
+        for _target, backup in backups:
+            shutil.rmtree(backup, ignore_errors=True)
+        return {
+            "installed": names,
+            "replaced": replaced,
+            "dir": str(self.user_dir),
+        }
+
+    def delete(self, name: str, workspace: str | None = None) -> dict[str, Any]:
+        """删除一个用户目录里的技能；工作区/自带技能只读，拒绝。"""
+        if not _NAME_RE.match(name):
+            raise SkillError(f"技能名非法：{name}")
+        target = self.user_dir / name
+        source = next((s.source for s in self.discover(workspace) if s.name == name), None)
+        if source is None:
+            raise SkillError(f"未知技能：{name}")
+        if source != "user" or not target.is_dir():
+            raise SkillError(f"技能 {name} 来自 {source}，只能删除上传到 ~/.ade/skills 的技能")
+        shutil.rmtree(target)
+        self._store.forget(name)
+        return {"name": name, "deleted": True}
 
     # ---------- tool_provider：skill 工具 ----------
 

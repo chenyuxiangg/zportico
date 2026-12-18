@@ -478,6 +478,14 @@ class PluginManager:
             except Exception as exc:  # noqa: BLE001
                 self._logger.warning("插件 %s 的 teardown 失败：%s", plugin_id, exc)
         self._capabilities.revoke_plugin(plugin_id)
+        # 插件注册的提示词 section 属于它自己：停用后要一起摘掉，否则重载时
+        # 同名 section 会撞车（setup 里的注册只能失败），旧正文也会一直留在提示词里。
+        prompt = getattr(self._runtime, "system_prompt", None)
+        if prompt is not None:
+            try:
+                prompt.drop_source(plugin_id)
+            except Exception as exc:  # noqa: BLE001 - 摘 section 失败不该拖垮停用
+                self._logger.warning("插件 %s 的提示词 section 清理失败：%s", plugin_id, exc)
         self._events.unsubscribe_plugin(plugin_id)
         try:
             self._runtime.unmount_endpoint(plugin_id)

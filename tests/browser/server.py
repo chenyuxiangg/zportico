@@ -14,8 +14,11 @@ import uuid
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import uvicorn
+from fastapi import Request
+from fastapi.responses import JSONResponse, Response
 
 from portico.kernel.app import create_app
 from portico.kernel.config import VendorConfig
@@ -29,6 +32,8 @@ TOOL_DIR = REPO / "plugins" / "tool_runtime"
 CODE_DIR = REPO / "plugins" / "tools_code"
 PRESENT_DIR = REPO / "plugins" / "tools_present"
 WEB_DIR = REPO / "plugins" / "web_static"
+SKILLS_DIR = REPO / "plugins" / "skills"
+MCP_DIR = REPO / "plugins" / "mcp_runtime"
 
 PORT = int(os.environ.get("E2E_PORT", "8798"))
 PASSWORD = os.environ.get("PORTICO_AUTH_PASSWORD", "e2e-password")
@@ -214,11 +219,51 @@ async def prepare() -> tuple[PluginHarness, object]:
     print("e2e: create app", flush=True)
     app = create_app(kernel=harness.kernel)
 
+    @app.post("/e2e/mcp")
+    async def e2e_mcp(request: Request) -> Any:
+        """一个最小的 Streamable HTTP MCP server，供「拉取工具」用例走真实网络。
+
+        只实现 initialize / notifications/initialized / tools/list 三条；响应是 JSON，
+        SSE 分支由单测覆盖（tests/plugins/mcp_runtime/test_mcp_transports.py）。
+        """
+        payload = await request.json()
+        if "id" not in payload:  # 通知：202 且无响应体
+            return Response(status_code=202)
+        if payload.get("method") == "initialize":
+            return JSONResponse(
+                {
+                    "jsonrpc": "2.0",
+                    "id": payload["id"],
+                    "result": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "serverInfo": {"name": "e2e-mcp", "version": "1"},
+                    },
+                },
+                headers={"Mcp-Session-Id": "e2e-session"},
+            )
+        return JSONResponse(
+            {
+                "jsonrpc": "2.0",
+                "id": payload["id"],
+                "result": {
+                    "tools": [
+                        {
+                            "name": "hello",
+                            "description": "远程 MCP 的示例工具",
+                            "inputSchema": {"type": "object", "properties": {}},
+                        }
+                    ]
+                },
+            }
+        )
+
     @app.get("/api/v1/e2e/info")
-    async def e2e_info() -> dict[str, str]:
+    async def e2e_info() -> dict[str, Any]:
         return {
             "workspace": str(code / "project-sync"),
             "repo_url": str(demo_repo),
+            "mcp_url": f"http://127.0.0.1:{PORT}/e2e/mcp",
         }
 
     print("e2e: startup", flush=True)
@@ -229,6 +274,9 @@ async def prepare() -> tuple[PluginHarness, object]:
     ):
         print(f"e2e: load {name}", flush=True)
         await harness.load(directory)
+    # 技能与 MCP：上传/注册表都写临时目录，用例之间互不影响，也不碰真实 ~/.ade
+    await harness.load(SKILLS_DIR, config={"user_dir": str(root / "skills")})
+    await harness.load(MCP_DIR, config={"registry_path": str(root / "mcp_servers.json")})
     return harness, app
 
 

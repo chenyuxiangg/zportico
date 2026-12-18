@@ -26,7 +26,12 @@ import type {
   Page,
   PluginInfo,
   Session,
+  SkillInstallResponse,
   SkillListResponse,
+  McpDiscoverResponse,
+  McpListResponse,
+  McpServerPayload,
+  McpWriteResponse,
   WorktreeStatusResponse,
   WorkspacesResponse,
   FileListResponse,
@@ -378,6 +383,46 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ enabled }),
     }),
+
+  /** 上传安装技能：.zip 或单个 SKILL.md（原始字节 + 头里带文件名）。 */
+  installSkill: (file: File, overwrite = false) =>
+    request<SkillInstallResponse>(`/skills?overwrite=${overwrite ? 'true' : 'false'}`, {
+      method: 'POST',
+      body: file,
+      headers: {
+        'content-type': file.type || 'application/octet-stream',
+        'x-portico-filename': encodeURIComponent(file.name),
+      },
+    }),
+
+  /** 删除上传到用户目录的技能（工作区与自带技能只读）。 */
+  deleteSkill: (name: string) =>
+    request<{ name: string; enabled: boolean }>(`/skills/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+
+  /** MCP server 注册表（env 值只有占位符）。 */
+  listMcpServers: () => request<McpListResponse>('/settings/mcp'),
+
+  /** 新增 / 修改一个 MCP server；env 值传 `***` 表示沿用已保存的值。 */
+  saveMcpServer: (name: string, server: McpServerPayload) =>
+    request<McpWriteResponse>(`/settings/mcp/${encodeURIComponent(name)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ server }),
+    }),
+
+  deleteMcpServer: (name: string) =>
+    request<{ name: string; deleted: boolean; applied: { reloaded: string[]; skipped: string[] } }>(
+      `/settings/mcp/${encodeURIComponent(name)}`,
+      { method: 'DELETE' },
+    ),
+
+  /** 连上 server 跑 tools/list，并把工具写回注册表。 */
+  discoverMcpTools: (name: string, save = true) =>
+    request<McpDiscoverResponse>(
+      `/settings/mcp/${encodeURIComponent(name)}/discover?save=${save ? 'true' : 'false'}`,
+      { method: 'POST' },
+    ),
 
   /** 每轮用量（M4-c）：token / 费用 / step 数 + 会话总计。 */
   getGoal: (id: string) =>

@@ -57,6 +57,18 @@ class SystemPromptRegistry:
             name=name, order=order, text=text, complete=complete, source=source
         )
 
+    def drop_source(self, source: str) -> list[str]:
+        """摘掉某个来源注册的全部 section，返回被摘掉的名字。
+
+        插件重载（`Kernel.reload_plugin`）会重跑 setup，而 section 名不能重复注册：
+        没有这一步，重载只能静默失败或保留旧正文。声明式资产（如 MCP 工具提示词）
+        在重载前先按来源清空，才能反映注册表的最新内容。
+        """
+        removed = [name for name, section in self._sections.items() if section.source == source]
+        for name in removed:
+            del self._sections[name]
+        return removed
+
     def variable(self, name: str, provider: Callable[[dict[str, Any]], str | None]) -> None:
         if not _VAR.fullmatch("{{" + name + "}}"):
             raise ValueError(f"invalid prompt variable {name!r}")
