@@ -94,7 +94,10 @@ export function UsageView({ sessionId, model }: UsageViewProps) {
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 overflow-y-auto px-5 py-5 pb-[max(20px,env(safe-area-inset-bottom))]">
+    <div
+      data-testid="usage-scroll"
+      className="mx-auto flex w-full max-w-3xl min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain px-5 py-5 pb-[max(20px,env(safe-area-inset-bottom))] [&>*]:shrink-0"
+    >
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         <StatCell label="输入" value={formatTokens(totals?.input_tokens)} />
         <StatCell label="输出" value={formatTokens(totals?.output_tokens)} />
