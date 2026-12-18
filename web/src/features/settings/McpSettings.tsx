@@ -10,6 +10,7 @@ import {
   toPayload,
   type McpDraft,
 } from './mcpDraft'
+import type { McpTransport } from '../../api/types'
 
 const INPUT =
   'h-8 w-full rounded-md border border-line-strong bg-surface px-2 text-13 text-ink placeholder:text-ink-3 focus:outline-none'
@@ -29,6 +30,15 @@ export function McpSettings({ busy, run }: Props) {
   const queryClient = useQueryClient()
   const state = useQuery({ queryKey: ['settings', 'mcp'], queryFn: api.listMcpServers })
   const [draft, setDraft] = useState<McpDraft | null>(null)
+  /**
+   * 是否按「远程 server」渲染表单。auto 时看 url 有没有填：刚从 stdio server
+   * 复制过来编辑、却还没填 url 的情况下也仍然显示 command 字段，不会一开卡片就空。
+   */
+  const isRemote = draft
+    ? draft.transport === 'http' ||
+      draft.transport === 'sse' ||
+      (draft.transport === 'auto' && !draft.command.trim() && draft.url.trim() !== '')
+    : false
   const [openTool, setOpenTool] = useState<string | null>(null)
 
   const refresh = async () => {
@@ -85,12 +95,20 @@ export function McpSettings({ busy, run }: Props) {
       </div>
 
       <div className="overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface">
-        {servers.map((server) => (
+        {servers.map((server) => {
+          const remote = server.transport === 'http' || server.transport === 'sse'
+          return (
           <div key={server.name} className="border-b border-line last:border-b-0">
             <div className="flex flex-wrap items-center gap-2 px-3 py-2">
               <span className="font-mono text-13 text-ink">{server.name}</span>
-              <span className="min-w-0 truncate text-[11px] text-ink-3" title={server.args.join(' ')}>
-                {server.command} {server.args.join(' ')}
+              <span
+                className="min-w-0 truncate text-[11px] text-ink-3"
+                title={remote ? server.url : [server.command, ...server.args].join(' ')}
+              >
+                {/* 远程 server 没有 command，展示 URL 才看得出连的是哪儿 */}
+                {remote
+                  ? `${server.transport === 'sse' ? 'SSE' : 'HTTP'} ${server.url}`
+                  : `${server.command} ${server.args.join(' ')}`}
               </span>
               <span className="ml-auto flex items-center gap-1">
                 <span className="text-[11px] text-ink-3 tnum">{server.tools.length} 个工具</span>
@@ -148,10 +166,11 @@ export function McpSettings({ busy, run }: Props) {
               </p>
             )}
           </div>
-        ))}
+          )
+        })}
         {servers.length === 0 ? (
           <p className="px-3 py-2 text-13 text-ink-3">
-            还没有 MCP server。点「新增 server」填 stdio 启动命令；保存后工具以
+            还没有 MCP server。点「新增 server」填启动命令或远程 URL；保存后工具以
             <span className="font-mono"> mcp__&lt;server&gt;__&lt;tool&gt; </span>
             出现在工具表里。
           </p>
@@ -172,36 +191,79 @@ export function McpSettings({ busy, run }: Props) {
               />
             </label>
             <label className="flex flex-col gap-1 text-[11px] text-ink-3">
-              启动命令（stdio，只支持 command）
-              <input
-                value={draft.command}
-                onChange={(event) => setDraft({ ...draft, command: event.target.value })}
-                placeholder="npx"
-                className={`${INPUT} font-mono`}
-                autoComplete="off"
-              />
-            </label>
-            <label className="flex flex-col gap-1 text-[11px] text-ink-3">
-              参数（每行一个）
-              <textarea
-                value={draft.argsText}
-                onChange={(event) => setDraft({ ...draft, argsText: event.target.value })}
-                placeholder={'-y\n@modelcontextprotocol/server-everything'}
-                rows={3}
-                className={`${INPUT} h-auto py-1 font-mono`}
-              />
-            </label>
-            <label className="flex flex-col gap-1 text-[11px] text-ink-3">
-              环境变量（KEY=value，每行一个；已保存的值显示为 ***）
-              <textarea
-                value={draft.envText}
-                onChange={(event) => setDraft({ ...draft, envText: event.target.value })}
-                placeholder={'GITHUB_TOKEN=***'}
-                rows={3}
-                className={`${INPUT} h-auto py-1 font-mono`}
-              />
+              传输方式
+              <select
+                value={draft.transport}
+                onChange={(event) =>
+                  setDraft({ ...draft, transport: event.target.value as McpTransport })
+                }
+                className={INPUT}
+              >
+                <option value="auto">自动（有 command 走 stdio，否则看 url）</option>
+                <option value="stdio">stdio（本地子进程）</option>
+                <option value="http">Streamable HTTP（一条 URL 收发）</option>
+                <option value="sse">旧式 HTTP+SSE（GET 流 + POST）</option>
+              </select>
             </label>
           </div>
+
+          {isRemote ? (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                server URL
+                <input
+                  value={draft.url}
+                  onChange={(event) => setDraft({ ...draft, url: event.target.value })}
+                  placeholder="https://example.com/mcp"
+                  className={`${INPUT} font-mono`}
+                  autoComplete="off"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                请求头（KEY: value，每行一个；已保存的值显示为 ***）
+                <textarea
+                  value={draft.headersText}
+                  onChange={(event) => setDraft({ ...draft, headersText: event.target.value })}
+                  placeholder={'Authorization: Bearer ***'}
+                  rows={3}
+                  className={`${INPUT} h-auto py-1 font-mono`}
+                />
+              </label>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                启动命令
+                <input
+                  value={draft.command}
+                  onChange={(event) => setDraft({ ...draft, command: event.target.value })}
+                  placeholder="npx"
+                  className={`${INPUT} font-mono`}
+                  autoComplete="off"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                参数（每行一个）
+                <textarea
+                  value={draft.argsText}
+                  onChange={(event) => setDraft({ ...draft, argsText: event.target.value })}
+                  placeholder={'-y\n@modelcontextprotocol/server-everything'}
+                  rows={3}
+                  className={`${INPUT} h-auto py-1 font-mono`}
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[11px] text-ink-3 sm:col-span-2">
+                环境变量（KEY=value，每行一个；已保存的值显示为 ***）
+                <textarea
+                  value={draft.envText}
+                  onChange={(event) => setDraft({ ...draft, envText: event.target.value })}
+                  placeholder={'GITHUB_TOKEN=***'}
+                  rows={3}
+                  className={`${INPUT} h-auto py-1 font-mono`}
+                />
+              </label>
+            </div>
+          )}
           <label className="flex w-full flex-col gap-1 text-[11px] text-ink-3 sm:w-40">
             单次调用超时（毫秒）
             <input

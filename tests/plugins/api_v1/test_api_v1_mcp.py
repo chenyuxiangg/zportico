@@ -140,6 +140,48 @@ async def test_put_mcp_server_keeps_env_placeholder(client):
     assert on_disk["svc"]["env"] == {"TOKEN": "first"}
 
 
+async def test_put_mcp_server_persists_transport_and_keeps_header_secret(client):
+    """远程 server 的 transport 落盘，headers 的 *** 同样沿用旧值。"""
+    http, _, ctx = client
+    body = {
+        "url": "https://mcp.example.com/mcp",
+        "transport": "http",
+        "headers": {"Authorization": "Bearer t0ken", "X-Trace": "1"},
+        "timeout_ms": 45000,
+    }
+    first = await http.put("/api/v1/settings/mcp/remote", json={"server": body})
+    assert first.status_code == 200
+    on_disk = json.loads(ctx["registry"].read_text(encoding="utf-8"))
+    assert on_disk["remote"]["url"] == "https://mcp.example.com/mcp"
+    assert on_disk["remote"]["transport"] == "http"
+    assert on_disk["remote"]["headers"]["Authorization"] == "Bearer t0ken"
+    # 列表接口不能回显请求头里的令牌
+    listing = (await http.get("/api/v1/settings/mcp")).json()
+    item = next(one for one in listing["items"] if one["name"] == "remote")
+    assert item["headers"] == {"Authorization": "***", "X-Trace": "***"}
+    assert item["transport"] == "http"
+
+    # 只改超时、请求头原样回传 *** → 已保存的令牌保留
+    second = await http.put(
+        "/api/v1/settings/mcp/remote",
+        json={"server": {**body, "headers": {"Authorization": "***", "X-Trace": "***"}, "timeout_ms": 60000}},
+    )
+    assert second.status_code == 200
+    again = json.loads(ctx["registry"].read_text(encoding="utf-8"))
+    assert again["remote"]["headers"]["Authorization"] == "Bearer t0ken"
+    assert again["remote"]["timeout_ms"] == 60000
+
+
+async def test_put_mcp_server_rejects_inconsistent_transport(client):
+    """http 传输没给 url：保存时就 400，而不是等到调用工具才报错。"""
+    http, _, _ = client
+    resp = await http.put(
+        "/api/v1/settings/mcp/remote", json={"server": {"transport": "http", "args": []}}
+    )
+    assert resp.status_code == 400
+    assert "必须填 url" in resp.json()["error"]["message"]
+
+
 async def test_put_mcp_server_rejects_bad_name(client):
     http, _, ctx = client
     resp = await http.put("/api/v1/settings/mcp/Bad Name", json={"server": _server_body(ctx["script"])})

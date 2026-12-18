@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest'
 
 import type { McpServerInfo } from '../../api/types'
-import { EMPTY_DRAFT, describeApplied, parseEnv, toDraft, toPayload } from './mcpDraft'
+import {
+  EMPTY_DRAFT,
+  describeApplied,
+  parseEnv,
+  parseHeaders,
+  toDraft,
+  toPayload,
+} from './mcpDraft'
 
 const SERVER: McpServerInfo = {
   name: 'jira',
@@ -10,6 +17,8 @@ const SERVER: McpServerInfo = {
   // 列表接口只会给占位符，不会是明文
   env: { TOKEN: '***' },
   url: 'http://127.0.0.1:7777/sse',
+  transport: 'sse',
+  headers: { Authorization: '***' },
   timeout_ms: 15000,
   tools: [{ name: 'search', description: '搜索', parameters: { type: 'object' }, prompt: '先查项目' }],
   tool_prompts: { search: '先查项目' },
@@ -36,6 +45,9 @@ describe('MCP 草稿', () => {
     // 密钥只回显占位符，界面拿不到明文
     expect(draft.envText).toBe('TOKEN=***')
     expect(draft.timeout).toBe('15000')
+    expect(draft.transport).toBe('sse')
+    // 请求头用冒号分隔，同样只回显占位符
+    expect(draft.headersText).toBe('Authorization: ***')
   })
 
   it('往返不改内容', () => {
@@ -44,6 +56,8 @@ describe('MCP 草稿', () => {
       args: ['-y', '@modelcontextprotocol/server-everything'],
       env: { TOKEN: '***' },
       url: 'http://127.0.0.1:7777/sse',
+      transport: 'sse',
+      headers: { Authorization: '***' },
       timeout_ms: 15000,
       tools: SERVER.tools,
       tool_prompts: { search: '先查项目' },
@@ -69,6 +83,38 @@ describe('MCP 草稿', () => {
     expect(toPayload({ ...EMPTY_DRAFT, timeout: '0' }).timeout_ms).toBe(30000)
     expect(toPayload({ ...EMPTY_DRAFT, timeout: '-5' }).timeout_ms).toBe(30000)
     expect(toPayload({ ...EMPTY_DRAFT, timeout: '1500.6' }).timeout_ms).toBe(1501)
+  })
+})
+
+describe('传输方式', () => {
+  it('往返保持 transport 与 headers', () => {
+    const payload = toPayload(toDraft({ ...SERVER, transport: 'http' }))
+    expect(payload.transport).toBe('http')
+    expect(payload.headers).toEqual({ Authorization: '***' })
+  })
+
+  it('stdio server 的 headers 为空对象而不是 undefined', () => {
+    // 后端 schema 是 dict，缺字段会被 pydantic 补默认值，但显式给空对象更直白
+    const payload = toPayload({ ...EMPTY_DRAFT, command: 'npx' })
+    expect(payload.headers).toEqual({})
+    expect(payload.transport).toBe('auto')
+  })
+})
+
+describe('parseHeaders', () => {
+  it('按冒号切分，忽略空行与注释', () => {
+    expect(parseHeaders('Authorization: Bearer x\n\n# 注释\nX-Trace : 1 : 2 ')).toEqual({
+      Authorization: 'Bearer x',
+      'X-Trace': '1 : 2',
+    })
+  })
+
+  it('值里带冒号只切第一个', () => {
+    expect(parseHeaders('X-Url: https://a/b')).toEqual({ 'X-Url': 'https://a/b' })
+  })
+
+  it('缺 key 的行丢掉', () => {
+    expect(parseHeaders(': no-key\nbroken')).toEqual({})
   })
 })
 

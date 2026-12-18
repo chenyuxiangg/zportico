@@ -365,13 +365,21 @@ export interface McpToolInfo {
   prompt: string
 }
 
-/** GET /api/v1/settings/mcp 的一项；env 值永远是占位符，密钥不回显。 */
+/** 传输方式：auto 由后端按 command/url 推断。 */
+export type McpTransport = 'auto' | 'stdio' | 'http' | 'sse'
+
+/** GET /api/v1/settings/mcp 的一项；env 与 headers 的值永远是占位符，密钥不回显。 */
 export interface McpServerInfo {
   name: string
+  /** stdio server 的启动命令。 */
   command: string
   args: string[]
   env: Record<string, string>
+  /** 远程 server 的地址（http / sse 传输用）。 */
   url: string
+  transport: McpTransport
+  /** 远程 server 的附加请求头（通常放 Authorization），值不回显。 */
+  headers: Record<string, string>
   timeout_ms: number
   tools: McpToolInfo[]
   tool_prompts: Record<string, string>
@@ -397,12 +405,14 @@ export interface McpDiscoverResponse {
   saved: boolean
 }
 
-/** 写入一个 server 时的请求体（env 用 `***` 表示沿用已保存的值）。 */
+/** 写入一个 server 时的请求体（env / headers 用 `***` 表示沿用已保存的值）。 */
 export interface McpServerPayload {
-  command: string
+  command?: string
   args: string[]
   env: Record<string, string>
-  url: string
+  url?: string
+  transport: McpTransport
+  headers: Record<string, string>
   timeout_ms: number
   tools: McpToolInfo[]
   tool_prompts: Record<string, string>

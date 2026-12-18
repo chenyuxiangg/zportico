@@ -20,6 +20,12 @@ import re
 from pathlib import Path
 from typing import Any
 
+from portico_mcp_transports import (
+    _HttpSession,
+    _Session,
+    _SseSession,
+    _StdioSession,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from portico.kernel.graph.capabilities import MCP_RUNTIME_CAPABILITY
@@ -36,14 +42,29 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 #: 与 kernel/graph/loader.py 对齐的上限，超了拒绝。
 MAX_SERVERS = 16
 
-#: MCP 协议版本：握手时申报，server 回自己的版本即可（不严格校验）。
-PROTOCOL_VERSION = "2024-11-05"
-
-#: 更新注册表时，env 值写成这个占位符表示「沿用已保存的值」（界面不回显密钥）。
+#: 更新注册表时，env/headers 的值写成这个占位符表示「沿用已保存的值」（界面不回显密钥）。
 KEEP_SECRET = "***"
 
-#: 单次握手/列举最多读多少行，防止 server 往 stdout 灌日志把内存吃满。
-MAX_HANDSHAKE_LINES = 200
+#: 传输方式：auto 按 command/url 推断。
+TRANSPORTS = ("auto", "stdio", "http", "sse")
+
+
+def _merge_secrets(incoming: dict[str, str], previous: dict[str, str]) -> dict[str, str]:
+    """处理「`***` 表示沿用旧值」：不认识的占位符直接丢掉，避免写进注册表。
+
+    界面上密钥显示为 `***`，用户不改就原样提交回来；这里把它换回已保存的值。
+    旧值也没有时（首次保存就填了 `***`）丢掉这一项，不要存一个字面量 `***`。
+    """
+    merged: dict[str, str] = {}
+    for key, value in incoming.items():
+        if value == KEEP_SECRET:
+            saved = previous.get(key)
+            if saved:
+                merged[key] = saved
+            continue
+        if value:
+            merged[key] = value
+    return merged
 
 
 class McpToolDecl(BaseModel):
@@ -69,100 +90,14 @@ class McpServerConfig(BaseModel):
     args: list[str] = Field(default_factory=list)
     env: dict[str, str] = Field(default_factory=dict)
     url: str | None = None
+    #: 传输方式：auto（按 command/url 推断）| stdio | http（Streamable HTTP）| sse（旧式 HTTP+SSE）。
+    transport: str = "auto"
+    #: 远程 server 的附加请求头（通常放 Authorization）；值不回显，写 `***` 表示沿用旧值。
+    headers: dict[str, str] = Field(default_factory=dict)
     timeout_ms: int = 30_000
     tools: list[McpToolDecl] = Field(default_factory=list)
     #: 可选：server 级工具提示词（按工具短名），tool.prompt 优先。
     tool_prompts: dict[str, str] = Field(default_factory=dict)
-
-
-class _StdioSession:
-    """一个 stdio MCP 会话：负责发请求、按 id 摘响应、超时杀进程。"""
-
-    def __init__(self, process: Any, *, timeout_ms: int) -> None:
-        self._process = process
-        self._timeout_s = max(0.1, timeout_ms / 1000)
-        self._next_id = 0
-
-    async def _write(self, payload: dict[str, Any]) -> None:
-        stdin = self._process.stdin
-        assert stdin is not None
-        stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
-        await stdin.drain()
-
-    async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
-        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
-        if params is not None:
-            payload["params"] = params
-        await self._write(payload)
-
-    async def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        """发一条请求并等对应 id 的响应；其他通知/响应直接跳过。"""
-        self._next_id += 1
-        request_id = self._next_id
-        payload: dict[str, Any] = {"jsonrpc": "2.0", "id": request_id, "method": method}
-        if params is not None:
-            payload["params"] = params
-        await self._write(payload)
-        stdout = self._process.stdout
-        assert stdout is not None
-        for _ in range(MAX_HANDSHAKE_LINES):
-            try:
-                line = await asyncio.wait_for(stdout.readline(), timeout=self._timeout_s)
-            except TimeoutError:
-                raise RuntimeError("mcp_timeout") from None
-            if not line:
-                raise RuntimeError(f"mcp_server_closed：{method} 未收到响应（server 提前退出）")
-            text = line.decode("utf-8", "replace").strip()
-            if not text:
-                continue
-            try:
-                message = json.loads(text)
-            except json.JSONDecodeError:
-                # server 往 stdout 打日志很常见，跳过而不是整轮失败。
-                LOGGER.debug("MCP server 非 JSON 输出（忽略）：%s", text[:200])
-                continue
-            if not isinstance(message, dict) or message.get("id") != request_id:
-                continue
-            if "error" in message:
-                raise RuntimeError(str(message["error"]))
-            return message
-        raise RuntimeError(f"mcp_protocol_error：{method} 的响应在 {MAX_HANDSHAKE_LINES} 行内没出现")
-
-    async def initialize(self) -> dict[str, Any]:
-        result = await self.request(
-            "initialize",
-            {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "portico", "version": _client_version()},
-            },
-        )
-        await self.notify("notifications/initialized")
-        return result
-
-    async def close(self) -> None:
-        process = self._process
-        stdin = process.stdin
-        if stdin is not None:
-            try:
-                stdin.close()
-            except Exception:  # noqa: BLE001 - 关管道失败不影响结果
-                pass
-        if process.returncode is None:
-            try:
-                await asyncio.wait_for(process.wait(), timeout=2.0)
-            except TimeoutError:
-                process.kill()
-                await process.wait()
-
-
-def _client_version() -> str:
-    try:
-        from portico import __version__
-
-        return __version__
-    except Exception:  # noqa: BLE001 - 版本号只在握手元信息里，取不到不该失败
-        return "0"
 
 
 class McpRuntime:
@@ -200,6 +135,11 @@ class McpRuntime:
                     "args": list(server.args),
                     "env": {key: (KEEP_SECRET if mask_secrets else value) for key, value in server.env.items()},
                     "url": server.url or "",
+                    "transport": server.transport or "auto",
+                    "headers": {
+                        key: (KEEP_SECRET if mask_secrets else value)
+                        for key, value in server.headers.items()
+                    },
                     "timeout_ms": server.timeout_ms,
                     "tools": [tool.model_dump() for tool in server.tools],
                     "tool_prompts": dict(server.tool_prompts),
@@ -246,16 +186,40 @@ class McpRuntime:
         if name not in self._servers and len(self._servers) >= MAX_SERVERS:
             raise ValueError(f"MCP server 最多 {MAX_SERVERS} 个")
         incoming = McpServerConfig.model_validate(spec) if isinstance(spec, dict) else spec
+        self._validate_transport(incoming)
         previous = self._servers.get(name)
         merged = incoming.model_copy(deep=True)
         if previous is not None:
-            for key, value in list(merged.env.items()):
-                if value == KEEP_SECRET:
-                    merged.env[key] = previous.env.get(key, "")
-            merged.env = {k: v for k, v in merged.env.items() if v != KEEP_SECRET}
+            # env 与 headers 都可能存密钥：`***` 表示沿用旧值，空值等于删掉这一项。
+            merged.env = _merge_secrets(merged.env, previous.env)
+            merged.headers = _merge_secrets(merged.headers, previous.headers)
+        else:
+            merged.env = _merge_secrets(merged.env, {})
+            merged.headers = _merge_secrets(merged.headers, {})
         self._servers[name] = merged
         self._persist()
         return merged
+
+    @staticmethod
+    def _validate_transport(server: McpServerConfig) -> None:
+        """保存时就检查传输方式与配置是否自洽，别等到调用工具才报错。"""
+        value = (server.transport or "auto").strip().lower()
+        if value not in TRANSPORTS:
+            raise ValueError(
+                f"transport 只能是 {'/'.join(TRANSPORTS)}，收到 {server.transport!r}"
+            )
+        if value == "stdio" and not server.command:
+            raise ValueError("stdio 传输必须填 command")
+        if value in ("http", "sse") and not (server.url or "").strip():
+            raise ValueError(f"{value} 传输必须填 url")
+        if value == "auto":
+            if not server.command and not (server.url or "").strip():
+                raise ValueError("要么填 command（本地 stdio server），要么填 url（远程 server）")
+            return
+        if server.url:
+            scheme = server.url.split(":", 1)[0].lower()
+            if scheme not in ("http", "https"):
+                raise ValueError(f"url 只接受 http/https，收到 {scheme!r}")
 
     def remove(self, name: str) -> None:
         if name not in self._servers:
@@ -320,19 +284,52 @@ class McpRuntime:
 
     # ---- 执行 ----
 
-    async def _open(self, server: McpServerConfig) -> _StdioSession:
-        if not server.command:
-            raise RuntimeError("mcp_unsupported：仅支持 stdio server（command）")
-        env = {**os.environ, **{k: v for k, v in server.env.items() if v}}
-        process = await asyncio.create_subprocess_exec(
-            server.command,
-            *server.args,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
-        return _StdioSession(process, timeout_ms=server.timeout_ms)
+    async def _open(self, server: McpServerConfig) -> _Session:
+        """按配置打开一个会话；传输方式由 `transport` 决定（auto 时看 url/command）。"""
+        transport = self.transport_of(server)
+        if transport == "stdio":
+            if not server.command:
+                raise RuntimeError("mcp_config_error：stdio 传输需要填 command")
+            env = {**os.environ, **{k: v for k, v in server.env.items() if v}}
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    server.command,
+                    *server.args,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+            except FileNotFoundError as exc:
+                raise RuntimeError(
+                    f"mcp_command_missing：找不到命令 {server.command}（没装或不在 PATH 里）"
+                ) from exc
+            return _StdioSession(process, timeout_ms=server.timeout_ms)
+        url = (server.url or "").strip()
+        if not url:
+            raise RuntimeError(f"mcp_config_error：{transport} 传输需要填 url")
+        headers = {k: v for k, v in server.headers.items() if v and v != KEEP_SECRET}
+        if transport == "sse":
+            return _SseSession(url, headers=headers, timeout_ms=server.timeout_ms)
+        return _HttpSession(url, headers=headers, timeout_ms=server.timeout_ms)
+
+    @staticmethod
+    def transport_of(server: McpServerConfig) -> str:
+        """决定这个 server 走哪条传输。
+
+        `auto` 的推断顺序：有 command 就是 stdio（本地 server 的常规形态）；
+        只给 url 时，路径以 `/sse` 结尾的按旧式 HTTP+SSE 处理（这是旧式实现的
+        事实约定，Atlassian/Linear 等托管服务都用它），其余按 Streamable HTTP。
+        推断错了可以在界面上显式选。
+        """
+        value = (server.transport or "auto").strip().lower()
+        if value in ("stdio", "http", "sse"):
+            return value
+        if server.command:
+            return "stdio"
+        if server.url:
+            return "sse" if server.url.rstrip("/").endswith("/sse") else "http"
+        return "stdio"
 
     async def execute(self, name: str, arguments: dict[str, Any], *, context: Any = None) -> Any:
         del context

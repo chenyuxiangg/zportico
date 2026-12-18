@@ -15,7 +15,7 @@
 
 ```json
 {
-  "jira": {
+  "local": {
     "command": "npx",
     "args": ["-y", "@modelcontextprotocol/server-everything"],
     "env": { "TOKEN": "..." },
@@ -23,27 +23,61 @@
     "tools": [
       { "name": "search", "description": "搜索", "parameters": { "type": "object" } }
     ]
+  },
+  "remote": {
+    "url": "https://mcp.example.com/mcp",
+    "transport": "http",
+    "headers": { "Authorization": "Bearer ..." },
+    "timeout_ms": 30000,
+    "tools": []
   }
 }
 ```
 
 ### 界面能做什么
 
-- **新增 / 编辑**：server 名、启动命令（stdio）、参数（每行一个）、环境变量（`KEY=value` 每行一个）、单次调用超时。
+- **新增 / 编辑**：server 名、传输方式、以及该传输需要的字段（见下）、单次调用超时。
   保存后立即写盘并重载 `mcp.runtime`，工具以 `mcp__<server>__<tool>` 出现在工具表里，不需要重启网关。
 - **拉取工具**：连上 server 做 `initialize` 握手后跑 `tools/list`，把它真正声明的工具（含 JSON Schema）
   写回注册表。手工抄 schema 容易错，推荐一律用这个按钮。
 - **删除**：从注册表移除并重载，工具随即从工具表消失。
-- **密钥不回显**：列表接口里 `env` 的值一律是 `***`；提交时值写 `***` 表示「沿用已保存的值」，
-  所以编辑一个 server 不会把已有密钥清空。
+- **密钥不回显**：列表接口里 `env` 与 `headers` 的值一律是 `***`；提交时值写 `***` 表示
+  「沿用已保存的值」，所以编辑一个 server 不会把已有密钥清空。
 
 改名等于「新建一个 + 删掉旧的」：工具前缀跟着 server 名走，改名后原来名字下的工具就没了。
 
+### 传输方式
+
+MCP 的三种传输都支持，`transport` 决定走哪条：
+
+| transport | 连什么 | 需要的字段 | 典型 server |
+|---|---|---|---|
+| `auto`（默认） | 按字段推断 | — | — |
+| `stdio` | 本地子进程 | `command`（+ `args` / `env`） | `npx -y @modelcontextprotocol/server-everything` |
+| `http` | Streamable HTTP（2025-03-26 起） | `url`（+ `headers`） | 托管服务，如 `https://mcp.example.com/mcp` |
+| `sse` | 旧式 HTTP+SSE（2024-11-05） | `url`（+ `headers`） | 路径常以 `/sse` 结尾的旧实现 |
+
+`auto` 的推断顺序：有 `command` 就是 `stdio`；只给 `url` 时，路径以 `/sse` 结尾按 `sse`，
+其余按 `http`。推断结果不对就在界面上显式选一个——**显式选择永远优先**。
+
+两者的区别只在传输层，报文和工具语义完全相同：
+
+- **Streamable HTTP**：一条 URL 收发。POST 一条消息，响应可以直接是 JSON，也可以是一条 SSE 流
+  （客户端必须同时接受，`Accept: application/json, text/event-stream`）。会话状态在
+  `Mcp-Session-Id` 响应头里，客户端之后每个请求都要带上；协商到的版本回带在
+  `MCP-Protocol-Version`。通知（如 `notifications/initialized`）回 202 且没有响应体。
+- **旧式 HTTP+SSE**：GET 开一条长流，流上第一条 `endpoint` 事件给出 POST 地址，
+  请求 POST 到那儿，**响应再从那一条 GET 流上回来**（POST 只回 202）。所以客户端必须先把
+  GET 流读起来，否则请求发出去没人接响应。
+
+两种传输都支持自定义请求头（`headers`，通常放 `Authorization`），值同样不回显、`***` 表示沿用。
+
 ### 能力边界
 
-- 只支持 stdio server（有 `command`）。注册表里只填 `url` 的 server 在调用时会报
-  `mcp_unsupported：仅支持 stdio server（command）`。
-- 每次 `tools/call` 起一个子进程并做一次握手，超时按 `timeout_ms` kill。长驻会话/HTTP/SSE 传输还没做。
+- 每次 `tools/call` 起一个新连接（stdio 是子进程、远程是一条 HTTP 请求）并重新握手，超时按
+  `timeout_ms` 控制。**没有长驻会话**：好处是没有陈旧状态，代价是远程 server 每次多一次往返。
+- 不实现 OAuth 授权流程：需要令牌的 server 请自己签好 token，填到 `headers` 里（`Bearer ...`）。
+- 服务端通知（`notifications/*`）与 `resources` / `prompts` 能力暂不消费，只用到 `tools/*`。
 - 工具白名单仍在图节点侧：`mcp: { servers: [...], allow: ["mcp__jira__*"] }`；
   主对话里的 MCP 工具按 `agent.approval_mode` + `agent.auto_approve` 走审批。
 

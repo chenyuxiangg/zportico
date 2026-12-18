@@ -7,7 +7,12 @@
  * 这样的一次保存把别人的配置静默抹掉。
  */
 
-import type { McpServerInfo, McpServerPayload, McpToolInfo } from '../../api/types'
+import type {
+  McpServerInfo,
+  McpServerPayload,
+  McpToolInfo,
+  McpTransport,
+} from '../../api/types'
 
 /** 界面里的 MCP server 草稿。 */
 export interface McpDraft {
@@ -19,10 +24,13 @@ export interface McpDraft {
   envText: string
   timeout: string
   tools: McpToolInfo[]
-  /** 界面不展示，原样回传。 */
+  /** 本地 stdio server 的 URL 不展示，原样回传（手写注册表里可能有）。 */
   url: string
   /** 界面不展示，原样回传。 */
   toolPrompts: Record<string, string>
+  transport: McpTransport
+  /** `KEY: value` 逐行文本；值可能是 `***` 占位符。 */
+  headersText: string
 }
 
 export const EMPTY_DRAFT: McpDraft = {
@@ -35,6 +43,8 @@ export const EMPTY_DRAFT: McpDraft = {
   tools: [],
   url: '',
   toolPrompts: {},
+  transport: 'auto',
+  headersText: '',
 }
 
 /** 注册表里的 server → 草稿。 */
@@ -52,7 +62,24 @@ export function toDraft(server: McpServerInfo): McpDraft {
     tools: server.tools,
     url: server.url,
     toolPrompts: server.tool_prompts,
+    transport: server.transport,
+    headersText: Object.entries(server.headers)
+      .map(([key, value]) => `${key}: ${value}`)
+      .join('\n'),
   }
+}
+
+/** 把 `KEY: value` 的文本行解析成对象（HTTP 头用冒号，与 env 的等号区分）。 */
+export function parseHeaders(text: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const raw of text.split('\n')) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    const index = line.indexOf(':')
+    if (index <= 0) continue
+    out[line.slice(0, index).trim()] = line.slice(index + 1).trim()
+  }
+  return out
 }
 
 /** 把 `KEY=value` 的文本行解析成对象；忽略空行与注释行。 */
@@ -79,6 +106,8 @@ export function toPayload(draft: McpDraft): McpServerPayload {
       .filter(Boolean),
     env: parseEnv(draft.envText),
     url: draft.url,
+    transport: draft.transport,
+    headers: parseHeaders(draft.headersText),
     timeout_ms: Number.isFinite(timeout) && timeout > 0 ? Math.round(timeout) : 30000,
     tools: draft.tools,
     tool_prompts: draft.toolPrompts,

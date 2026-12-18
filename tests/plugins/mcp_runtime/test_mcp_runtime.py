@@ -106,11 +106,14 @@ async def test_unknown_server_raises(tmp_path: Path, mcp_module):
         await runtime.execute("mcp__ghost__x", {}, context={})
 
 
-async def test_http_server_is_unsupported(tmp_path: Path, mcp_module):
-    """只有 url 的 server 跑不了：报 mcp_unsupported 而不是崩在别处。"""
-    runtime = mcp_module.McpRuntime({"remote": mcp_module.McpServerConfig(url="http://x")})
-    with pytest.raises(RuntimeError, match="mcp_unsupported"):
-        await runtime.execute("mcp__remote__tool", {}, context={})
+async def test_server_without_command_or_url_reports_config_error(tmp_path: Path, mcp_module):
+    """既没 command 也没 url 的手写配置：报可读错误，而不是崩在别处。
+
+    （url server 本身是可用的，见 test_mcp_transports.py；这里只守「配置不成立」这条。）
+    """
+    runtime = mcp_module.McpRuntime({})
+    with pytest.raises(ValueError, match="要么填 command"):
+        runtime.upsert("broken", {"tools": [{"name": "t"}]})
 
 
 # ---------- 执行 ----------
