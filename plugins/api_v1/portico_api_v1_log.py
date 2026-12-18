@@ -31,6 +31,48 @@ LOGGER = logging.getLogger("portico.api_v1.session_log")
 #: 1：初版（user/message、assistant/message、tool/call、tool/result 四类）。
 DERIVE_VERSION = "1"
 
+
+def project_model_selection(
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """把 `model/selection` 事件投影成「当前选了什么模型」（规格 §2.3）。
+
+    投影结果只有两个字段，语义对齐 DSH：
+
+    * `lastUsed`：最近一次真正发出去的选择（谁来回答）；
+    * `pending`：请求头里有、但还没落定的选择。匹配的请求回包后清掉。
+
+    这条记录**不进模型历史**——它描述的是「这一轮由谁来做」，不是模型看到的
+    内容。混进历史会让模型以为自己说过这些话。
+
+    同一轮里每一步都必须固定同一条路由（对齐 dsh-acp 的路由快照绑定），
+    所以重复的相同选择不重复记：只留第一次（turn 的首步）与最后一次。
+    """
+    last_used: dict[str, Any] | None = None
+    pending: dict[str, Any] | None = None
+    for event in events:
+        if event.get("type") != "model/selection":
+            continue
+        payload = event.get("payload") or {}
+        # 完整的请求头（alias）与路由结果（provider/model）都留着：
+        # 排查「为什么这轮换了模型」时两者缺一不可。
+        selection = {
+            "alias": payload.get("alias"),
+            "provider": payload.get("provider"),
+            "model": payload.get("model"),
+            "deployment": payload.get("deployment"),
+            "turn_id": event.get("turn_id"),
+            "log_seq": event.get("log_seq"),
+        }
+        last_used = selection
+        if payload.get("status") == "pending":
+            pending = selection
+        elif pending is not None and pending.get("alias") == selection.get("alias"):
+            # 回包落定：同一个 alias 的 pending 清掉（对齐 DSH 的匹配清除）。
+            pending = None
+    return {"lastUsed": last_used, "pending": pending}
+
+
 #: 派生投影名（`derived_state.name`）。
 DERIVED_MESSAGES = "messages"
 

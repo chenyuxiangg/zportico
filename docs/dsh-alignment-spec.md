@@ -529,3 +529,45 @@ assistant 才撤流式块（user/tool 命中不撤）。
 
 合并后完整质量门：`pytest` 1063 passed / 5 skipped（两侧用例同时通过，零回归）、
 ruff 通过、`tsc --noEmit` 通过、`vitest` 31 文件 254 passed。
+
+## 17. `model/selection` 投影（阶段 4 遗留项之一）
+
+规格 §2.3 要求「模型选择投影：`model/selection` 记录完整选择但**不进模型历史**；
+匹配的请求头清 `pending`，最近请求保留为 `lastUsed`」。本批补上。
+
+**落点**：`write_context()` 写完 `turn.context` 之后紧接着写一条
+`model/selection`（`status=pending`）；第一条模型事件真正到达时调用
+`_settle_model_selection` 再写一条 `status=settled`。两处都在「这一轮已经开始
+但还在 pending」的时间窗内，语义和 DSH 的请求头生命周期对得上。
+
+**投影**（`portico_api_v1_log.project_model_selection`）：
+
+- `lastUsed`：最近一次选择，含 `alias` / `provider` / `model` / `deployment` /
+  `turn_id` / `log_seq`。别名与路由结果都要留——排查「这轮为什么换了模型」时
+  缺任何一半都说不清。
+- `pending`：还没落定的选择。落定事件只在 **alias 相同**时清 pending；落定的是
+  另一个 alias 就不动它（否则并发/切换时会把别人的 pending 顺手清掉）。
+
+**为什么不进历史**：`derive_messages()` 只认 `user/message`、`assistant/message`、
+`tool/call`、`tool/result` 四类，`model/selection` 根本不在白名单里，所以它天然
+被排除在模型历史之外。这条由 `test_selection_stays_out_of_model_history` 守着
+——它描述的是「谁来回答」，不是模型看到的内容，混进去模型会以为自己说过这些话。
+
+### 测试
+
+`tests/plugins/api_v1/test_api_v1_model_selection.py` 9 例：投影在无事件时为空、
+完整选择字段齐全、落定后 pending 清空且 lastUsed 指向最新、未落定则 pending 还在、
+落定别的 alias 不清 pending、非 selection 事件不干扰投影、不进派生历史；
+端到端两条——跑一轮后日志里确有 `model/selection` 且投影 `pending is None`、
+会话消息仍然只有 user 与 assistant 两条。
+
+变异对照五处全部转红：投影不区分 pending/settled（3 failed）、落定不看 alias
+直接清 pending（1 failed）、投影不记路由结果（1 failed）、轮次不写
+`model/selection`（1 failed）、回包后不落定（1 failed）。
+
+### 仍未做
+
+`model/selection` 的**轮次内每步固定同一路由**（对齐 `dsh-acp` 的路由快照绑定）
+只做到了「记录」，没有做「强制」：现在每轮记一条选择，但工具循环后续各步若被
+上层换成别的部署，日志会如实地记下来、不会拦。真正的快照绑定需要在管线里把
+首步的路由结果钉进 `CanonicalRequest` 并在后续步骤复用，是独立的一项。
