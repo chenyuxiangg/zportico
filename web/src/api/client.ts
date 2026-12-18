@@ -311,17 +311,21 @@ export const api = {
       { method: 'POST' },
     ),
 
-  /** 原子取走最早的一条下一轮消息（派发前领取，避免重复发送）。 */
-  claimInbox: (sessionId: string) =>
-    request<InboxItem | null>(`/sessions/${encodeURIComponent(sessionId)}/inbox/claim`, {
+  /**
+   * 服务端停止这一轮生成（取消执行，不只是断开连接）。
+   *
+   * 队列按 DSH 的 keepInbox 处理：省略 `keep_inbox` = 丢弃排队输入（默认），
+   * `keepInbox=true` 才保留队列。响应里的 `discarded` 是被丢掉的排队条数。
+   */
+  stopChat: (sessionId: string, keepInbox = false) =>
+    request<{
+      stopped: boolean
+      session_id: string
+      request_id: string | null
+      discarded: number
+    }>('/chat/stop', {
       method: 'POST',
-    }),
-
-  /** 服务端停止这一轮生成（取消执行，不只是断开连接）。 */
-  stopChat: (sessionId: string) =>
-    request<{ stopped: boolean; session_id: string; request_id: string | null }>('/chat/stop', {
-      method: 'POST',
-      body: JSON.stringify({ session_id: sessionId }),
+      body: JSON.stringify(keepInbox ? { session_id: sessionId, keep_inbox: true } : { session_id: sessionId }),
     }),
 
   /** 会话运行状态：服务端是否仍在生成（刷新/换标签页后仍然准确）。 */

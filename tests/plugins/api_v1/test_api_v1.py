@@ -236,9 +236,7 @@ async def test_events_are_removed_with_the_session(client):
     await http.post("/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS})
     assert (await http.get(f"/api/v1/sessions/{session['id']}/events")).json()["items"]
     plugin = harness.kernel.plugins.get("api.v1").instance
-    plugin.store.enqueue_inbox(
-        session_id=session["id"], target="next_turn", text="排队"
-    )
+    plugin.inbox.enqueue(session["id"], target="next_turn", text="排队")
     plugin.store.set_resume_marker(
         session_id=session["id"], turn_id=f"{session['id']}:req", title="删"
     )
@@ -253,8 +251,8 @@ async def test_events_are_removed_with_the_session(client):
     assert (await http.delete(f"/api/v1/sessions/{session['id']}")).status_code == 204
     gone = await http.get(f"/api/v1/sessions/{session['id']}/events")
     assert gone.status_code == 404
-    for table in ("messages", "session_events", "session_context", "session_inbox",
-                  "quality_gates", "session_auto_resume"):
+    for table in ("messages", "session_events", "session_context", "inbox_projection",
+                  "session_inbox", "quality_gates", "session_auto_resume"):
         count = plugin.store._conn.execute(
             f"SELECT COUNT(*) FROM {table} WHERE session_id = ?", (session["id"],)
         ).fetchone()[0]
@@ -923,6 +921,13 @@ async def test_startup_reconcile_marks_interrupted_turn(make_harness):
             assert "结果未知" in by_call["call_started"]["content"][0]["text"]
             assert by_call["call_not_started"]["meta"]["reason"] == "tool_not_started"
             assert "还没有开始执行" in by_call["call_not_started"]["content"][0]["text"]
+            # 对账补的条目也带结构化错误（判据 11）：以前这里没有 vendor，
+            # 界面按 `vendor.status ?? 'ok'` 会把它显示成「已完成」。
+            assert by_call["call_started"]["meta"]["vendor"]["status"] == "error"
+            assert by_call["call_started"]["meta"]["vendor"]["error"]["code"] == "ABORTED"
+            assert by_call["call_not_started"]["meta"]["vendor"]["error"]["code"] == (
+                "ABORTED_BEFORE_DISPATCH"
+            )
 
             turn = (await http.get(f"/api/v1/sessions/{session_id}/turns/{turn_id}")).json()
             ends = [event for event in turn["events"] if event["type"] == "turn.end"]

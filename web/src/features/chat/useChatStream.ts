@@ -8,7 +8,6 @@ import type {
   ChatRequestContent,
   ChatStreamRequest,
   StreamEvent,
-  ToolSpec,
 } from '../../api/types'
 import { scheduleFrame } from '../../lib/schedule'
 import { initialStreamState, streamReducer } from './streamReducer'
@@ -19,8 +18,6 @@ export interface SendOptions {
   attachments?: ChatRequestContent[]
   sessionId?: string | null
   model?: string | null
-  /** 本次请求带上哪些工具（网关已注册的）。 */
-  tools?: ToolSpec[]
   /** 采样参数（如思考强度档位）；不给就不带。 */
   params?: Record<string, unknown>
 }
@@ -30,11 +27,10 @@ export interface UseChatStreamOptions {
   onSettled?: () => void
 }
 
-/** 提交审批决定时要带上的上下文：恢复请求第二轮仍然要用同一个模型与工具表。 */
+/** 提交审批决定时要带上的上下文（工具集由服务端捕获，这里不再传）。 */
 export interface DecideOptions {
   sessionId?: string | null
   model?: string | null
-  tools?: ToolSpec[]
   /** 采样参数（如思考强度档位）；不给就不带。 */
   params?: Record<string, unknown>
 }
@@ -157,7 +153,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
   )
 
   const send = useCallback(
-    async ({ text, attachments, sessionId, model, tools, params }: SendOptions) => {
+    async ({ text, attachments, sessionId, model, params }: SendOptions) => {
       const controller = new AbortController()
       controllerRef.current = controller
       // 附件引用排在内联正文之后：`type: text` 只有一段时网关仍按纯文本处理。
@@ -168,7 +164,6 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
       const request: ChatStreamRequest = {
         ...(sessionId ? { session_id: sessionId } : {}),
         ...(model ? { model } : {}),
-        ...(tools && tools.length > 0 ? { tools } : {}),
         ...(params && Object.keys(params).length > 0 ? { params } : {}),
         items: [{ type: 'message', role: 'user', content }],
       }
@@ -185,7 +180,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
    */
   const decideTool = useCallback(
     async (callId: string, decision: ApprovalDecision, options: DecideOptions = {}) => {
-      const { sessionId, model, tools, params } = options
+      const { sessionId, model, params } = options
       if (!sessionId || controllerRef.current) return
       const controller = new AbortController()
       controllerRef.current = controller
@@ -206,7 +201,6 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
         {
           session_id: sessionId,
           ...(model ? { model } : {}),
-          ...(tools && tools.length > 0 ? { tools } : {}),
           ...(params && Object.keys(params).length > 0 ? { params } : {}),
           tool_decisions: { [callId]: decision },
         },
@@ -221,16 +215,20 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
    *
    * 只 abort 本地请求是不够的：网关仍在跑模型与工具，刷新过页面后本地连
    * controller 都没有。服务端 `/chat/stop` 才是真正的取消入口。
+   *
+   * 返回服务端丢掉的排队条数（省略 keep_inbox 时默认丢弃），供界面提示。
    */
-  const stop = useCallback(async (sessionId?: string | null) => {
+  const stop = useCallback(async (sessionId?: string | null): Promise<number> => {
+    let discarded = 0
     if (sessionId) {
       try {
-        await api.stopChat(sessionId)
+        discarded = (await api.stopChat(sessionId)).discarded ?? 0
       } catch {
         /* 服务端没在跑（或已结束）时不用打扰用户，继续本地 abort */
       }
     }
     controllerRef.current?.abort()
+    return discarded
   }, [])
 
   const reset = useCallback(() => {

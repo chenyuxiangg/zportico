@@ -101,6 +101,9 @@ def client_frame(ev: StreamEvent, context: dict[str, Any]) -> tuple[str, dict[st
             "output": ev.output,
             "status": ev.status or "ok",
             "meta": ev.meta or {},
+            # 失败时的结构化错误 `{ name, code, reason? }`：界面按 code 判别，
+            # 不再解析错误文本（判据 11）。
+            "error": ev.error or None,
         }
     if ev.type == "usage" and ev.usage is not None:
         usage = ev.usage

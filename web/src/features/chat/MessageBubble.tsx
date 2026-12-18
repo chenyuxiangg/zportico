@@ -5,6 +5,7 @@ import { ErrorBar } from './ErrorBar'
 import { isFailedMessage, messageError } from './messageFailure'
 import { ReasoningBlock } from './ReasoningBlock'
 import { ToolCallCard } from './ToolCallCard'
+import { readToolFailure } from './toolFailure'
 import { UsageBadge } from './UsageBadge'
 
 /** 把消息里的文本片段拼起来。 */
@@ -129,6 +130,8 @@ export function MessageBubble({
     const resultMeta = result?.meta ?? {}
     const vendor = resultMeta.vendor as Record<string, unknown> | undefined
     const vendorMeta = (vendor?.meta ?? {}) as Record<string, unknown>
+    // 结构化错误：服务端给 `{ name, code, reason? }`，界面按 code 判别（判据 11）。
+    const failure = readToolFailure(vendor)
     // 已经有结果就不再给按钮：审批记录是按 5 秒轮询的，可能慢一拍才更新
     const awaiting = !result && Boolean(pendingCallIds?.has(callId))
     return (
@@ -144,6 +147,7 @@ export function MessageBubble({
             output: result ? messageText(result) : undefined,
             status: result ? String(vendor?.status ?? 'ok') : awaiting ? '待确认' : undefined,
             meta: vendorMeta,
+            error: failure ?? undefined,
           }}
           sessionId={sessionId}
           onDecide={onDecideTool}
