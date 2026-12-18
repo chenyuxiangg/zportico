@@ -1592,48 +1592,53 @@ export function ChatPage() {
               <UsageView sessionId={activeSessionId} model={selectedModel ?? activeSession?.model ?? null} />
             )}
 
-            <div className="ade-safe-bottom">
-              <TaskTreePanel items={todoQuery.data?.items ?? []} />
-              <Composer
-                value={draft}
-              onChange={(value) => setDraft(activeSessionId, value)}
-              onSend={handleSend}
-              onStop={handleStop}
-              streaming={isStreaming}
-              modelControl={
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <ModelMenu
-                    catalog={catalogQuery.data}
-                    value={selectedModel}
-                    onChange={setSelectedModel}
-                  />
-                  <EffortMenu
-                    options={effortOptions}
-                    value={effectiveEffort}
-                    onChange={setReasoningEffort}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void handleSetGoal()}
-                    disabled={isStreaming}
-                    title="把当前输入设为目标，允许自动续行"
-                    className="hidden shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[10.5px] text-ink-3 hover:bg-surface disabled:opacity-40 sm:inline-flex"
-                  >
-                    目标
-                  </button>
-                </div>
-              }
-              contextRatio={contextRatio}
-              approvalMode={agentSettingsQuery.data?.approval_mode ?? 'manual'}
-              onChangeApprovalMode={(mode) => void changeApprovalMode(mode)}
-              compact={isMobile}
-              attachments={attachments}
-              onPickFiles={handlePickFiles}
-              onRemoveAttachment={handleRemoveAttachment}
-              onClearAttachments={handleClearAttachments}
-              uploading={uploading}
-              />
-            </div>
+            {/* 输入区只属于「对话」：轨迹与用量是只读账本（设计稿图 2/图 3 的底部
+                没有任何底栏）。在那边挂一个能发消息的输入框等于承诺「这里可以
+                接着聊」，可这些视图并不显示这一轮的回复。 */}
+            {view === 'chat' ? (
+              <div className="ade-safe-bottom">
+                <TaskTreePanel items={todoQuery.data?.items ?? []} />
+                <Composer
+                  value={draft}
+                  onChange={(value) => setDraft(activeSessionId, value)}
+                  onSend={handleSend}
+                  onStop={handleStop}
+                  streaming={isStreaming}
+                  modelControl={
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <ModelMenu
+                        catalog={catalogQuery.data}
+                        value={selectedModel}
+                        onChange={setSelectedModel}
+                      />
+                      <EffortMenu
+                        options={effortOptions}
+                        value={effectiveEffort}
+                        onChange={setReasoningEffort}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleSetGoal()}
+                        disabled={isStreaming}
+                        title="把当前输入设为目标，允许自动续行"
+                        className="hidden shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[10.5px] text-ink-3 hover:bg-surface disabled:opacity-40 sm:inline-flex"
+                      >
+                        目标
+                      </button>
+                    </div>
+                  }
+                  contextRatio={contextRatio}
+                  approvalMode={agentSettingsQuery.data?.approval_mode ?? 'manual'}
+                  onChangeApprovalMode={(mode) => void changeApprovalMode(mode)}
+                  compact={isMobile}
+                  attachments={attachments}
+                  onPickFiles={handlePickFiles}
+                  onRemoveAttachment={handleRemoveAttachment}
+                  onClearAttachments={handleClearAttachments}
+                  uploading={uploading}
+                />
+              </div>
+            ) : null}
           </>
         )}
       </div>

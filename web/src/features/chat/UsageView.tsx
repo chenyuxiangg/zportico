@@ -94,7 +94,7 @@ export function UsageView({ sessionId, model }: UsageViewProps) {
   }
 
   return (
-    <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 overflow-y-auto px-5 py-5">
+    <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-4 overflow-y-auto px-5 py-5 pb-[max(20px,env(safe-area-inset-bottom))]">
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         <StatCell label="输入" value={formatTokens(totals?.input_tokens)} />
         <StatCell label="输出" value={formatTokens(totals?.output_tokens)} />
