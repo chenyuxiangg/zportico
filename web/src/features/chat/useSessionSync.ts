@@ -38,8 +38,13 @@ export function saveCursor(sessionId: string, cursor: number): void {
 
 export interface UseSessionSyncOptions {
   sessionId: string | null
-  /** 把事件折叠进流状态（另一台设备正在生成时用来渲染实时正文）。 */
-  dispatchEvent?: (event: StreamEvent) => void
+  /**
+   * 把事件折叠进流状态（另一台设备正在生成时用来渲染实时正文）。
+   *
+   * 第二个参数是这次订阅所属的会话 id：帧必须落到订阅建立时的那个会话上，
+   * 否则刚切完会话、上一路订阅的最后几帧会写进新会话（跨会话串台）。
+   */
+  dispatchEvent?: (event: StreamEvent, sessionId: string) => void
   /** 需要刷新消息/会话/审批等查询时调用。 */
   onRefresh: () => void
   /** 本端当前这一轮的 request_id：相同则跳过折叠（避免重复渲染）。 */
@@ -109,7 +114,9 @@ export function useSessionSync(options: UseSessionSyncOptions): void {
       // 只有服务端确实在生成时才折叠；历史回放（补游标）只刷新，不重放成实时状态
       if (!decision.fold || !remoteRunningRef.current) return
       const event = decodeFrame(frame)
-      if (event && event.type !== 'unknown' && dispatchRef.current) dispatchRef.current(event)
+      if (event && event.type !== 'unknown' && dispatchRef.current) {
+        dispatchRef.current(event, sessionId)
+      }
     }
     void subscribeSession({
       sessionId,

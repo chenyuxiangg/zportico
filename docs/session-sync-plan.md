@@ -380,7 +380,7 @@ def turn_context(self, session_id: str, turn_id: str) -> dict[str, Any]:
 - **未声明决定就发 resume 是禁止的**：resume 请求里虽然也带 `tool_decisions`，但它同样只调用幂等的 `decide_approval`，不是仲裁点。
 - 另一端只**观察** `approval.decided` 事件（§5.3）关闭卡片，并**等待**后续 `message.appended` / 新一轮 `session.started` 出现，不要自己发 resume。
 - `decide_approval` 对"不同决定"才 409（`tool_runtime.py:536`）；两端一个点批一个点拒时，先到者赢，后到者展示「已被另一台设备处理」。
-- 现有 Web 端已经是「先审批、再 resume」两步（`web/src/features/chat/useChatStream.ts:158` 的 `decideTool`），并用 `controllerRef.current` 做了**单标签页**的 single-flight；这个守卫跨设备无效，正是上面要补 `claim` 的原因。多端场景下 `claim` 抢不到时只关卡片、不重置流状态（另一端还会继续推事件过来）。
+- 现有 Web 端已经是「先审批、再 resume」两步（`web/src/features/chat/useChatStream.ts:158` 的 `decideTool`），并用「本端在跑的请求集合」（`useChatStream` 的 `runsRef`，现按会话分桶）做了**单标签页**的 single-flight；这个守卫跨设备无效，正是上面要补 `claim` 的原因。多端场景下 `claim` 抢不到时只关卡片、不重置流状态（另一端还会继续推事件过来）。
 - `tool.approval_required` 必须广播（现在它已经落库了，`session_events` 里能读到），否则另一台设备不知道有卡在等确认。
 - `approval.decided` 只在**状态真的从 `pending` 变过去**时落一条：`decide_approval` 的幂等分支（同决定重复提交）直接返回、不改状态（`tool_runtime.py:534-535`），那里不该再发事件，否则同一张卡片会被"关闭"两次。
 - 超时/放弃：`close_approval`（`tool_runtime.py:542`）已有，用于会话结束或用户取消时清理悬挂记录；同步层在 `turn.cancelled` 之后调用它，避免另一端永远看到一张点不动的卡片。
@@ -402,6 +402,7 @@ def turn_context(self, session_id: str, turn_id: str) -> dict[str, Any]:
 - 打开会话即订阅（`enabled: Boolean(activeSessionId)`）。
 - 生成中的客户端：**渲染仍然只吃自己 `/chat/stream` 的帧**，同步通道对它**只用来补消息与状态**（避免同一段正文被折叠两次）。判据用 `payload.request_id`：等于本地这一轮的 `request_id` 就跳过正文/工具增量，只处理 `message.appended`、审批、会话级事件。注意 `generation_id` 是 `${session_id}:${request_id}` 拼的（`portico_api_v1.py:2671`），不是纯 `request_id`，别拿错字段比较。
 - P3 之后可翻转：所有端（含发起端）只吃同步通道，`/chat/stream` 退化为"提交 + 回执"，这样只有一条渲染路径（这一步依赖生成与连接解耦，见 §7.3 阶段二）。
+- **流式状态按会话分桶**（`web/src/features/chat/streamStore.ts`）：`{ [sessionId]: StreamState }`，界面只用 `streamForSession(store, activeSessionId)` 取自己那一桶。发请求时就把会话归属钉在桶键上（新会话落库前用 `PENDING_KEY`，收到 `session.started` 后整桶迁移），所以 A 正在生成时切到 B，B 看到的是空状态；同步通道的 `dispatchEvent(event, sessionId)` 也带上订阅建立时的会话 id，切换瞬间在途的帧不会写进新会话。
 - 现有 3–5s 轮询保留为兜底（`ChatPage.tsx:195/300`），但间隔放宽到 30s，等新通道稳定后逐个删。
 
 移动 Web（iPhone Safari）注意：

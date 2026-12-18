@@ -78,8 +78,8 @@ export const initialStreamState: StreamState = {
 
 /** reducer 的动作。 */
 export type StreamAction =
-  /** 开始一次新的生成。 */
-  | { type: 'start'; generationId?: string | null }
+  /** 开始一次新的生成（`sessionId` 是这一轮归属的会话）。 */
+  | { type: 'start'; generationId?: string | null; sessionId?: string | null }
   /** 增量文本（已按动画帧合并）。 */
   | { type: 'delta'; text?: string; reasoning?: string }
   /** 一个完整事件。 */
@@ -120,6 +120,9 @@ export function streamReducer(state: StreamState, action: StreamAction): StreamS
         ...initialStreamState,
         status: 'streaming',
         generationId: action.generationId ?? null,
+        // 归属会话在开始时就记下来：不等 `session.started`，否则这段状态在
+        // 拿到 session_id 之前对「属于谁」是失忆的，谁在看就渲染给谁。
+        sessionId: action.sessionId ?? null,
       }
 
     case 'delta': {
