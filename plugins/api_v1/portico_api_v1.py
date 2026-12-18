@@ -1588,6 +1588,10 @@ class TurnUsageOut(BaseModel):
     output_tokens: int = 0
     reasoning_tokens: int = 0
     cached_tokens: int = 0
+    #: 最后一次上游调用的 prompt token = 这一刻真实的上下文占用。
+    #: `input_tokens` 是全轮各次调用之和（账单口径），拿它算上下文百分比会算出
+    #: 300% 这种假数字。算不出来（多轮但轨迹缺失）时为空，界面不显示百分比。
+    context_input_tokens: int | None = None
     #: 没配价格时为空（界面显示「—」），不能当成免费。
     cost_usd: float | None = None
     steps: int = 0
@@ -2759,7 +2763,9 @@ class Plugin(PluginBase):
                     content=[],
                     meta=_failure_meta(payload.get("error"), status=message_status),
                     parent_id=parent_id,
-                    usage=usage,
+                    # usage 只由第一条助手条目承担：上面已经写过就不要再带一份，
+                    # 否则这一轮的 token 会被记两遍（用量页的单轮数字直接翻倍）。
+                    usage=None if pending.get("assistant_written") else usage,
                     status=message_status,
                     # 整轮一条正文都没产出时，这条标记顶替待生成气泡的位置。
                     message_id=None if pending.get("assistant_written") else pending["message_id"],

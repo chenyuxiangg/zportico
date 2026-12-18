@@ -252,10 +252,61 @@ async def test_usage_by_turn_aggregates_messages_and_steps(client):
     assert first["output_tokens"] == 10
     assert first["cost_usd"] == pytest.approx(0.01)
     assert first["steps"] == 1
+    # 单次上游调用：上下文占用就等于这一次的 prompt token
+    assert first["context_input_tokens"] == 100
     assert data["totals"]["input_tokens"] == 300
     assert data["totals"]["output_tokens"] == 30
     assert data["totals"]["turns"] == 2
     assert data["totals"]["cost_usd"] == pytest.approx(0.03)
+
+
+async def test_usage_by_turn_context_is_last_call_not_sum(client):
+    """上下文占用取最后一次上游调用，而不是这一轮的输入合计。
+
+    回归：工具循环里每圈都把整段历史重发一遍，用合计算「最近一轮上下文 N%」
+    会算出远超 100% 的假数字（线上真实案例：一轮 172 圈 → 1200%）。
+    """
+    http, harness = client
+    harness.fake_llm.scripts = [
+        tool_call_script("call_1", "echo", {"text": "hi"}),  # 第一圈：5
+        text_script("完成", Usage(input_tokens=7, output_tokens=3)),  # 第二圈：7
+    ]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    response = await http.post(
+        "/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS}
+    )
+    assert response.status_code == 200, response.text
+    data = (await http.get(f"/api/v1/sessions/{session['id']}/usage/turns")).json()
+    turn = data["items"][0]
+    # 账单口径：两圈相加
+    assert turn["input_tokens"] == 12
+    assert turn["steps"] == 2
+    # 上下文口径：只取最后一圈
+    assert turn["context_input_tokens"] == 7
+
+
+async def test_failed_turn_does_not_double_count_usage(client):
+    """失败的一轮：失败标记消息不能再带一份 usage，否则会出现 200% 的假上下文。"""
+    http, harness = client
+    harness.fake_llm.scripts = [
+        [
+            StreamEvent(type="start", model="fake-model", provider="fake"),
+            StreamEvent(type="text.delta", index=0, text="半句"),
+            StreamEvent(type="usage", usage=Usage(input_tokens=90, output_tokens=5)),
+            StreamEvent(type="error", code="upstream_error", message="上游炸了", retryable=False),
+        ]
+    ]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    response = await http.post(
+        "/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS}
+    )
+    assert response.status_code == 200, response.text
+    data = (await http.get(f"/api/v1/sessions/{session['id']}/usage/turns")).json()
+    assert len(data["items"]) == 1
+    turn = data["items"][0]
+    # 正文那一条带 usage，失败标记那一条不带：整轮只记一次 90
+    assert turn["input_tokens"] == 90
+    assert turn["context_input_tokens"] == 90
 
 
 async def test_repeat_tool_calls_inject_model_reminder(client):

@@ -1167,9 +1167,15 @@ export function ChatPage() {
     ],
   )
 
-  // 上下文环：有目录窗口信息时按最近一次请求的输入 token 计算（DSH 的 context meter）
+  // 上下文环：有目录窗口信息时按「最后一次上游调用」的 prompt token 计算
+  // （DSH 的 context meter）。窗口先看这份部署声明的 caps.context_window，
+  // 再看动态目录——与用量页保持同一套取值顺序。
   const contextWindow = useMemo(() => {
     if (!selectedModel) return null
+    for (const deployment of modelsQuery.data?.aliases?.[selectedModel] ?? []) {
+      const declared = deployment.caps?.context_window
+      if (typeof declared === 'number' && declared > 0) return declared
+    }
     for (const vendor of catalogQuery.data?.vendors ?? []) {
       for (const item of vendor.models ?? []) {
         if (item.id === selectedModel || `${vendor.provider}/${item.id}` === selectedModel) {
@@ -1189,13 +1195,25 @@ export function ChatPage() {
     return null
   }, [selectedModel, catalogQuery.data, modelsQuery.data])
 
+  // 没有在途 usage 时（刷新页面 / 上一轮已结束）从用量接口取最近一轮的上下文占用。
+  // 消息里带的 usage 是**整轮合计**——工具循环里每圈都重发整段历史，合计可以
+  // 远超窗口，拿它算环会显示「1200%」这种假数字（线上真实案例）。
+  const usageTurnsQuery = useQuery({
+    queryKey: ['usage-turns', activeSessionId],
+    queryFn: () => api.usageTurns(activeSessionId ?? ''),
+    enabled: Boolean(activeSessionId) && Boolean(contextWindow) && !state.usage,
+    retry: false,
+  })
+
   const contextRatio = useMemo(() => {
     if (!contextWindow) return null
-    const usage =
-      state.usage ?? [...messages].reverse().find((message) => message.usage)?.usage ?? null
-    if (!usage) return null
-    return Math.min(1, (usage.input_tokens ?? 0) / contextWindow)
-  }, [contextWindow, state.usage, messages])
+    // 在途：这一圈 usage 就是这一刻压进窗口的量。
+    if (state.usage) return Math.min(1, (state.usage.input_tokens ?? 0) / contextWindow)
+    const items = usageTurnsQuery.data?.items ?? []
+    const contextTokens = items.length ? items[items.length - 1].context_input_tokens : null
+    if (typeof contextTokens !== 'number' || contextTokens <= 0) return null
+    return Math.min(1, contextTokens / contextWindow)
+  }, [contextWindow, state.usage, usageTurnsQuery.data])
 
   const workspaceLabel = useMemo(() => {
     if (!activeSession) return null

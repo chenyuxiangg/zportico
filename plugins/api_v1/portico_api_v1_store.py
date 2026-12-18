@@ -1137,7 +1137,17 @@ class SessionStore:
         ]
 
     def usage_by_turn(self, session_id: str) -> list[dict[str, Any]]:
-        """按 turn 聚合用量（M4-c）：一条助手消息带的是这一轮的总用量。"""
+        """按 turn 聚合用量（M4-c）：一条助手消息带的是这一轮的总用量。
+
+        两个口子必须分开算，别混：
+
+        * `input_tokens` 是**这一轮所有上游调用之和**——工具循环里每次调用都会
+          把整段历史重新发上去，所以 172 圈的轮次加起来可以轻松超过窗口好几倍。
+          这是账单口径，用于「每 turn 用量」与费用。
+        * `context_input_tokens` 只取**最后一次上游调用**的 prompt token，那才是
+          这一刻真实压在上下文窗口里的量。界面上的「最近一轮上下文 N%」必须用
+          它，用求和值会算出 300%、1200% 这种假数字（线上真实案例）。
+        """
         rows = self._conn.execute(
             "SELECT turn_id, usage_json, created_at FROM messages"
             " WHERE session_id = ? AND usage_json IS NOT NULL AND turn_id IS NOT NULL"
@@ -1155,6 +1165,8 @@ class SessionStore:
                     "output_tokens": 0,
                     "reasoning_tokens": 0,
                     "cached_tokens": 0,
+                    # 最后一次上游调用的 prompt token（真实上下文占用）；算不出来时留空。
+                    "context_input_tokens": None,
                     # 没配价目表时保持空：界面显示「—」，不能假装花了 0 元。
                     "cost_usd": None,
                     "steps": 0,
@@ -1180,6 +1192,32 @@ class SessionStore:
                 bucket = turns.get(str(row["turn_id"]))
                 if bucket is not None:
                     bucket["steps"] = int(row["steps"])
+            # 上下文占用取最后一次上游调用的 prompt token：step.end 带着每一轮的
+            # usage，按 seq 升序覆盖，最后留下的就是「这一刻压进窗口的量」。
+            for row in self._conn.execute(
+                "SELECT turn_id, payload_json FROM session_events"
+                " WHERE session_id = ? AND type = 'step.end' ORDER BY seq ASC",
+                (session_id,),
+            ).fetchall():
+                bucket = turns.get(str(row["turn_id"]))
+                if bucket is None:
+                    continue
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except json.JSONDecodeError:
+                    continue
+                usage = payload.get("usage") if isinstance(payload, dict) else None
+                if not isinstance(usage, dict):
+                    continue
+                value = int(usage.get("input_tokens") or 0)
+                if value > 0:
+                    bucket["context_input_tokens"] = value
+            for bucket in turns.values():
+                # 兜底：只有一次上游调用（或轨迹丢了）时，合计值就等于上下文占用。
+                # 多轮且没有 step 数据的会话算不出真实占用——留空，界面据此不显示
+                # 百分比，而不是拿求和值编一个 300%。
+                if bucket["context_input_tokens"] is None and int(bucket["steps"]) <= 1:
+                    bucket["context_input_tokens"] = int(bucket["input_tokens"]) or None
         # 按轮次出现顺序（created_at 升序）
         return sorted(turns.values(), key=lambda item: item["created_at"])
 
