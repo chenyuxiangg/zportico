@@ -146,7 +146,8 @@ async def _chat(
         text_script("完成"),
     ]
     harness.fake_llm.rounds = 0  # type: ignore[attr-defined]
-    body: dict[str, Any] = {"tools": []}
+    # 工具集由服务端按步骤捕获：请求体不再带 tools（传了会 400）。
+    body: dict[str, Any] = {}
     if session_id:
         body["session_id"] = session_id
     if metadata:

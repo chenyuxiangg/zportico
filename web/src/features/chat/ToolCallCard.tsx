@@ -4,6 +4,7 @@ import type { ApprovalDecision } from '../../api/types'
 import { ChevronIcon } from '../../components/icons'
 import { DiffView } from './DiffView'
 import type { ToolCallState } from './streamReducer'
+import { toolFailureLabel } from './toolFailure'
 
 interface ToolCallCardProps {
   tool: ToolCallState
@@ -24,6 +25,9 @@ const STATUS_LABEL: Record<string, string> = {
 }
 
 function statusText(tool: ToolCallState): string {
+  // 有结构化错误码就用它：比笼统的 status 更能说明「到底为什么失败」（判据 11）。
+  const labeled = toolFailureLabel(tool.error?.code)
+  if (labeled) return labeled
   const raw = tool.status
   if (raw && STATUS_LABEL[raw]) return STATUS_LABEL[raw]
   if (raw) return raw
@@ -115,7 +119,12 @@ export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCa
         {durationMs !== null ? (
           <span className="tnum shrink-0 text-[11px] text-ink-3">{(durationMs / 1000).toFixed(1)}s</span>
         ) : null}
-        <span className={`shrink-0 text-[11px] ${statusTone(tool)}`}>{statusText(tool)}</span>
+        <span
+          className={`shrink-0 text-[11px] ${statusTone(tool)}`}
+          title={tool.error?.code ?? undefined}
+        >
+          {statusText(tool)}
+        </span>
         <ChevronIcon className={`h-3.5 w-3.5 shrink-0 text-ink-3 transition-transform duration-150 ${open ? 'rotate-180' : ''}`} />
       </button>
 

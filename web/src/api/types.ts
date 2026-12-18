@@ -157,6 +157,9 @@ export interface InboxItem {
   text: string
   seq: number
   created_at: string
+  /** queued：还在排队；claimed：已被某一轮领走、尚未落定（崩溃后可恢复）。 */
+  state: 'queued' | 'claimed'
+  claim_id?: string | null
 }
 
 /** 整会话的一个轮次（编号是全会话的 1-based 序号）。 */
@@ -629,7 +632,10 @@ export interface ChatStreamRequest {
   model?: string
   /** 恢复挂起的工具调用时不带 items。 */
   items?: ChatRequestItem[]
-  tools?: ToolSpec[]
+  /**
+   * 工具集由服务端按步骤捕获（DSH 的 ToolStep）：这里**不能**再传 tools，
+   * 传了网关直接 400（工具列表见 GET /api/v1/tools）。
+   */
   params?: Record<string, unknown>
   metadata?: Record<string, unknown>
   /** 断线续传：重连时带上。 */
@@ -702,6 +708,13 @@ export interface ToolCallDoneEvent {
   requires_approval: boolean
 }
 
+/** 工具失败的结构化错误 `{ name, code, reason? }`（判据 11）。 */
+export interface ToolFailure {
+  name: string
+  code: string
+  reason?: string
+}
+
 export interface ToolResultEvent {
   call_id: string
   name?: string
@@ -709,6 +722,8 @@ export interface ToolResultEvent {
   status: string
   /** 展示元数据（path / diff / exit_code / duration_ms），只给界面。 */
   meta?: Record<string, unknown>
+  /** 失败时的结构化错误；界面按 code 判别，不解析错误文本。 */
+  error?: ToolFailure | null
 }
 
 /** 工具开始执行（宿主工具或沙箱工具）。 */

@@ -1,8 +1,9 @@
-"""契约测试：会话收件箱（对齐 DSH inbox）。
+"""契约测试：会话收件箱（对齐 DSH inbox，阶段 2：事件 + 投影）。
 
 - 生成中发消息进收件箱而不是 409；条目有序、可删、可提升为插话；
-- `claim` 原子取走最早一条（派发前先领取，避免重复发送）；
-- 停掉当前轮后队列仍在（对应 DSH 的 keepInbox）。
+- 领取**不删行**：已领取未落定的条目仍能在 `/inbox` 里看到（state=claimed）；
+- `/inbox/claim` 已移除（领取只发生在服务端的轮次/步骤边界）；
+- 停止默认丢弃排队输入（DSH 的 keepInbox）；`keep_inbox=true` 才保留队列。
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import pytest
 
 from portico.kernel.app import create_app
 from portico.kernel.harness import FakeLLMProvider
-from portico.kernel.types import StreamEvent, Usage
+from portico.kernel.types import InboxClaim, StreamEvent, Usage
 from portico.sdk import CanonicalRequest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -88,6 +89,7 @@ async def test_inbox_accepts_messages_while_running(client):
     )
     assert first.status_code == 201, first.text
     assert first.json()["target"] == "next_turn"
+    assert first.json()["state"] == "queued"
     await http.post(f"/api/v1/sessions/{session['id']}/inbox", json={"text": "第三个问题"})
 
     items = (await http.get(f"/api/v1/sessions/{session['id']}/inbox")).json()["items"]
@@ -100,15 +102,17 @@ async def test_inbox_accepts_messages_while_running(client):
     assert steered.status_code == 200
     assert steered.json()["target"] == "next_step"
 
-    # 停止当前轮后队列还在
-    await http.post("/api/v1/chat/stop", json={"session_id": session["id"]})
+    # 停止当前轮后队列还在：显式 keep_inbox=true（省略时默认丢弃，见 test_api_v1_stop_inbox.py）
+    await http.post(
+        "/api/v1/chat/stop", json={"session_id": session["id"], "keep_inbox": True}
+    )
     await asyncio.wait_for(task, timeout=10)
     remaining = (await http.get(f"/api/v1/sessions/{session['id']}/inbox")).json()["items"]
     assert [item["text"] for item in remaining] == ["第二个问题", "第三个问题"]
 
 
-async def test_inbox_claim_remove_and_validation(client):
-    http, _, __ = client
+async def test_inbox_validation_removal_and_removed_claim_endpoint(client):
+    http, _, harness = client
     session = (await http.post("/api/v1/sessions", json={})).json()
     base = f"/api/v1/sessions/{session['id']}/inbox"
 
@@ -116,23 +120,33 @@ async def test_inbox_claim_remove_and_validation(client):
     assert (await http.post(base, json={"text": "x" * 200_001})).status_code == 400
     assert (await http.post("/api/v1/sessions/sess_missing/inbox", json={"text": "x"})).status_code == 404
 
+    # `/inbox/claim` 已移除：领取只发生在服务端（DSH 没有「交给客户端自己发」）。
+    # 路径现在落到 `DELETE /inbox/{item_id}` 上，所以是 405 而不是 404——重点是它不再发消息。
+    claim_response = await http.post(f"{base}/claim")
+    assert claim_response.status_code in (404, 405), claim_response.text
+    assert (await http.get(base)).json()["items"] == []
+
     await http.post(base, json={"text": "a"})
     await http.post(base, json={"text": "b"})
-    claimed = (await http.post(f"{base}/claim")).json()
-    assert claimed["text"] == "a"
-    # 取走后不会重复取到
-    second = (await http.post(f"{base}/claim")).json()
-    assert second["text"] == "b"
-    assert (await http.post(f"{base}/claim")).json() is None
-
     item = (await http.post(base, json={"text": "c"})).json()
     assert (await http.delete(f"{base}/{item['id']}")).status_code == 204
     assert (await http.delete(f"{base}/{item['id']}")).status_code == 404
-    assert (await http.get(base)).json()["items"] == []
+    assert [row["text"] for row in (await http.get(base)).json()["items"]] == ["a", "b"]
+
+    # 已领取未落定的条目不能删：它已经在某一轮手里了。
+    plugin = harness.kernel.plugins.get("api.v1").instance
+    claim = plugin.inbox.claim(session["id"], target="next_turn", limit=1)
+    assert claim is not None
+    claimed_id = claim.entries[0].id
+    listed = (await http.get(base)).json()["items"]
+    claimed = next(row for row in listed if row["id"] == claimed_id)
+    assert claimed["state"] == "claimed"
+    assert (await http.delete(f"{base}/{claimed_id}")).status_code == 409
+    assert (await http.post(f"{base}/{claimed_id}/steer")).status_code == 409
 
 
 async def test_steering_capability_feeds_pipeline(client):
-    """next_step 由 api.v1 能力交给管线，管线把它转成 user 条目插进当前轮。"""
+    """next_step 由 api.v1 能力交给管线：领取带 claim_id，条目整条进当前轮。"""
     http, _, harness = client
     session = (await http.post("/api/v1/sessions", json={})).json()
     base = f"/api/v1/sessions/{session['id']}/inbox"
@@ -140,18 +154,34 @@ async def test_steering_capability_feeds_pipeline(client):
     await http.post(base, json={"text": "下一轮再问"})
 
     inbox = harness.kernel.capabilities.require("session_inbox")
-    assert inbox.take_steering(session["id"]) == ["顺便看一下 README"]
-    # 取走 next_step 后，next_turn 原样保留
+    claim = inbox.take_steering(session["id"])
+    assert isinstance(claim, InboxClaim)
+    assert claim.claim_id
+    assert [item.content[0].text for item in claim.items] == ["顺便看一下 README"]
+
+    # 领取不删行：条目还在，只是状态变成 claimed；next_turn 原样保留。
     items = (await http.get(base)).json()["items"]
-    assert [item["text"] for item in items] == ["下一轮再问"]
+    assert [(row["text"], row["state"]) for row in items] == [
+        ("下一轮再问", "queued"),
+        ("顺便看一下 README", "claimed"),
+    ]
+
+    # 放回：整批回到 next-turn 队首。
+    inbox.release_steering(session["id"], claim.claim_id, "turn_ended")
+    items = (await http.get(base)).json()["items"]
+    assert [(row["text"], row["state"]) for row in items] == [
+        ("顺便看一下 README", "queued"),
+        ("下一轮再问", "queued"),
+    ]
 
     await http.post(base, json={"text": "插一句", "target": "next_step"})
     request = CanonicalRequest(
         id="req_steer", trace_id="trace_steer", conversation_id=session["id"], model="fake", items=[]
     )
     injected = harness.kernel.pipeline._take_steering(request)  # noqa: SLF001 - 断言注入结果
-    assert [item.role for item in injected] == ["user"]
-    assert [item.content[0].text for item in injected] == ["插一句"]
+    assert injected is not None
+    assert [item.role for item in injected.items] == ["user"]
+    assert [item.content[0].text for item in injected.items] == ["插一句"]
 
 
 async def test_runner_dispatches_queue_without_client(client):
@@ -177,14 +207,16 @@ async def test_runner_dispatches_queue_without_client(client):
 
 
 async def test_stop_pauses_runner_until_next_user_action(client):
-    """停止后队列保住且不再自动派发；下一次入队才重新唤醒。"""
+    """keep_inbox=true 时队列保住且不再自动派发；下一次入队才重新唤醒。"""
     http, slow, harness = client
     session = (await http.post("/api/v1/sessions", json={})).json()
     base = f"/api/v1/sessions/{session['id']}/inbox"
     task = await _start_turn(http, slow, session["id"])
 
     await http.post(base, json={"text": "停止后应该保留"})
-    await http.post("/api/v1/chat/stop", json={"session_id": session["id"]})
+    await http.post(
+        "/api/v1/chat/stop", json={"session_id": session["id"], "keep_inbox": True}
+    )
     await asyncio.wait_for(task, timeout=10)
     await asyncio.sleep(0.5)
     slow.hang = False  # 之后排队的消息要能真的跑完
@@ -209,6 +241,7 @@ async def test_busy_session_queues_instead_of_conflict(client):
     """会话正忙时 /chat/stream 不再 409：消息进收件箱，回 queued 事件。"""
     http, slow, _ = client
     session = (await http.post("/api/v1/sessions", json={})).json()
+    base = f"/api/v1/sessions/{session['id']}/inbox"
     task = await _start_turn(http, slow, session["id"])
 
     response = await http.post(
@@ -227,8 +260,13 @@ async def test_busy_session_queues_instead_of_conflict(client):
     assert [item["text"] for item in items] == ["忙时发的"]
 
     slow.hang = False
-    await http.post("/api/v1/chat/stop", json={"session_id": session["id"]})
+    stopped = (
+        await http.post("/api/v1/chat/stop", json={"session_id": session["id"]})
+    ).json()
+    # 停止默认丢弃排队输入：这条「忙时发的」不会再被 runner 跑掉。
+    assert stopped["discarded"] == 1
     await asyncio.wait_for(task, timeout=10)
+    assert (await http.get(base)).json()["items"] == []
     # 停止会让 runner 暂停；再来一条新入队（用户动作）把它唤醒，队列被跑完
     await http.post(
         f"/api/v1/sessions/{session['id']}/inbox", json={"text": "唤醒"}

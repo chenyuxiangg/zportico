@@ -16,18 +16,21 @@ test('输入条：没有工具开关与请求覆盖入口', async ({ page }) => 
   await expect(page.locator('select[aria-label="工具审批模式"]')).toBeVisible()
 })
 
-test('工具恒开：每轮请求都带上已注册的工具表', async ({ page }) => {
+test('工具集由服务端捕获：请求体不再带 tools', async ({ page }) => {
   await login(page)
   await newChat(page)
 
   const requestPromise = page.waitForRequest(
     (request) => request.url().includes('/api/v1/chat/stream') && request.method() === 'POST',
   )
+  const responsePromise = page.waitForResponse(
+    (response) =>
+      response.url().includes('/api/v1/chat/stream') && response.request().method() === 'POST',
+  )
   await send(page, '你好')
   const request = await requestPromise
-  const body = request.postDataJSON() as { tools?: { name: string }[] }
-  // 没有开关可关，工具表必须一直在请求里。
-  expect(Array.isArray(body.tools)).toBeTruthy()
-  expect(body.tools?.length ?? 0).toBeGreaterThan(0)
-  expect(body.tools?.map((tool) => tool.name)).toContain('read')
+  const body = request.postDataJSON() as { tools?: unknown }
+  // 工具集由服务端按步骤捕获（DSH 的 ToolStep）：前端再声明一份只会被 400。
+  expect(body.tools).toBeUndefined()
+  expect((await responsePromise).status()).toBe(200)
 })

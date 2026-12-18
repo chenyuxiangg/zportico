@@ -12,6 +12,7 @@ import itertools
 import json
 import re
 import time
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -40,6 +41,7 @@ from .types import (
     CanonicalResponse,
     ContentPart,
     Deployment,
+    InboxClaim,
     Item,
     RequestContext,
     StreamEvent,
@@ -54,6 +56,15 @@ DELEGATION_DENIED_REASON = (
     "子 Agent 的权限范围在派发时固定，需要人工审批的操作已被自动拒绝。"
     "不要重试这个操作；把限制写进最终回复，交给主 Agent 处理。"
 )
+
+
+def _item_has_content(item: Item) -> bool:
+    """插话条目是不是真的有内容（正文或附件）；空条目不该占一次模型请求。"""
+    if item.type != "message":
+        return True
+    if item.text().strip():
+        return True
+    return any(part.type != "text" or part.url or part.data for part in item.content)
 
 
 def summarize_item(item: Item) -> dict[str, Any]:
@@ -256,6 +267,8 @@ class _Turn:
     stalled: bool = False
     #: 本 turn 累计工具调用数（进度展示用）。
     tool_calls: int = 0
+    #: 已领取、尚未落定的插话领取号：下一步开始时落定，轮次提前结束时放回。
+    pending_claim: str | None = None
 
 
 @dataclass
@@ -704,31 +717,70 @@ class ChatPipeline:
 
     # ---------- goal round 续行（对齐 DSH 的 goal-round driver） ----------
 
-    def _take_steering(self, req: CanonicalRequest) -> list[Item]:
-        """step 边界取走收件箱里的「插话」，作为 user 消息插进当前轮。
+    def _take_steering(self, req: CanonicalRequest) -> InboxClaim | None:
+        """步骤边界领取收件箱里的「插话」，作为 user 消息插进当前轮。
 
-        对齐 DSH 的 next-step 队列：运行中补充的话不必等下一轮，下一次模型
-        请求就能看到；策略（什么时候算一步、要不要合并）在 api.v1 的收件箱里。
+        领取不等于删掉：能力返回 `InboxClaim`（条目 + claim_id），下一步开始时
+        落定（`_settle_steering`），轮次在下一步开始前结束就放回 next-turn 队首
+        （`_release_steering`）。老式能力只返回文本列表时不做领取记账。
         """
         session_id = req.conversation_id or ""
         inbox = self._k.capabilities.get("session_inbox")
         take = getattr(inbox, "take_steering", None)
         if not session_id or not callable(take):
-            return []
+            return None
         try:
-            texts = take(session_id)
+            batch = take(session_id)
         except Exception as exc:  # noqa: BLE001 - 插话失败不该打断主流程
             self._k.logger.warning("读取插话失败：%s", exc)
-            return []
-        return [
-            Item(
-                type="message",
-                role="user",
-                content=[ContentPart(type="text", text=str(text))],
-            )
-            for text in texts or []
-            if str(text).strip()
-        ]
+            return None
+        if batch is None:
+            return None
+        if isinstance(batch, InboxClaim):
+            items = [item for item in batch.items if _item_has_content(item)]
+            claim_id = batch.claim_id
+        else:
+            # 老式能力：只给文本，没有领取记账。
+            items = [
+                Item(
+                    type="message",
+                    role="user",
+                    content=[ContentPart(type="text", text=str(text))],
+                    # 注入的 user 消息也要带标识：落库时靠它归账（判据 5）。
+                    id=f"steer_{uuid.uuid4().hex[:12]}",
+                )
+                for text in batch or []
+                if str(text).strip()
+            ]
+            claim_id = None
+        if not items:
+            if claim_id:
+                # 领到了却一条都用不了：放回队首，别让这条消息悄悄消失。
+                self._release_steering(req, claim_id, "empty")
+            return None
+        return InboxClaim(items=items, claim_id=claim_id)
+
+    def _settle_steering(self, req: CanonicalRequest, claim_id: str) -> None:
+        """下一步真的开始了：这次领取落定，条目不再回到队列。"""
+        inbox = self._k.capabilities.get("session_inbox")
+        settle = getattr(inbox, "settle_steering", None)
+        if not callable(settle):
+            return
+        try:
+            settle(req.conversation_id or "", claim_id)
+        except Exception as exc:  # noqa: BLE001 - 落定失败不该打断主流程
+            self._k.logger.warning("落定插话失败：%s", exc)
+
+    def _release_steering(self, req: CanonicalRequest, claim_id: str, reason: str) -> None:
+        """轮次在下一步开始前结束：整批插话按领取顺序放回 next-turn 队首。"""
+        inbox = self._k.capabilities.get("session_inbox")
+        release = getattr(inbox, "release_steering", None)
+        if not callable(release):
+            return
+        try:
+            release(req.conversation_id or "", claim_id, reason)
+        except Exception as exc:  # noqa: BLE001 - 放回失败不该打断主流程
+            self._k.logger.warning("放回插话失败：%s", exc)
 
     async def _publish_compaction(
         self,
@@ -1175,6 +1227,13 @@ class ChatPipeline:
             phase.suspended = True
             return
 
+        # 走过审批判定的调用（决定里带 approval 记录）：执行侧的 fail-closed 只认它们
+        # （判据 10）。没经过审批的工具不在此列，查不到记录是正常状态，不能拦。
+        approval_required = {
+            call.call_id
+            for call, decision in decisions
+            if getattr(decision, "approval", None) is not None
+        }
         for call, decision in decisions:
             if decision.action == "passthrough":
                 continue  # 上面已经整批返回了，这里只是防御
@@ -1189,11 +1248,19 @@ class ChatPipeline:
                 arguments=call.arguments,
                 status="running",
             )
+            # 「这次调用是否经过审批判定」通过 context 传给执行侧：那是已有的
+            # dict 参数，外部 runtime 实现不会因为多一个 kwargs 就崩（判据 10 的
+            # fail-closed 只对走过审批的调用生效）。
+            call_context = dict(context or {})
+            call_context["approval_required"] = call.call_id in approval_required
             outcome = await runtime.execute(
-                call, session_id=session_id, request_id=req.id, context=context
+                call, session_id=session_id, request_id=req.id, context=call_context
             )
             if delegated and outcome.status == "denied":
                 outcome.output = DELEGATION_DENIED_REASON
+                if outcome.error is not None:
+                    # 子 Agent 越权被自动拒绝：原因换成越权说明，码仍是审批拒绝。
+                    outcome.error.reason = DELEGATION_DENIED_REASON
             item = tool_result_item(outcome)
             phase.outputs.append(item)
             if outcome.status == "ok":
@@ -1222,6 +1289,7 @@ class ChatPipeline:
                 output=outcome.output,
                 status=outcome.status,
                 meta=outcome.meta or None,
+                error=outcome.error.model_dump(exclude_none=True) if outcome.error else None,
             )
 
     async def _run_rounds(
@@ -1295,6 +1363,10 @@ class ChatPipeline:
                     )
                     return
             await self._publish_turn_event("step.start", req, round=round_no)
+            if turn.pending_claim:
+                # 这一步真的开始了：上一步末尾领取的插话落定（DSH：步骤开始即落定）。
+                self._settle_steering(req, turn.pending_claim)
+                turn.pending_claim = None
             # 同一个 turn 里复用已有的压缩结果（见 previous）：只有逼近窗口才重压，
             # 否则每轮都改写前缀会让厂商的提示缓存全部失效。
             compaction = await self._compact(
@@ -1420,6 +1492,16 @@ class ChatPipeline:
                     and self._budget_gate(turn, deployment, req, started) is not None
                 ):
                     continue
+                # 轮次收尾前把插话排空（DSH 的 turn-stopping：steer 可让轮次保持打开）。
+                # 以前只有「有工具调用的下一轮」才取，next_step 插话会一直留在队列里
+                # 跨轮复活——这条排空把它关掉。插话优先于 goal 续行。
+                steering = self._take_steering(req)
+                if steering is not None:
+                    turn.items.extend(steering.items)
+                    bound = _append_items(bound, [*round_items, *steering.items])
+                    turn.bound = bound
+                    turn.pending_claim = steering.claim_id
+                    continue
                 # 模型没有任何工具调用，本轮到此结束。goal 续行由 api.v1 在
                 # turn.end 之后以「新的 user turn」形式调度（对齐 DSH 的
                 # goal-round-driver），内核不再在同一 turn 里插续行。
@@ -1491,10 +1573,11 @@ class ChatPipeline:
             # 不就地改已经交给厂商的那个对象。重复调用只在下一请求里提醒，不落用户消息。
             bound = _append_items(bound, [*round_items, *phase.outputs])
             steering = self._take_steering(req)
-            if steering:
-                turn.items.extend(steering)
-                bound = _append_items(bound, steering)
+            if steering is not None:
+                turn.items.extend(steering.items)
+                bound = _append_items(bound, steering.items)
                 turn.bound = bound
+                turn.pending_claim = steering.claim_id
             reminders = _repeat_reminders(turn, calls)
             if reminders:
                 bound = _append_items(
@@ -1572,6 +1655,11 @@ class ChatPipeline:
                         yield ev
                 finally:
                     await rounds.aclose()
+                    if turn.pending_claim:
+                        # 轮次在下一步开始前就结束了（收尾、挂起、失败、取消）：
+                        # 整批插话按领取顺序放回 next-turn 队首，不留「已领取未落定」。
+                        self._release_steering(req, turn.pending_claim, "turn_ended")
+                        turn.pending_claim = None
                 completed = True
         except GatewayError as err:
             status, error = "failed", err.to_dict(req.id)["error"]

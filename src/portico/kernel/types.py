@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -14,6 +15,19 @@ from pydantic import BaseModel, Field, SecretStr
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+@dataclass(frozen=True)
+class InboxClaim:
+    """收件箱能力（`session_inbox`）在步骤边界领取到的一批插话。
+
+    `items` 进当前轮；`claim_id` 用来在下一步开始时**落定**、在轮次提前结束时
+    **放回**——领取不等于删掉，崩溃后仍可恢复。`claim_id` 为 None 表示这个能力
+    不做领取记账（老式实现），管线只管把条目插进去。
+    """
+
+    items: list[Item] = field(default_factory=list)
+    claim_id: str | None = None
 
 
 class ContentPart(BaseModel):
@@ -232,6 +246,8 @@ class StreamEvent(BaseModel):
     status: str | None = None
     #: 工具结果的展示元数据（path / diff / exit_code …），只给界面，不回灌模型。
     meta: dict[str, Any] | None = None
+    #: 工具失败时的结构化错误 `{ name, code, reason? }`（判据 11）。
+    error: dict[str, Any] | None = None
     finish_reason: str | None = None
     code: str | None = None
     message: str | None = None

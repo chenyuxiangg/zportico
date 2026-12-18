@@ -8,6 +8,7 @@ import type {
   CitationEvent,
   ErrorEvent,
   StreamEvent,
+  ToolFailure,
   Usage,
 } from '../../api/types'
 
@@ -29,6 +30,8 @@ export interface ToolCallState {
   status?: string
   /** 展示元数据（path / diff / exit_code / duration_ms），工具卡按它渲染。 */
   meta?: Record<string, unknown>
+  /** 失败时的结构化错误 `{ name, code, reason? }`（判据 11）。 */
+  error?: ToolFailure
 }
 
 /** 流式状态。 */
@@ -292,6 +295,7 @@ export function applyEvent(state: StreamState, event: StreamEvent): StreamState 
           output: event.data.output,
           status: event.data.status,
           meta: event.data.meta,
+          error: event.data.error ?? undefined,
         }),
       }
 

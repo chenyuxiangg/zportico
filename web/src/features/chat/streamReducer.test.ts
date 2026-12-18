@@ -260,3 +260,19 @@ it('tool.start 把工具标记为 running，结果后收敛', () => {
   })
   expect(state.tools[0].status).toBe('ok')
 })
+
+it('tool_result 带结构化错误：界面按 code 判别失败原因（判据 11）', () => {
+  let state = streamReducer(initialStreamState, { type: 'start' })
+  state = applyEvent(state, {
+    type: 'tool_result',
+    data: {
+      call_id: 'c1',
+      name: 'bash',
+      output: '工具 bash 执行失败：炸了',
+      status: 'error',
+      error: { name: 'bash', code: 'TOOL_FAILED', reason: '炸了' },
+    },
+  })
+  expect(state.tools[0].status).toBe('error')
+  expect(state.tools[0].error).toEqual({ name: 'bash', code: 'TOOL_FAILED', reason: '炸了' })
+})

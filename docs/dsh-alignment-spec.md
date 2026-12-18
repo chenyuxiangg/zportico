@@ -1,6 +1,6 @@
 # Portico 对齐 DSH 规格：收件箱 / turn-step 状态机 / 工具捕获 / 消息标识
 
-- 状态：**草案，待确认后实现**（本文件只定规格，不含代码改动）
+- 状态：**阶段 1、2、3 已实现**（阶段 1 已合入本地 main；阶段 2 与 keepInbox 补丁在 `feat/dsh-align-stage2`；阶段 3 在 `feat/dsh-align-stage3`）；阶段 4–6 未开工
 - 范围：全量对齐——含 turn/step 持久状态机、会话事件库、工具按步骤捕获、消息标识化、失败收口、**前端一起改**
 - 参照物：DeepSeek Harness 桌面版 **0.3.0-rc.2**（本机 `/Applications/DeepSeek Harness.app/Contents/Resources/app.asar`，2026-12-17 读取包级 README 与 `dsh/docs/subsystems/*.zh.md`；标注「源码」的条目取自归档内 TypeScript 源码）
 - 起因：线上 riscv_sim「部署分析」会话的插入消息响应失败（收件箱派发不带工具定义 → 模型吐 DSML 文本标记），以及插话链路的五个缺陷
@@ -271,13 +271,17 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
 
 ## 8. 需要拍板的未决项
 
+> 阶段 2 开工前已拍板（2026-12-17）：第 1–5 项按「只留 segments 表结构，其余不做」执行；
+> 第 6 项定为**传了就 400**；第 7 项定为**移除**。停止时的队列语义也已拍板：`keep_inbox`
+> 省略即丢弃（对齐 DSH），见 §10 第 5 条。
+
 1. **segments / segment_paths 与 fork**：DSH 有，Portico 无 fork 需求。建议表结构照搬、起步只有一个 segment，fork 后续启用——是否同意？
 2. **值压缩与归档**（zstd ≥1024 字符、`coldAfterDays=30`）：本批是否做？线上 `api_v1.db` 已 153MB。
 3. **PTC 根注册表（`run_code`）**：与本次缺陷无关，建议不做。
 4. **spill**：建议不做（已有 `tool_result_pruner`），或作为阶段 3 的可选项。
 5. **阅读记录不持久化**：DSH 存宿主内存、重启即丢。Portico 是否照搬（还是持久化到会话库）？
-6. **`body.tools` 的处置**：直接移除字段，还是保留但传了就 400（便于老客户端显式报错）？
-7. **`/inbox/claim` 端点**：移除，还是改成只读查询？
+6. **`body.tools` 的处置**：直接移除字段，还是保留但传了就 400（便于老客户端显式报错）？→ **已定：保留字段但传了就 400**（含空数组）。
+7. **`/inbox/claim` 端点**：移除，还是改成只读查询？→ **已定：移除**。
 
 ---
 
@@ -290,3 +294,238 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
 - `dsh-session-store` 的 `validateSessionLog` 行为未通读；`dsh-tool-registry-ptc` 只读了前 45 行。
 - DSH 压缩对 surface 的替换、subagent 目录投递等相邻机制未纳入本规格。
 - Portico 侧「工具级并发」目前完全缺失，引入 `parallel`/`exclusive` 的实际影响面未评估。
+
+---
+
+## 10. 阶段 2 实现记录（与规格的偏离与取舍）
+
+阶段 2 = 队列事件化（判据 3、4、6、7）。落地时的取舍：
+
+1. **旧表 `session_inbox` 保留、不 DROP**。存量行在启动时转成 `agent/inbox/spliced` 事件后清空；
+   新代码不再读写它。理由是回滚安全：回滚到上一版时老代码会 `DELETE FROM session_inbox`，
+   表没了会让「会话正忙时发消息」整条路径 500。真正 DROP 留到新队列稳定上线之后。
+2. **投影表 `inbox_projection` 是纯缓存**：每次变更先追加事件，再按事件折叠整体覆盖投影；
+   `list()` 直接读事件折叠结果。代价是每次变更都要重放该会话的收件箱事件（量级：几十条）。
+3. **「放回」的判据比 DSH 早一步**：DSH 在 `step/start` 提交时才把领取的输入写进历史；
+   Portico 的用户消息在 `_prepare_turn` 就落库了，所以 runner 那条路径的判据是
+   「用户消息落库前失败 → 放回」，落库后即落定。
+4. **轮次边界只领一条 next-turn**，next-step 在步骤边界与轮次收尾时领取。
+   DSH 的「轮次边界原子领取全部 next-step + 一条 next-turn」留给阶段 4（turn 持久状态机）。
+5. **停止语义**（已拍板）：`POST /chat/stop` 的 `keep_inbox` **省略即丢弃**——用户主动停止默认
+   丢弃排队输入，逐条记 `agent/inbox/discarded`；`keep_inbox=true` 才保留队列。丢弃时已经在
+   某一轮手里的领取**落定**而不是放回（`settle_all_claimed`，DSH：清空队列的取消会落定领取），
+   并在承载轮次的任务结束前不再领新的插话、放回一律改成落定——否则取消后的「放回」会把用户
+   明确不要的输入塞回队首。意图随被取消的任务结束而清掉，不影响之后的正常放回。
+6. **`body.tools` 传了就 400**（含空数组）：前端已不再发送，`/inbox/claim` 已移除。
+7. **同步通道**新增 `agent/inbox/*` 六种事件（`SYNC_DEFAULT_TYPES` + `SYNC_RAW_TYPES` +
+   前端 `syncFold.ts` 的 `REFRESH_ONLY`）。
+
+---
+
+## 11. 阶段 3 实现记录（消息标识化 + 落库归账 + 工具结构化错误）
+
+阶段 3 = 判据 5、11。落地时的取舍：
+
+1. **只有 `role=assistant` 的条目能占用助手气泡 id 与 usage**。以前 `_on_llm_completed`
+   取「第一条 `message` 型条目」，不看 role——注入进来的 user 消息（插话 / goal round）
+   会顶掉这一轮的回答气泡，还把整轮 usage 挂在自己头上。现在按 role 判。
+2. **注入的 user 消息带自己的标识**：插话用收件箱条目 id（`inbox_xxx`），goal round 用
+   `goal_<uuid>`，老式能力（只给文本）用 `steer_<uuid>`。一条入队条目拆出多条时用
+   `<entry_id>:<序号>`，避免多条落库撞成同一个消息 id。
+3. **工具错误结构化**：`ToolOutcome.error` 从字符串改成 `ToolFailure{name, code, reason?}`；
+   `tool_result_item` 把它写进条目的 `vendor.error`，SSE 的 `tool_result` 帧也带上。
+   码表：DSH 对齐的 `APPROVAL_REJECTED|APPROVAL_CANCELLED|APPROVAL_UNAVAILABLE`、
+   `ABORTED|ABORTED_BEFORE_DISPATCH`、`TOOL_TIMEOUT`、`UNKNOWN_TOOL`、
+   `TOOL_CONTEXT_UNAVAILABLE`，加 Portico 自己扩展的两个 `INVALID_ARGUMENTS`（参数不合
+   schema）与 `TOOL_FAILED`（工具执行抛异常）——DSH 把这两类放在工具实现内部消化，
+   但 Portico 的运行时必须把失败回灌给模型。
+4. **provider 自己的 `[code]` 前缀不再只活在文本里**：运行时把它提取到
+   `meta.provider_code`（工具自己的码不进网关的 outcome 码表）。
+5. **对账补的条目补上 `vendor`**：以前它没有 `vendor`，界面按 `vendor.status ?? 'ok'`
+   会把「崩溃后结果未知 / 还没开始执行」显示成**已完成**。现在带
+   `vendor.error.code`（`ABORTED` / `ABORTED_BEFORE_DISPATCH`）与 `status=error`。
+6. **界面按码判别**：新增纯函数模块 `web/src/features/chat/toolFailure.ts`（码→中文 +
+   从 `vendor` 读结构化错误），工具卡用它显示失败原因；历史气泡（刷新后）也读同一份
+   `vendor.error`，不再只靠 `vendor.status`。
+7. **没做：用户消息的 rpcId 幂等**（重试按 `requestId` 判重、已提交直接返回原接受结果）。
+   `ChatRequest` 现在没有幂等标识，重发会多落一条用户消息。要判重就得有独立的
+   「已提交请求」存储，留给阶段 5 的事件库一起做（事件日志天然能按 rpcId 查重）。
+
+---
+
+## 12. 阶段 5 实现记录（会话事件库 + 派生历史 + 单写者 + rpcId 幂等）
+
+阶段 5 = 判据 12（派生重建与容错）、13（每会话单写者）、14（迁移可逆），
+外加阶段 3 遗留的 rpcId 幂等。落地时的取舍：
+
+1. **另起 `session_log_events`，不复用 `session_events`**。两张表的 seq 语义不同：
+   `session_events.seq` 是轮内序号（还混用负数与偏移基数）、`stream_seq` 是同步游标，
+   日志要的是「会话内严格递增的 `log_seq`」。挤进一张表会逼着所有读取方按 `type`
+   猜该用哪列排序，而且 `session_events` 的「未知类型拒绝整份日志」规则会把流式增量
+   也拖进判定。分工是：`session_events` 管同步/回放/轨迹（不动），
+   `session_log_events` 管模型历史。
+2. **`messages` 降级为派生投影，但表名与读取点不改**。写入路径只有 `add_item` 一处，
+   改它「先追加日志、再物化一行」即可；约 20 处读取点（分页、回放、`failure_replay`、
+   历史拼装）继续读 `messages`，语义不变。这样「一份真源」达成了，而没有为了纯粹
+   去动 20 个调用点冒回归风险。`rebuild_messages()` 能随时把投影按日志全量重算，
+   并有 `derived_state.version` 版本戳。
+3. **派生器版本戳放在 `derived_state` 而不是 schema 版本里**。它描述的是**派生结果**
+   的格式：换一版 `derive_messages` 就要重建一次，DDL 可以完全不变。版本不符或缺失
+   → 打开后删除重建（判据 12）；`_derive()` 对单条坏事件只记日志并跳过，绝不抛异常
+   让追加失败（判据 12 的后半句）。
+4. **升级路径不依赖手工脚本**。`setup()` 里的 `_bootstrap_derived()` 会逐会话检查：
+   有 `messages` 没有日志 → 先按 `scripts/migrate-session-log.py` 同一套规则回填成
+   事件，再重建；有新库 → 什么都不做；版本不符 → 重建。所以老库直接升级也能用，
+   脚本只是「停服窗口里想一次做完」的加速通道。
+5. **写者租约是库级的，不是进程内的**。`ConcurrencyGate` 只保证「同一会话只允许
+   一个生成」；`session_writers` 表 + `SessionLog.lease()` 把这条不变量落到库里：
+   第二个写者拿到 `WriterConflict` 而不是静默乱序（判据 13）。租约 30 分钟过期，
+   进程崩溃后可被接管；同 owner 可重入（整轮持锁期间逐条落库不会自撞），
+   异常路径也释放（`finally`）。
+6. **rpcId 幂等落在日志上**。`ChatRequest.metadata.rpc_id` 由客户端给；
+   `session_log_events.rpc_id` 有唯一索引兜住重复。重试时 `_prepare_turn` 查回原事件，
+   **跳过用户消息落库**并沿用原 `turn_id`，`submitted_requests` 记住原接受结果。
+   不带 `rpc_id` 的请求行为完全不变（幂等是可选增强）。
+7. **迁移可逆（判据 14）**：`scripts/migrate-session-log.py forward|backward`。
+   两个方向都只搬运既有字段（`content_json` / `meta_json` / `usage_json` / `created_at`
+   原样保留，不补默认值），因此往返后 `messages` 每一列字节一致——用例
+   `test_migration_roundtrip_is_byte_identical` 逐列比对。
+8. **未知事件类型拒绝整份日志**（对齐 DSH）：`CORE_EVENT_TYPES` 白名单之外的类型，
+   除非载荷带 `ignorable: true`，否则 `events()` 抛 `UnknownEventType` 并带出错
+   `log_seq`。
+
+### 测试
+
+| 文件 | 用例数 | 覆盖 |
+|---|---|---|
+| `tests/plugins/api_v1/test_api_v1_session_log.py` | 21 | 派生/投影一致、版本重建、坏事件跳行、单写者（含重入与过期接管）、未知事件类型、rpcId 幂等、迁移往返字节一致（判据 12/13/14） |
+| `tests/plugins/api_v1/test_api_v1_rpc_idempotency.py` | 4 | 同 rpcId 重试不重复落库、不同 rpcId 各落一条、无 rpcId 行为不变 |
+| `tests/plugins/api_v1/test_api_v1_log_bootstrap.py` | 2 | 老库升级自动回填日志并重建、版本过期启动即重建 |
+
+后端 `pytest` 1035 passed（基线 1010 + 新增 25），`ruff check` 全通过。
+
+### 仍然没做的（阶段 4、6 及本阶段的已知缺口）
+
+- **阶段 4（判据 9、10）未开工**：`approval/asked` 事件还没有真正发出（只在日志层
+  白名单里占位）；`_Turn` 仍是内存 dataclass，审批挂起仍靠 `tool_decisions` +
+  `tool_resume` 重发请求续跑；没有 `pre-step` 决策点，也没有「轮次边界原子领取
+  全部 next-step」。
+- **阶段 6 前端对齐只做了一部分**：`syncFold` 已含 `agent/inbox/*`、收件箱文案已改，
+  但「状态四字段」「按 role 归账的气泡降级」「`next_step → next_turn` 降级」还没做。
+- **`session_inbox` 旧表仍未 DROP**（阶段 2 的取舍，为回滚安全）。
+- **投影每次变更全量重放**（阶段 2 的取舍，量级几十条，未做增量折叠）。
+- **本批未合并、未推送、未发布**，线上仍是 0.1.93 的旧行为。
+
+---
+
+## 13. 阶段 4 实现记录（审批在轮次内存活，判据 9、10）
+
+1. **审批事件落到会话日志，且成对**。`ToolRuntime` 新增 `on_approval(kind, approval)`
+   观察者：首次创建审批记录 → `asked`，用户决定 → `decided`，被新消息顶掉而过期
+   → `decided`（带 `status=expired`）。api.v1 把它写进 `session_log_events` 的
+   `approval/asked` / `approval/decided`。只发一次 `asked`：同一轮重跑时的重复判定
+   不再产生孤儿 asked。
+2. **同步审计，不走异步总线**。审批状态必须在 `decide()` / `decide_approval()`
+   返回之前就落库；走异步事件总线会有「挂起已建立、日志里还没有 asked」的窗口，
+   配对检查会漏判。所以 api.v1 在 `ctx.runtime.approval_audit` 上注册一个同步钩子，
+   事件总线仍订阅一份作为保底，两条路径靠 `(call_id, type, status)` 幂等去重。
+3. **挂起期间 turn 保持打开**。管线在挂起时仍会发一条 `turn.end`
+   （`suspended=True`），那条**不算轮次结束**：不删 resume marker、不注销轮次归属，
+   并在日志里补一条 `turn/suspended{reason: awaiting_approval}`。于是「这一轮还开着」
+   可以纯靠日志判定：有 `turn/suspended`、没有收口的 `turn/end`。
+4. **审批事件的轮次归属**。`_approval_turn` 记「会话 → 当前打开的轮次」，
+   审批事件按它归档到同一轮（不是 `state` 合成轮次），所以审计能按轮次查。
+   轮次真正收口（completed/failed）时清掉。
+5. **fail-closed 判定集中在 `_approval_block()`**（判据 10）。只有
+   `status=approved` 且属于**本会话**、决定值合规的记录才放行；其余一律拦下并区分码：
+   `denied` → `APPROVAL_REJECTED`（用户明确说不）；记录缺失 / 跨会话 / 查询异常 /
+   状态不明 / 决定值不合规 / `expired` → `APPROVAL_UNAVAILABLE`。
+6. **只对走过审批的调用 fail-closed**。这是实现时踩到的坑：第一版对所有调用都要求
+   审批记录，结果 10 个测试红——没要求审批的工具本来就没有记录，把「查不到」当
+   不可用会把所有工具拦死。现在由管线通过 `context["approval_required"]` 显式告诉
+   执行侧「这次调用是否经过审批判定」。**没有用新的 kwargs**：`context` 是既有的
+   dict 参数，外部 runtime 实现（测试里的假 runtime）不会因为多一个 kwargs 就崩。
+
+### 测试
+
+`tests/plugins/api_v1/test_api_v1_approval_audit.py` 15 例：
+
+- 判据 9：挂起写 asked 且无 decided、批准后 asked/decided 成对、每条 asked 最多
+  一条 decided 且 call_id 能对上、挂起在日志里留 `turn/suspended` 且审批事件与该轮
+  同 turn、轮次归属登记与收口清除。
+- 判据 10：approved 放行、记录缺失不可用、跨会话不可用、查询异常不可用、
+  denied 是 rejected 不是 unavailable、expired 是 unavailable、决定值不合规不可用、
+  状态不明不可用、未走审批的调用照常执行、标记需要审批却无记录时执行侧拦下。
+
+## 14. 阶段 6 实现记录（前端对齐）
+
+1. **状态四字段**（`web/src/features/chat/sessionStatus.ts`）：`running` /
+   `pendingInteraction` / `completionUnread` / `completionFailed` 四个正交字段，
+   `busyKind()` 把「等人确认」与「正在生成」分开——单靠 `isStreaming` 会把审批挂起
+   显示成「正在生成」，用户以为模型还在想，其实是在等你点按钮。四字段都是纯函数
+   派生，可独立单测（判据要有独立观测点）。
+2. **气泡按 role 归账**（`bubbleLedger.ts`）：流式块只有在「id 命中且
+   `role === 'assistant'`」时才撤。以前只按 id 命中就撤，注入的 user 消息（插话、
+   goal round）会让正在流式生成的回答被整块撤掉、界面变空。这是阶段 3 后端 id 归属
+   修复的前端对应一半。
+3. **插话降级语义**（`inboxSemantics.ts`）：`next_step` 只在轮次还活着时才能插进
+   当前轮；轮次已结束时它实际等同于 `next_turn`。界面把「提交时的意图」与「现在的
+   实际行为」分开表达，降级条目单独标色并提示「本轮已结束，改为下一轮」。
+   摘要文案由 `inboxSummary()` 生成，不再写死「本轮结束后自动发送」。
+4. **同步折叠已覆盖收件箱事件**（阶段 2 起就有，本阶段确认）：`syncFold.ts` 的
+   `REFRESH_ONLY` 含 `agent/inbox/spliced|claimed|settled|released` 等。
+
+### 测试
+
+`web/src/features/chat/sessionStatus.test.ts` 16 例 + `bubbleLedger.test.ts` 6 例：
+四字段正交性、审批挂起不显示成生成中、未读/失败/取消的互斥、插话降级与摘要文案、
+assistant 才撤流式块（user/tool 命中不撤）。
+
+## 15. 全阶段完成状态
+
+| 阶段 | 判据 | 状态 |
+|---|---|---|
+| 1 止血 + 硬不变量 | 1、2、8 | 已完成（早前批次） |
+| 2 队列事件化 | 3–7 | 已完成（早前批次） |
+| 3 消息标识化 + 结构化错误 | 5、11 | 已完成（早前批次） |
+| 4 turn 持久状态机 + 审批在轮次存活 | 9、10 | **本批完成** |
+| 5 会话事件库 | 12、13、14 | 已完成（上一批） |
+| 6 前端对齐 | — | **本批完成** |
+
+14 条判据全部有实现与独立观测点。
+
+### 仍未做（明确留待后续）
+
+- `_Turn` 仍是内存 dataclass：挂起期间「轮次打开」目前靠 `_approval_turn` 映射 +
+  日志里的 `turn/suspended` 表达，**没有**把 turn 本体持久化到库；进程重启后
+  靠 resume marker 与重启对账恢复，不是「turn 记录自己还在」。完整的持久 turn
+  （含跨请求原子领取 next-step）是规格 §2.3 的更大工程，本批只做到「挂起不结束轮次
+  并留下可判定的痕迹」。
+- `pre-step` 决策点、`request-error` 监听器可 retry、`model/selection` 投影、
+  工具级并发（`parallel`/`exclusive`）仍未做。
+- `session_inbox` 旧表仍未 DROP（阶段 2 的取舍）；投影全量重放未做增量折叠。
+- `session_events` 与 `session_log_events` 两张表并存（分工见 §12 第 1 条）。
+- 写者租约只在单进程内被 runner 与 HTTP 泵使用，多进程并发未实测。
+
+## 16. 与 main 的合并（阶段 4/6 之后）
+
+本分支最后一步是把 `origin/main` 合进来（main 上已到 0.1.95，带来「未完成 todo
+自动续行」与「真实窗口/压缩压力窗口拆分」两条线）。
+
+**踩过的坑**：第一次合并误把分支自己的提交 `b2617cb` 当作合并基（真正的共同祖先
+是 `c2d258c`）。后果是 `plugins/api_v1/portico_api_v1_inbox.py` 被判定成「main 删除
+了这个文件」，整个阶段 2 的收件箱事件化眼看要被反向回滚。教训：**三方合并的 base
+必须是 `git merge-base`**，用错会把「一方新增」误判成「另一方删除」。
+
+重做后只剩一处冲突：`src/portico/kernel/pipeline.py` 的两段，都是两线在相邻位置
+各自新增：
+
+1. `_Turn` 字段——本分支的 `pending_claim`（插话领取号）与 main 的
+   `unfinished_rounds`（未完成续行计数）都保留。
+2. 轮次收尾分支——main 的「纯文字收尾但 todo 未完成 → 塞 system 提醒续行」与本分支
+   的「收尾前排空插话」都保留，顺序定为**插话优先于续行**。理由：用户刚说的话必须
+   先被处理；system 提醒只是「没有新输入时把模型拉回来」的兜底，排在后头才不会被
+   续行循环饿死。
+
+合并后完整质量门：`pytest` 1063 passed / 5 skipped（两侧用例同时通过，零回归）、
+ruff 通过、`tsc --noEmit` 通过、`vitest` 31 文件 254 passed。

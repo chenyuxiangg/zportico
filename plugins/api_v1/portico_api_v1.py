@@ -22,7 +22,7 @@ import shutil
 import signal
 import sqlite3
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from dataclasses import field as dc_field
 from datetime import UTC, datetime
@@ -43,7 +43,18 @@ from portico_api_v1_attachments import (
     has_attachment_refs,
 )
 from portico_api_v1_graph import register_graph_routes
-from portico_api_v1_store import SessionStore, new_id, utcnow_iso
+from portico_api_v1_inbox import (
+    EVENT_CLAIMED,
+    EVENT_DISCARDED,
+    EVENT_PROMOTED,
+    EVENT_RELEASED,
+    EVENT_SETTLED,
+    EVENT_SPLICED,
+    InboxProjectionError,
+    SessionInbox,
+)
+from portico_api_v1_inbox import Claim as InboxClaimBatch
+from portico_api_v1_store import STATE_TURN, SessionStore, new_id, utcnow_iso
 from portico_api_v1_trace import header_digest, is_slim, slim_request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 from starlette.exceptions import HTTPException
@@ -84,7 +95,7 @@ from portico.kernel.tooling import (
     close_dangling_calls,
     pending_calls,
 )
-from portico.kernel.types import StreamEvent, SystemBlock
+from portico.kernel.types import InboxClaim, StreamEvent, SystemBlock
 from portico.kernel.worktree import WorktreeConflict, WorktreeError, WorktreeService
 from portico.sdk import (
     CanonicalRequest,
@@ -157,6 +168,13 @@ SYNC_DEFAULT_TYPES = (
     "session.updated",
     "goal.updated",
     "compaction.applied",
+    # 收件箱事件：队列变了要让其他设备刷新（界面按 state 区分排队/派发中）。
+    EVENT_SPLICED,
+    EVENT_CLAIMED,
+    EVENT_SETTLED,
+    EVENT_RELEASED,
+    EVENT_DISCARDED,
+    EVENT_PROMOTED,
 )
 #: 这些不是内核语义事件（`StreamEvent.type` 是 Literal），载荷原样透传。
 SYNC_RAW_TYPES = frozenset(
@@ -169,6 +187,12 @@ SYNC_RAW_TYPES = frozenset(
         "session.updated",
         "goal.updated",
         "compaction.applied",
+        EVENT_SPLICED,
+        EVENT_CLAIMED,
+        EVENT_SETTLED,
+        EVENT_RELEASED,
+        EVENT_DISCARDED,
+        EVENT_PROMOTED,
     }
 )
 #: 总线事件名 → 事件流类型（tool.completed 在轨迹里叫 tool.result）。
@@ -436,9 +460,7 @@ class AutoResumeService:
             try:
                 if self._store.get_session(session_id) is None:
                     raise RuntimeError("session/not-found")
-                self._store.enqueue_inbox(
-                    session_id=session_id, target="next_turn", text=RESUME_NOTICE
-                )
+                self._plugin.inbox.enqueue(session_id, target="next_turn", text=RESUME_NOTICE)
                 self._plugin._runner.kick(session_id)
                 item["status"] = "resumed"
             except Exception as exc:  # noqa: BLE001 - 失败要留在恢复卡上
@@ -1101,6 +1123,8 @@ class InboxPostRequest(BaseModel):
     text: str
     #: next_turn：排到下一轮（默认）；next_step：下一次 step 边界插进当前轮。
     target: Literal["next_turn", "next_step"] = "next_turn"
+    #: 完整的规范条目（带附件引用时必须给，否则排队那一轮的图会丢）。
+    items: list[Item] | None = None
 
 
 class InboxItemOut(BaseModel):
@@ -1112,6 +1136,9 @@ class InboxItemOut(BaseModel):
     created_at: str
     #: 完整的规范条目（排队时带了附件才有；老行没有）。
     items: list[dict[str, Any]] | None = None
+    #: queued：还在排队；claimed：已被某一轮领走、尚未落定（崩溃后可恢复）。
+    state: str = "queued"
+    claim_id: str | None = None
 
 
 class InboxListOut(BaseModel):
@@ -1122,6 +1149,10 @@ class StopRequest(BaseModel):
     session_id: str | None = None
     #: 谁点的停止：用于多端提示「已停止（来自 iPhone）」。
     requested_by: str | None = None
+    #: 停止时要不要保留排队中的消息（DSH 的 keepInbox 语义）。
+    #: 省略 = 丢弃（对齐 DSH：用户主动停止即丢弃排队输入，逐条记 discarded 事件）；
+    #: true = 保留队列，等下一次用户动作再派发。
+    keep_inbox: bool | None = None
 
 
 class ResumeClaimRequest(BaseModel):
@@ -1769,37 +1800,80 @@ class SessionRunner:
                 holder = (running or {}).get("task")
                 if holder is not None and not holder.done():
                     return  # 有前台轮在跑：等它结束前不再抢
-                item = plugin.store.claim_inbox(session_id) if plugin.store else None
-                if item is None:
+                # 轮次边界领取：只领一条 next_turn（DSH 的「轮次边界一条排队提示词」）。
+                # 领取只是追加事件、不删行，所以这里崩掉也不会丢消息。
+                claim = plugin.inbox.claim(session_id, target="next_turn", limit=1)
+                if claim is None:
                     return
                 try:
-                    await plugin._run_inbox_turn(
-                        session_id, item["text"], item.get("items")
-                    )
+                    await plugin._run_inbox_turn(session_id, claim)
                 except asyncio.CancelledError:
+                    plugin._release_inbox_claim(session_id, claim.claim_id, "cancelled")  # noqa: SLF001
                     raise
                 except Exception as exc:  # noqa: BLE001 - 一轮失败不该卡住队列
                     LOGGER.warning("收件箱派发失败（%s）：%s", session_id, exc, exc_info=True)
+                    # 幂等：_run_inbox_turn 已经放回过的话这里什么也不做。
+                    plugin._release_inbox_claim(session_id, claim.claim_id, "dispatch_failed")  # noqa: SLF001
                     return
         finally:
             self._tasks.pop(session_id, None)
 
 
 class SessionInboxService:
-    """收件箱能力：管线在 step 边界来取「插话」（对齐 DSH 的 next-step 队列）。"""
+    """收件箱能力：管线在步骤边界来取「插话」（对齐 DSH 的 next-step 队列）。
+
+    领取返回 `InboxClaim`（条目 + claim_id）：管线在下一步开始时落定它，
+    轮次在下一步开始前结束就放回 next-turn 队首——领取不再等于「删掉」。
+    """
 
     def __init__(self, plugin: Plugin) -> None:
         self._plugin = plugin
 
-    def take_steering(self, session_id: str) -> list[str]:
-        store = self._plugin.store
-        if store is None or not session_id:
-            return []
+    def take_steering(self, session_id: str) -> InboxClaim | None:
+        if not session_id or session_id in self._plugin._stop_discards:  # noqa: SLF001
+            # 停止并丢弃队列期间不再领新的插话：领了也只会被落定，白白让这一轮收尾。
+            return None
         try:
-            return [item["text"] for item in store.claim_all(session_id, target="next_step")]
+            claim = self._plugin.inbox.claim(session_id, target="next_step")
         except Exception:  # noqa: BLE001 - 取插话失败不该打断这一轮
             LOGGER.warning("读取收件箱插话失败：%s", session_id, exc_info=True)
-            return []
+            return None
+        if claim is None or not claim.entries:
+            return None
+        items: list[Item] = []
+        for entry in claim.entries:
+            # 带附件的插话必须整条走 items，只取 text 会把图丢掉（判据 6）。
+            for offset, raw in enumerate(entry.items or []):
+                with contextlib.suppress(Exception):
+                    item = Item(**raw)
+                    # 注入的 user 消息带标识：落库时按它归账（判据 5），
+                    # 一条入队条目拆出多条时补序号，避免撞成同一个消息 id。
+                    item.id = item.id or (entry.id if offset == 0 else f"{entry.id}:{offset}")
+                    items.append(item)
+            if not entry.items:
+                text = str(entry.text).strip()
+                if text:
+                    items.append(
+                        Item(
+                            type="message",
+                            role="user",
+                            content=[ContentPart(type="text", text=text)],
+                            id=entry.id,
+                        )
+                    )
+        if not items:
+            # 一条都构造不出来：这次领取不能白拿，放回队首。
+            self._plugin._release_inbox_claim(session_id, claim.claim_id, "empty_items")  # noqa: SLF001
+            return None
+        return InboxClaim(items=items, claim_id=claim.claim_id)
+
+    def settle_steering(self, session_id: str, claim_id: str) -> None:
+        with contextlib.suppress(Exception):
+            self._plugin.inbox.settle(session_id, claim_id, reason="step_started")
+
+    def release_steering(self, session_id: str, claim_id: str, reason: str = "turn_ended") -> None:
+        with contextlib.suppress(Exception):
+            self._plugin._release_inbox_claim(session_id, claim_id, reason)  # noqa: SLF001
 
 
 class ReleaseToolProvider:
@@ -1893,6 +1967,17 @@ class Plugin(PluginBase):
         self._resume_claims: dict[str, str] = {}
         #: 附件表与磁盘（setup 里按 storage.files 建）。
         self._attachments: AttachmentStore | None = None
+        #: 收件箱（事件 + 投影；setup 里建）。
+        self._inbox: SessionInbox | None = None
+        #: 用户刚点了「停止并丢弃队列」的会话：这一轮收尾时的放回改成落定
+        #: （对齐 DSH「清空队列的取消会落定领取」），意图随承载轮次的任务结束而清掉。
+        self._stop_discards: set[str] = set()
+        #: 会话 → 当前挂起中的轮次 id：审批事件按它归档（判据 9）。
+        #: 挂起期间 turn 保持打开，所以这个映射比 `_running` 活得久。
+        self._approval_turn: dict[str, str] = {}
+        #: 已落日志的审批事件 `(call_id, type, status)`：同步钩子与事件总线
+        #: 双通道都会调 `_on_approval_event`，靠它做幂等（判据 9 的配对不能重复）。
+        self._approval_logged: set[tuple[str, str, str]] = set()
 
     # ---------- 生命周期 ----------
 
@@ -1914,6 +1999,22 @@ class Plugin(PluginBase):
             raise
         self._conn = conn
         self._store = SessionStore(conn)
+        # 收件箱：事件 + 投影（对齐 DSH 的 agent/inbox/*）。旧表存量行在这里转成事件。
+        self._inbox = SessionInbox(self._store)
+        with contextlib.suppress(Exception):
+            migrated = self._inbox.migrate_legacy_table()
+            if migrated:
+                LOGGER.info("收件箱旧表存量行已转成事件：%s 条", migrated)
+        # 进程重启：领取它们的轮次已经不存在了，已领取未落定的条目放回 next-turn 队首。
+        self._recover_inbox_claims()
+        # 派生投影（阶段 5）：`messages` 由会话日志重建。旧库升级上来时既没有
+        # 日志也没有版本戳，这里把存量 messages 行补成日志事件再重建——
+        # 派生器版本不符时同样走这条路径（判据 12）。启动期出错只记日志：
+        # 不能因为一个坏会话让整个网关起不来。
+        try:
+            self._bootstrap_derived()
+        except Exception:  # noqa: BLE001 - 启动期兜底，但不能静默
+            LOGGER.exception("启动期派生投影对齐失败")
         # 附件：库里只存元数据，字节落在 storage.files 下（不进 content_json）。
         self._attachments = AttachmentStore(conn, ctx.storage.files_dir())
         # 所有写入路径（事件、消息）都从这里广播，不需要逐个改调用点。
@@ -1938,6 +2039,15 @@ class Plugin(PluginBase):
         for event_name in TURN_EVENT_TYPES:
             ctx.events.subscribe(event_name, self._on_turn_event)
         ctx.events.subscribe("turn.progress", self._on_turn_progress)
+        # 审批审计（判据 9）：asked / decided 成对写进会话日志。
+        # 注册成**同步**钩子：审批状态必须在运行时返回前就落库，否则「挂起已建立、
+        # 日志里还没有 asked」这个窗口会让配对检查漏判。
+        runtime_obj = getattr(ctx, "runtime", None)
+        if runtime_obj is not None:
+            runtime_obj.approval_audit = self._on_approval_event
+        # 事件总线也订阅一份：运行时若在别的进程/未接钩子，仍能从总线补记。
+        ctx.events.subscribe("tool.approval_asked", self._on_approval_event)
+        ctx.events.subscribe("approval.decided", self._on_approval_event)
         # 压缩留痕：被裁掉的内容模型这一轮没看到，但要能查到
         ctx.events.subscribe("context.compacted", self._on_context_compacted)
         # 进程重启对账：有 turn.context 没有 turn.end 的轮次补 interrupted
@@ -2021,6 +2131,10 @@ class Plugin(PluginBase):
                         meta = dict(known["payload"].get("meta") or {})
                         meta["synthesized"] = True
                         meta["reason"] = "startup_reconcile"
+                        vendor: dict[str, Any] = {"status": status, "meta": meta}
+                        known_error = known["payload"].get("error")
+                        if isinstance(known_error, dict):
+                            vendor["error"] = known_error
                     elif call.call_id in started:
                         output = (
                             "工具已经开始执行，但服务进程中断，结果未知。"
@@ -2028,10 +2142,27 @@ class Plugin(PluginBase):
                         )
                         status = "error"
                         meta = {"synthesized": True, "reason": "tool_outcome_unknown"}
+                        # 结构化错误：已开始执行、结果未知（判据 11）。
+                        # 以前这里没有 vendor，界面按 `vendor.status ?? 'ok'` 会把
+                        # 这类条目显示成「已完成」。
+                        vendor = {
+                            "status": status,
+                            "meta": meta,
+                            "error": {"name": call.name, "code": "ABORTED", "reason": output},
+                        }
                     else:
                         output = "工具还没有开始执行，服务进程就中断了。需要的话请重新调用。"
                         status = "error"
                         meta = {"synthesized": True, "reason": "tool_not_started"}
+                        vendor = {
+                            "status": status,
+                            "meta": meta,
+                            "error": {
+                                "name": call.name,
+                                "code": "ABORTED_BEFORE_DISPATCH",
+                                "reason": output,
+                            },
+                        }
                     extra = Item(
                         type="function_call_output",
                         call_id=call.call_id,
@@ -2047,6 +2178,7 @@ class Plugin(PluginBase):
                             "call_id": call.call_id,
                             "name": call.name,
                             "arguments": call.arguments,
+                            "vendor": vendor,
                             **meta,
                         },
                         parent_id=self.store.last_message_id(session_id),
@@ -2068,6 +2200,7 @@ class Plugin(PluginBase):
                                 "output": output,
                                 "status": status,
                                 "meta": meta,
+                                "error": vendor.get("error"),
                             },
                         )
                         next_seq += 1
@@ -2122,6 +2255,157 @@ class Plugin(PluginBase):
         if self._store is None:
             raise GatewayError("会话存储尚未初始化", code="not_ready", status=503)
         return self._store
+
+    @property
+    def inbox(self) -> SessionInbox:
+        if self._inbox is None:
+            raise GatewayError("收件箱尚未初始化", code="not_ready", status=503)
+        return self._inbox
+
+    def _release_inbox_claim(self, session_id: str, claim_id: str, reason: str) -> None:
+        """放回一次领取；用户刚点了「停止并丢弃队列」时改成落定。
+
+        停止时队列已经被丢弃了，这一轮收尾再把在飞的领取放回队首，等于把用户
+        明确不要的输入又塞回队列（DSH：清空队列的取消会落定领取）。
+        """
+        if session_id in self._stop_discards:
+            self.inbox.settle(session_id, claim_id, reason=f"stop_discarded:{reason}")
+            return
+        self.inbox.release(session_id, claim_id, reason=reason)
+
+    @contextlib.contextmanager
+    def _writer_lease(self, session_id: str) -> Iterator[str]:
+        """在一轮生成期间持有会话写租约（判据 13：每会话单写者）。
+
+        `ConcurrencyGate` 只保证「同一会话只允许一个生成」这一进程内语义；
+        写租约是**库级**的——即使将来多进程部署，第二个写者也会被拒绝而不是
+        静默乱序。租约随 with 块释放，进程崩溃则由过期时间接管。
+        """
+        with self.store.log.lease(session_id) as owner:
+            yield owner
+
+    def _bootstrap_derived(self) -> None:
+        """启动期把派生投影对齐到会话日志（阶段 5 的升级路径）。
+
+        三种情况：
+        * 新库：没有会话，什么也不做；
+        * 老库升级上来：`messages` 有行但没有日志——把存量行补成日志事件
+          （与 `scripts/migrate-session-log.py forward` 同一套规则），再重建；
+        * 派生器版本变了：版本戳不符，直接重建（判据 12）。
+        """
+        if self._store is None:
+            return
+        store = self._store
+        sessions = [
+            row["id"] for row in store._conn.execute("SELECT id FROM sessions").fetchall()
+        ]
+        if not sessions:
+            return
+        backfilled = 0
+        for session_id in sessions:
+            # 有派生消息但没日志 = 老库升级（或日志被清空过）：先补日志。
+            has_log = store._conn.execute(
+                "SELECT 1 FROM session_log_events WHERE session_id = ? LIMIT 1", (session_id,)
+            ).fetchone()
+            has_messages = store._conn.execute(
+                "SELECT 1 FROM messages WHERE session_id = ? LIMIT 1", (session_id,)
+            ).fetchone()
+            if has_messages and not has_log:
+                backfilled += self._backfill_log_from_messages(session_id)
+            if store.log.needs_rebuild(session_id):
+                store.rebuild_messages(session_id)
+        if backfilled:
+            LOGGER.info("会话日志回填：%s 条存量消息已转成日志事件", backfilled)
+
+    def _backfill_log_from_messages(self, session_id: str) -> int:
+        """把某会话存量 `messages` 行补成日志事件；返回条数。
+
+        规则与 `scripts/migrate-session-log.py` 的 `_row_payload` 保持一致，
+        保证「先升级再用脚本迁移」与「脚本先迁移」得到同样的日志。
+        """
+        store = self._store
+        if store is None:
+            return 0
+        rows = store._conn.execute(
+            "SELECT id, session_id, parent_id, role, content_json, usage_json, status,"
+            " created_at, item_type, meta_json, seq, turn_id FROM messages"
+            " WHERE session_id = ? ORDER BY seq ASC, id ASC",
+            (session_id,),
+        ).fetchall()
+        moved = 0
+        with store._conn:
+            for row in rows:
+                item_type = row["item_type"] or "message"
+                role = row["role"]
+                meta = json.loads(row["meta_json"] or "{}")
+                if item_type == "function_call":
+                    etype = "tool/call"
+                elif item_type == "function_call_output":
+                    etype = "tool/result"
+                elif role == "user":
+                    etype = "user/message"
+                elif role == "system":
+                    etype = "system/message"
+                else:
+                    etype = "assistant/message"
+                payload: dict[str, Any] = {
+                    "item_id": row["id"],
+                    "role": role,
+                    "content": json.loads(row["content_json"] or "[]"),
+                    "meta": meta,
+                    "parent_id": row["parent_id"],
+                    "usage": json.loads(row["usage_json"]) if row["usage_json"] else None,
+                    "status": row["status"],
+                    "created_at": row["created_at"],
+                    "message_seq": int(row["seq"]) if row["seq"] is not None else 0,
+                }
+                if item_type in ("function_call", "function_call_output"):
+                    payload["call_id"] = meta.get("call_id")
+                    payload["name"] = meta.get("name")
+                    payload["arguments"] = meta.get("arguments")
+                    if item_type == "function_call_output":
+                        if meta.get("vendor") is not None:
+                            payload["vendor"] = meta["vendor"]
+                        content = json.loads(row["content_json"] or "[]")
+                        if len(content) == 1 and content[0].get("type") == "text":
+                            payload["output"] = content[0].get("text", "")
+                store._conn.execute(
+                    "INSERT INTO session_log_events"
+                    " (id, session_id, log_seq, turn_id, type, payload_json, rpc_id, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
+                    (
+                        f"log_backfill_{row['id']}",
+                        session_id,
+                        store.log.next_seq(session_id),
+                        row["turn_id"] or STATE_TURN,
+                        etype,
+                        json.dumps(payload, ensure_ascii=False, default=str),
+                        row["created_at"],
+                    ),
+                )
+                moved += 1
+        return moved
+
+    def _recover_inbox_claims(self) -> None:
+        """进程重启：把「已领取未落定」的收件箱条目放回 next-turn 队首。
+
+        领取它们的轮次只存在于内存里，进程没了就再没有人会落定或放回它们。
+        启动期出错只记日志（不能因为一条坏历史让整个网关起不来），条目会留在
+        `claimed` 状态，`GET /inbox` 仍能看到。
+        """
+        if self._inbox is None or self._store is None:
+            return
+        try:
+            with self._store.connection() as conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT session_id FROM inbox_projection WHERE state = 'claimed'"
+                ).fetchall()
+            for row in rows:
+                released = self._inbox.recover_claimed(str(row["session_id"]))
+                if released:
+                    LOGGER.info("收件箱重启恢复：%s 放回 %s 条", row["session_id"], released)
+        except Exception as exc:  # noqa: BLE001 - 启动期不能因坏历史整体失败
+            LOGGER.warning("收件箱重启恢复失败：%s", exc, exc_info=True)
 
     @property
     def attachments(self) -> AttachmentStore:
@@ -2412,20 +2696,31 @@ class Plugin(PluginBase):
             for index, raw in enumerate(raw_items):
                 kind = str(raw.get("type") or "message")
                 if kind == "message":
-                    ident = pending["message_id"] if not pending.get("assistant_written") else None
-                    pending["assistant_written"] = True
+                    role = str(raw.get("role") or "assistant")
+                    if role == "assistant":
+                        # 只有助手条目能占用这一轮的气泡 id 与 usage（判据 5）。
+                        ident = (
+                            pending["message_id"] if not pending.get("assistant_written") else None
+                        )
+                        pending["assistant_written"] = True
+                        item_usage = usage
+                    else:
+                        # 注入的 user 消息（插话 / goal round）：带自己的标识落库，
+                        # 不占助手气泡、不带 usage——否则一条插话会顶掉这一轮的回答。
+                        ident = str(raw.get("id") or "") or None
+                        item_usage = None
                     content = list(raw.get("content") or [])
                     self.store.add_item(
                         session_id=pending["session_id"],
                         item_type="message",
-                        role=str(raw.get("role") or "assistant"),
+                        role=role,
                         content=content,
                         # 正文为空的一轮（失败/取消）也要带上原因：界面显示得出来。
                         meta=_failure_meta(payload.get("error"), status=message_status)
                         if not content and message_status != "completed"
                         else {},
                         parent_id=parent_id,
-                        usage=usage,
+                        usage=item_usage,
                         status="stalled" if index == tail_index else item_status,
                         message_id=ident,
                         turn_id=pending.get("turn_id"),
@@ -3381,19 +3676,26 @@ class Plugin(PluginBase):
                 "dropped_items": len(old_rows),
             }
 
-        # ---------- 收件箱（对齐 DSH inbox） ----------
+        # ---------- 收件箱（对齐 DSH inbox：事件 + 投影） ----------
 
         @router.get(
             "/sessions/{session_id}/inbox",
             response_model=InboxListOut,
-            summary="会话收件箱（正在生成时排队的消息）",
+            summary="会话收件箱（排队中 + 已领取未落定）",
             responses=ERROR_RESPONSES,
         )
         async def list_inbox(request: Request, session_id: str) -> InboxListOut:
             del request
             if self.store.get_session(session_id) is None:
                 raise NotFound(f"未知会话：{session_id}")
-            return InboxListOut(items=[InboxItemOut(**item) for item in self.store.list_inbox(session_id)])
+            try:
+                items = self.inbox.list(session_id)
+            except InboxProjectionError as exc:
+                # 历史不自洽（越界坐标 / 重复标识）：响亮失败并指出出错的事件 seq。
+                raise GatewayError(
+                    f"收件箱历史损坏：{exc}", code="inbox_history_broken", status=500
+                ) from exc
+            return InboxListOut(items=[InboxItemOut(**item) for item in items])
 
         @router.post(
             "/sessions/{session_id}/inbox",
@@ -3409,11 +3711,14 @@ class Plugin(PluginBase):
             if self.store.get_session(session_id) is None:
                 raise NotFound(f"未知会话：{session_id}")
             text = body.text.strip()
-            if not text:
+            if not text and not body.items:
                 raise InvalidRequest("消息内容不能为空")
             if len(text) > 200_000:
                 raise InvalidRequest("消息过长（上限 200000 字符）")
-            item = self.store.enqueue_inbox(session_id=session_id, target=body.target, text=text)
+            items = [item.model_dump() for item in body.items] if body.items else None
+            if items:
+                self._check_attachment_refs(session_id, list(body.items or []))
+            item = self.inbox.enqueue(session_id, target=body.target, text=text, items=items)
             # 新入队 = 用户动作：解除暂停并让网关自己派发（不需要前端再点发送）
             self._runner.resume(session_id)
             self._runner.kick(session_id)
@@ -3422,13 +3727,17 @@ class Plugin(PluginBase):
         @router.delete(
             "/sessions/{session_id}/inbox/{item_id}",
             status_code=204,
-            summary="从收件箱移除一条",
+            summary="从收件箱移除一条（已领取未落定的不能删）",
             responses=ERROR_RESPONSES,
         )
         async def delete_inbox(request: Request, session_id: str, item_id: str) -> Response:
             del request
-            if not self.store.remove_inbox(session_id, item_id):
+            item = self.inbox.get(session_id, item_id)
+            if item is None:
                 raise NotFound(f"收件箱里没有这一条：{item_id}")
+            if item["state"] != "queued":
+                raise Conflict(f"这一条已被领取、正在派发，不能移除：{item_id}")
+            self.inbox.discard(session_id, item_id)
             return Response(status_code=204)
 
         @router.post(
@@ -3439,23 +3748,18 @@ class Plugin(PluginBase):
         )
         async def steer_inbox(request: Request, session_id: str, item_id: str) -> InboxItemOut:
             del request
-            item = self.store.promote_inbox(session_id, item_id)
+            item = self.inbox.get(session_id, item_id)
             if item is None:
                 raise NotFound(f"收件箱里没有这一条：{item_id}")
-            return InboxItemOut(**item)
+            if item["state"] != "queued":
+                raise Conflict(f"这一条已被领取、正在派发，不能改成插话：{item_id}")
+            promoted = self.inbox.promote(session_id, item_id)
+            if promoted is None:
+                raise NotFound(f"收件箱里没有这一条：{item_id}")
+            return InboxItemOut(**promoted)
 
-        @router.post(
-            "/sessions/{session_id}/inbox/claim",
-            response_model=InboxItemOut | None,
-            summary="取走最早的一条下一轮消息（派发前先原子领取）",
-            responses=ERROR_RESPONSES,
-        )
-        async def claim_inbox(request: Request, session_id: str) -> InboxItemOut | None:
-            del request
-            if self.store.get_session(session_id) is None:
-                raise NotFound(f"未知会话：{session_id}")
-            item = self.store.claim_inbox(session_id)
-            return InboxItemOut(**item) if item is not None else None
+        # `/inbox/claim` 已移除：DSH 没有「把队列交给客户端自己发」的语义，领取只发生在
+        # 服务端的轮次边界（runner）与步骤边界（插话）。老客户端调它会拿到 404。
 
         @router.get(
             "/sessions/{session_id}/goal",
@@ -3664,24 +3968,48 @@ class Plugin(PluginBase):
             客户端断开（点停止后前端也会 abort）只是让响应停止写入，服务端仍会
             把整轮跑完；刷新过页面时前端连 abort 都没有。所以停止必须由服务端
             真正 cancel 掉那次执行，管线会把它记为 cancelled 并落库。
+
+            队列按 DSH 的 keepInbox 处理：省略 `keep_inbox` = 丢弃排队输入（默认），
+            `keep_inbox=true` = 保留队列。
             """
             del request
             session_id = (body.session_id or "").strip()
             if not session_id:
                 raise InvalidRequest("session_id 不能为空")
+            # 对齐 DSH 的 keepInbox：用户主动停止**默认丢弃**排队输入（每条记一条
+            # discarded 事件，可追溯）；keep_inbox=true 才保留队列，等下一次用户动作。
+            discarding = body.keep_inbox is not True
+            discarded = 0
+            if discarding:
+                self._stop_discards.add(session_id)
+                discarded = self.inbox.discard_all(session_id, outcome="canceled")
+                # 已经在某一轮手里的领取也一并落定：这一轮收尾时再放回，等于把用户
+                # 明确不要的输入塞回队列（DSH：清空队列的取消会落定领取）。
+                self.inbox.settle_all_claimed(session_id, reason="stop_discarded")
+            else:
+                self._stop_discards.discard(session_id)
             running = self._running.get(session_id)
-            if running is None:
-                return {"stopped": False, "session_id": session_id, "request_id": None}
-            task = running.get("task")
+            task = (running or {}).get("task")
+            if running is None or task is None or task.done():
+                if running is not None:
+                    self._running.pop(session_id, None)
+                # 没有在跑的轮次：没有谁会再放回，意图用完即弃。
+                self._stop_discards.discard(session_id)
+                return {
+                    "stopped": False,
+                    "session_id": session_id,
+                    "request_id": (running or {}).get("request_id"),
+                    "discarded": discarded,
+                }
             request_id = running.get("request_id")
-            if task is None or task.done():
-                self._running.pop(session_id, None)
-                return {"stopped": False, "session_id": session_id, "request_id": request_id}
             if request_id:
                 self._user_stops.add(str(request_id))
             task.cancel()
-            # 对齐 DSH 的 keepInbox：停止只取消当前轮，剩下的排队消息等下一次用户动作
+            # 停止只取消当前轮；剩下的排队消息等下一次用户动作（keep_inbox=true 时）
             self._runner.pause(session_id)
+            if discarding:
+                # 意图活到这一轮真正收尾：收尾里的放回会被改成落定，之后清掉意图。
+                task.add_done_callback(lambda _task: self._stop_discards.discard(session_id))
             # 多端：其他设备靠这条状态事件把本地流状态收起来
             with contextlib.suppress(Exception):
                 self.store.append_state_event(
@@ -3692,7 +4020,12 @@ class Plugin(PluginBase):
                         "requested_by": body.requested_by or "device",
                     },
                 )
-            return {"stopped": True, "session_id": session_id, "request_id": request_id}
+            return {
+                "stopped": True,
+                "session_id": session_id,
+                "request_id": request_id,
+                "discarded": discarded,
+            }
 
         @router.get(
             "/sessions/{session_id}/status",
@@ -4141,7 +4474,9 @@ class Plugin(PluginBase):
         用户没管审批就发了新消息时必须这么做：模型侧不接受「有 tool_calls 却没有
         tool 结果」的历史，厂商会直接 400，整段会话就废了。
         """
-        closed, dangling = close_dangling_calls(items, reason=DANGLING_REASON)
+        closed, dangling = close_dangling_calls(
+            items, reason=DANGLING_REASON, code="APPROVAL_CANCELLED"
+        )
         if not dangling:
             return closed
         runtime = self._ctx.capabilities.get(TOOL_RUNTIME_CAPABILITY)
@@ -4261,23 +4596,25 @@ class Plugin(PluginBase):
         task = (entry or {}).get("task")
         return bool(entry and task is not None and not task.done())
 
-    async def _run_inbox_turn(
-        self,
-        session_id: str,
-        text: str,
-        items: list[dict[str, Any]] | None = None,
-    ) -> None:
-        """后台跑一轮（收件箱派发）：与 HTTP 入口共用 _prepare_turn 与事件落库。"""
+    async def _run_inbox_turn(self, session_id: str, claim: InboxClaimBatch) -> None:
+        """后台跑一轮（收件箱派发）：与 HTTP 入口共用 _prepare_turn 与事件落库。
+
+        领取的落定/放回（对齐 DSH）：
+        - `_prepare_turn` 之前失败 → 用户消息还没落库，整批**放回** next-turn 队首；
+        - `_prepare_turn` 成功 → 用户消息已进历史，领取**落定**（放回会重复发送）。
+        """
         runtime = self._ctx.runtime
         request_id = new_request_id()
         session = self.store.get_session(session_id)
         if session is None:
+            self._release_inbox_claim(session_id, claim.claim_id, "session_missing")
             return
+        entry = claim.entries[0]
         queued_items: list[Item] = []
-        for entry in items or []:
+        for raw in entry.items or []:
             with contextlib.suppress(Exception):
                 # 老行（迁移 012 之前）或坏数据：退回纯文本，别让整轮派发失败。
-                queued_items.append(Item(**entry))
+                queued_items.append(Item(**raw))
         body = ChatRequest(
             session_id=session_id,
             items=queued_items
@@ -4285,42 +4622,51 @@ class Plugin(PluginBase):
                 Item(
                     type="message",
                     role="user",
-                    content=[ContentPart(type="text", text=text)],
+                    content=[ContentPart(type="text", text=entry.text)],
                 )
             ],
         )
-        (
-            session,
-            session_id,
-            generation_id,
-            request_id,
-            req,
-            rc,
-            context,
-        ) = await self._prepare_turn(
-            session=session,
-            session_id=session_id,
-            body=body,
-            request_id=request_id,
-            client="runner",
-            path="/api/v1/sessions/{session_id}/inbox",
+        try:
+            (
+                session,
+                session_id,
+                generation_id,
+                request_id,
+                req,
+                rc,
+                context,
+            ) = await self._prepare_turn(
+                session=session,
+                session_id=session_id,
+                body=body,
+                request_id=request_id,
+                client="runner",
+                path="/api/v1/sessions/{session_id}/inbox",
+            )
+        except BaseException:
+            self._release_inbox_claim(session_id, claim.claim_id, "prepare_failed")
+            raise
+        self.inbox.settle(
+            session_id, claim.claim_id, reason="turn_started", turn_id=generation_id
         )
         task = asyncio.current_task()
         self._running[session_id] = {"request_id": request_id, "task": task}
         try:
-            events = runtime.stream_chat(req, rc)
-            recorded = self._record_events(
-                events,
-                session_id=session_id,
-                turn_id=generation_id,
-                context=context,
-                request_id=request_id,
-            )
-            async for _chunk in recorded:
-                pass
+            # 整轮生成期间持有写租约：期间任何第二个写者都会被拒绝（判据 13）。
+            with self._writer_lease(session_id):
+                events = runtime.stream_chat(req, rc)
+                recorded = self._record_events(
+                    events,
+                    session_id=session_id,
+                    turn_id=generation_id,
+                    context=context,
+                    request_id=request_id,
+                )
+                async for _chunk in recorded:
+                    pass
         finally:
-            entry = self._running.get(session_id)
-            if entry is not None and entry.get("request_id") == request_id:
+            running = self._running.get(session_id)
+            if running is not None and running.get("request_id") == request_id:
                 self._running.pop(session_id, None)
 
     def _check_attachment_refs(self, session_id: str, items: list[Item]) -> None:
@@ -4514,7 +4860,7 @@ class Plugin(PluginBase):
         if self._runner.paused(session_id):
             return
         try:
-            queued = self.store.list_inbox(session_id)
+            queued = self.inbox.list(session_id)
         except Exception:
             queued = []
         if queued:
@@ -4534,8 +4880,8 @@ class Plugin(PluginBase):
         if not prompt:
             return
         try:
-            self.store.enqueue_inbox(
-                session_id=session_id,
+            self.inbox.enqueue(
+                session_id,
                 target="next_turn",
                 text=prompt,
             )
@@ -4571,6 +4917,24 @@ class Plugin(PluginBase):
         """
         resolved = self._resolve_overrides(body.overrides)
         generation_id = generation_id or body.generation_id or f"{session_id}:{request_id}"
+        # rpcId 幂等（阶段 3 遗留项 ①）：客户端重试带同一个 request_id 时，不再
+        # 重复落库同一条用户消息——以前重发就会多出一条一样的 user 消息，
+        # 模型历史里出现两条重复输入。
+        #
+        # 判重依据是日志（事件日志天然能按 rpcId 查重）；已提交过就沿用原来的
+        # turn_id，并把这次请求标成 duplicate，让调用方知道「这是重试」。
+        rpc_id = str(body.metadata.get("rpc_id") or "").strip() or None
+        duplicate_of: dict[str, Any] | None = None
+        if rpc_id:
+            existing = self.store.log.find_by_rpc(session_id, rpc_id)
+            if existing is not None:
+                duplicate_of = {
+                    "rpc_id": rpc_id,
+                    "turn_id": existing["turn_id"],
+                    "accepted": self.store.log.submitted(session_id, rpc_id) or {},
+                }
+                # 重试不重新落库用户消息，也不改这一轮的标识。
+                generation_id = existing["turn_id"]
         # 历史条目（本次请求之前落库的部分）+ 本次条目。
         # 手动 /compact 的 cutoff 之前不再发送，由 summary 代表。
         compaction = self.store.get_compaction(session_id)
@@ -4603,6 +4967,9 @@ class Plugin(PluginBase):
         for item in body.items:
             if item.type == "message" and item.role == "user":
                 first_user = first_user or item
+                if duplicate_of is not None:
+                    # 重试：这条消息早就落过库了，跳过写入（幂等）。
+                    continue
                 message = self.store.add_message(
                     session_id=session_id,
                     role="user",
@@ -4610,6 +4977,7 @@ class Plugin(PluginBase):
                     parent_id=parent_id,
                     status="completed",
                     turn_id=generation_id,
+                    rpc_id=rpc_id,
                 )
                 parent_id = message["id"]
         if first_user is not None and not session.get("title"):
@@ -4670,12 +5038,6 @@ class Plugin(PluginBase):
                 )
                 for spec in tool_specs
             ]
-            if body.tools:
-                unknown = sorted({tool.name for tool in body.tools} - set(tool_names))
-                if unknown:
-                    LOGGER.warning(
-                        "客户端声明了未注册的工具，已忽略：%s", ", ".join(unknown)
-                    )
             prompt_plan = build_prompt_plan(
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
                 tools=tool_names or None,
@@ -4817,6 +5179,8 @@ class Plugin(PluginBase):
             "message_id": self._pending[request_id]["message_id"],
             "generation_id": generation_id,
             "alias": alias or None,
+            # rpcId 幂等：非空表示这次是重试，调用方不要再落库/重复受理。
+            "duplicate_of": duplicate_of,
         }
         return session, session_id, generation_id, request_id, req, rc, context
 
@@ -4824,6 +5188,14 @@ class Plugin(PluginBase):
         runtime = self._ctx.runtime
         request_id = getattr(request.state, "portico_request_id", None) or new_request_id()
         encoder = self._ctx.capabilities.require("stream_encoder")
+
+        # 工具集由服务端按步骤捕获（DSH 的 ToolStep）：客户端再声明一遍只会造出
+        # 第二个真相来源——线上「提示词宣传 39 个工具、请求 0 个」就是这么来的。
+        # 传了直接 400：老客户端显式报错，而不是静默被忽略。
+        if "tools" in body.model_fields_set:
+            raise InvalidRequest(
+                "工具集由服务端按步骤捕获，请求体不再接受 tools；请去掉该字段"
+            )
 
         # 带请求级配置与凭证的请求等于「用某把钥匙调某个部署」，跟写设置一样只允许本机界面发起：
         # 别的网站拿不到密钥明文，但能借用户的额度发请求。
@@ -4867,8 +5239,8 @@ class Plugin(PluginBase):
                 if item.type == "message" and item.role == "user" and item.text().strip()
             )
             if queued_text or any(has_attachment_refs(item.content) for item in body.items):
-                item = self.store.enqueue_inbox(
-                    session_id=session_id,
+                item = self.inbox.enqueue(
+                    session_id,
                     target="next_turn",
                     text=queued_text or "（附件）",
                     # 带附件的排队消息必须整条留着：只存正文会把图丢掉。
@@ -4910,6 +5282,21 @@ class Plugin(PluginBase):
             resuming=resuming,
         )
         runtime = self._ctx.runtime
+        # 记下「这个 rpcId 已提交」，重试时据此判重（幂等）。只在首次受理时记，
+        # 重试直接沿用原来的 turn_id 与结果。
+        rpc_id = str(body.metadata.get("rpc_id") or "").strip() or None
+        if rpc_id and context.get("duplicate_of") is None:
+            with contextlib.suppress(Exception):
+                self.store.log.record_submitted(
+                    session_id=session_id,
+                    rpc_id=rpc_id,
+                    turn_id=generation_id,
+                    response={
+                        "accepted": True,
+                        "generation_id": generation_id,
+                        "request_id": request_id,
+                    },
+                )
         events = runtime.stream_chat(req, rc)
         recorded = self._record_events(
             events,
@@ -4961,10 +5348,15 @@ class Plugin(PluginBase):
         )
 
     async def _pump(self, run: _TurnStream, frames: Any) -> None:
-        """后台消费编码器：读者在就发，没人看就丢；落库与生成不受连接影响。"""
+        """后台消费编码器：读者在就发，没人看就丢；落库与生成不受连接影响。
+
+        整轮期间持有会话写租约（判据 13）：租约绑定到这条后台任务而不是 HTTP
+        请求——客户端断开后生成仍会跑完，租约必须跟着生成走，不能跟着连接走。
+        """
         try:
-            async for chunk in frames:
-                run.fanout(chunk)
+            with self._writer_lease(run.session_id):
+                async for chunk in frames:
+                    run.fanout(chunk)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - 生成失败已在事件流里体现，这里只记日志
@@ -5123,6 +5515,83 @@ class Plugin(PluginBase):
                 with contextlib.suppress(BaseException):
                     await close()
 
+    def _on_approval_event(self, name: str, payload: Any) -> None:
+        """审批状态变化 → 会话日志（判据 9：`approval/asked` 与 `approval/decided` 成对）。
+
+        `asked` 在运行时首次创建审批记录时发出，`decided` 在用户决定（或被新消息
+        顶掉而过期）时发出。两者都带 `call_id`，配对检查据此进行：
+        每一条 asked 都必须有同 call_id 的 decided，否则这轮审批没有结论。
+
+        审计失败**不能**反过来搞坏审批——这里全部吞异常并记日志。
+        """
+        try:
+            session_id = str(getattr(payload, "session_id", "") or "")
+            call_id = str(getattr(payload, "call_id", "") or "")
+            if not session_id or not call_id:
+                return
+            event_type = "approval/asked" if name in (
+                "tool.approval_asked",
+                "approval/asked",
+            ) else "approval/decided"
+            status = str(getattr(payload, "status", "") or "")
+            # 幂等：同一个 (call_id, type, status) 只记一条。同步钩子与事件总线
+            # 都会调到这儿（双通道保底），重复记录会让「成对」判据失去意义。
+            key = (call_id, event_type, status)
+            if key in self._approval_logged:
+                return
+            self._approval_logged.add(key)
+            if len(self._approval_logged) > 4096:
+                # 防止长跑进程无限增长：只保留最近的一批。
+                self._approval_logged = set(list(self._approval_logged)[-2048:])
+            body: dict[str, Any] = {
+                "call_id": call_id,
+                "name": getattr(payload, "name", ""),
+                "request_id": getattr(payload, "request_id", ""),
+                "status": status,
+                "decision": getattr(payload, "decision", None),
+                "created_at": getattr(payload, "created_at", None),
+                "decided_at": getattr(payload, "decided_at", None),
+            }
+            # 轮次归属：审批可能发生在挂起轮次里，日志按该轮次归档；
+            # 找不到挂起轮次就落到 state 合成轮次（轨迹页按类型过滤看不到）。
+            turn_id = self._approval_turn.get(session_id) or STATE_TURN
+            # 复用当前已持有的租约：审批发生在整轮生成期间，那一轮已经持着
+            # 会话写租约；这里再取一把不同 owner 的会自撞（判据 13 会拒掉自己）。
+            with self.store.log.lease(session_id, owner=self.store.log.current_owner):
+                self.store.log.append(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    type=event_type,
+                    payload=body,
+                )
+        except Exception as exc:  # noqa: BLE001 - 审计失败不影响审批
+            LOGGER.warning("审批事件落日志失败（%s）：%s", name, exc)
+
+    def _mark_turn_suspended(self, session_id: str, turn_id: str) -> None:
+        """在会话日志里记一条 `turn/suspended`：轮次还开着，只是等人工确认（判据 9）。
+
+        这条事件让「turn 是否打开」可以被纯日志判定：
+        `turn/start` 之后没有 `turn/end`/`turn/failed`，但有 `turn/suspended`，
+        就说明这一轮挂在审批上。恢复时再补真正的收口事件。
+
+        重复记录是幂等的：同一轮只记一条。
+        """
+        try:
+            existing = self.store.log.events(session_id, types=("turn/suspended",))
+            if any(event["turn_id"] == turn_id for event in existing):
+                return
+            with self.store.log.lease(session_id, owner=self.store.log.current_owner):
+                self.store.log.append(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    type="turn/suspended",
+                    payload={"reason": "awaiting_approval"},
+                )
+            # 保持轮次归属：后续的审批事件仍归这一轮。
+            self._approval_turn[session_id] = turn_id
+        except Exception as exc:  # noqa: BLE001 - 审计失败不影响生成
+            LOGGER.warning("记录 turn/suspended 失败（%s）：%s", turn_id, exc)
+
     def _on_turn_event(self, name: str, payload: dict[str, Any]) -> None:
         """轨迹事件（turn / step / tool）逐条落库：生成中就能看到步骤进度。"""
         request_id = payload.get("request_id")
@@ -5135,6 +5604,9 @@ class Plugin(PluginBase):
         session_id = str(pending["session_id"])
         turn_id = str(pending["turn_id"])
         if event_type == "turn.start":
+            # 挂起期间 turn 保持打开（判据 9）：登记这一轮的归属，审批事件按它
+            # 归档到同一轮，而不是落到 state 合成轮次。
+            self._approval_turn[session_id] = turn_id
             session = self.store.get_session(session_id)
             self.store.set_resume_marker(
                 session_id=session_id,
@@ -5144,7 +5616,15 @@ class Plugin(PluginBase):
         elif event_type == "turn.end":
             status = str(payload.get("status") or "")
             request_id = str(payload.get("request_id") or turn_id.rsplit(":", 1)[-1])
-            if status in ("completed", "failed"):
+            suspended = bool(payload.get("suspended"))
+            # 判据 9：审批挂起期间 turn 必须保持打开。管线在挂起时仍会发一条
+            # turn.end（suspended=True）——那条**不算轮次结束**：不删 resume
+            # marker、不注销轮次归属，并在日志里补一条 turn/suspended 标记
+            # 「这一轮还在跑，只是等人」。
+            if suspended:
+                self._mark_turn_suspended(session_id, turn_id)
+            elif status in ("completed", "failed"):
+                self._approval_turn.pop(session_id, None)
                 self.store.delete_resume_marker(session_id)
             elif status == "cancelled":
                 # /chat/stop 是用户主动停：删 marker；进程 dispose/停机则保留
