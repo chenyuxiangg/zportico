@@ -326,3 +326,35 @@ async def test_disable_plugin_drops_its_sections(tmp_path: Path, mcp_module):
         assert "harness:identity" in harness.kernel.system_prompt._sections
     finally:
         await harness.stop()
+
+
+def test_upsert_round_trips_hidden_fields(tmp_path: Path, mcp_module):
+    """界面不展示的 url / tool_prompts 必须能原样存回。
+
+    设置页只编辑 command/args/env/timeout，但保存是整体覆盖：这两个字段由前端
+    从 describe() 取回再传回来（见 web/src/features/settings/mcpDraft.ts）。
+    一旦被写成空值，手写在注册表里的内容就静默消失了。
+    """
+    path = tmp_path / "mcp_servers.json"
+    runtime = mcp_module.McpRuntime({}, registry_path=path)
+    runtime.upsert(
+        "svc",
+        {
+            "command": "run",
+            "url": "http://127.0.0.1:7777/sse",
+            "tool_prompts": {"search": "先查项目"},
+            "tools": [{"name": "search"}],
+        },
+    )
+    described = runtime.describe()[0]
+    # describe() 要给界面提供这两个字段，前端才有东西可以原样回传
+    assert described["url"] == "http://127.0.0.1:7777/sse"
+    assert described["tool_prompts"] == {"search": "先查项目"}
+
+    # 只改超时，其余按界面那套字段原样提交（`name` 只用于展示，不属于配置）
+    payload = {key: value for key, value in described.items() if key != "name"}
+    runtime.upsert("svc", {**payload, "timeout_ms": 60000})
+    again = runtime.describe()[0]
+    assert again["timeout_ms"] == 60000
+    assert again["url"] == "http://127.0.0.1:7777/sse"
+    assert again["tool_prompts"] == {"search": "先查项目"}

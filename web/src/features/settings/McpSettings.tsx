@@ -2,8 +2,14 @@ import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
-import type { McpServerInfo, McpServerPayload, McpToolInfo } from '../../api/types'
 import { Button } from '../../components/Button'
+import {
+  EMPTY_DRAFT,
+  describeApplied,
+  toDraft,
+  toPayload,
+  type McpDraft,
+} from './mcpDraft'
 
 const INPUT =
   'h-8 w-full rounded-md border border-line-strong bg-surface px-2 text-13 text-ink placeholder:text-ink-3 focus:outline-none'
@@ -11,79 +17,6 @@ const INPUT =
 interface Props {
   busy: boolean
   run: (action: () => Promise<string>) => void
-}
-
-/** 把重载结果翻成一句人话（生效失败要说出来，不能假装成功）。 */
-function describeApplied(applied: { reloaded: string[]; skipped: string[] }): string {
-  const parts: string[] = []
-  if (applied.reloaded.length > 0) parts.push(`已重载 ${applied.reloaded.join('、')}`)
-  if (applied.skipped.length > 0) parts.push(`未生效：${applied.skipped.join('；')}`)
-  return parts.length > 0 ? parts.join('；') : '已写入注册表'
-}
-
-interface Draft {
-  /** 正在编辑的 server 名；null = 新增。名字就是工具前缀，改了等于换一个 server。 */
-  original: string | null
-  name: string
-  command: string
-  argsText: string
-  envText: string
-  timeout: string
-  tools: McpToolInfo[]
-}
-
-const EMPTY: Draft = {
-  original: null,
-  name: '',
-  command: '',
-  argsText: '',
-  envText: '',
-  timeout: '30000',
-  tools: [],
-}
-
-function toDraft(server: McpServerInfo): Draft {
-  return {
-    original: server.name,
-    name: server.name,
-    command: server.command,
-    argsText: server.args.join('\n'),
-    // 回显的是 *** 占位符：原样提交就等于「不改密钥」。
-    envText: Object.entries(server.env)
-      .map(([key, value]) => `${key}=${value}`)
-      .join('\n'),
-    timeout: String(server.timeout_ms),
-    tools: server.tools,
-  }
-}
-
-/** 把 `KEY=value` 的文本行解析成对象；忽略空行与注释。 */
-function parseEnv(text: string): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const raw of text.split('\n')) {
-    const line = raw.trim()
-    if (!line || line.startsWith('#')) continue
-    const index = line.indexOf('=')
-    if (index <= 0) continue
-    out[line.slice(0, index).trim()] = line.slice(index + 1).trim()
-  }
-  return out
-}
-
-function toPayload(draft: Draft): McpServerPayload {
-  const timeout = Number(draft.timeout)
-  return {
-    command: draft.command.trim(),
-    args: draft.argsText
-      .split('\n')
-      .map((line) => line.trim())
-      .filter(Boolean),
-    env: parseEnv(draft.envText),
-    url: '',
-    timeout_ms: Number.isFinite(timeout) && timeout > 0 ? Math.round(timeout) : 30000,
-    tools: draft.tools,
-    tool_prompts: {},
-  }
 }
 
 /**
@@ -95,7 +28,7 @@ function toPayload(draft: Draft): McpServerPayload {
 export function McpSettings({ busy, run }: Props) {
   const queryClient = useQueryClient()
   const state = useQuery({ queryKey: ['settings', 'mcp'], queryFn: api.listMcpServers })
-  const [draft, setDraft] = useState<Draft | null>(null)
+  const [draft, setDraft] = useState<McpDraft | null>(null)
   const [openTool, setOpenTool] = useState<string | null>(null)
 
   const refresh = async () => {
@@ -144,7 +77,7 @@ export function McpSettings({ busy, run }: Props) {
           <Button
             size="sm"
             disabled={busy}
-            onClick={() => setDraft(editing ? null : { ...EMPTY })}
+            onClick={() => setDraft(editing ? null : { ...EMPTY_DRAFT })}
           >
             {editing ? '取消' : '新增 server'}
           </Button>
