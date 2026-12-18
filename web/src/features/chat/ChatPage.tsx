@@ -1447,7 +1447,7 @@ export function ChatPage() {
                 type="button"
                 role="status"
                 onClick={() => setActiveSessionId(allPending[0].session_id)}
-                className="flex w-full items-center gap-2 border-b border-line bg-warn-soft px-4 py-1.5 text-left text-13 text-warn hover:brightness-[0.98]"
+                className="hidden w-full items-center gap-2 border-b border-line bg-warn-soft px-4 py-1.5 text-left text-13 text-warn hover:brightness-[0.98] sm:flex"
               >
                 有 {allPending.length} 个工具调用等待确认
                 <span className="ml-auto text-[11px] underline">打开挂起会话</span>
@@ -1536,7 +1536,7 @@ export function ChatPage() {
                     onClick={() => void handleSetGoal()}
                     disabled={isStreaming}
                     title="把当前输入设为目标，允许自动续行"
-                    className="shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[10.5px] text-ink-3 hover:bg-surface disabled:opacity-40"
+                    className="hidden shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[10.5px] text-ink-3 hover:bg-surface disabled:opacity-40 sm:inline-flex"
                   >
                     目标
                   </button>

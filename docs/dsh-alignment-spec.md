@@ -501,11 +501,34 @@ assistant 才撤流式块（user/tool 命中不撤）。
   靠 resume marker 与重启对账恢复，不是「turn 记录自己还在」。完整的持久 turn
   （含跨请求原子领取 next-step）是规格 §2.3 的更大工程，本批只做到「挂起不结束轮次
   并留下可判定的痕迹」。
-- `pre-step` 决策点、`request-error` 监听器可 retry、`model/selection` 投影、
-  工具级并发（`parallel`/`exclusive`）仍未做。
+- `pre-step` 决策点、`request-error` 监听器可 retry、工具级并发
+  （`parallel`/`exclusive`）仍未做；`model/selection` 投影已在后续提交
+  `797a778` 补上（记录完整选择、pending/落定、不进派生历史）。
 - `session_inbox` 旧表仍未 DROP（阶段 2 的取舍）；投影全量重放未做增量折叠。
 - `session_events` 与 `session_log_events` 两张表并存（分工见 §12 第 1 条）。
 - 写者租约只在单进程内被 runner 与 HTTP 泵使用，多进程并发未实测。
+
+## 17. 恢复分支与 main 的集成（0.1.97）
+
+原会话的工作树在线上被回收后，宿主仓库的本地分支 `ade/sess_6919fb7f6a884494`
+仍有最后一次提交 `797a778`（模型选择投影），它没有推到 GitHub。这次从宿主仓库
+打 bundle 取回该提交，和 main 上的 0.1.96（goal 新轮驱动、退化 block、任务树）
+合并：
+
+- 保留 main 的 goal 新轮驱动：`_goal_round`/`_unfinished_todo_round` 不再回到
+  内核，goal round 仍由 api.v1 在 `turn.end` 后以新 user turn 排入。
+- 保留收件箱分支的插话排空：轮次收尾先 `_take_steering`，没有插话才结束；
+  goal 续行排在插话之后。
+- 收件箱写入改用事件化 `self.inbox.enqueue`，不再调用已移除的
+  `SessionStore.enqueue_inbox`。
+- 移动端隐藏全局「有 N 个工具调用等待确认」条，避免 iPhone 视口把 composer
+  顶出可视区；「目标」按钮也在移动端隐藏。
+
+集成后质量门：`pytest` 1075 passed / 1 skipped、ruff 通过、web tsc/vitest
+257 passed/build 通过、Playwright 45 passed。
+
+仍未做：`request-error` 监听器 retry、`pre-step` 决策点、持久 turn 本体、
+工具级 `parallel`/`exclusive`、`session_inbox` DROP、投影增量折叠。
 
 ## 16. 与 main 的合并（阶段 4/6 之后）
 
