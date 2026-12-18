@@ -64,6 +64,7 @@ import { streamRetention } from './bubbleLedger'
 import { inboxSummary, inboxViews } from './inboxSemantics'
 import { deriveSessionStatus, statusHint } from './sessionStatus'
 import { useChatStream } from './useChatStream'
+import { PENDING_KEY, streamKey } from './streamStore'
 import { saveCursor, useSessionSync } from './useSessionSync'
 import { SettingsPage } from '../settings/SettingsPage'
 import { GraphModelsDialog } from '../graph/GraphModelsDialog'
@@ -110,7 +111,8 @@ export function ChatPage() {
   const localStreamingRef = useRef(false)
   const [syncNotice, setSyncNotice] = useTransientNotice()
   // 生成期间用户发的消息进服务端收件箱（落库、刷新不丢），由网关自己派出。
-  const [pendingUser, setPendingUser] = useState<string | null>(null)
+  // 按会话记：A 正在生成时切到 B，B 里不能冒出 A 刚发的那句话。
+  const [pendingUsers, setPendingUsers] = useState<Record<string, string>>({})
   // 待发送的附件：选好先本地预览，发送时才真正上传（对齐 DSH 的 attachment）。
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
   const [uploading, setUploading] = useState(0)
@@ -259,8 +261,17 @@ export function ChatPage() {
     (sessionsQuery.data?.items ?? []).some((session) => session.id === item.session_id),
   )
 
-  const { state, send, decideTool, stop, reset, dispatchEvent, isStreaming, isLocalStreaming } =
-    useChatStream({
+  const {
+    streamFor,
+    createdSessionId,
+    clearCreatedSession,
+    send,
+    decideTool,
+    stop,
+    reset,
+    dispatchEvent,
+    isLocalStreaming,
+  } = useChatStream({
     onSettled: () => {
       // 一轮结束后所有会被这一轮改动的服务端视图都要失效：
       // 轨迹/用量按 turn 聚合，文件树与 Worktree 会被工具写入改掉。
@@ -283,14 +294,54 @@ export function ChatPage() {
       }
     },
   })
+  // 当前会话的流式状态：按会话取，取不到就是空状态。
+  // 别的会话正在生成时，这里永远是空——它的正文只会出现在它自己的会话里。
+  const state = streamFor(activeSessionId)
+  const isStreaming = state.status === 'streaming'
+  const localStreaming = isLocalStreaming(activeSessionId)
+  const pendingUser = pendingUsers[streamKey(activeSessionId)] ?? null
+  /** 清掉某个会话的「刚发出还没落库」气泡。 */
+  const clearPendingUser = useCallback((sessionId: string | null) => {
+    const key = streamKey(sessionId)
+    setPendingUsers((current) => {
+      if (!(key in current)) return current
+      const next = { ...current }
+      delete next[key]
+      return next
+    })
+  }, [])
+  /** 当前会话的待发气泡（发送时先占位，历史回来后被真实消息替换）。 */
+  const setPendingUser = useCallback(
+    (text: string | null) => {
+      if (text === null) {
+        clearPendingUser(activeSessionId)
+        return
+      }
+      const key = streamKey(activeSessionId)
+      setPendingUsers((current) => ({ ...current, [key]: text }))
+    },
+    [activeSessionId, clearPendingUser],
+  )
+  /** 新会话建好了：把「还没落库」的那条待发气泡迁到真实会话上。 */
+  const claimPendingUser = useCallback((sessionId: string) => {
+    setPendingUsers((current) => {
+      const text = current[PENDING_KEY]
+      if (text === undefined) return current
+      const next = { ...current, [sessionId]: text }
+      delete next[PENDING_KEY]
+      return next
+    })
+  }, [])
   // 会话同步：另一台设备或后台 runner 在生成时，本端也实时收到正文与状态事件。
   // 本端正在流式生成时仍以 POST 通道为准（同一段正文不折两次）。
   const localRequestId = state.generationId
     ? state.generationId.slice(state.generationId.lastIndexOf(':') + 1)
     : null
-  localStreamingRef.current = isLocalStreaming
+  localStreamingRef.current = localStreaming
   useSessionSync({
     sessionId: activeSessionId,
+    // 同步帧只折叠进它自己那一桶：会话 id 由订阅方按建立连接时的会话给出，
+    // 切到 B 时 A 的帧（哪怕是切换瞬间在途的那几帧）也只会写进 A 的桶。
     dispatchEvent,
     localRequestId,
     latestStreamSeq: sessionStatusQuery.data?.latest_stream_seq,
@@ -300,7 +351,7 @@ export function ChatPage() {
     ignoreLocalRequestId: syncResyncKey > 0,
     onFinished: () => {
       // 后台这一轮在同步流里结束了：丢掉本地实时半成品，按库里的最终消息收尾。
-      reset()
+      reset(activeSessionId)
       void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
       void queryClient.invalidateQueries({ queryKey: ['turns', activeSessionId] })
       void queryClient.invalidateQueries({ queryKey: ['sessions'] })
@@ -308,7 +359,7 @@ export function ChatPage() {
     // 状态还没拿到就先不订阅：否则会从 0 回放整段历史，把旧轮次重放成「正在生成」
     enabled:
       Boolean(activeSessionId) &&
-      !isLocalStreaming &&
+      !localStreaming &&
       sessionStatusQuery.data?.latest_stream_seq !== undefined,
     onRefresh: () => {
       void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
@@ -329,7 +380,8 @@ export function ChatPage() {
           const status = await api.getSessionStatus(activeSessionId)
           if (localStreamingRef.current) return
           queryClient.setQueryData(['session-status', activeSessionId], status)
-          reset()
+          // 只清这个会话的半成品：回前台按同步流整轮重放，别的会话不受影响。
+          reset(activeSessionId)
           if (status.running) {
             const start = status.running_turn_start_seq ?? status.latest_stream_seq ?? 1
             // 从这一轮的前一条开始订阅：掉线期间的帧不补发，只能整轮重放。
@@ -617,11 +669,24 @@ export function ChatPage() {
     }
   }, [activeSessionId])
 
-  // 服务端建了新会话就切过去
+  // 本端新建了会话就切过去（只在「当时还没有会话」的空白视图里才会自动切）。
+  //
+  // 旧实现监听 `state.sessionId` 并无条件改 activeSessionId：任何会话的
+  // `session.started` 都会把界面硬拉回去，于是 A 正在生成时切到 B，界面被拉回 A，
+  // A 的正文看起来就渲染在 B 里。现在归属在发请求时就钉住了（见 useChatStream），
+  // 这里只处理「无会话 → 新会话」这一种跳转，并且不改别的会话。
   useEffect(() => {
-    const sessionId = state.sessionId
-    if (sessionId && sessionId !== activeSessionId) setActiveSessionId(sessionId)
-  }, [state.sessionId, activeSessionId, setActiveSessionId])
+    if (!createdSessionId) return
+    claimPendingUser(createdSessionId)
+    if (!activeSessionId) setActiveSessionId(createdSessionId)
+    clearCreatedSession()
+  }, [
+    createdSessionId,
+    activeSessionId,
+    setActiveSessionId,
+    clearCreatedSession,
+    claimPendingUser,
+  ])
 
   // 历史里已经出现这条用户消息了，就把本地那份撤掉
   useEffect(() => {
@@ -637,22 +702,24 @@ export function ChatPage() {
   // 必须判 role：注入进来的 user 消息（插话、goal round）也会带自己的 id 落库，
   // 只按 id 命中就撤流式块，会把「用户插了一句话」误当成「回答已经落库」，
   // 于是正在流式生成的回答被整块撤掉、界面变空（判据 5 的前端侧）。
+  //
+  // `state` 已经是当前会话自己的流，所以这里的判据只会拿当前会话的消息去比对。
   useEffect(() => {
     if (streamRetention({ messageId: state.messageId, messages }) === 'drop') {
       setPendingUser(null)
-      reset()
+      reset(activeSessionId)
     }
-  }, [messages, state.messageId, reset])
+  }, [messages, state.messageId, activeSessionId, reset, setPendingUser])
 
   const handleSelect = useCallback(
     (id: string) => {
+      // 只切视图：不动流状态，也不清待发气泡——它们都是按会话存的。
+      // A 正在生成时切到 B，A 继续跑；切回 A 还能接着看（服务端本来也不会因为没人看就中断）。
       setActiveSessionId(id)
-      setPendingUser(null)
       setRestError(null)
       setSettingsOpen(false)
-      reset()
     },
-    [setActiveSessionId, reset],
+    [setActiveSessionId],
   )
 
   const handleCreate = useCallback(async () => {
@@ -664,12 +731,10 @@ export function ChatPage() {
         ...(graphModelId ? { graph_model_id: graphModelId } : {}),
       })
       setActiveSessionId(session.id)
-      setPendingUser(null)
-      reset()
     } catch (err) {
       setRestError(err instanceof Error ? err.message : '新建会话失败')
     }
-  }, [selectedModel, graphModelId, setActiveSessionId, reset])
+  }, [selectedModel, graphModelId, setActiveSessionId])
 
   const handleCreateInProject = useCallback(
     async (projectId: string) => {
@@ -683,15 +748,13 @@ export function ChatPage() {
           ...(graphModelId ? { graph_model_id: graphModelId } : {}),
         })
         setActiveSessionId(session.id)
-        setPendingUser(null)
-        reset()
         await queryClient.invalidateQueries({ queryKey: ['projects'] })
         await queryClient.invalidateQueries({ queryKey: ['sessions'] })
       } catch (err) {
         setRestError(err instanceof Error ? err.message : '新建项目对话失败')
       }
     },
-    [selectedModel, graphModelId, setActiveSessionId, reset, queryClient],
+    [selectedModel, graphModelId, setActiveSessionId, queryClient],
   )
 
   const changeApprovalMode = useCallback(
@@ -761,11 +824,10 @@ export function ChatPage() {
           if (!window.confirm(`${message}\n\n仍然删除这个会话？`)) return
           await api.deleteSession(id, { confirm: true })
         }
-        if (id === activeSessionId) {
-          setActiveSessionId(null)
-          setPendingUser(null)
-          reset()
-        }
+        // 会话没了，它那一桶流状态与待发气泡也一起丢掉（别的会话不动）
+        reset(id)
+        clearPendingUser(id)
+        if (id === activeSessionId) setActiveSessionId(null)
         await queryClient.invalidateQueries({ queryKey: ['sessions'] })
         // 项目卡片上的会话计数来自 projects 查询；删除会话后必须一起刷新
         await queryClient.invalidateQueries({ queryKey: ['projects'] })
@@ -773,7 +835,7 @@ export function ChatPage() {
         setRestError(err instanceof Error ? err.message : '删除会话失败')
       }
     },
-    [activeSessionId, setActiveSessionId, queryClient, reset],
+    [activeSessionId, setActiveSessionId, clearPendingUser, queryClient, reset],
   )
 
   // 续行由服务端在 turn.end 之后以新的 goal round user turn 推进（对齐 DSH）；
@@ -869,9 +931,10 @@ export function ChatPage() {
       ...(selectedModel ? { model: selectedModel } : {}),
       ...(graphModelId ? { graph_model_id: graphModelId } : {}),
     })
+    claimPendingUser(session.id)
     setActiveSessionId(session.id)
     return session.id
-  }, [activeSessionId, selectedModel, graphModelId, setActiveSessionId])
+  }, [activeSessionId, selectedModel, graphModelId, setActiveSessionId, claimPendingUser])
 
   /** 把输入框里的内容设为 goal；没有输入时退回会话标题。 */
   const handleSetGoal = useCallback(async () => {
