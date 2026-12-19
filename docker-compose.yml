@@ -18,7 +18,12 @@ services:
     volumes:
       - ./config:/app/config
       - ./data:/data
-      - ./workspaces:/workspaces
+      # 工作区必须「宿主路径 == 容器路径」。会话与项目的 workspace、worktree 的
+      # gitdir 登记都存绝对路径（/workspaces/...），两边同路径才能让宿主 git
+      # 直接操作 agent 的 worktree；否则宿主 git worktree list 会把每个
+      # worktree 判成 prunable。宿主侧用 PORTICO_WORKSPACES 指向绝对路径
+      # （线上是 /workspaces），默认值 ./workspaces 只适合本地开发。
+      - ${PORTICO_WORKSPACES:-./workspaces}:/workspaces
     environment:
       TZ: Asia/Shanghai
       PORTICO_GIT_TOKEN: ${PORTICO_GIT_TOKEN:-}

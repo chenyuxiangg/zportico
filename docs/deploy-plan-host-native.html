@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ZPortico 部署方案 v2：宿主原生 + bwrap 沙箱</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display&family=Outfit:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#f7f5f0;
+    --card:#ffffff;
+    --line:#e9e3d6;
+    --line-soft:#f0ebe0;
+    --ink:#14171e;
+    --ink-2:#3a4256;
+    --muted:#7c7a72;
+    --primary:#2f6f5e;
+    --primary-soft:rgba(47,111,94,.09);
+    --warn:#c97b3f;
+    --warn-soft:rgba(201,123,63,.10);
+    --danger:#b06367;
+    --danger-soft:rgba(176,99,103,.10);
+    --mono:'JetBrains Mono',ui-monospace,monospace;
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{
+    margin:0;background:var(--bg);color:var(--ink);
+    font-family:'Outfit','PingFang SC','Hiragino Sans GB','Microsoft YaHei',sans-serif;
+    font-size:15px;line-height:1.62;
+  }
+  body::before{
+    content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+    background:
+      radial-gradient(680px 420px at 88% -8%, rgba(47,111,94,.055), transparent 70%),
+      radial-gradient(560px 380px at -6% 12%, rgba(201,123,63,.045), transparent 70%);
+  }
+  .wrap{position:relative;z-index:1;max-width:1000px;margin:0 auto;padding:52px 24px 88px}
+  h1,h2,h3{font-family:'DM Serif Display','Songti SC',serif;font-weight:400;letter-spacing:-.01em;margin:0}
+  h1{font-size:33px;line-height:1.22}
+  h2{font-size:24px;line-height:1.3}
+  h3{font-size:17px;line-height:1.4;font-family:'Outfit',sans-serif;font-weight:600}
+  p{margin:0 0 10px}
+  a{color:var(--primary)}
+  code,.mono{font-family:var(--mono);font-size:.88em}
+  .muted{color:var(--muted)}
+  .ink2{color:var(--ink-2)}
+
+  /* ---------- hero ---------- */
+  .eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:12px;letter-spacing:.14em;
+    text-transform:uppercase;color:var(--primary);border:1px solid var(--line);
+    background:rgba(255,255,255,.7);padding:5px 11px;border-radius:999px;margin-bottom:20px}
+  .lede{font-size:16.5px;line-height:1.62;color:var(--ink-2);max-width:70ch;margin-top:14px}
+  .lede strong{color:var(--ink);font-weight:600}
+  .facts{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:30px}
+  .fact{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;
+    box-shadow:0 2px 8px rgba(0,0,0,.035)}
+  .fact b{display:block;font-family:var(--mono);font-size:19px;font-weight:500;color:var(--ink);line-height:1.3}
+  .fact span{display:block;font-size:12.5px;color:var(--muted);margin-top:3px;line-height:1.45}
+  .fact.warn b{color:var(--warn)}
+
+  /* ---------- sections ---------- */
+  section{margin-top:52px}
+  .sec-head{display:flex;align-items:center;gap:10px;margin-bottom:16px}
+  .sec-head svg{color:var(--primary);flex:none}
+  .sec-head .num{font-family:var(--mono);font-size:12px;color:var(--muted);letter-spacing:.1em}
+  .sub{color:var(--ink-2);max-width:76ch;margin:-4px 0 18px}
+
+  .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px 22px;
+    box-shadow:0 2px 8px rgba(0,0,0,.035)}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+
+  .fig{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 18px 12px;
+    box-shadow:0 2px 8px rgba(0,0,0,.035);overflow:hidden}
+  .fig svg{display:block;width:100%;height:auto}
+  .cap{font-size:12.5px;color:var(--muted);margin:10px 2px 4px;line-height:1.5}
+
+  /* ---------- compare rows ---------- */
+  .cmp{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:8px 20px 14px;
+    box-shadow:0 2px 8px rgba(0,0,0,.035)}
+  .cmp .row{display:grid;grid-template-columns:180px 1fr 1fr;gap:14px;align-items:center;
+    padding:11px 0;border-bottom:1px dashed var(--line-soft)}
+  .cmp .row:last-child{border-bottom:0}
+  .cmp .row.head{border-bottom:1px solid var(--line);padding-top:6px}
+  .cmp .k{font-size:13.5px;color:var(--ink);font-weight:500}
+  .cmp .old{font-size:13px;color:var(--muted)}
+  .cmp .new{font-size:13px;color:var(--ink-2);background:var(--primary-soft);border-radius:8px;
+    padding:6px 10px;margin:-6px -10px}
+  .cmp .row.head .k{font-family:var(--mono);font-size:11.5px;letter-spacing:.08em;color:var(--muted);
+    text-transform:uppercase;font-weight:400}
+  .cmp .row.head .old,.cmp .row.head .new{background:none;color:var(--muted);font-family:var(--mono);
+    font-size:11.5px;letter-spacing:.06em}
+
+  /* ---------- table ---------- */
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line-soft);vertical-align:top}
+  th{font-size:11.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);font-weight:500;
+    font-family:var(--mono);border-bottom:1px solid var(--line)}
+  td.lvl{white-space:nowrap;font-weight:600}
+  .pill{display:inline-block;font-size:11.5px;font-family:var(--mono);padding:2px 8px;border-radius:999px;
+    border:1px solid var(--line);color:var(--muted);background:#fbfaf7}
+  .pill.free{color:var(--primary);border-color:rgba(47,111,94,.3);background:var(--primary-soft)}
+  .pill.open{color:var(--warn);border-color:rgba(201,123,63,.3);background:var(--warn-soft)}
+  .pill.hole{color:var(--danger);border-color:rgba(176,99,103,.3);background:var(--danger-soft)}
+
+  /* ---------- timeline ---------- */
+  .timeline{list-style:none;padding:0;margin:0;position:relative}
+  .timeline::before{content:"";position:absolute;left:9px;top:10px;bottom:10px;width:2px;
+    background:linear-gradient(var(--primary),rgba(47,111,94,.15))}
+  .timeline li{position:relative;padding:0 0 26px 34px}
+  .timeline li:last-child{padding-bottom:0}
+  .timeline li::before{content:"";position:absolute;left:0;top:5px;width:20px;height:20px;border-radius:50%;
+    background:#fff;border:2px solid var(--primary);box-shadow:0 0 0 4px var(--bg)}
+  .timeline .t-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
+  .timeline .t-head b{font-size:15.5px;font-weight:600}
+  .timeline .t-head .tag{font-family:var(--mono);font-size:11px;color:var(--primary);
+    background:var(--primary-soft);padding:2px 8px;border-radius:999px}
+  .timeline .t-body{color:var(--ink-2);margin-top:5px}
+  .checks{margin:10px 0 0;padding:0;list-style:none;display:grid;gap:5px}
+  .checks li{font-size:13px;color:var(--ink-2);padding-left:20px;position:relative}
+  .checks li::before{content:"";position:absolute;left:2px;top:7px;width:9px;height:9px;border-radius:2px;
+    border:1.5px solid var(--primary);background:var(--primary-soft)}
+
+  /* ---------- code ---------- */
+  pre{background:#fbfaf7;border:1px solid var(--line);border-radius:12px;padding:14px 16px;overflow-x:auto;
+    font-family:var(--mono);font-size:12.2px;line-height:1.68;color:var(--ink-2);margin:0}
+  pre .c{color:#9a968c}
+  pre .k{color:var(--primary);font-weight:500}
+  pre .w{color:var(--warn)}
+  .code-cap{font-size:12px;color:var(--muted);margin:8px 2px 0;font-family:var(--mono)}
+
+  /* ---------- risk ---------- */
+  .risk{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px;
+    box-shadow:0 2px 8px rgba(0,0,0,.035);border-top:3px solid var(--danger)}
+  .risk .lvl{font-family:var(--mono);font-size:11px;letter-spacing:.1em;color:var(--danger);
+    text-transform:uppercase}
+  .risk h3{margin:6px 0 7px}
+  .risk p{font-size:13.5px;color:var(--ink-2);margin-bottom:8px}
+  .risk .fix{font-size:13px;border-top:1px dashed var(--line-soft);padding-top:9px;margin-top:4px}
+  .risk .fix b{color:var(--primary);font-weight:600}
+
+  .note{background:var(--warn-soft);border:1px solid rgba(201,123,63,.28);border-radius:14px;
+    padding:14px 18px;font-size:13.5px;color:var(--ink-2)}
+  .note b{color:var(--warn)}
+
+  .kv{display:grid;grid-template-columns:126px 1fr;row-gap:9px;column-gap:16px;margin:0;font-size:13.5px}
+  .kv dt{color:var(--muted);border-bottom:1px dashed var(--line);padding-bottom:7px}
+  .kv dd{margin:0;border-bottom:1px dashed var(--line);padding-bottom:7px;color:var(--ink-2)}
+
+  footer{margin-top:56px;padding-top:22px;border-top:1px solid var(--line);
+    font-size:12.5px;color:var(--muted);display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+
+  @media (max-width:860px){
+    .facts{grid-template-columns:repeat(2,1fr)}
+    .grid2,.grid3{grid-template-columns:1fr}
+    .cmp .row{grid-template-columns:1fr;gap:5px}
+    .cmp .row.head{display:none}
+    .cmp .new{margin:0}
+    .cmp .old::before{content:"现在 · ";color:var(--muted)}
+    .cmp .new::before{content:"改后 · ";color:var(--primary);font-family:var(--mono);font-size:11.5px}
+    h1{font-size:27px}
+    .wrap{padding:36px 18px 60px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="eyebrow">
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>
+    ZPortico 部署方案 v2
+  </div>
+
+  <h1>把服务搬回宿主，<br>沙箱留在原地</h1>
+  <p class="lede">
+    隔离模型<b>不用重写</b>：bwrap 现在拼的就是「宿主根只读 + 工作区可写 + 独立命名空间」。
+    真正的问题在容器 —— <code>--ro-bind / /</code> 里的 <code>/</code> 是<b>容器的根</b>，
+    于是 agent 看得见镜像那套工具链，看不见宿主的一切。<br>
+    本方案：<b>portico 跑在宿主（systemd + 专用账号），bash 继续走 bwrap</b>；
+    Docker 从「服务宿主」退成「可选的重活执行器」，CI 改出 wheel + 前端产物，回滚靠版本目录。
+  </p>
+
+  <div class="facts">
+    <div class="fact"><b>0.1.102</b><span>线上 health 版本<br>插件 active 19 / failed 0</span></div>
+    <div class="fact warn"><b>2.34 GB</b><span>线上跑的是 :dev 镜像<br>release runtime 仅 870 MB</span></div>
+    <div class="fact warn"><b>11 条</b><span>宿主视角 worktree<br>全部 prunable</span></div>
+    <div class="fact"><b>py3.10</b><span>宿主 Python（项目需 ≥3.11）<br>bwrap 0.6.1 · 无 node</span></div>
+  </div>
+
+  <!-- ============ 1 ============ -->
+  <section>
+    <div class="sec-head">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><rect x="3" y="3" width="18" height="18" rx="2"/></svg>
+      <h2>一、现在卡在哪一层</h2>
+      <span class="num">DIAGNOSIS</span>
+    </div>
+    <p class="sub">
+      容器只挂了 <code>config / data / workspaces</code> 三个目录（<code>docker-compose.yml:18-21</code>），
+      宿主其余目录在容器里根本不存在；同一个仓库在内外是两套路径，worktree 登记的是容器侧路径，
+      于是宿主 git 全部判定 prunable。
+    </p>
+
+    <div class="fig">
+      <svg viewBox="0 0 940 420" role="img" aria-label="当前形态：容器把宿主隔在门外">
+        <defs>
+          <marker id="ar1" markerWidth="9" markerHeight="9" refX="7" refY="3.2" orient="auto">
+            <path d="M0,0 L7,3.2 L0,6.4 z" fill="#b06367"/>
+          </marker>
+        </defs>
+        <!-- host -->
+        <rect x="8" y="26" width="330" height="376" rx="16" fill="#fbfaf7" stroke="#e9e3d6"/>
+        <text x="26" y="50" font-family="Outfit,sans-serif" font-size="13" font-weight="600" fill="#14171e">宿主 ali_hy</text>
+        <text x="26" y="68" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#7c7a72">Ubuntu 22.04 · 宿主</text>
+
+        <rect x="26" y="84" width="294" height="44" rx="9" fill="#fff" stroke="#e9e3d6"/>
+        <text x="40" y="103" font-family="JetBrains Mono,monospace" font-size="11" fill="#3a4256">/opt/zportico</text>
+        <text x="40" y="119" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">部署目录：compose · scripts · .env</text>
+
+        <rect x="26" y="140" width="294" height="44" rx="9" fill="#fff" stroke="#e9e3d6"/>
+        <text x="40" y="159" font-family="JetBrains Mono,monospace" font-size="11" fill="#3a4256">/opt/zportico/workspaces/zportico</text>
+        <text x="40" y="175" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">agent 改的仓库（宿主侧真实位置）</text>
+
+        <rect x="26" y="196" width="294" height="38" rx="9" fill="#fff" stroke="#e9e3d6" stroke-dasharray="4 3"/>
+        <text x="40" y="212" font-family="JetBrains Mono,monospace" font-size="11" fill="#9a968c">/opt/dst · /opt/actions-runner</text>
+        <text x="40" y="227" font-family="Outfit,sans-serif" font-size="10.5" fill="#9a968c">别人的服务 · CI runner：容器看不见</text>
+
+        <rect x="26" y="246" width="294" height="38" rx="9" fill="#fff" stroke="#e9e3d6" stroke-dasharray="4 3"/>
+        <text x="40" y="262" font-family="JetBrains Mono,monospace" font-size="11" fill="#9a968c">python3.10 · bwrap 0.6.1 · 无 node</text>
+        <text x="40" y="277" font-family="Outfit,sans-serif" font-size="10.5" fill="#9a968c">宿主其实没什么工具链可继承</text>
+
+        <rect x="26" y="296" width="294" height="84" rx="9" fill="#fff" stroke="#e9e3d6"/>
+        <text x="40" y="316" font-family="JetBrains Mono,monospace" font-size="11" fill="#3a4256">git worktree list</text>
+        <text x="40" y="334" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#b06367">/workspaces/zportico/.ade/…</text>
+        <text x="40" y="350" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#b06367">→ 11 条全部 prunable</text>
+        <text x="40" y="368" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">登记的是容器路径，宿主无法操作</text>
+
+        <!-- gap arrow -->
+        <path d="M344,150 L392,150" stroke="#b06367" stroke-width="1.8" fill="none" marker-end="url(#ar1)"/>
+        <text x="368" y="138" text-anchor="middle" font-family="JetBrains Mono,monospace" font-size="9.5" fill="#b06367">只挂 3 个</text>
+
+        <!-- container -->
+        <rect x="398" y="26" width="330" height="376" rx="16" fill="#fff" stroke="#b06367" stroke-width="1.4"/>
+        <text x="416" y="50" font-family="Outfit,sans-serif" font-size="13" font-weight="600" fill="#14171e">容器 zportico</text>
+        <text x="416" y="68" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#7c7a72">:dev 镜像 2.34 GB</text>
+
+        <rect x="416" y="84" width="294" height="38" rx="9" fill="#f7f5f0" stroke="#e9e3d6"/>
+        <text x="430" y="100" font-family="JetBrains Mono,monospace" font-size="11" fill="#3a4256">/app</text>
+        <text x="430" y="115" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">源码 + 插件 + 前端产物</text>
+
+        <rect x="416" y="132" width="294" height="38" rx="9" fill="#f7f5f0" stroke="#e9e3d6"/>
+        <text x="430" y="148" font-family="JetBrains Mono,monospace" font-size="11" fill="#3a4256">/data</text>
+        <text x="430" y="163" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">SQLite · secrets.yaml</text>
+
+        <rect x="416" y="180" width="294" height="38" rx="9" fill="#f7f5f0" stroke="#e9e3d6"/>
+        <text x="430" y="196" font-family="JetBrains Mono,monospace" font-size="11" fill="#3a4256">/workspaces/zportico</text>
+        <text x="430" y="211" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">容器路径 ≠ 宿主路径</text>
+
+        <!-- sandbox -->
+        <rect x="416" y="230" width="294" height="106" rx="10" fill="#fbfaf7" stroke="#2f6f5e" stroke-width="1.3"/>
+        <text x="430" y="250" font-family="Outfit,sans-serif" font-size="12" font-weight="600" fill="#2f6f5e">bwrap 沙箱</text>
+        <text x="430" y="266" font-family="JetBrains Mono,monospace" font-size="10" fill="#3a4256">--ro-bind / /   ← 容器根，不是宿主根</text>
+        <text x="430" y="282" font-family="JetBrains Mono,monospace" font-size="10" fill="#3a4256">--bind /workspaces/zportico</text>
+        <text x="430" y="298" font-family="JetBrains Mono,monospace" font-size="10" fill="#3a4256">--unshare-all --share-net</text>
+        <text x="430" y="314" font-family="JetBrains Mono,monospace" font-size="10" fill="#b06367">--proc /proc  ← 被 in_container() 关掉</text>
+        <text x="430" y="329" font-family="Outfit,sans-serif" font-size="10" fill="#7c7a72">agent bash 跑在镜像那套工具链里</text>
+
+        <rect x="416" y="348" width="294" height="32" rx="9" fill="#fff" stroke="#e9e3d6" stroke-dasharray="4 3"/>
+        <text x="430" y="362" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#9a968c">node22 · chromium · pytest（镜像自带）</text>
+        <text x="430" y="375" font-family="Outfit,sans-serif" font-size="10" fill="#9a968c">release 镜像里没有 node</text>
+      </svg>
+      <p class="cap">图 1 · 当前形态：容器把宿主隔在门外，agent 的「只读根」绑的是镜像的根。</p>
+    </div>
+  </section>
+
+  <!-- ============ 2 ============ -->
+  <section>
+    <div class="sec-head">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 15 6-6 4 4 8-8"/><path d="M14 5h7v7"/></svg>
+      <h2>二、搬到宿主会变强，不会变弱</h2>
+      <span class="num">COMPARISON</span>
+    </div>
+    <p class="sub">沙箱的隔离语义与容器无关，搬过去原样生效；而且宿主上少了几层限制。</p>
+
+    <div class="cmp">
+      <div class="row head"><div class="k">维度</div><div class="old">现在（容器内）</div><div class="new">改后（宿主原生）</div></div>
+      <div class="row"><div class="k">只读根</div><div class="old">镜像根只读</div><div class="new">宿主根只读 —— 工具链全部可见可执行</div></div>
+      <div class="row"><div class="k">/proc</div><div class="old">容器视图，<code>mount_proc=False</code></div><div class="new">宿主新 /proc，<code>mount_proc=True</code></div></div>
+      <div class="row"><div class="k">特权要求</div><div class="old">SYS_ADMIN + seccomp/appArmor 放开</div><div class="new">普通用户即可，bwrap 自行建 user ns</div></div>
+      <div class="row"><div class="k">路径一致性</div><div class="old">/workspaces ↔ /opt/... 两套</div><div class="new">同一套，worktree 不再 prunable</div></div>
+      <div class="row"><div class="k">可写范围</div><div class="old">仅 /workspaces</div><div class="new">仅会话工作区（同一机制）</div></div>
+      <div class="row"><div class="k">失败策略</div><div class="old">找不到 bwrap → 不注册 bash</div><div class="new">同左，fail-closed 不变</div></div>
+      <div class="row"><div class="k">隔离层数</div><div class="old">容器 + bwrap</div><div class="new">bwrap + systemd 硬化</div></div>
+    </div>
+
+    <div class="note" style="margin-top:14px">
+      <b>注意</b>：容器那层也是一层保护。宿主机上还跑着 <code>/opt/dst</code>（别人的服务）和 actions-runner，
+      搬过去必须靠 systemd 的 <code>ProtectSystem</code> / <code>NoNewPrivileges</code> 补回来，并且用<b>专用非 root 账号</b>跑，
+      否则 <code>/root</code> 下的凭据（<code>.aws</code>、<code>.config/gh</code>、<code>.npmrc</code>）对 agent 全透明。
+    </div>
+  </section>
+
+  <!-- ============ 3 ============ -->
+  <section>
+    <div class="sec-head">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><path d="M6 7h.01M6 17h.01"/></svg>
+      <h2>三、目标架构</h2>
+      <span class="num">TARGET</span>
+    </div>
+
+    <div class="fig">
+      <svg viewBox="0 0 940 430" role="img" aria-label="目标架构：宿主 systemd + bwrap 沙箱">
+        <defs>
+          <marker id="ar2" markerWidth="9" markerHeight="9" refX="7" refY="3.2" orient="auto">
+            <path d="M0,0 L7,3.2 L0,6.4 z" fill="#2f6f5e"/>
+          </marker>
+        </defs>
+        <rect x="8" y="26" width="924" height="386" rx="16" fill="#fbfaf7" stroke="#e9e3d6"/>
+        <text x="26" y="50" font-family="Outfit,sans-serif" font-size="13" font-weight="600" fill="#14171e">宿主 ali_hy（唯一真实环境）</text>
+        <text x="26" y="68" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#7c7a72">systemd · 用户 portico · bwrap 0.6.1 · node/rust/uv 按需安装</text>
+
+        <!-- service -->
+        <rect x="26" y="86" width="300" height="120" rx="12" fill="#fff" stroke="#2f6f5e" stroke-width="1.4"/>
+        <text x="42" y="108" font-family="Outfit,sans-serif" font-size="12.5" font-weight="600" fill="#2f6f5e">portico 服务</text>
+        <text x="42" y="128" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#3a4256">zportico.service</text>
+        <text x="42" y="145" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#3a4256">User=portico</text>
+        <text x="42" y="162" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#3a4256">current/venv/bin/portico serve</text>
+        <text x="42" y="179" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#3a4256">ProtectSystem=strict</text>
+        <text x="42" y="196" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#3a4256">ReadWritePaths=data workspaces</text>
+
+        <!-- sandbox -->
+        <rect x="352" y="86" width="330" height="200" rx="12" fill="#fff" stroke="#2f6f5e" stroke-width="1.4"/>
+        <text x="368" y="108" font-family="Outfit,sans-serif" font-size="12.5" font-weight="600" fill="#2f6f5e">bwrap 沙箱（agent 的 bash）</text>
+        <text x="368" y="130" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#3a4256">--ro-bind / /</text>
+        <text x="368" y="146" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">宿主根只读：node/npm/pip/uv/rustc 全可执行</text>
+        <text x="368" y="168" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#3a4256">--bind /workspaces/&lt;repo&gt;</text>
+        <text x="368" y="184" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">唯一可写区：会话 worktree</text>
+        <text x="368" y="206" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#3a4256">--tmpfs /opt/zportico/data</text>
+        <text x="368" y="220" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">--tmpfs /opt/zportico/config · ~/.ssh</text>
+        <text x="368" y="242" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#3a4256">--unshare-all --share-net --proc /proc</text>
+        <text x="368" y="262" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#3a4256">--clearenv + PATH/HOME/TMPDIR</text>
+        <text x="368" y="278" font-family="Outfit,sans-serif" font-size="10" fill="#7c7a72">HOME 钉到工作区，PATH 继承宿主</text>
+
+        <!-- docker -->
+        <rect x="708" y="86" width="206" height="120" rx="12" fill="#fbfaf7" stroke="#e9e3d6" stroke-dasharray="5 4"/>
+        <text x="724" y="108" font-family="Outfit,sans-serif" font-size="12.5" font-weight="600" fill="#3a4256">docker（可选）</text>
+        <text x="724" y="128" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#7c7a72">重活执行器 / 回滚保险</text>
+        <text x="724" y="150" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#7c7a72">默认不挂 socket</text>
+        <text x="724" y="168" font-family="JetBrains Mono,monospace" font-size="10.5" fill="#7c7a72">旧 :dev 镜像留作回滚</text>
+        <text x="724" y="192" font-family="Outfit,sans-serif" font-size="10" fill="#9a968c">挂 socket = 交出宿主 root</text>
+
+        <path d="M330,146 L346,146" stroke="#2f6f5e" stroke-width="1.8" marker-end="url(#ar2)"/>
+        <path d="M686,146 L702,146" stroke="#c9c4b8" stroke-width="1.4" stroke-dasharray="4 3"/>
+
+        <!-- bottom row: repos / data / config -->
+        <rect x="26" y="312" width="286" height="80" rx="12" fill="#fff" stroke="#e9e3d6"/>
+        <text x="42" y="334" font-family="JetBrains Mono,monospace" font-size="11" fill="#3a4256">/workspaces</text>
+        <text x="42" y="352" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">allowed_roots · 宿主真实仓库</text>
+        <text x="42" y="369" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">容器与宿主同名，路径只此一套</text>
+
+        <rect x="330" y="312" width="286" height="80" rx="12" fill="#fff" stroke="#e9e3d6"/>
+        <text x="346" y="334" font-family="JetBrains Mono,monospace" font-size="11" fill="#3a4256">/opt/zportico/data</text>
+        <text x="346" y="352" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">SQLite · secrets.yaml（沙箱内遮蔽）</text>
+        <text x="346" y="369" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">仅服务进程可读</text>
+
+        <rect x="634" y="312" width="280" height="80" rx="12" fill="#fff" stroke="#e9e3d6"/>
+        <text x="650" y="334" font-family="JetBrains Mono,monospace" font-size="11" fill="#3a4256">/opt/zportico/config</text>
+        <text x="650" y="352" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">portico.yaml（沙箱内遮蔽）</text>
+        <text x="650" y="369" font-family="Outfit,sans-serif" font-size="10.5" fill="#7c7a72">设置页写入仍只允许回环</text>
+
+        <path d="M169,300 L169,286" stroke="#c9c4b8" stroke-width="1.3" stroke-dasharray="4 3"/>
+        <path d="M473,300 L473,286" stroke="#c9c4b8" stroke-width="1.3" stroke-dasharray="4 3"/>
+      </svg>
+      <p class="cap">图 2 · 目标形态：服务、工具链、工作区全在宿主同一套文件系统上；bwrap 只负责让 agent 的手伸不出工作区。</p>
+    </div>
+  </section>
+
+  <!-- ============ 4 ============ -->
+  <section>
+    <div class="sec-head">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+      <h2>四、宿主能力的三档边界</h2>
+      <span class="num">CAPABILITY</span>
+    </div>
+    <p class="sub">「用宿主一切能力」不能一刀切。按要不要开口子分三档，默认只开第一档。</p>
+
+    <div class="card" style="padding:6px 20px 12px">
+      <table>
+        <thead>
+          <tr><th style="width:96px">档位</th><th style="width:30%">能力</th><th>说明与做法</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="lvl"><span class="pill free">免费</span></td>
+            <td>宿主全部二进制与只读文件</td>
+            <td>node / npm / pip / uv / rustc / cargo / go / ffmpeg 全部直接可执行 —— bwrap 的只读根不拦执行，只拦写。<b>无需任何额外配置</b>，换到宿主自动就有。</td>
+          </tr>
+          <tr>
+            <td class="lvl"><span class="pill open">需开口</span></td>
+            <td>可写目录</td>
+            <td>宿主其它仓库目录、缓存（<code>~/.cache/pip</code>、<code>~/.cargo</code>、<code>~/.npm</code>）。必须显式 bind 可写，否则装依赖仍只能塞工作区。做成配置项，不写死。</td>
+          </tr>
+          <tr>
+            <td class="lvl"><span class="pill hole">捅穿隔离</span></td>
+            <td>docker socket / CI API / 数据库</td>
+            <td>挂 <code>/var/run/docker.sock</code> 等于把宿主 root 交给 agent：socket 是<b>可写 bind</b>，只读根挡不住。此时 bwrap 只防手滑，不防故意提权。<b>默认关 + 人工审批</b>；更稳的做法是给 agent 一个受限的宿主命令白名单工具，而不是直接给 socket。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ============ 5 ============ -->
+  <section>
+    <div class="sec-head">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></svg>
+      <h2>五、宿主目录布局与 systemd</h2>
+      <span class="num">LAYOUT</span>
+    </div>
+
+    <div class="grid2">
+      <div>
+        <pre><span class="c"># /opt/zportico/</span>
+current <span class="c">-&gt; releases/0.1.103</span>   <span class="c"># 软链，systemd 指向它</span>
+releases/
+  0.1.103/
+    venv/           <span class="c"># 该版本 python 环境</span>
+    dist/           <span class="c"># web 静态产物（CI 带来）</span>
+    plugins/        <span class="c"># 插件源码（root/plugins 按路径加载）</span>
+  0.1.102/         <span class="c"># 上一版 = 回滚点</span>
+artifacts/         <span class="c"># CI 产物缓存（wheel + dist.tar.gz）</span>
+config/portico.yaml
+data/              <span class="c"># SQLite · secrets.yaml</span>
+deploy/
+  update-rollback.sh
+  zportico.service
+
+<span class="c"># 工作区独立在宿主根，容器与宿主同名</span>
+/workspaces
+  zportico/        <span class="c"># 项目仓库（含 .ade/worktrees/）</span>
+  zos/  rsim/
+  sessions/sess_xxx/</pre>
+        <p class="code-cap">插件按路径加载（plugins.py:292），所以 <code>plugins/</code> 必须随版本目录一起发。</p>
+      </div>
+      <div>
+        <pre><span class="c"># /etc/systemd/system/zportico.service</span>
+[Unit]
+Description=ZPortico
+After=network.target
+
+[Service]
+Type=simple
+User=portico
+Group=portico
+WorkingDirectory=/opt/zportico/current
+EnvironmentFile=/opt/zportico/.env
+ExecStart=/opt/zportico/current/venv/bin/portico \
+  serve -c /opt/zportico/config/portico.yaml
+Restart=on-failure
+RestartSec=5
+
+<span class="k">ProtectSystem=strict</span>
+<span class="k">ProtectHome=read-only</span>
+<span class="k">PrivateTmp=true</span>
+<span class="k">NoNewPrivileges=true</span>
+<span class="k">RestrictSUIDSGID=true</span>
+ReadWritePaths=/opt/zportico/data \
+  /workspaces /opt/zportico/artifacts
+
+[Install]
+WantedBy=multi-user.target</pre>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <h3 style="margin-bottom:10px">portico.yaml 关键改动</h3>
+      <dl class="kv">
+        <dt>root</dt><dd><code>/opt/zportico/current</code>（插件目录按它解析）</dd>
+        <dt>web.dist</dt><dd><code>/opt/zportico/current/dist</code></dd>
+        <dt>data_dir</dt><dd><code>/opt/zportico/data</code></dd>
+        <dt>allowed_roots</dt><dd><code>["/workspaces"]</code>（容器与宿主同名）</dd>
+        <dt>default_workspace</dt><dd><code>/workspaces</code></dd>
+        <dt>bash_sandbox</dt><dd><code>bwrap</code>（强制，不留 auto 的降级口子）</dd>
+        <dt>sandbox_network</dt><dd><code>true</code>（对齐 DSH：网络不属于沙箱策略）</dd>
+        <dt>approval_mode</dt><dd><code>manual</code>（线上当前是 <b>auto</b>，必须改）</dd>
+      </dl>
+    </div>
+  </section>
+
+  <!-- ============ 6 ============ -->
+  <section>
+    <div class="sec-head">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3 8 4-16 3 8h4"/></svg>
+      <h2>六、迁移四步</h2>
+      <span class="num">MIGRATION</span>
+    </div>
+    <p class="sub">每一步都能单独验证、单独回退。0/1 步不动线上流量，2 步只改发布链路，3 步才切换。</p>
+
+    <ol class="timeline">
+      <li>
+        <div class="t-head"><b>第 0 步 · 路径对齐</b><span class="tag">配置级 · 当天可做</span></div>
+        <div class="t-body">
+          compose 改成宿主同路径挂载，<code>allowed_roots</code> / <code>default_workspace</code> 保持在 <code>/workspaces</code>，
+          宿主侧目录挪到 <code>/workspaces</code>（<code>PORTICO_WORKSPACES=/workspaces</code>）。
+          库里存的是绝对路径，两边同名就<b>不用迁库、不用修 worktree</b>，顺手修掉那 11 条 prunable。
+          <ul class="checks">
+            <li>容器里 <code>/workspaces</code> 与宿主同一路径</li>
+            <li>宿主 <code>git worktree list</code> 不再出现 prunable</li>
+            <li>agent 报的路径在宿主终端可直接 <code>cd</code></li>
+          </ul>
+        </div>
+      </li>
+      <li>
+        <div class="t-head"><b>第 1 步 · 宿主并行跑一份</b><span class="tag">不动线上 · 8788 端口</span></div>
+        <div class="t-body">
+          建 <code>portico</code> 专用账号；用 uv 装独立 Python 3.11+（宿主只有 3.10）；
+          在宿主装 node（现在没有）；独立 <code>data_dir</code> + systemd 单元，占 8788。
+          <ul class="checks">
+            <li>agent bash 里 <code>which node</code> 看到的是宿主 node</li>
+            <li><code>touch /etc/x</code> 失败 —— 只读根生效</li>
+            <li>工作区可写，且 <code>git status</code> 在宿主侧同步可见</li>
+            <li><code>data/</code>、<code>config/</code>、<code>~/.ssh</code> 在沙箱内读不到</li>
+            <li>无 bwrap 时 bash 工具 fail-closed（不静默降级）</li>
+          </ul>
+        </div>
+      </li>
+      <li>
+        <div class="t-head"><b>第 2 步 · 发布链路换血</b><span class="tag">改 CI 与部署脚本</span></div>
+        <div class="t-body">
+          CI 多出一个 job：出 wheel + <code>web/dist</code> tarball（门禁已在 dev 镜像里跑过，<code>pytest</code> + <code>tsc/vitest/playwright</code>）。
+          新 <code>update-rollback.sh</code> 流程见下节。
+        </div>
+      </li>
+      <li>
+        <div class="t-head"><b>第 3 步 · 切换与观察</b><span class="tag">保留回滚保险</span></div>
+        <div class="t-body">
+          流量切到宿主实例；compose 与 <code>:dev</code> 镜像留在原地当回滚保险，稳定一两周后再退役镜像流程。
+        </div>
+      </li>
+    </ol>
+  </section>
+
+  <!-- ============ 7 ============ -->
+  <section>
+    <div class="sec-head">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+      <h2>七、发布与回滚</h2>
+      <span class="num">RELEASE</span>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h3 style="margin-bottom:8px">现在</h3>
+        <pre><span class="c"># CI</span>
+tag → 构建 dev 镜像 → 跑 pytest/tsc/vitest/playwright
+   → 构建 runtime 镜像 → 推 ACR
+
+<span class="c"># 部署</span>
+docker compose pull
+docker compose up -d
+curl health → 比对 version → 不符则换镜像 tag 回滚</pre>
+      </div>
+      <div class="card">
+        <h3 style="margin-bottom:8px">改后</h3>
+        <pre><span class="c"># CI</span>
+tag → dev 镜像跑门禁（同上）
+   → 构建 wheel + dist.tar.gz → 推 artifacts
+
+<span class="c"># 部署</span>
+下载产物 → releases/&lt;版本&gt;/ → 建 venv 装 wheel
+   → 切 current 软链 → systemctl restart
+   → curl health → 比对 version
+   → 不符则切回上一版本目录并重启</pre>
+      </div>
+    </div>
+
+    <div class="note" style="margin-top:14px">
+      <b>回滚点从「镜像 tag」变成「上一版本目录」</b>：切换是软链 + restart，秒级；不依赖 ACR 可用性，
+      也不需要重新拉 870 MB 镜像。旧镜像仍留在 ACR，作为「整台机器都坏了」的兜底。
+    </div>
+  </section>
+
+  <!-- ============ 8 ============ -->
+  <section>
+    <div class="sec-head">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><path d="M12 9v4M12 17h.01"/></svg>
+      <h2>八、三处必须同步改，否则出洞</h2>
+      <span class="num">SECURITY</span>
+    </div>
+
+    <div class="grid3">
+      <div class="risk">
+        <div class="lvl">最要紧</div>
+        <h3>秘密遮蔽会静默失效</h3>
+        <p><code>tools_code_linux.py:25</code> 的 <code>DEFAULT_SECRET_MASKS</code> 写死容器路径 <code>/data</code>、<code>/app/config</code>，
+        而代码是「路径不存在就跳过」（第 82–84 行）。宿主部署后这两个路径不存在 → 遮蔽没生效 →
+        agent 的 bash 能直接读到 <code>secrets.yaml</code> 与模型密钥。</p>
+        <p class="fix"><b>改法：</b>遮蔽路径改成宿主真实 <code>data_dir</code> / config 路径，
+        并把「该遮的路径不存在」从跳过改成报错 —— 静默跳过正是这类洞的成因。</p>
+      </div>
+      <div class="risk">
+        <div class="lvl">必改</div>
+        <h3>审批模式</h3>
+        <p>线上 <code>config/portico.yaml</code> 现在是 <code>approval_mode: auto</code>。
+        容器里这只是「写容器内目录」，宿主原生之后它等于「自动在真实宿主上执行命令」。</p>
+        <p class="fix"><b>改法：</b>改 <code>manual</code>；至少 bash / write / edit 三类工具保留人工确认。
+        沙箱限死的是文件写入范围，审批管的是「要不要做这件事」，两层都要在。</p>
+      </div>
+      <div class="risk">
+        <div class="lvl">必改</div>
+        <h3>运行账号与 systemd 硬化</h3>
+        <p>用 root 跑服务，宿主 <code>/root</code> 下所有凭据（<code>.aws</code>、<code>.config/gh</code>、<code>.npmrc</code>、<code>.gitconfig</code>）
+        对 agent 全透明 —— 现在只遮蔽了 <code>~/.ssh</code>。</p>
+        <p class="fix"><b>改法：</b>专用 <code>portico</code> 账号 + 仓库归它或加组权限；
+        systemd 加 <code>ProtectSystem=strict</code> / <code>NoNewPrivileges</code> / <code>PrivateTmp</code>，
+        并把 <code>ReadWritePaths</code> 限到 data / workspaces / artifacts。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 9 ============ -->
+  <section>
+    <div class="sec-head">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M9 13h6M9 17h4"/></svg>
+      <h2>九、依据与核对</h2>
+      <span class="num">EVIDENCE</span>
+    </div>
+    <div class="grid2">
+      <div class="card">
+        <h3 style="margin-bottom:10px">方案依据（仓库内）</h3>
+        <dl class="kv">
+          <dt>tools_code_linux.py</dt><dd>66–101 行 bwrap 参数；38–46 行 <code>in_container()</code>；25 行遮蔽表</dd>
+          <dt>portico_tools_code.py</dt><dd>377–386 行 env 收敛（PATH 继承、HOME→工作区）</dd>
+          <dt>docker-compose.yml</dt><dd>18–21 行三个挂载点；27–32 行特权放开</dd>
+          <dt>portico.container.yaml</dt><dd>16–19 行 <code>allowed_roots</code> / <code>default_workspace</code></dd>
+          <dt>config.py</dt><dd>101–103 行 allowed_roots 是纯配置；242 行 <code>root_path</code></dd>
+          <dt>plugins.py</dt><dd>292 行插件按文件路径加载 → 产物需带 <code>plugins/</code></dd>
+          <dt>release-image.yml</dt><dd>dev 镜像内已跑 pytest + tsc/vitest/playwright 门禁</dd>
+          <dt>update-rollback.sh</dt><dd>现有 docker 版发布脚本，需重写</dd>
+        </dl>
+      </div>
+      <div class="card">
+        <h3 style="margin-bottom:10px">线上实测（2026-12-19，只读核对）</h3>
+        <dl class="kv">
+          <dt>health</dt><dd>0.1.102 · plugins active 19 / failed 0</dd>
+          <dt>运行镜像</dt><dd><code>:dev</code> 2.34 GB（含 node 22.24 / chromium / pytest 9.2.0）</dd>
+          <dt>release 镜像</dt><dd>870 MB，<b>不含 node</b></dd>
+          <dt>容器挂载</dt><dd>容器内 <code>ls /opt</code> 为空 → 宿主目录确实不可见</dd>
+          <dt>worktree</dt><dd>宿主视角 11 条全 prunable，路径为 <code>/workspaces/zportico/.ade/…</code></dd>
+          <dt>宿主</dt><dd>python 3.10.12 · bwrap 0.6.1 · 无 node/npm/uv · 磁盘 82G/99G</dd>
+          <dt>宿主他项</dt><dd><code>/opt/dst</code>、actions-runner、joplin（不可动）</dd>
+        </dl>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>ZPortico 部署方案 v2 · 宿主原生 + bwrap 沙箱</span>
+    <span class="mono">2026-12-19 · 待评审，未提交</span>
+  </footer>
+</div>
+</body>
+</html>

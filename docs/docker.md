@@ -157,13 +157,43 @@ VPC 端点只解析到内网地址（本环境为 `registry-vpc.cn-heyuan.aliyun
 
 ```
 /opt/zportico
-├── docker-compose.yml   # image 指向 VPC 地址 + config/data/workspaces 挂载
+├── docker-compose.yml   # image 指向 VPC 地址 + config/data 挂载
 ├── update.sh            # 转发 scripts/update-rollback.sh，需带期望版本
+├── .env                 # PORTICO_GIT_TOKEN / PORTICO_AUTH_PASSWORD / PORTICO_WORKSPACES
 ├── scripts/
 │   └── update-rollback.sh  # pull → up → 健康检查 → 版本校验 → 失败回滚
 ├── config/portico.yaml
-├── data/                # SQLite / secrets.yaml
-└── workspaces/          # agent 工作区
+└── data/                # SQLite / secrets.yaml
+
+/workspaces              # agent 工作区：宿主路径 == 容器路径
+├── zportico/            # 项目仓库（含 .ade/worktrees/）
+├── zos/  rsim/
+└── sessions/sess_xxx/   # 普通对话工作区
+```
+
+### 工作区路径必须与宿主一致
+
+会话与项目在库里存的是**绝对**工作区路径（`/workspaces/...`），worktree 的 gitdir
+登记也是绝对路径。宿主侧的工作区目录因此必须与容器里的挂载点同名：
+
+```bash
+# .env
+PORTICO_WORKSPACES=/workspaces
+```
+
+compose 里写成 `${PORTICO_WORKSPACES:-./workspaces}:/workspaces` —— 冒号后面永远是
+容器内的 `/workspaces`，冒号前面由 `PORTICO_WORKSPACES` 指向宿主的同名绝对路径
+（默认值 `./workspaces` 只适合本地开发）。
+
+对不上时的症状：宿主 `git worktree list` 把每个 worktree 判成 `prunable`；agent
+在对话里报的路径在宿主上 `cd` 不进去；worktree 修复只能在容器内做（登记的是容器路径）。
+核对方法：
+
+```bash
+# 宿主上不应出现 prunable
+git -C /workspaces/zportico worktree list
+# 容器内外应是同一串路径
+docker exec zportico ls /workspaces
 ```
 
 ## 迁移已有配置
