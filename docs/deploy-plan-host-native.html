@@ -538,10 +538,17 @@ WantedBy=multi-user.target</pre>
         </div>
       </li>
       <li>
-        <div class="t-head"><b>第 2 步 · 发布链路换血</b><span class="tag">改 CI 与部署脚本</span></div>
+        <div class="t-head"><b>第 2 步 · 发布链路换血</b><span class="tag done">已完成 2026-12-19</span></div>
         <div class="t-body">
-          CI 多出一个 job：出 wheel + <code>web/dist</code> tarball（门禁已在 dev 镜像里跑过，<code>pytest</code> + <code>tsc/vitest/playwright</code>）。
-          新 <code>update-rollback.sh</code> 流程见下节。
+          CI 多出一个步骤：出 wheel + 插件源码 + <code>web/dist</code> 的发布产物
+          （<code>scripts/build-release-artifact.sh</code>，门禁已在 dev 镜像里跑过）；
+          新发布脚本 <code>scripts/update-rollback-host.sh</code> 流程见下节。
+          <p class="t-body" style="margin-top:8px">
+            实测（ali_hy，试验实例 8788）：产物 <code>artifacts/0.1.103/portico-release-0.1.103.tar.gz</code>
+            （wheel 162 KB + 插件源码 + 前端产物）；正常发布后 health 报 0.1.103 / active 19 / failed 0；
+            故意投放版本不符的产物后脚本识别出「期望 0.1.104、实际 0.1.103」，
+            自动切回上一版本目录并以退出码 1 结束，线上容器（8787）不受影响。
+          </p>
         </div>
       </li>
       <li>
@@ -563,7 +570,7 @@ WantedBy=multi-user.target</pre>
 
     <div class="grid2">
       <div class="card">
-        <h3 style="margin-bottom:8px">现在</h3>
+        <h3 style="margin-bottom:8px">现在（容器）</h3>
         <pre><span class="c"># CI</span>
 tag → 构建 dev 镜像 → 跑 pytest/tsc/vitest/playwright
    → 构建 runtime 镜像 → 推 ACR
@@ -574,16 +581,17 @@ docker compose up -d
 curl health → 比对 version → 不符则换镜像 tag 回滚</pre>
       </div>
       <div class="card">
-        <h3 style="margin-bottom:8px">改后</h3>
+        <h3 style="margin-bottom:8px">改后（宿主原生）</h3>
         <pre><span class="c"># CI</span>
 tag → dev 镜像跑门禁（同上）
-   → 构建 wheel + dist.tar.gz → 推 artifacts
+   → 构建 wheel + plugins + dist 的发布产物
+   → 落到 artifacts/&lt;版本&gt;/
 
 <span class="c"># 部署</span>
-下载产物 → releases/&lt;版本&gt;/ → 建 venv 装 wheel
-   → 切 current 软链 → systemctl restart
+解产物 → 核对 VERSION → releases/&lt;版本&gt;/ 建 venv
+   → 原子切 current 软链 → systemctl restart
    → curl health → 比对 version
-   → 不符则切回上一版本目录并重启</pre>
+   → 不符则切回上一版本目录并重启（退出码 1）</pre>
       </div>
     </div>
 

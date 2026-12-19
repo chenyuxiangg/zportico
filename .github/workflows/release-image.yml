@@ -133,6 +133,22 @@ jobs:
             [ "$r1" -eq 0 ] && [ "$r2" -eq 0 ]
           '
 
+      - name: Build release artifact (wheel + plugins + web dist)
+        env:
+          PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
+        run: |
+          set -eu
+          cd "$GITHUB_WORKSPACE"
+          VERSION="${GITHUB_REF_NAME#v}"
+          # 产物落在部署机的 artifacts 目录：runner 就在这台机器上，不用再传一遍。
+          # 部署脚本 scripts/update-rollback-host.sh 按 <版本>/portico-release-<版本>.tar.gz 取用。
+          OUT="/opt/zportico/artifacts/$VERSION"
+          mkdir -p "$OUT"
+          docker run --rm -e PIP_INDEX_URL -v "$OUT:/out" "${DEV_IMAGE}" \
+            sh -c "cd /app && scripts/build-release-artifact.sh --version ${VERSION} --output-dir /out"
+          test -f "$OUT/portico-release-$VERSION.tar.gz"
+          ls -l "$OUT"
+
       - name: Build image
         run: |
           set -eu

@@ -81,7 +81,7 @@ ARG PIP_INDEX_URL=""
 RUN if [ -n "$PIP_INDEX_URL" ]; then \
       pip config set global.index-url "$PIP_INDEX_URL"; \
     fi \
-    && pip install pytest pytest-asyncio ruff \
+    && pip install pytest pytest-asyncio ruff hatchling \
     && apt-get -o Acquire::ForceIPv4=true update \
     && apt-get -o Acquire::ForceIPv4=true install -y --no-install-recommends \
        chromium fonts-liberation \

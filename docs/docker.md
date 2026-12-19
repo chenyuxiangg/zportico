@@ -187,6 +187,54 @@ compose 里写成 `${PORTICO_WORKSPACES:-./workspaces}:/workspaces` —— 冒�
 
 对不上时的症状：宿主 `git worktree list` 把每个 worktree 判成 `prunable`；agent
 在对话里报的路径在宿主上 `cd` 不进去；worktree 修复只能在容器内做（登记的是容器路径）。
+
+### 宿主原生发布链路（容器退役后的形态）
+
+CI 每次打 tag 时多产出一份**发布产物**（wheel + 插件源码 + 前端静态产物），
+落在这台部署机上：
+
+```
+/opt/zportico/artifacts/<版本>/portico-release-<版本>.tar.gz
+├── VERSION            # 版本号，部署端据此核对
+├── portico-<版本>-py3-none-any.whl
+├── plugins/           # 插件源码（内核按 root/plugins 路径加载）
+└── dist/              # 前端静态产物
+```
+
+产物由 `scripts/build-release-artifact.sh` 打包（CI 在 dev 镜像里执行，
+前端产物来自镜像的 web 构建阶段），布局契约由 `tests/kernel/test_release_artifact.py` 守住。
+
+发布：
+
+```bash
+./scripts/update-rollback-host.sh <期望版本>     # 例如 0.1.103
+```
+
+脚本做的事：解产物 → 核对产物里的 VERSION → 建版本目录的 venv → 落版本目录 →
+原子切 `current` 软链 → `systemctl restart` → 健康检查 + 版本核对 →
+**版本不符或服务起不来就切回上一版本目录并退出非零**。
+
+```
+/opt/zportico
+├── current -> releases/0.1.103        # 软链，systemd 指向它
+├── releases/
+│   ├── 0.1.103/{VERSION,venv,plugins,dist}
+│   └── 0.1.102/                        # 上一版 = 回滚点
+├── artifacts/<版本>/portico-release-<版本>.tar.gz
+└── config/portico.yaml                # root 指向 /opt/zportico/current
+```
+
+回滚点是**上一版本目录**，切换只改软链 + restart，秒级完成，也不依赖 ACR 可用性；
+镜像仍留在 ACR 作为「整台机器都坏了」的兜底。
+
+环境变量可覆盖部署位置与服务名（并行实例与自测用）：
+
+```bash
+PORTICO_ROOT=/opt/zportico \
+PORTICO_SERVICE=zportico-trial \
+PORTICO_HEALTH_URL=http://127.0.0.1:8788/api/v1/health \
+  ./scripts/update-rollback-host.sh 0.1.103
+```
 核对方法：
 
 ```bash
