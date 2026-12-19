@@ -34,6 +34,10 @@ def migrate(conn: sqlite3.Connection, plugin_id: str, migrations_dir: Path) -> l
     applied = {row[0] for row in conn.execute("SELECT version FROM _portico_migrations WHERE plugin_id = ?", (plugin_id,))}
     done: list[str] = []
     for path in sorted(migrations_dir.glob("*.sql")):
+        # 跳过隐藏文件与 macOS 的 AppleDouble 影子文件（`._001_init.sql`）：
+        # 它们不是 SQL，按 UTF-8 读会直接抛解码错误，把整个插件拖挂。
+        if path.name.startswith(".") or path.name.startswith("._"):
+            continue
         version = path.stem
         if version in applied:
             continue
