@@ -12,12 +12,14 @@ import os
 import shutil
 import signal
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
 
+from portico.kernel.sandbox import secret_mask_paths
 from portico.kernel.storage import migrate
 from portico.kernel.tooling import ToolResult, ToolSpec
 from portico.sdk import PluginBase
@@ -111,10 +113,21 @@ class JobStore:
 class JobProvider:
     plugin_id = PLUGIN_ID
 
-    def __init__(self, config: Config, store: JobStore, data_dir: Path) -> None:
+    def __init__(
+        self,
+        config: Config,
+        store: JobStore,
+        data_dir: Path,
+        *,
+        mask_paths: Sequence[str] = (),
+        optional_mask_paths: Sequence[str] = (),
+    ) -> None:
         self._cfg = config
         self._store = store
         self._data_dir = data_dir
+        # 与 tools.code 同一套遮蔽清单：后台命令同样不能读到宿主密钥目录。
+        self._mask_paths = list(mask_paths)
+        self._optional_mask_paths = list(optional_mask_paths)
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
 
@@ -231,6 +244,8 @@ class JobProvider:
                     workspace=root,
                     command=command,
                     env=env,
+                    mask_paths=self._mask_paths,
+                    optional_mask_paths=self._optional_mask_paths,
                     bash=bash_bin,
                     mount_proc=not in_container(),
                     allow_network=self._cfg.sandbox_network,
@@ -365,9 +380,23 @@ class Plugin(PluginBase):
                     )
                 }
             )
-        self._provider = JobProvider(cfg, store, Path(ctx.data_dir))
+        # 后台命令与 tools.code 用同一套遮蔽清单（数据目录 / 配置目录 / ~/.ssh）。
+        kernel_config = getattr(ctx.runtime, "config", None)
+        if kernel_config is None:
+            required_masks: list[str] = []
+            optional_masks: list[str] = []
+        else:
+            required_paths, optional_paths = secret_mask_paths(kernel_config)
+            required_masks = [str(path) for path in required_paths]
+            optional_masks = [str(path) for path in optional_paths]
+        self._provider = JobProvider(
+            cfg,
+            store,
+            Path(ctx.data_dir),
+            mask_paths=required_masks,
+            optional_mask_paths=optional_masks,
+        )
         ctx.capabilities.provide("tool_provider", self._provider, priority=50)
-
     async def teardown(self) -> None:
         if self._provider is not None:
             await self._provider.teardown()

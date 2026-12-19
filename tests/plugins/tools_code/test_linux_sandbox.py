@@ -43,6 +43,7 @@ def test_argv_is_readonly_root_workspace_rw_and_shares_network_by_default(ws: Pa
         workspace=ws,
         command="echo hi",
         env={"PATH": "/usr/bin:/bin", "HOME": str(ws), "TMPDIR": "/tmp"},
+        mask_paths=[],
     )
     joined = " ".join(argv)
     assert "--unshare-all" in argv
@@ -68,6 +69,7 @@ def test_argv_can_deny_network(ws: Path) -> None:
         workspace=ws,
         command="echo hi",
         env={},
+        mask_paths=[],
         allow_network=False,
     )
     assert "--unshare-all" in argv
@@ -79,8 +81,7 @@ async def test_bash_runs_through_fake_bwrap(ws: Path, tmp_path: Path) -> None:
     bwrap = _fake_bwrap(tmp_path, args_file)
     tools = CodeTools(
         Config(bash_sandbox="bwrap", bwrap_bin=str(bwrap)),
-        allow_bash=True,
-    )
+        allow_bash=True, mask_paths=[])
     result = await tools.execute(
         "bash", {"command": "printf 'hi %s' \"$0\""}, context={"workspace": str(ws)}
     )
@@ -96,8 +97,7 @@ async def test_bash_runs_through_fake_bwrap(ws: Path, tmp_path: Path) -> None:
 async def test_bash_without_bwrap_fails_closed(ws: Path) -> None:
     tools = CodeTools(
         Config(bash_sandbox="bwrap", bwrap_bin="/nonexistent/bwrap"),
-        allow_bash=True,
-    )
+        allow_bash=True, mask_paths=[])
     with pytest.raises(ValueError) as excinfo:
         await tools.execute("bash", {"command": "echo hi"}, context={"workspace": str(ws)})
     assert "sandbox_unavailable" in str(excinfo.value)
@@ -108,8 +108,7 @@ async def test_none_mode_does_not_use_bwrap(ws: Path, tmp_path: Path) -> None:
     bwrap = _fake_bwrap(tmp_path, args_file)
     tools = CodeTools(
         Config(bash_sandbox="none", bwrap_bin=str(bwrap)),
-        allow_bash=True,
-    )
+        allow_bash=True, mask_paths=[])
     result = await tools.execute("bash", {"command": "echo plain"}, context={"workspace": str(ws)})
     assert result.meta["sandbox"] == "none"
     assert "plain" in result.value
@@ -125,35 +124,73 @@ def test_find_bwrap_prefers_existing_path(tmp_path: Path) -> None:
 
 
 def test_argv_has_no_duplicate_namespace_flags(ws: Path) -> None:
-    argv = build_bwrap_argv(bwrap="bwrap", workspace=ws, command="true", env={})
+    argv = build_bwrap_argv(
+        bwrap="bwrap", workspace=ws, command="true", env={}, mask_paths=[]
+    )
     assert argv.count("--unshare-all") == 1
 
 
 def test_argv_can_skip_proc_mount_for_containers(ws: Path) -> None:
     argv = build_bwrap_argv(
-        bwrap="bwrap", workspace=ws, command="true", env={}, mount_proc=False
+        bwrap="bwrap",
+        workspace=ws,
+        command="true",
+        env={},
+        mask_paths=[],
+        mount_proc=False,
     )
     assert "--proc" not in argv
     assert "--dev" in argv
 
 
-def test_argv_masks_secret_paths(ws: Path, tmp_path: Path) -> None:
+def test_argv_masks_required_secret_paths(ws: Path, tmp_path: Path) -> None:
+    """必须遮蔽的路径存在时挂空 tmpfs。"""
     data = tmp_path / "data"
     config = tmp_path / "config"
-    ssh = tmp_path / "ssh"
-    for path in (data, config, ssh):
+    for path in (data, config):
         path.mkdir()
-    missing = tmp_path / "missing"
     argv = build_bwrap_argv(
         bwrap="bwrap",
         workspace=ws,
         command="true",
         env={},
-        mask_paths=[str(data), str(config), str(ssh), str(missing)],
+        mask_paths=[str(data), str(config)],
     )
-    for path in (data, config, ssh):
+    for path in (data, config):
         index = argv.index(str(path))
         assert argv[index - 1] == "--tmpfs"
-    assert str(missing) not in argv
     # 遮蔽必须在只读根之后、工作区 bind 之前
     assert argv.index("--ro-bind") < argv.index(str(data)) < argv.index("--bind")
+
+
+def test_argv_raises_when_required_mask_is_missing(ws: Path, tmp_path: Path) -> None:
+    """必须遮蔽的路径不存在 = 沙箱保证不了：直接报错，不静默跳过。
+
+    旧实现是「路径不存在就跳过」，换部署形态后遮蔽会静默失效，
+    agent 的 bash 就能直接读到 secrets.yaml 与模型密钥。
+    """
+    missing = tmp_path / "missing"
+    with pytest.raises(ValueError, match="必须遮蔽的路径不存在"):
+        build_bwrap_argv(
+            bwrap="bwrap",
+            workspace=ws,
+            command="true",
+            env={},
+            mask_paths=[str(missing)],
+        )
+
+
+def test_argv_masks_optional_paths_when_present(ws: Path, tmp_path: Path) -> None:
+    """可选遮蔽的路径存在才遮蔽，不存在就跳过（如容器里没有 ~/.ssh）。"""
+    ssh = tmp_path / "ssh"
+    ssh.mkdir()
+    argv = build_bwrap_argv(
+        bwrap="bwrap",
+        workspace=ws,
+        command="true",
+        env={},
+        mask_paths=[],
+        optional_mask_paths=[str(ssh), str(tmp_path / "nope")],
+    )
+    assert argv[argv.index(str(ssh)) - 1] == "--tmpfs"
+    assert str(tmp_path / "nope") not in argv

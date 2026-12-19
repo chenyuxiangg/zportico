@@ -6,7 +6,12 @@
 - 只有会话工作区可写；
 - 独立 PID/IPC/UTS/Cgroup 命名空间，`--die-with-parent`；
 - 网络由 `allow_network` 控制（对齐 DSH：沙箱只管文件效果，网络默认共享）；
-- 环境变量清空后只注入 PATH/HOME/TMPDIR/LANG 等最小集合。
+- 环境变量清空后只注入 PATH/HOME/TMPDIR/LANG 等最小集合；
+- 宿主敏感路径（数据目录、配置目录、~/.ssh）以空 tmpfs 遮蔽。
+
+遮蔽路径由 `portico.kernel.sandbox.secret_mask_paths` 从运行期配置推导：
+必须遮蔽的路径不存在时直接报错（fail-closed），不再「不存在就跳过」——那会让
+遮蔽在换部署形态后静默失效，agent 的 bash 就能读到密钥。
 
 bwrap 依赖内核 unprivileged user namespace；容器里通常还要放开 seccomp
 或加 SYS_ADMIN（见 docs/docker.md）。找不到 bwrap 时由调用方 fail-closed。
@@ -20,9 +25,6 @@ from collections.abc import Iterable
 from pathlib import Path
 
 LINUX_SANDBOX_MODES = ("auto", "bwrap", "none")
-
-#: 沙箱里必须遮蔽的宿主机敏感路径（存在时覆盖为空 tmpfs）。
-DEFAULT_SECRET_MASKS = ("/data", "/app/config", "~/.ssh")
 
 
 def find_bwrap(preferred: str = "") -> str | None:
@@ -52,15 +54,17 @@ def build_bwrap_argv(
     workspace: Path,
     command: str,
     env: dict[str, str],
+    mask_paths: Iterable[str],
+    optional_mask_paths: Iterable[str] = (),
     bash: str = "/bin/bash",
     mount_proc: bool = True,
     allow_network: bool = True,
-    mask_paths: Iterable[str] | None = None,
 ) -> list[str]:
     """拼出 bwrap 命令行（参数顺序有讲究，见下方注释）。
 
-    `/data`、`/app/config`、`~/.ssh` 默认以空 tmpfs 遮蔽：工作区可写不代表
-    可以读密钥文件。路径不存在时跳过，避免 bwrap 因 mount point 缺失启动失败。
+    `mask_paths` 是**必须**遮蔽的宿主敏感路径：路径不存在就抛错（fail-closed），
+    不能跳过——跳过等于遮蔽失效。`optional_mask_paths` 允许不存在（如容器里
+    根本没有 ~/.ssh），存在才覆盖为空 tmpfs。
     """
     root = str(workspace)
     argv = [
@@ -78,7 +82,12 @@ def build_bwrap_argv(
         "/",
         "/",
     ]
-    for raw in mask_paths if mask_paths is not None else DEFAULT_SECRET_MASKS:
+    for raw in mask_paths:
+        target = Path(raw).expanduser()
+        if not target.exists():
+            raise ValueError(f"必须遮蔽的路径不存在：{target}")
+        argv += ["--tmpfs", str(target)]
+    for raw in optional_mask_paths:
         target = Path(raw).expanduser()
         if target.exists():
             argv += ["--tmpfs", str(target)]

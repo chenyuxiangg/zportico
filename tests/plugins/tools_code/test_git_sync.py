@@ -53,7 +53,7 @@ def repo(tmp_path: Path) -> tuple[Path, Path]:
 
 async def test_git_sync_merges_remote_base(repo):
     work, _ = repo
-    tools = CodeTools(Config(), allow_bash=True)
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
     result = await tools.execute("git_sync", {}, context={"workspace": str(work)})
     assert result.meta["up_to_date"] is False
     assert result.meta["branch"] == "feature"
@@ -66,7 +66,7 @@ async def test_git_sync_merges_remote_base(repo):
 async def test_git_sync_refuses_dirty_worktree(repo):
     work, _ = repo
     (work / "README.md").write_text("dirty\n")
-    tools = CodeTools(Config(), allow_bash=True)
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
     with pytest.raises(ValueError) as excinfo:
         await tools.execute("git_sync", {}, context={"workspace": str(work)})
     assert "dirty_worktree" in str(excinfo.value)

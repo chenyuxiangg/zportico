@@ -44,7 +44,7 @@ async def test_git_push_local_remote(repo, monkeypatch):
     _git(work, "commit", "-qm", "feature")
     monkeypatch.delenv("PORTICO_GIT_TOKEN", raising=False)
 
-    tools = CodeTools(Config(), allow_bash=True)
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
     result = await tools.execute("git_push", {}, context={"workspace": str(work)})
     assert result.meta["exit_code"] == 0
     assert result.meta["branch"] == "feature"
@@ -60,7 +60,7 @@ async def test_git_push_local_remote(repo, monkeypatch):
 async def test_git_push_rejects_protected_branch(repo, monkeypatch):
     work, _ = repo
     monkeypatch.delenv("PORTICO_GIT_TOKEN", raising=False)
-    tools = CodeTools(Config(), allow_bash=True)
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
     with pytest.raises(ValueError) as excinfo:
         await tools.execute("git_push", {}, context={"workspace": str(work)})
     assert "protected_branch" in str(excinfo.value)
@@ -71,7 +71,7 @@ async def test_git_push_requires_token_for_https(repo, monkeypatch):
     _git(work, "checkout", "-qb", "feature")
     _git(work, "remote", "set-url", "origin", "https://github.com/o/r.git")
     monkeypatch.delenv("PORTICO_GIT_TOKEN", raising=False)
-    tools = CodeTools(Config(), allow_bash=True)
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
     with pytest.raises(ValueError) as excinfo:
         await tools.execute("git_push", {}, context={"workspace": str(work)})
     assert "git_token_missing" in str(excinfo.value)
@@ -82,7 +82,7 @@ async def test_git_push_rejects_non_github_http(repo, monkeypatch):
     _git(work, "checkout", "-qb", "feature")
     _git(work, "remote", "set-url", "origin", "https://evil.example/o/r.git")
     monkeypatch.setenv("PORTICO_GIT_TOKEN", "tok")
-    tools = CodeTools(Config(), allow_bash=True)
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
     with pytest.raises(ValueError) as excinfo:
         await tools.execute("git_push", {}, context={"workspace": str(work)})
     assert "unsupported_remote" in str(excinfo.value)
