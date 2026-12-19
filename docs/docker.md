@@ -300,6 +300,50 @@ cd web && npm ci && npm run build && cd ..
 systemd 可用一个简单的 unit（`WorkingDirectory=/opt/zportico`，`ExecStart=/opt/zportico/.venv/bin/portico serve`），
 把 `~/.portico/portico.yaml` 的 `agent.bash_sandbox` 保持 `auto` 即可。
 
+### 宿主原生部署（容器退役后的形态）
+
+在宿主上跑服务，agent 的 bash 仍然走 bwrap 沙箱 —— 沙箱的只读根绑的是**宿主根**，
+所以宿主装的 node / npm / rustc / uv 都能直接用，同时可写范围仍只有会话工作区。
+
+```bash
+# 1) 专用账号（不要用 root：/root 下的凭据对 agent 全透明）
+useradd --create-home --shell /bin/bash portico
+
+# 2) 工具链：Python ≥ 3.11 与 node 都放宿主（镜像里的那套 agent 用不了）
+#    standalone CPython：https://registry.npmmirror.com/-/binary/python-build-standalone/
+#    node：https://registry.npmmirror.com/-/binary/node/
+#    装好后软链到 /usr/local/bin/{node,npm,npx}
+
+# 3) 版本目录（发布产物形态：venv / plugins / dist）
+/opt/zportico/releases/<版本>/{venv,plugins,dist}
+
+# 4) 工作区归服务账号所有
+chown -R portico:portico /workspaces
+```
+
+systemd 单元要点（完整示例见 `docs/deploy-plan-host-native.html`）：
+
+```ini
+[Service]
+User=portico
+WorkingDirectory=/opt/zportico/current
+ExecStart=/opt/zportico/current/venv/bin/portico serve -c /opt/zportico/config/portico.yaml
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+NoNewPrivileges=true
+ReadWritePaths=/opt/zportico/data /workspaces
+```
+
+**工作区属主与 git**：工作区归 `portico` 后，容器内或宿主上以 root 跑的 git 会报
+`dubious ownership` 并拒绝一切操作。容器侧用 `GIT_CONFIG_SYSTEM=/app/config/gitconfig`
+放行（配置见 `deploy/gitconfig`，注意 git 2.39 只认字面量 `*`，不认 `/workspaces/*`）；
+宿主侧 git 2.34 不支持通配符，只能逐个 `git config --system --add safe.directory <路径>`。
+
+**秘密遮蔽**：`tools.code` / `tools.jobs` / `tools.workflow` 的 bwrap 遮蔽清单从运行期配置推导
+（数据目录 + 配置文件目录为必须遮蔽，缺失即报沙箱不可用），不再写死 `/data`、`/app/config`；
+部署方可用 `agent.secret_masks` 追加必须遮蔽的路径。
+
 ## 已知边界
 
 - Docker 镜像不包含 macOS 的 `zgraph-tool-exec` 二进制（Linux 上无意义），bash 走 Python + bwrap；

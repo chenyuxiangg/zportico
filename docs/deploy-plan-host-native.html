@@ -119,6 +119,7 @@
   .timeline .t-head b{font-size:15.5px;font-weight:600}
   .timeline .t-head .tag{font-family:var(--mono);font-size:11px;color:var(--primary);
     background:var(--primary-soft);padding:2px 8px;border-radius:999px}
+  .timeline .t-head .tag.done{color:#fff;background:var(--primary)}
   .timeline .t-body{color:var(--ink-2);margin-top:5px}
   .checks{margin:10px 0 0;padding:0;list-style:none;display:grid;gap:5px}
   .checks li{font-size:13px;color:var(--ink-2);padding-left:20px;position:relative}
@@ -501,7 +502,7 @@ WantedBy=multi-user.target</pre>
 
     <ol class="timeline">
       <li>
-        <div class="t-head"><b>第 0 步 · 路径对齐</b><span class="tag">配置级 · 当天可做</span></div>
+        <div class="t-head"><b>第 0 步 · 路径对齐</b><span class="tag done">已完成 2026-12-19</span></div>
         <div class="t-body">
           compose 改成宿主同路径挂载，<code>allowed_roots</code> / <code>default_workspace</code> 保持在 <code>/workspaces</code>，
           宿主侧目录挪到 <code>/workspaces</code>（<code>PORTICO_WORKSPACES=/workspaces</code>）。
@@ -511,10 +512,14 @@ WantedBy=multi-user.target</pre>
             <li>宿主 <code>git worktree list</code> 不再出现 prunable</li>
             <li>agent 报的路径在宿主终端可直接 <code>cd</code></li>
           </ul>
+          <p class="t-body" style="margin-top:8px">
+            实测（ali_hy）：宿主工作区目录挪到 <code>/workspaces</code>，容器侧挂载点不变 ⇒
+            库里 19 个会话、3 个项目的 workspace 路径零改动即在宿主可解析，worktree 的 11 条 prunable 归零。
+          </p>
         </div>
       </li>
       <li>
-        <div class="t-head"><b>第 1 步 · 宿主并行跑一份</b><span class="tag">不动线上 · 8788 端口</span></div>
+        <div class="t-head"><b>第 1 步 · 宿主并行跑一份</b><span class="tag done">已完成 2026-12-19</span></div>
         <div class="t-body">
           建 <code>portico</code> 专用账号；用 uv 装独立 Python 3.11+（宿主只有 3.10）；
           在宿主装 node（现在没有）；独立 <code>data_dir</code> + systemd 单元，占 8788。
@@ -525,6 +530,11 @@ WantedBy=multi-user.target</pre>
             <li><code>data/</code>、<code>config/</code>、<code>~/.ssh</code> 在沙箱内读不到</li>
             <li>无 bwrap 时 bash 工具 fail-closed（不静默降级）</li>
           </ul>
+          <p class="t-body" style="margin-top:8px">
+            实测（ali_hy）：<code>zportico-trial.service</code> 在 8788 起，health 报 0.1.102 / active 19 / failed 0；
+            沙箱内 <code>node</code> 是宿主装的 v22.20.0、<code>/etc</code> 与 <code>/usr/bin</code> 只读、
+            工作区可写、<code>data-trial</code> 与 <code>config-trial</code> 在沙箱内为空、worktree prunable 为 0。
+          </p>
         </div>
       </li>
       <li>

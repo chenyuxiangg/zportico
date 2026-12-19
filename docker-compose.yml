@@ -27,6 +27,9 @@ services:
     environment:
       TZ: Asia/Shanghai
       PORTICO_GIT_TOKEN: ${PORTICO_GIT_TOKEN:-}
+      # 工作区目录归服务账号所有时，容器内 git 以 root 身份跑会被
+      # "dubious ownership" 拒绝所有操作；这里用挂载的 gitconfig 放行。
+      GIT_CONFIG_SYSTEM: /app/config/gitconfig
     # bubblewrap 需要在容器内创建 user namespace。若宿主机/内核不允许，
     # 可把 agent.bash_sandbox 设为 none（不建议），或改用宿主机原生部署。
     security_opt:
