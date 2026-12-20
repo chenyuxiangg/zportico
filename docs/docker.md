@@ -153,17 +153,116 @@ docker pull crpi-d990qy21vgojj2m7-vpc.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zp
 VPC 端点只解析到内网地址（本环境为 `registry-vpc.cn-heyuan.aliyuncs.com`），
 必须在同地域 VPC 内使用；公网机器请用公网端点。
 
-部署参考（`ali_hy` 当前即此布局）：
+部署参考（`ali_hy` 当前即此布局，**服务已跑在宿主原生实例上**，容器只作为回滚保险停着）：
 
 ```
 /opt/zportico
-├── docker-compose.yml   # image 指向 VPC 地址 + config/data/workspaces 挂载
-├── update.sh            # 转发 scripts/update-rollback.sh，需带期望版本
+├── current -> releases/0.1.103   # 软链，systemd 单元指向它
+├── releases/0.1.103/             # 版本目录：venv / plugins / dist / VERSION
+├── artifacts/0.1.103/            # CI 产出的发布包（wheel + 插件源码 + 前端产物）
+├── config/portico.yaml           # 宿主实例的配置（root 指向 current）
+├── config-container/              # 容器时代的配置，回滚到容器时用
+├── data/                         # SQLite / secrets.yaml（宿主与容器共用同一份）
+├── docker-compose.yml            # 回滚保险：image 指向 ACR + 挂载
+├── update.sh                     # 转发 scripts/update-rollback-host.sh，需带期望版本
+├── .env                          # PORTICO_GIT_TOKEN / PORTICO_AUTH_PASSWORD / PORTICO_WORKSPACES
 ├── scripts/
-│   └── update-rollback.sh  # pull → up → 健康检查 → 版本校验 → 失败回滚
-├── config/portico.yaml
-├── data/                # SQLite / secrets.yaml
-└── workspaces/          # agent 工作区
+│   ├── update-rollback-host.sh   # 解产物 → 建 venv → 切软链 → 重启 → 版本核对 → 失败回滚
+│   └── build-release-artifact.sh # 打发布包（CI 在 dev 镜像里跑）
+└── toolchain/python-3.13.18/     # 独立 CPython（宿主系统 python 是 3.10，够不着）
+
+/workspaces                       # agent 工作区：宿主路径 == 容器路径
+├── zportico/                     # 项目仓库（含 .ade/worktrees/）
+├── zos/  rsim/
+└── sessions/sess_xxx/            # 普通对话工作区
+```
+
+### 回滚到容器（兜底）
+
+宿主实例起不来时的退路：容器镜像仍在 ACR，compose 挂载也还在。
+
+```bash
+systemctl stop zportico
+cd /opt/zportico && docker compose up -d    # 必须是 up -d，不是 start
+```
+
+`up -d` 会按当前 compose 重建容器（挂载已改成 `config-container`）；用 `start` 的话
+旧容器还挂着改之前的挂载，会读到宿主实例的配置而启动失败。容器接管后是 0.1.102，
+宿主实例修好后按上面的发布脚本切回来。
+
+> 别顺手 `docker compose up -d`：容器和宿主实例抢同一个 8787。
+
+### 工作区路径必须与宿主一致
+
+会话与项目在库里存的是**绝对**工作区路径（`/workspaces/...`），worktree 的 gitdir
+登记也是绝对路径。宿主侧的工作区目录因此必须与容器里的挂载点同名：
+
+```bash
+# .env
+PORTICO_WORKSPACES=/workspaces
+```
+
+compose 里写成 `${PORTICO_WORKSPACES:-./workspaces}:/workspaces` —— 冒号后面永远是
+容器内的 `/workspaces`，冒号前面由 `PORTICO_WORKSPACES` 指向宿主的同名绝对路径
+（默认值 `./workspaces` 只适合本地开发）。
+
+对不上时的症状：宿主 `git worktree list` 把每个 worktree 判成 `prunable`；agent
+在对话里报的路径在宿主上 `cd` 不进去；worktree 修复只能在容器内做（登记的是容器路径）。
+
+### 宿主原生发布链路（容器退役后的形态）
+
+CI 每次打 tag 时多产出一份**发布产物**（wheel + 插件源码 + 前端静态产物），
+落在这台部署机上：
+
+```
+/opt/zportico/artifacts/<版本>/portico-release-<版本>.tar.gz
+├── VERSION            # 版本号，部署端据此核对
+├── portico-<版本>-py3-none-any.whl
+├── plugins/           # 插件源码（内核按 root/plugins 路径加载）
+└── dist/              # 前端静态产物
+```
+
+产物由 `scripts/build-release-artifact.sh` 打包（CI 在 dev 镜像里执行，
+前端产物来自镜像的 web 构建阶段），布局契约由 `tests/kernel/test_release_artifact.py` 守住。
+
+发布：
+
+```bash
+./scripts/update-rollback-host.sh <期望版本>     # 例如 0.1.103
+```
+
+脚本做的事：解产物 → 核对产物里的 VERSION → 建版本目录的 venv → 落版本目录 →
+原子切 `current` 软链 → `systemctl restart` → 健康检查 + 版本核对 →
+**版本不符或服务起不来就切回上一版本目录并退出非零**。
+
+```
+/opt/zportico
+├── current -> releases/0.1.103        # 软链，systemd 指向它
+├── releases/
+│   ├── 0.1.103/{VERSION,venv,plugins,dist}
+│   └── 0.1.102/                        # 上一版 = 回滚点
+├── artifacts/<版本>/portico-release-<版本>.tar.gz
+└── config/portico.yaml                # root 指向 /opt/zportico/current
+```
+
+回滚点是**上一版本目录**，切换只改软链 + restart，秒级完成，也不依赖 ACR 可用性；
+镜像仍留在 ACR 作为「整台机器都坏了」的兜底。
+
+环境变量可覆盖部署位置与服务名（并行实例与自测用）：
+
+```bash
+PORTICO_ROOT=/opt/zportico \
+PORTICO_SERVICE=zportico-trial \
+PORTICO_HEALTH_URL=http://127.0.0.1:8788/api/v1/health \
+  ./scripts/update-rollback-host.sh 0.1.103
+```
+核对方法：
+
+```bash
+# 宿主上不应出现 prunable
+git -C /workspaces/zportico worktree list
+# 容器内外应是同一串路径
+docker exec zportico ls /workspaces
 ```
 
 ## 迁移已有配置
@@ -269,6 +368,50 @@ cd web && npm ci && npm run build && cd ..
 
 systemd 可用一个简单的 unit（`WorkingDirectory=/opt/zportico`，`ExecStart=/opt/zportico/.venv/bin/portico serve`），
 把 `~/.portico/portico.yaml` 的 `agent.bash_sandbox` 保持 `auto` 即可。
+
+### 宿主原生部署（容器退役后的形态）
+
+在宿主上跑服务，agent 的 bash 仍然走 bwrap 沙箱 —— 沙箱的只读根绑的是**宿主根**，
+所以宿主装的 node / npm / rustc / uv 都能直接用，同时可写范围仍只有会话工作区。
+
+```bash
+# 1) 专用账号（不要用 root：/root 下的凭据对 agent 全透明）
+useradd --create-home --shell /bin/bash portico
+
+# 2) 工具链：Python ≥ 3.11 与 node 都放宿主（镜像里的那套 agent 用不了）
+#    standalone CPython：https://registry.npmmirror.com/-/binary/python-build-standalone/
+#    node：https://registry.npmmirror.com/-/binary/node/
+#    装好后软链到 /usr/local/bin/{node,npm,npx}
+
+# 3) 版本目录（发布产物形态：venv / plugins / dist）
+/opt/zportico/releases/<版本>/{venv,plugins,dist}
+
+# 4) 工作区归服务账号所有
+chown -R portico:portico /workspaces
+```
+
+systemd 单元要点（完整示例见 `docs/deploy-plan-host-native.html`）：
+
+```ini
+[Service]
+User=portico
+WorkingDirectory=/opt/zportico/current
+ExecStart=/opt/zportico/current/venv/bin/portico serve -c /opt/zportico/config/portico.yaml
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+NoNewPrivileges=true
+ReadWritePaths=/opt/zportico/data /workspaces
+```
+
+**工作区属主与 git**：工作区归 `portico` 后，容器内或宿主上以 root 跑的 git 会报
+`dubious ownership` 并拒绝一切操作。容器侧用 `GIT_CONFIG_SYSTEM=/app/config/gitconfig`
+放行（配置见 `deploy/gitconfig`，注意 git 2.39 只认字面量 `*`，不认 `/workspaces/*`）；
+宿主侧 git 2.34 不支持通配符，只能逐个 `git config --system --add safe.directory <路径>`。
+
+**秘密遮蔽**：`tools.code` / `tools.jobs` / `tools.workflow` 的 bwrap 遮蔽清单从运行期配置推导
+（数据目录 + 配置文件目录为必须遮蔽，缺失即报沙箱不可用），不再写死 `/data`、`/app/config`；
+部署方可用 `agent.secret_masks` 追加必须遮蔽的路径。
 
 ## 已知边界
 

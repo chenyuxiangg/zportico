@@ -155,14 +155,14 @@ async def test_helper_error_payload(backend: ZgraphBackend, ws: Path):
 
 
 async def test_codetools_routes_via_backend(helper: Path, ws: Path):
-    tools = CodeTools(Config(), allow_bash=True, logger=None, backend=ZgraphBackend(helper))  # type: ignore[arg-type]
+    tools = CodeTools(Config(), allow_bash=True, logger=None, backend=ZgraphBackend(helper), mask_paths=[])  # type: ignore[arg-type]
     result = await tools.execute("read", {"path": "hello.txt"}, context=ctx(ws))
     assert result.value == "hi\n"
     assert result.meta["backend"] == "zgraph"
 
 
 async def test_codetools_write_diff_computed_portico_side(helper: Path, ws: Path):
-    tools = CodeTools(Config(), allow_bash=True, logger=None, backend=ZgraphBackend(helper))  # type: ignore[arg-type]
+    tools = CodeTools(Config(), allow_bash=True, logger=None, backend=ZgraphBackend(helper), mask_paths=[])  # type: ignore[arg-type]
     result = await tools.execute(
         "write", {"path": "a.txt", "content": "line1\nline2\n"}, context=ctx(ws)
     )
@@ -173,7 +173,7 @@ async def test_codetools_write_diff_computed_portico_side(helper: Path, ws: Path
 
 
 async def test_codetools_fallback_without_backend(ws: Path):
-    tools = CodeTools(Config(), allow_bash=True, logger=None)  # type: ignore[arg-type]
+    tools = CodeTools(Config(), allow_bash=True, logger=None, mask_paths=[])  # type: ignore[arg-type]
     result = await tools.execute("read", {"path": "hello.txt"}, context=ctx(ws))
     assert "backend" not in result.meta
     assert "hi" in result.value

@@ -28,7 +28,7 @@ import shutil
 import signal
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -36,6 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from portico.kernel.errors import GatewayError
 from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS
+from portico.kernel.sandbox import secret_mask_paths
 from portico.kernel.tooling import TOOL_PROVIDER_CAPABILITY, ToolResult, ToolSpec
 from portico.sdk import PluginBase
 
@@ -386,7 +387,13 @@ def _build_env(workspace: Path) -> dict[str, str]:
     return env
 
 
-async def _bash(arguments: dict[str, Any], fs: WorkspaceFS, cfg: Config) -> ToolResult:
+async def _bash(
+    arguments: dict[str, Any],
+    fs: WorkspaceFS,
+    cfg: Config,
+    mask_paths: Sequence[str],
+    optional_mask_paths: Sequence[str] = (),
+) -> ToolResult:
     root = fs.root
     command = str(arguments.get("command") or "")
     if not command.strip():
@@ -412,16 +419,22 @@ async def _bash(arguments: dict[str, Any], fs: WorkspaceFS, cfg: Config) -> Tool
                     "bash 需要 bubblewrap（bwrap）才能在 Linux 上启用沙箱；"
                     "安装 bwrap 或把 agent.bash_sandbox 设为 none（不建议）。",
                 )
-            argv = build_bwrap_argv(
-                bwrap=bwrap,
-                workspace=root,
-                command=command,
-                env=env,
-                bash=bash_bin,
-                # Docker 的嵌套 user namespace 里挂不了新 /proc；其余隔离不受影响
-                mount_proc=not in_container(),
-                allow_network=cfg.sandbox_network,
-            )
+            try:
+                argv = build_bwrap_argv(
+                    bwrap=bwrap,
+                    workspace=root,
+                    command=command,
+                    env=env,
+                    mask_paths=mask_paths,
+                    optional_mask_paths=optional_mask_paths,
+                    bash=bash_bin,
+                    # Docker 的嵌套 user namespace 里挂不了新 /proc；其余隔离不受影响
+                    mount_proc=not in_container(),
+                    allow_network=cfg.sandbox_network,
+                )
+            except ValueError as exc:
+                # 遮蔽路径缺失 = 沙箱保证不了，直接报不可用（不降级成无沙箱）。
+                raise ToolError("sandbox_unavailable", str(exc)) from exc
             sandbox = "bwrap"
     if not argv:
         argv = [bash_bin, "--noprofile", "--norc", "-c", command]
@@ -972,12 +985,18 @@ class CodeTools:
         cfg: Config,
         *,
         allow_bash: bool,
+        mask_paths: Sequence[str],
+        optional_mask_paths: Sequence[str] = (),
         logger: logging.Logger | None = None,
         backend: ZgraphBackend | None = None,
     ) -> None:
         self._cfg = cfg
         self._logger = logger
         self._backend = backend
+        # 宿主敏感路径的遮蔽清单：必须遮蔽的路径不存在时沙箱直接不可用，
+        # 不允许「不存在就跳过」——那会让遮蔽在换部署形态后静默失效。
+        self._mask_paths = list(mask_paths)
+        self._optional_mask_paths = list(optional_mask_paths)
         self._specs = _specs(cfg, allow_bash=allow_bash)
         self._timeouts = {spec.name: spec.timeout_s for spec in self._specs}
 
@@ -1009,7 +1028,9 @@ class CodeTools:
             if name == "edit":
                 return _edit(arguments, fs)
             if name == "bash":
-                return await _bash(arguments, fs, self._cfg)
+                return await _bash(
+                    arguments, fs, self._cfg, self._mask_paths, self._optional_mask_paths
+                )
             if name == "git_commit":
                 return await _git_commit(arguments, fs)
             if name == "git_push":
@@ -1077,6 +1098,25 @@ class Plugin(PluginBase):
                 "sandbox_network": bool(getattr(agent, "sandbox_network", True)),
             }
         )
+        # 宿主敏感路径的遮蔽清单：从运行期配置推导（数据目录 + 配置目录 + ~/.ssh）。
+        # 必须遮蔽的路径不存在 = 沙箱保证不了 → 不注册 bash（fail-closed），
+        # 而不是「跳过」让遮蔽静默失效。
+        kernel_config = getattr(ctx.runtime, "config", None)
+        required_masks: list[str] = []
+        optional_masks: list[str] = []
+        if kernel_config is None:
+            ctx.logger.warning("拿不到内核配置，无法推导沙箱遮蔽路径；本次不提供 bash 工具。")
+            allow_bash = False
+        else:
+            required_paths, optional_paths = secret_mask_paths(kernel_config)
+            required_masks = [str(path) for path in required_paths]
+            optional_masks = [str(path) for path in optional_paths]
+            missing = [path for path in required_masks if not Path(path).exists()]
+            if missing and allow_bash:
+                ctx.logger.warning(
+                    "沙箱要遮蔽的路径不存在：%s；本次不提供 bash 工具。", "、".join(missing)
+                )
+                allow_bash = False
         backend: ZgraphBackend | None = None
         if ctx.config.use_zgraph:
             bin_path = resolve_helper_bin(
@@ -1113,6 +1153,8 @@ class Plugin(PluginBase):
         self._provider = CodeTools(
             effective_cfg,
             allow_bash=allow_bash,
+            mask_paths=required_masks,
+            optional_mask_paths=optional_masks,
             logger=ctx.logger,
             backend=backend,
         )

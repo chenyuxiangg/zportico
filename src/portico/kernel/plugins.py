@@ -440,7 +440,7 @@ class PluginManager:
             await self._release(record, teardown=record.setup_done)
             record.state = PluginState.FAILED
             record.error = str(exc)
-            self._logger.error("插件 %s 启动失败：%s", plugin_id, exc)
+            self._logger.error("插件 %s 启动失败：%s", plugin_id, exc, exc_info=True)
             await self._events.publish(
                 "plugin.error", {"plugin_id": plugin_id, "error": str(exc), "phase": "startup"}
             )

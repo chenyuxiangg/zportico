@@ -41,7 +41,7 @@ def ws(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def tools(ws: Path) -> CodeTools:
-    return CodeTools(Config(), allow_bash=True, logger=None)  # type: ignore[arg-type]
+    return CodeTools(Config(), allow_bash=True, logger=None, mask_paths=[])  # type: ignore[arg-type]
 
 
 def ctx(ws: Path) -> dict[str, object]:
@@ -87,7 +87,7 @@ def test_approval_semantics(tools: CodeTools):
 
 
 def test_bash_can_be_disabled(tmp_path: Path):
-    tools = CodeTools(Config(enabled_tools=["read", "bash"]), allow_bash=False, logger=None)  # type: ignore[arg-type]
+    tools = CodeTools(Config(enabled_tools=["read", "bash"]), allow_bash=False, logger=None, mask_paths=[])  # type: ignore[arg-type]
     assert spec_names(tools) == ["read"]
 
 

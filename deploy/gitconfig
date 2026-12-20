@@ -1,0 +1,14 @@
+# 容器内 git 的系统配置（GIT_CONFIG_SYSTEM 指向本文件）。
+#
+# 工作区目录归服务账号（宿主上的 portico）所有，容器内的 git 却以 root 身份跑，
+# git 会以 "dubious ownership" 拒绝所有操作 —— agent 就没法提交、看历史。
+#
+# 这里写 `*` 而不是 `/workspaces/*`：git 2.39 的 safe.directory 只认字面量 `*`，
+# 路径通配符要到更晚的版本才支持（实测 2.39.5 下 `/workspaces/*` 不生效）。
+# 放行范围仅限容器可见的三个挂载点（config / data / workspaces），
+# 真正的隔离仍由容器边界与 bwrap 沙箱承担。
+[user]
+	name = ZPortico Agent
+	email = zportico-agent@localhost
+[safe]
+	directory = *

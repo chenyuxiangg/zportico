@@ -29,7 +29,7 @@ def backend() -> ZgraphBackend:
 
 @pytest.fixture
 def tools(backend: ZgraphBackend) -> CodeTools:
-    return CodeTools(Config(), allow_bash=True, backend=backend)
+    return CodeTools(Config(), allow_bash=True, backend=backend, mask_paths=[])
 
 
 @pytest.fixture

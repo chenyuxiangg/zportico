@@ -1,0 +1,27 @@
+[Unit]
+Description=ZPortico (host-native)
+After=network.target
+
+[Service]
+Type=simple
+User=portico
+Group=portico
+# 密钥与鉴权密码走环境变量（systemd 以 root 读这个文件，不必让服务账号能读）。
+# 前导的 "-" 表示文件缺失也不报错。
+EnvironmentFile=-/opt/zportico/.env
+WorkingDirectory=/opt/zportico/current
+ExecStart=/opt/zportico/current/venv/bin/portico serve -c /opt/zportico/config/portico.yaml
+Restart=on-failure
+RestartSec=5
+
+# 硬化：服务自身只读，能写的只有数据目录、配置目录与工作区。
+# bwrap 自己在内部建命名空间，不受这里的只读影响。
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+NoNewPrivileges=true
+RestrictSUIDSGID=true
+ReadWritePaths=/opt/zportico/data /opt/zportico/config /opt/zportico/artifacts /workspaces
+
+[Install]
+WantedBy=multi-user.target

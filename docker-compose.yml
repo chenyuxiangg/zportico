@@ -18,10 +18,18 @@ services:
     volumes:
       - ./config:/app/config
       - ./data:/data
-      - ./workspaces:/workspaces
+      # 工作区必须「宿主路径 == 容器路径」。会话与项目的 workspace、worktree 的
+      # gitdir 登记都存绝对路径（/workspaces/...），两边同路径才能让宿主 git
+      # 直接操作 agent 的 worktree；否则宿主 git worktree list 会把每个
+      # worktree 判成 prunable。宿主侧用 PORTICO_WORKSPACES 指向绝对路径
+      # （线上是 /workspaces），默认值 ./workspaces 只适合本地开发。
+      - ${PORTICO_WORKSPACES:-./workspaces}:/workspaces
     environment:
       TZ: Asia/Shanghai
       PORTICO_GIT_TOKEN: ${PORTICO_GIT_TOKEN:-}
+      # 工作区目录归服务账号所有时，容器内 git 以 root 身份跑会被
+      # "dubious ownership" 拒绝所有操作；这里用挂载的 gitconfig 放行。
+      GIT_CONFIG_SYSTEM: /app/config/gitconfig
     # bubblewrap 需要在容器内创建 user namespace。若宿主机/内核不允许，
     # 可把 agent.bash_sandbox 设为 none（不建议），或改用宿主机原生部署。
     security_opt:

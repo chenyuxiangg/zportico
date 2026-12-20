@@ -35,6 +35,8 @@ POST /api/v1/sessions
 约束：
 
 - 项目工作区必须在 `agent.allowed_roots` 内，且不能是 allowed root 本身；
+- 工作区路径在宿主与容器里必须**同名**（线上两边都是 `/workspaces`）：库里存的是绝对路径，
+  对不上会导致宿主 `git worktree list` 判 worktree 为 `prunable`，见 [docker.md](docker.md#工作区路径必须与宿主一致)；
 - 工作区已存在且非空时，必须是 git 仓库，否则 400；
 - 公开仓库建议直接填 HTTPS 地址；填 `git@github.com:...` 时，SSH 克隆失败会自动再尝试 HTTPS（公开仓库可成功）；
 - 大陆机房直连 GitHub 常见 30–50 KB/s（丢包把 TCP 窗口压死），32 MB 的仓库要十几分钟，

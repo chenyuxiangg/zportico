@@ -30,7 +30,7 @@ def repo(tmp_path: Path) -> Path:
 
 
 def test_spec_requires_approval() -> None:
-    tools = CodeTools(Config(), allow_bash=True)
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
     specs = {spec.name: spec for spec in tools.tools()}
     assert "git_commit" in specs
     assert specs["git_commit"].requires_approval is True
@@ -38,7 +38,7 @@ def test_spec_requires_approval() -> None:
 
 async def test_commit_plain_repo(repo: Path) -> None:
     (repo / "a.txt").write_text("changed\n")
-    tools = CodeTools(Config(), allow_bash=True)
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
     result = await tools.execute(
         "git_commit", {"message": "Add a.txt"}, context={"workspace": str(repo)}
     )
@@ -51,7 +51,7 @@ async def test_commit_in_worktree_uses_host_git(repo: Path, tmp_path: Path) -> N
     _git(repo, "worktree", "add", "-q", "-b", "ade/s1", str(tmp_path / "wt"))
     work = tmp_path / "wt"
     (work / "b.txt").write_text("from worktree\n")
-    tools = CodeTools(Config(), allow_bash=True)
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
     result = await tools.execute(
         "git_commit", {"message": "Commit from worktree"}, context={"workspace": str(work)}
     )
@@ -61,7 +61,7 @@ async def test_commit_in_worktree_uses_host_git(repo: Path, tmp_path: Path) -> N
 
 
 async def test_nothing_to_commit(repo: Path) -> None:
-    tools = CodeTools(Config(), allow_bash=True)
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
     with pytest.raises(ValueError) as excinfo:
         await tools.execute("git_commit", {"message": "empty"}, context={"workspace": str(repo)})
     assert "nothing_to_commit" in str(excinfo.value)
@@ -70,7 +70,7 @@ async def test_nothing_to_commit(repo: Path) -> None:
 async def test_not_a_repo(tmp_path: Path) -> None:
     plain = tmp_path / "plain"
     plain.mkdir()
-    tools = CodeTools(Config(), allow_bash=True)
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
     with pytest.raises(ValueError) as excinfo:
         await tools.execute("git_commit", {"message": "x"}, context={"workspace": str(plain)})
     assert "not_a_repo" in str(excinfo.value)
@@ -78,7 +78,7 @@ async def test_not_a_repo(tmp_path: Path) -> None:
 
 async def test_empty_message_rejected(repo: Path) -> None:
     (repo / "a.txt").write_text("x\n")
-    tools = CodeTools(Config(), allow_bash=True)
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
     with pytest.raises(ValueError) as excinfo:
         await tools.execute("git_commit", {"message": "   "}, context={"workspace": str(repo)})
     assert "invalid_args" in str(excinfo.value)

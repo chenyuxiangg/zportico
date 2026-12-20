@@ -11,6 +11,7 @@ import os
 import shlex
 import shutil
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -18,6 +19,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict
 
 from portico.kernel.prompt import build_prompt_plan
+from portico.kernel.sandbox import secret_mask_paths
 from portico.kernel.tooling import ToolResult, ToolSpec
 from portico.kernel.types import (
     CanonicalRequest,
@@ -56,9 +58,19 @@ class Config(BaseModel):
 class WorkflowProvider:
     plugin_id = PLUGIN_ID
 
-    def __init__(self, config: Config, runtime: Any) -> None:
+    def __init__(
+        self,
+        config: Config,
+        runtime: Any,
+        *,
+        mask_paths: Sequence[str] = (),
+        optional_mask_paths: Sequence[str] = (),
+    ) -> None:
         self._cfg = config
         self._runtime = runtime
+        # workflow 的 JS 沙箱与 tools.code 用同一套遮蔽清单。
+        self._mask_paths = list(mask_paths)
+        self._optional_mask_paths = list(optional_mask_paths)
 
     def tools(self) -> list[ToolSpec]:
         return [
@@ -211,6 +223,8 @@ class WorkflowProvider:
                     workspace=Path(workspace or "/tmp"),
                     command=f"{shlex.quote(node)} {shlex.quote(runner)}",
                     env=env,
+                    mask_paths=self._mask_paths,
+                    optional_mask_paths=self._optional_mask_paths,
                     bash="/bin/bash",
                     mount_proc=not in_container(),
                 )
@@ -281,7 +295,20 @@ class Plugin(PluginBase):
         self._provider: WorkflowProvider | None = None
 
     async def setup(self, ctx: Any) -> None:
-        self._provider = WorkflowProvider(ctx.config, ctx.runtime)
+        kernel_config = getattr(ctx.runtime, "config", None)
+        if kernel_config is None:
+            required_masks: list[str] = []
+            optional_masks: list[str] = []
+        else:
+            required_paths, optional_paths = secret_mask_paths(kernel_config)
+            required_masks = [str(path) for path in required_paths]
+            optional_masks = [str(path) for path in optional_paths]
+        self._provider = WorkflowProvider(
+            ctx.config,
+            ctx.runtime,
+            mask_paths=required_masks,
+            optional_mask_paths=optional_masks,
+        )
         ctx.capabilities.provide("tool_provider", self._provider, priority=47)
 
     async def teardown(self) -> None:

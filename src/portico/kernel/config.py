@@ -165,6 +165,10 @@ class AgentConfig(BaseModel):
     approval_mode: Literal["manual", "auto", "partition", "always"] = "manual"
     #: partition 模式白名单：命中的工具直接放行，其余一律问；支持 `mcp__*` 通配。
     auto_approve: list[str] = Field(default_factory=list)
+    #: 沙箱里额外要遮蔽的宿主路径（部署方点名，路径不存在就报沙箱不可用）。
+    #: 部署在宿主上时，data_dir 与配置文件目录由内核自动推导并遮蔽；
+    #: 这里用于补上内核不知道的敏感目录（如另一个实例的密钥目录）。
+    secret_masks: list[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -212,6 +216,9 @@ class KernelConfig(BaseModel):
 
     root: Path = Field(default_factory=repo_root)
     data_dir: Path = Path("~/.portico")
+    #: 配置文件本身的位置（load_config 填）。沙箱要靠它定位配置目录并遮蔽：
+    #: 配置目录里放着模型目录与部署参数，宿主原生部署时它不在 /app/config。
+    source_path: Path | None = None
     server: ServerConfig = Field(default_factory=ServerConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
@@ -290,6 +297,8 @@ def load_config(path: str | Path | None = None) -> KernelConfig:
     if not isinstance(raw, dict):
         raise ConfigError(f"配置文件 {path} 的顶层必须是映射")
     try:
-        return KernelConfig.model_validate(_interpolate_env(raw))
+        config = KernelConfig.model_validate(_interpolate_env(raw))
     except ValidationError as exc:
         raise ConfigError(f"配置文件 {path} 校验失败：{exc}") from exc
+    # 记住配置文件位置：沙箱要遮蔽配置目录（宿主部署时它不在 /app/config）。
+    return config.model_copy(update={"source_path": path.resolve()})
