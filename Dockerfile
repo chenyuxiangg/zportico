@@ -114,6 +114,11 @@ COPY tests ./tests
 COPY Dockerfile ./
 COPY scripts ./scripts
 COPY .github/workflows/release-image.yml ./.github/workflows/release-image.yml
+# tests/kernel/test_workspace_path_invariant.py 要读 docker-compose.yml 原文
+# （容器里的工作区挂载点固定 /workspaces、宿主侧由 PORTICO_WORKSPACES 配）。
+# 同样属于「dev 镜像 COPY 清单刻意收窄」漏掉的文件，v0.1.103 首次带这个测试
+# 发布时即因此挂掉 CI。
+COPY docker-compose.yml ./
 
 # 默认构建目标仍是精简 runtime（dev 仅供自开发/质量门使用）
 FROM runtime AS release
