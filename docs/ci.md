@@ -119,3 +119,19 @@ cd /opt/zportico
 | v0.1.40 | 3m40s | 1s | 3m13s |
 
 注意：`docker system prune` 会清掉 layer cache；mirror timer 未同步的新 tag 会回退一次慢 checkout。
+
+## dev 镜像的 COPY 清单是收窄的（2026-12-20）
+
+CI 的 pytest 跑在 `--target dev` 镜像里，而 dev 阶段的 COPY 清单刻意收窄：只复制运行时
+与测试需要的路径。**仓库根上任何被测试读到的文件一旦没进这份清单，pytest 就以
+FileNotFoundError 失败** —— 本地全绿、只有 CI 红，定位一轮要等十几分钟 CI。已经踩过两次：
+
+| 版本 | 漏掉的文件 | 谁要读它 |
+| --- | --- | --- |
+| v0.1.81 | `.github/workflows/release-image.yml` | `tests/kernel/test_version.py` |
+| v0.1.103 | `docker-compose.yml` | `tests/kernel/test_workspace_path_invariant.py` |
+
+判据：`tests/kernel/test_dev_image_test_inputs.py`。它扫出全部测试文件里「以仓库根为
+基准」的字面量路径读（按 dev ← toolchain 的阶段继承链解析 COPY 清单，只认直接指向
+仓库根的基准变量），逐条核对镜像是否带上，缺一个就在本地先红。新增测试要读仓库根下的
+文件时，**要么把文件加进 Dockerfile 的 dev 阶段，要么这条用例会在 CI 里炸**。
