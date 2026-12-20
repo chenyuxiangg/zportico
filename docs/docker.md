@@ -153,23 +153,44 @@ docker pull crpi-d990qy21vgojj2m7-vpc.cn-heyuan.personal.cr.aliyuncs.com/zyzs/zp
 VPC 端点只解析到内网地址（本环境为 `registry-vpc.cn-heyuan.aliyuncs.com`），
 必须在同地域 VPC 内使用；公网机器请用公网端点。
 
-部署参考（`ali_hy` 当前即此布局）：
+部署参考（`ali_hy` 当前即此布局，**服务已跑在宿主原生实例上**，容器只作为回滚保险停着）：
 
 ```
 /opt/zportico
-├── docker-compose.yml   # image 指向 VPC 地址 + config/data 挂载
-├── update.sh            # 转发 scripts/update-rollback.sh，需带期望版本
-├── .env                 # PORTICO_GIT_TOKEN / PORTICO_AUTH_PASSWORD / PORTICO_WORKSPACES
+├── current -> releases/0.1.103   # 软链，systemd 单元指向它
+├── releases/0.1.103/             # 版本目录：venv / plugins / dist / VERSION
+├── artifacts/0.1.103/            # CI 产出的发布包（wheel + 插件源码 + 前端产物）
+├── config/portico.yaml           # 宿主实例的配置（root 指向 current）
+├── config-container/              # 容器时代的配置，回滚到容器时用
+├── data/                         # SQLite / secrets.yaml（宿主与容器共用同一份）
+├── docker-compose.yml            # 回滚保险：image 指向 ACR + 挂载
+├── update.sh                     # 转发 scripts/update-rollback-host.sh，需带期望版本
+├── .env                          # PORTICO_GIT_TOKEN / PORTICO_AUTH_PASSWORD / PORTICO_WORKSPACES
 ├── scripts/
-│   └── update-rollback.sh  # pull → up → 健康检查 → 版本校验 → 失败回滚
-├── config/portico.yaml
-└── data/                # SQLite / secrets.yaml
+│   ├── update-rollback-host.sh   # 解产物 → 建 venv → 切软链 → 重启 → 版本核对 → 失败回滚
+│   └── build-release-artifact.sh # 打发布包（CI 在 dev 镜像里跑）
+└── toolchain/python-3.13.18/     # 独立 CPython（宿主系统 python 是 3.10，够不着）
 
-/workspaces              # agent 工作区：宿主路径 == 容器路径
-├── zportico/            # 项目仓库（含 .ade/worktrees/）
+/workspaces                       # agent 工作区：宿主路径 == 容器路径
+├── zportico/                     # 项目仓库（含 .ade/worktrees/）
 ├── zos/  rsim/
-└── sessions/sess_xxx/   # 普通对话工作区
+└── sessions/sess_xxx/            # 普通对话工作区
 ```
+
+### 回滚到容器（兜底）
+
+宿主实例起不来时的退路：容器镜像仍在 ACR，compose 挂载也还在。
+
+```bash
+systemctl stop zportico
+cd /opt/zportico && docker compose up -d    # 必须是 up -d，不是 start
+```
+
+`up -d` 会按当前 compose 重建容器（挂载已改成 `config-container`）；用 `start` 的话
+旧容器还挂着改之前的挂载，会读到宿主实例的配置而启动失败。容器接管后是 0.1.102，
+宿主实例修好后按上面的发布脚本切回来。
+
+> 别顺手 `docker compose up -d`：容器和宿主实例抢同一个 8787。
 
 ### 工作区路径必须与宿主一致
 

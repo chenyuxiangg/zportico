@@ -552,9 +552,20 @@ WantedBy=multi-user.target</pre>
         </div>
       </li>
       <li>
-        <div class="t-head"><b>第 3 步 · 切换与观察</b><span class="tag">保留回滚保险</span></div>
+        <div class="t-head"><b>第 3 步 · 切换与观察</b><span class="tag done">已完成 2026-12-20</span></div>
         <div class="t-body">
           流量切到宿主实例；compose 与 <code>:dev</code> 镜像留在原地当回滚保险，稳定一两周后再退役镜像流程。
+          <p class="t-body" style="margin-top:8px">
+            实测（ali_hy）：8787 已由 <code>zportico.service</code> 提供（0.1.103 / active 19 / failed 0），
+            容器已停止但保留；<b>回滚演练做过一轮</b>：宿主实例停下 → <code>docker compose up -d</code> 重建容器接管 8787
+            （0.1.102 正常）→ 交回宿主实例（0.1.103 正常）。
+            切换前用 sqlite backup API 留了一份库快照（<code>backup-pre-cutover/</code>，327 MB）。
+          </p>
+          <p class="t-body" style="margin-top:8px">
+            演练里踩到一个坑：回滚必须用 <code>docker compose up -d</code> 而非 <code>start</code> ——
+            旧容器还挂着切换前的挂载，会读到宿主实例的新配置；新配置里的 <code>agent.secret_masks</code>
+            是 0.1.102 不认识的字段，旧代码直接拒绝启动。
+          </p>
         </div>
       </li>
     </ol>

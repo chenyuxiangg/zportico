@@ -6,6 +6,9 @@ After=network.target
 Type=simple
 User=portico
 Group=portico
+# 密钥与鉴权密码走环境变量（systemd 以 root 读这个文件，不必让服务账号能读）。
+# 前导的 "-" 表示文件缺失也不报错。
+EnvironmentFile=-/opt/zportico/.env
 WorkingDirectory=/opt/zportico/current
 ExecStart=/opt/zportico/current/venv/bin/portico serve -c /opt/zportico/config/portico.yaml
 Restart=on-failure
