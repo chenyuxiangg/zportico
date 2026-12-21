@@ -113,6 +113,36 @@ agent:
 macOS 的 Seatbelt 由 `zgraph-tool-exec` 执行；当前随包二进制仍把 `allow_network`
 固定为 false，需要重建 helper 才会跟随 `sandbox_network`。Linux/Docker 已生效。
 
+### 按项目收紧沙箱
+
+`agent` 段是全局的。项目之间差别大时（有的仓库要装依赖、有的必须离线），
+可以在**项目级**再收一层，入口是会话栏项目行上的盾牌按钮，接口是
+`GET/PUT /projects/{id}/agent`：
+
+```json
+{"agent": {"bash_sandbox": "bwrap", "sandbox_network": false, "approval_mode": "always"}}
+```
+
+能覆盖的只有五个字段：`bash_sandbox`、`sandbox_network`、`approval_mode`、
+`auto_approve`、`secret_masks`。`allowed_roots` / `default_workspace` / 预算 /
+worktree 根这些是部署级边界，项目改不了。
+
+**默认只能更严**：项目可以把沙箱改成 `bwrap`、把网络关掉、把审批改成 `always`、
+把放行白名单收窄、把遮蔽清单加长；反过来会被 400 拒绝。要让某个项目真正放宽
+（例如全局 `bwrap`、这个项目要 `none`），部署方得显式开门：
+
+```yaml
+agent:
+  allow_project_relax: true    # 默认 false
+```
+
+没设的字段一律继承全局，读取时现算——所以之后收紧全局会立刻对所有项目生效，
+库里那些「已经比全局更松」的旧覆盖会自动退化成继承，而不是继续放宽。
+
+子 Agent（`tools.subagent`）与 workflow 用的是派生会话 id（`<会话>/subagent/<id>`），
+解析时沿 `/` 回溯到真实会话，因此派生上下文不会绕开项目边界——受限项目里派出去的
+子 Agent 一样离线、一样套沙箱。
+
 ### 联网搜索与抓取
 
 Web 能力是**宿主侧工具**（`tools.web` 插件），不依赖沙箱里的 `curl`：
@@ -408,6 +438,14 @@ ReadWritePaths=/opt/zportico/data /workspaces
 `dubious ownership` 并拒绝一切操作。容器侧用 `GIT_CONFIG_SYSTEM=/app/config/gitconfig`
 放行（配置见 `deploy/gitconfig`，注意 git 2.39 只认字面量 `*`，不认 `/workspaces/*`）；
 宿主侧 git 2.34 不支持通配符，只能逐个 `git config --system --add safe.directory <路径>`。
+
+**提交身份**：容器时代 `deploy/gitconfig` 顺带给了 `user.name/user.email`，切到宿主原生部署
+（`User=portico` + `ProtectHome=read-only`）后服务账号既没有 `~/.gitconfig` 也写不进去，
+agent 的 `git_commit` 与「合并到 main」会一律 `Author identity unknown`。内核
+`src/portico/kernel/git_identity.py` 因此做了一层兜底：`git var GIT_AUTHOR_IDENT` 判不出身份时
+才补 `GIT_AUTHOR_*/GIT_COMMITTER_*`（沿用容器时代的 `ZPortico Agent <zportico-agent@localhost>`），
+环境变量或 `git config` 已配好身份时**完全不干预**。想用真实身份提交就把
+`user.name/user.email` 写进服务账号能读到的配置（例如 `git config --system`）。
 
 **秘密遮蔽**：`tools.code` / `tools.jobs` / `tools.workflow` 的 bwrap 遮蔽清单从运行期配置推导
 （数据目录 + 配置文件目录为必须遮蔽，缺失即报沙箱不可用），不再写死 `/data`、`/app/config`；

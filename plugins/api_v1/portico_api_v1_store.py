@@ -80,6 +80,7 @@ def _session_dict(row: sqlite3.Row) -> dict[str, Any]:
 
 def _project_dict(row: sqlite3.Row) -> dict[str, Any]:
     keys = row.keys()
+    raw_agent = row["agent_json"] if "agent_json" in keys else None
     return {
         "id": row["id"],
         "name": row["name"] or "",
@@ -88,6 +89,8 @@ def _project_dict(row: sqlite3.Row) -> dict[str, Any]:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "session_count": int(row["session_count"]) if "session_count" in keys else 0,
+        # 项目级沙箱覆盖；空字典 = 完全继承全局 agent 段。
+        "agent": json.loads(raw_agent) if raw_agent else {},
     }
 
 
@@ -414,6 +417,60 @@ class SessionStore:
             " AS session_count FROM projects p ORDER BY p.created_at DESC, p.id DESC"
         ).fetchall()
         return [_project_dict(row) for row in rows]
+
+    def set_project_agent(self, project_id: str, agent: dict[str, Any]) -> dict[str, Any] | None:
+        """整体替换项目的沙箱覆盖（`{}` = 回到完全继承全局）。"""
+        if self.get_project(project_id) is None:
+            return None
+        payload = json.dumps(agent or {}, ensure_ascii=False, sort_keys=True)
+        now = utcnow_iso()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE projects SET agent_json = ?, updated_at = ? WHERE id = ?",
+                (payload if agent else None, now, project_id),
+            )
+        return self.get_project(project_id)
+
+    def project_agent(self, project_id: str) -> dict[str, Any]:
+        """只取覆盖（不算继承），给执行侧按会话解析用；未知项目返回空覆盖。"""
+        project = self.get_project(project_id)
+        if project is None:
+            return {}
+        return dict(project.get("agent") or {})
+
+    def session_project_agent(self, session_id: str) -> dict[str, Any]:
+        """会话所属项目的沙箱覆盖；普通会话（无 project_id）返回空覆盖。
+
+        每次工具调用都要问一次，所以只走一条 join 而不是 `get_project` 的
+        计数子查询——审批判定在热路径上。
+
+        **派生会话要回溯到根会话**：子 Agent 与 workflow 的子上下文用
+        `sess_x/subagent/<id>`、`sess_x/workflow/<id>` 这种派生 id，它们在
+        `sessions` 表里没有行。只按原样查会让它们拿到空覆盖 = 完全继承全局，
+        于是在受限项目里派生的子 Agent 反而比父会话更宽松——那正是沙箱要防的事。
+        这里沿 `/` 逐级回退，直到找到真实会话为止（子 Agent 里再派生子 Agent
+        也能一路回溯到根）。
+        """
+        candidate = session_id
+        while candidate:
+            row = self._conn.execute(
+                "SELECT p.agent_json AS agent_json FROM sessions s"
+                " JOIN projects p ON p.id = s.project_id WHERE s.id = ?",
+                (candidate,),
+            ).fetchone()
+            if row is not None:
+                if not row["agent_json"]:
+                    return {}
+                try:
+                    payload = json.loads(row["agent_json"])
+                except (TypeError, ValueError):
+                    return {}
+                return payload if isinstance(payload, dict) else {}
+            head, sep, _ = candidate.rpartition("/")
+            if not sep:
+                return {}
+            candidate = head
+        return {}
 
     # ---------- 消息与条目 ----------
 

@@ -47,6 +47,29 @@ POST /api/v1/sessions
 - 私有仓库需要给容器挂载 deploy key（如 `-v ./ssh:/root/.ssh:ro`），或改用带凭据的 HTTPS 地址；
 - 项目对话的 worktree 基线默认项目仓库 HEAD，可在创建会话时传 `base_ref`。
 
+## 项目级沙箱权限
+
+沙箱与审批的默认值在全局 `agent` 段（`bash_sandbox` / `sandbox_network` /
+`approval_mode` / `auto_approve` / `secret_masks`）。项目可以在这之上**再收紧一层**，
+入口是侧栏项目行右侧的盾牌按钮，接口：
+
+```bash
+GET  /api/v1/projects/{id}/agent   # 覆盖 + 全局继承值 + 最终生效值
+PUT  /api/v1/projects/{id}/agent   # {"agent": {...}}；{} = 清除覆盖
+```
+
+- 只能覆盖那五个字段；`allowed_roots`、`default_workspace`、预算、worktree 根是
+  部署级边界，项目改不了（400）；
+- **默认只能更严**：bwrap、断网、审批改成 `always`、白名单收窄、遮蔽清单加长都可以；
+  放宽（`none`、重新开网、审批改 `auto`）会被 400 拒绝，除非部署方在
+  `agent.allow_project_relax: true` 里显式开门；
+- 没设的字段继承全局，读取时现算：之后收紧全局会对所有项目立即生效，
+  库里「已经比全局更松」的旧覆盖自动退化成继承；
+- 生效范围是**这个项目下的所有会话**（含已有会话），下一轮工具调用即生效；
+  子 Agent 与 workflow 的派生上下文（`sess_x/subagent/...`、`sess_x/workflow/...`）
+  沿 `/` 回溯到父会话，用的是同一份边界——在受限项目里派子 Agent 不会变宽松；
+  详情见 [docker.md](docker.md#按项目收紧沙箱)。
+
 ```yaml
 # portico.yaml
 agent:

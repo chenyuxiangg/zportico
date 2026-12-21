@@ -28,7 +28,7 @@ import shutil
 import signal
 import sys
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -36,6 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from portico.kernel.errors import GatewayError
 from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS
+from portico.kernel.git_identity import git_identity_args
 from portico.kernel.sandbox import secret_mask_paths
 from portico.kernel.tooling import TOOL_PROVIDER_CAPABILITY, ToolResult, ToolSpec
 from portico.sdk import PluginBase
@@ -560,13 +561,19 @@ async def _git_commit(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_ASKPASS": "/bin/false",
     }
+    # 宿主原生部署下服务账号没有 ~/.gitconfig（systemd ProtectHome=read-only），
+    # 不内联补身份的话这里一律 Author identity unknown。`-c` 只在确实缺身份时
+    # 出现，且不写任何配置文件（用户仓库与 ~/.gitconfig 都不碰）。
+    identity = git_identity_args(cwd=str(root), base_env=env)
     started = time.monotonic()
-    code, out, err = await _run_host_git(root, ["add", "-A"], env=env, timeout_s=30)
+    code, out, err = await _run_host_git(
+        root, [*identity, "add", "-A"], env=env, timeout_s=30
+    )
     if code != 0:
         detail = (out + err).decode("utf-8", errors="replace").strip()
         raise ToolError("git_commit_failed", f"git add 失败：{_tail_text(detail, 500)}")
     code, stdout, stderr = await _run_host_git(
-        root, ["commit", "-m", message], env=env, timeout_s=60
+        root, [*identity, "commit", "-m", message], env=env, timeout_s=60
     )
     text = (stdout + stderr).decode("utf-8", errors="replace").strip()
     if code != 0:
@@ -989,16 +996,60 @@ class CodeTools:
         optional_mask_paths: Sequence[str] = (),
         logger: logging.Logger | None = None,
         backend: ZgraphBackend | None = None,
+        project_policy: Callable[[], Any] | None = None,
     ) -> None:
         self._cfg = cfg
         self._logger = logger
         self._backend = backend
+        #: 取项目级沙箱覆盖的解析服务（能力 `project_policy`）；拿不到 = 全继承全局。
+        self._project_policy = project_policy
         # 宿主敏感路径的遮蔽清单：必须遮蔽的路径不存在时沙箱直接不可用，
         # 不允许「不存在就跳过」——那会让遮蔽在换部署形态后静默失效。
         self._mask_paths = list(mask_paths)
         self._optional_mask_paths = list(optional_mask_paths)
         self._specs = _specs(cfg, allow_bash=allow_bash)
         self._timeouts = {spec.name: spec.timeout_s for spec in self._specs}
+
+    def _project_executor_policy(self, session_id: str) -> dict[str, Any]:
+        """会话所属项目对沙箱的收紧项；拿不到能力 / 出错都当作「没有覆盖」。"""
+        getter = self._project_policy
+        if getter is None or not session_id:
+            return {}
+        try:
+            service = getter()
+            if service is None:
+                return {}
+            return dict(service.session_executor_policy(session_id) or {})
+        except Exception as exc:  # noqa: BLE001 - 覆盖解析失败就退回全局
+            if self._logger is not None:
+                self._logger.warning("解析项目沙箱覆盖失败（%s）：%s", session_id, exc)
+            return {}
+
+    def _effective_sandbox(self, context: dict[str, Any]) -> tuple[Config, list[str]]:
+        """把「全局沙箱 + 项目收紧项」算成本次调用用的配置与遮蔽清单。
+
+        只可能有三种变化：沙箱模式更严（已被 `effective_policy` 过滤过）、
+        断网、遮蔽清单变长。`allow_bash` / 工具集合在 setup 时就定了，不按项目改。
+        """
+        policy = self._project_executor_policy(str(context.get("session_id") or ""))
+        if not policy:
+            return self._cfg, self._mask_paths
+        cfg = self._cfg
+        updates: dict[str, Any] = {}
+        mode = policy.get("bash_sandbox")
+        if mode in LINUX_SANDBOX_MODES:
+            updates["bash_sandbox"] = mode
+        network = policy.get("sandbox_network")
+        if isinstance(network, bool):
+            updates["sandbox_network"] = network
+        if updates:
+            cfg = self._cfg.model_copy(update=updates)
+        masks = list(self._mask_paths)
+        for raw in policy.get("secret_masks") or []:
+            text = str(raw)
+            if text not in masks:
+                masks.append(text)
+        return cfg, masks
 
     def tools(self) -> list[ToolSpec]:
         return list(self._specs)
@@ -1012,7 +1063,9 @@ class CodeTools:
         workspace = _ctx_workspace(ctx)
         if self._backend is not None:
             try:
-                return await self._execute_via_backend(name, arguments, workspace)
+                return await self._execute_via_backend(
+                    name, arguments, workspace, context=ctx
+                )
             except ToolError as exc:
                 raise ValueError(f"[{exc.code}] {exc.message}") from exc
         fs = WorkspaceFS(workspace)
@@ -1028,8 +1081,10 @@ class CodeTools:
             if name == "edit":
                 return _edit(arguments, fs)
             if name == "bash":
+                # 项目级覆盖可能收紧沙箱（bwrap/断网/多遮蔽）；没配就是全局值。
+                bash_cfg, mask_paths = self._effective_sandbox(ctx)
                 return await _bash(
-                    arguments, fs, self._cfg, self._mask_paths, self._optional_mask_paths
+                    arguments, fs, bash_cfg, mask_paths, self._optional_mask_paths
                 )
             if name == "git_commit":
                 return await _git_commit(arguments, fs)
@@ -1045,7 +1100,12 @@ class CodeTools:
         raise KeyError(f"未知的代码工具：{name}")
 
     async def _execute_via_backend(
-        self, name: str, arguments: dict[str, Any], workspace: str
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        workspace: str,
+        *,
+        context: dict[str, Any] | None = None,
     ) -> ToolResult:
         timeout = self._timeouts.get(name, 30.0)
         # write/edit 的 diff 由 Portico 侧计算（helper 不算 diff）：执行前后各读一次。
@@ -1057,8 +1117,21 @@ class CodeTools:
             if target.is_file():
                 with contextlib.suppress(Exception):
                     old_text = target.read_text(encoding="utf-8", errors="replace")
+        # 项目级覆盖只影响 bash 的出网：文件工具走 jail，不受网络开关影响。
+        # 非 bash 调用不查库——这条路径在每次 read/grep/write 上都会走一遍。
+        network: bool | None = None
+        if name == "bash":
+            policy = self._project_executor_policy(
+                str((context or {}).get("session_id") or "")
+            )
+            raw = policy.get("sandbox_network")
+            network = raw if isinstance(raw, bool) else None
         result = await self._backend.execute(
-            name, arguments, workspace=workspace, timeout_s=timeout
+            name,
+            arguments,
+            workspace=workspace,
+            timeout_s=timeout,
+            allow_network=network,
         )
         if name in ("write", "edit"):
             with contextlib.suppress(Exception):
@@ -1157,6 +1230,8 @@ class Plugin(PluginBase):
             optional_mask_paths=optional_masks,
             logger=ctx.logger,
             backend=backend,
+            # 项目级沙箱覆盖：现取能力（api.v1 提供），拿不到就全继承全局。
+            project_policy=lambda: ctx.capabilities.get("project_policy"),
         )
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, self._provider, priority=20)
 

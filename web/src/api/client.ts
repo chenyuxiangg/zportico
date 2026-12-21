@@ -15,6 +15,8 @@ import type {
   ProjectSyncResponse,
   ProjectsResponse,
   ProjectInstructions,
+  ProjectSandboxOverrides,
+  ProjectSandboxPolicy,
   ApiErrorBody,
   ApprovalDecision,
   CatalogResponse,
@@ -226,6 +228,17 @@ export const api = {
     request<ProjectInstructions>(`/projects/${encodeURIComponent(id)}/instructions`, {
       method: 'PUT',
       body: JSON.stringify({ text }),
+    }),
+
+  /** 项目级沙箱权限覆盖（含全局继承值与最终生效值）。 */
+  getProjectSandbox: (id: string) =>
+    request<ProjectSandboxPolicy>(`/projects/${encodeURIComponent(id)}/agent`),
+
+  /** 写入项目级沙箱覆盖；空对象 = 清除覆盖、完全继承全局。放宽会 400。 */
+  putProjectSandbox: (id: string, agent: ProjectSandboxOverrides) =>
+    request<ProjectSandboxPolicy>(`/projects/${encodeURIComponent(id)}/agent`, {
+      method: 'PUT',
+      body: JSON.stringify({ agent }),
     }),
 
   syncProject: (id: string) =>

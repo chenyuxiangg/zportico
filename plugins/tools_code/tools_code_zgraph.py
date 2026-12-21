@@ -138,8 +138,12 @@ class ZgraphBackend:
         *,
         workspace: str,
         timeout_s: float,
+        allow_network: bool | None = None,
     ) -> ToolResult:
-        """一次工具调用。`bash_timeout_ms` 按 timeout_s 换算交给 helper。"""
+        """一次工具调用。`bash_timeout_ms` 按 timeout_s 换算交给 helper。
+
+        `allow_network` 不给就用构造时的那份；项目级覆盖会按会话传更严的值。
+        """
         if self._tool_names is None:
             await self.list_tools()
         helper_name = name if name.startswith("builtin__") else f"builtin__{name}"
@@ -164,7 +168,10 @@ class ZgraphBackend:
             "allow_bash": bool(self._allow_bash and helper_name == "builtin__bash"),
             # zgraph-tool-exec 0.5.0 还不读这个字段（硬编码 deny）；协议先带上，
             # 等 helper 重建后 macOS 沙箱与 Linux 的 agent.sandbox_network 保持一致。
-            "allow_network": bool(self._allow_network and helper_name == "builtin__bash"),
+            "allow_network": bool(
+                (self._allow_network if allow_network is None else allow_network)
+                and helper_name == "builtin__bash"
+            ),
             "tool": helper_name,
             "args": tool_args,
             "bash_timeout_ms": int(timeout_s * 1000),

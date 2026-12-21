@@ -121,15 +121,31 @@ class JobProvider:
         *,
         mask_paths: Sequence[str] = (),
         optional_mask_paths: Sequence[str] = (),
+        project_policy: Any = None,
     ) -> None:
         self._cfg = config
         self._store = store
         self._data_dir = data_dir
+        #: 取项目级沙箱覆盖的解析服务（能力 `project_policy`）；拿不到 = 全继承全局。
+        self._project_policy = project_policy
         # 与 tools.code 同一套遮蔽清单：后台命令同样不能读到宿主密钥目录。
         self._mask_paths = list(mask_paths)
         self._optional_mask_paths = list(optional_mask_paths)
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._tasks: set[asyncio.Task[Any]] = set()
+
+    def _project_executor_policy(self, session_id: str) -> dict[str, Any]:
+        """会话所属项目对沙箱的收紧项；拿不到能力 / 出错都当作「没有覆盖」。"""
+        getter = self._project_policy
+        if getter is None or not session_id:
+            return {}
+        try:
+            service = getter()
+            if service is None:
+                return {}
+            return dict(service.session_executor_policy(session_id) or {})
+        except Exception:  # noqa: BLE001 - 覆盖解析失败就退回全局
+            return {}
 
     def tools(self) -> list[ToolSpec]:
         return [
@@ -214,7 +230,30 @@ class JobProvider:
             return ToolResult(value=f"job {job_id} 已终止", meta={"job_id": job_id, "status": "killed"})
         raise KeyError(f"未知 jobs 工具：{name}")
 
+    def _effective_sandbox(self, session_id: str) -> tuple[Config, list[str]]:
+        """全局沙箱 + 项目收紧项 → 本次 job 用的配置与遮蔽清单。"""
+        policy = self._project_executor_policy(session_id)
+        if not policy:
+            return self._cfg, self._mask_paths
+        updates: dict[str, Any] = {}
+        mode = policy.get("bash_sandbox")
+        # 只认 Literal 里的三个值：`model_copy(update=...)` 不重新校验，
+        # 放进来一个非法字符串就会一路传到 build_bwrap_argv。
+        if mode in ("auto", "bwrap", "none"):
+            updates["bash_sandbox"] = mode
+        network = policy.get("sandbox_network")
+        if isinstance(network, bool):
+            updates["sandbox_network"] = network
+        cfg = self._cfg.model_copy(update=updates) if updates else self._cfg
+        masks = list(self._mask_paths)
+        for raw in policy.get("secret_masks") or []:
+            text = str(raw)
+            if text not in masks:
+                masks.append(text)
+        return cfg, masks
+
     async def _start(self, session_id: str, root: Path, arguments: dict[str, Any]) -> ToolResult:
+        cfg, mask_paths = self._effective_sandbox(session_id)
         command = str(arguments.get("command") or "")
         if not command.strip():
             raise ValueError("command 不能为空")
@@ -233,33 +272,33 @@ class JobProvider:
         bash_bin = shutil.which("bash") or "/bin/bash"
         argv = [bash_bin, "--noprofile", "--norc", "-c", command]
         sandbox = "none"
-        if self._cfg.bash_sandbox != "none" and sys.platform.startswith("linux"):
+        if cfg.bash_sandbox != "none" and sys.platform.startswith("linux"):
             if find_bwrap is None or build_bwrap_argv is None:
                 bwrap = None
             else:
-                bwrap = find_bwrap(self._cfg.bwrap_bin)
+                bwrap = find_bwrap(cfg.bwrap_bin)
             if bwrap is not None:
                 argv = build_bwrap_argv(
                     bwrap=bwrap,
                     workspace=root,
                     command=command,
                     env=env,
-                    mask_paths=self._mask_paths,
+                    mask_paths=mask_paths,
                     optional_mask_paths=self._optional_mask_paths,
                     bash=bash_bin,
                     mount_proc=not in_container(),
-                    allow_network=self._cfg.sandbox_network,
+                    allow_network=cfg.sandbox_network,
                 )
                 sandbox = "bwrap"
-            elif not self._cfg.allow_unsandboxed:
+            elif not cfg.allow_unsandboxed:
                 raise ValueError(
                     "jobs 沙箱不可用（找不到 bwrap）；默认拒绝无沙箱后台命令。"
                     "如部署方明确接受风险，设置 tools.jobs.allow_unsandboxed=true。"
                 )
             else:
                 sandbox = "none-explicit"
-        elif self._cfg.bash_sandbox == "none":
-            if not self._cfg.allow_unsandboxed:
+        elif cfg.bash_sandbox == "none":
+            if not cfg.allow_unsandboxed:
                 raise ValueError(
                     "jobs bash_sandbox=none 是显式无沙箱模式；还需 allow_unsandboxed=true。"
                 )
@@ -395,8 +434,11 @@ class Plugin(PluginBase):
             Path(ctx.data_dir),
             mask_paths=required_masks,
             optional_mask_paths=optional_masks,
+            # 项目级沙箱覆盖：现取能力（api.v1 提供），拿不到就全继承全局。
+            project_policy=lambda: ctx.capabilities.get("project_policy"),
         )
         ctx.capabilities.provide("tool_provider", self._provider, priority=50)
+
     async def teardown(self) -> None:
         if self._provider is not None:
             await self._provider.teardown()

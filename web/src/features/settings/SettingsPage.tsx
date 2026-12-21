@@ -227,6 +227,7 @@ export function SettingsPage({
     autoResumeConcurrency: string
     autoResumeSelectionLimit: string
     autoApproveText: string
+    allowProjectRelax: boolean
   }>(null)
 
   const snapshot = settingsQuery.data
@@ -263,6 +264,7 @@ export function SettingsPage({
       autoResumeConcurrency: String(agent.auto_resume_concurrency ?? 2),
       autoResumeSelectionLimit: String(agent.auto_resume_selection_limit ?? 10),
       autoApproveText: agent.auto_approve.join('\n'),
+      allowProjectRelax: agent.allow_project_relax ?? false,
     })
   }, [agentQuery.data, agentDraft])
 
@@ -810,6 +812,7 @@ export function SettingsPage({
                           auto_resume_concurrency: concurrency,
                           auto_resume_selection_limit: selectionLimit,
                           auto_approve: lines(agentDraft.autoApproveText),
+                          allow_project_relax: agentDraft.allowProjectRelax,
                         })
                         await agentQuery.refetch()
                         return describe(result)
@@ -992,6 +995,20 @@ export function SettingsPage({
                           <option value="partition">partition（白名单放行）</option>
                           <option value="always">always（全问）</option>
                         </select>
+                      </label>
+                      <label className="flex items-center gap-2 pt-5 text-13 text-ink">
+                        <input
+                          type="checkbox"
+                          checked={agentDraft.allowProjectRelax}
+                          onChange={(event) =>
+                            setAgentDraft({
+                              ...agentDraft,
+                              allowProjectRelax: event.target.checked,
+                            })
+                          }
+                          className="h-4 w-4 accent-[var(--ade-accent)]"
+                        />
+                        允许项目放宽沙箱边界
                       </label>
                       <label className="flex flex-col gap-1 text-[11px] text-ink-3">
                         重启续跑

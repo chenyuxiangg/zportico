@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import Conflict, GatewayError, InvalidRequest, NotFound
+from .git_identity import git_identity_args
 
 #: 本地忽略（.git/info/exclude）：worktree 目录与 ADE 数据不进用户仓库的状态。
 LOCAL_EXCLUDES = (".ade/",)
@@ -383,7 +384,11 @@ class WorktreeService:
         target = self.current_branch(repo)
         if not self.repo_is_clean(repo):
             raise WorktreeConflict(f"主仓库有未提交的改动（{target}），先提交或暂存再合并。")
+        # --no-ff 一定会产生提交：宿主原生部署下服务账号没有 ~/.gitconfig，
+        # 不内联补身份就报 Author identity unknown。只在缺身份时才有这两个 `-c`。
+        identity = git_identity_args(cwd=str(repo), git_bin=self._git, base_env=dict(os.environ))
         self._run(
+            *identity,
             "merge",
             "--no-ff",
             branch,
@@ -466,8 +471,13 @@ class WorktreeService:
         return f"{prefix}{major}.{minor}.{patch + 1}"
 
     def create_tag(self, *, repo: Path, tag: str, message: str) -> None:
-        """在 HEAD 上创建 annotated tag（发布镜像的 CI 由 tag 触发）。"""
-        self._run("tag", "-a", tag, "-m", message, "HEAD", cwd=repo)
+        """在 HEAD 上创建 annotated tag（发布镜像的 CI 由 tag 触发）。
+
+        annotated tag 会记下打标签的人，所以同样需要身份：宿主原生部署下服务账号
+        没有 `~/.gitconfig`，不内联补就报 Committer identity unknown。
+        """
+        identity = git_identity_args(cwd=str(repo), git_bin=self._git, base_env=dict(os.environ))
+        self._run(*identity, "tag", "-a", tag, "-m", message, "HEAD", cwd=repo)
 
 
 #: 统计新文件行数时最多读这么多字节；更大的文件只按已读部分计。

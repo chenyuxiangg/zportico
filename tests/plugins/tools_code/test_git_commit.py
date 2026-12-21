@@ -82,3 +82,34 @@ async def test_empty_message_rejected(repo: Path) -> None:
     with pytest.raises(ValueError) as excinfo:
         await tools.execute("git_commit", {"message": "   "}, context={"workspace": str(repo)})
     assert "invalid_args" in str(excinfo.value)
+
+
+async def test_commit_without_any_identity_uses_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """宿主原生部署下服务账号没有 ~/.gitconfig：提交要靠兜底身份，不能 Author unknown。"""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    for name in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.delenv(name, raising=False)
+
+    work = tmp_path / "anonymous"
+    work.mkdir()
+    # 只用环境变量初始化：仓库里不写 user.name/user.email，模拟真实形态。
+    subprocess.run(["git", "init", "-q", "-b", "main", str(work)], check=True)
+    (work / "a.txt").write_text("x\n")
+
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
+    result = await tools.execute(
+        "git_commit", {"message": "No identity"}, context={"workspace": str(work)}
+    )
+    assert result.meta["sha"]
+    assert _git(work, "log", "-1", "--format=%an <%ae>").strip() == (
+        "ZPortico Agent <zportico-agent@localhost>"
+    )
+    # 身份是 `-c` 一次性传的：HOME 与仓库配置里都不该留下作者信息。
+    assert list(home.iterdir()) == [], f"不该写 ~/.gitconfig：{list(home.iterdir())}"
+    assert "user.name" not in _git(work, "config", "--local", "--list")
