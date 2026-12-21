@@ -23,9 +23,11 @@ import difflib
 import fnmatch
 import logging
 import os
+import pwd
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -36,8 +38,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from portico.kernel.errors import GatewayError
 from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS
-from portico.kernel.git_identity import git_identity_args
+from portico.kernel.git_identity import DEFAULT_EMAIL, DEFAULT_NAME, git_identity_args
 from portico.kernel.sandbox import secret_mask_paths
+from portico.kernel.sandbox_policy import path_policy
 from portico.kernel.tooling import TOOL_PROVIDER_CAPABILITY, ToolResult, ToolSpec
 from portico.sdk import PluginBase
 
@@ -428,6 +431,9 @@ async def _bash(
                     env=env,
                     mask_paths=mask_paths,
                     optional_mask_paths=optional_mask_paths,
+                    # 项目级额外授权可写的目录：与文件工具的围栏保持一致，
+                    # 否则「read 能看、bash 里 cat 不到」会自相矛盾。
+                    extra_write_roots=fs.extra_write_roots,
                     bash=bash_bin,
                     # Docker 的嵌套 user namespace 里挂不了新 /proc；其余隔离不受影响
                     mount_proc=not in_container(),
@@ -523,6 +529,63 @@ def _github_https_push_url(remote_url: str) -> str | None:
     return None
 
 
+def _github_ssh_url(remote_url: str) -> str | None:
+    """认出「本来就是 GitHub SSH 地址」的远端；不是则返回 None。
+
+    与 `_github_https_push_url` 互逆：远端既然已经是 SSH 形式、这台机器上又配了
+    专用私钥，就直接走 SSH 推 —— 不改写地址、不需要令牌，密钥本身也不会出现在
+    URL 或进程参数里（比塞令牌更干净）。
+    """
+    value = remote_url.strip()
+    if re.match(r"^git@github\.com:[^/]+/[^/]+?(?:\.git)?$", value):
+        return value
+    if re.match(r"^ssh://git@github\.com/[^/]+/[^/]+?(?:\.git)?$", value):
+        return value
+    return None
+
+
+def _ssh_identity_available(host: str, *, env: dict[str, str]) -> bool:
+    """宿主上有没有一把能用的 SSH 私钥（只读本地文件，不联网）。
+
+    用 `ssh -G <host>` 让 ssh 自己算出 identityfile 列表（读的是 ~/.ssh/config 里
+    的 Host 段），再逐个看文件在不在 —— 这样判断的就是 ssh 真正会用的那把钥匙，
+    不用自己解析 ssh 配置、也不用猜默认文件名。
+
+    `~` 的展开必须跟 ssh 一致：OpenSSH 用 passwd 里的 home，不是 $HOME
+    （systemd 单元里 ProtectHome=read-only，换账号跑 ssh 时两者可能不是同一个目录）。
+
+    ssh 不在、读不到配置、没找到私钥，都算「没有可用身份」。
+    """
+    try:
+        proc = subprocess.run(
+            ["ssh", "-G", host],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    try:
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        home = Path.home()
+    for line in proc.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        if key.strip() != "identityfile":
+            continue
+        raw = value.strip().strip('"')
+        if raw == "~":
+            raw = str(home)
+        elif raw.startswith("~/"):
+            raw = str(home / raw[2:])
+        if Path(raw).is_file():
+            return True
+    return False
+
+
 async def _run_host_git(
     root: Path, args: list[str], *, env: dict[str, str], timeout_s: float
 ) -> tuple[int, bytes, bytes]:
@@ -546,6 +609,11 @@ async def _run_host_git(
     return proc.returncode or 0, stdout, stderr
 
 
+#: 部署漏配 git 身份时的兜底署名，与 `deploy/gitconfig` 及 kernel 里的默认值一致。
+_FALLBACK_GIT_NAME = DEFAULT_NAME
+_FALLBACK_GIT_EMAIL = DEFAULT_EMAIL
+
+
 async def _git_commit(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
     """在宿主进程提交当前工作区；沙箱里不碰 `.git`（worktree 的 gitdir 在只读区）。"""
     root = fs.root
@@ -565,6 +633,8 @@ async def _git_commit(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
     # 不内联补身份的话这里一律 Author identity unknown。`-c` 只在确实缺身份时
     # 出现，且不写任何配置文件（用户仓库与 ~/.gitconfig 都不碰）。
     identity = git_identity_args(cwd=str(root), base_env=env)
+    # 用了兜底身份就在结果里标出来，便于审计「这次提交是谁签的」。
+    identity_fallback = bool(identity)
     started = time.monotonic()
     code, out, err = await _run_host_git(
         root, [*identity, "add", "-A"], env=env, timeout_s=30
@@ -587,9 +657,18 @@ async def _git_commit(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
     summary = text or "（无输出）"
     if sha:
         summary += f"\n[commit {sha}]"
+    if identity_fallback:
+        summary += (
+            f"\n[提交身份 {_FALLBACK_GIT_NAME} <{_FALLBACK_GIT_EMAIL}>："
+            "部署未配置 git 身份，已用兜底署名]"
+        )
     return ToolResult(
         value=summary,
-        meta={"sha": sha, "duration_ms": duration_ms},
+        meta={
+            "sha": sha,
+            "duration_ms": duration_ms,
+            "identity_fallback": identity_fallback,
+        },
     )
 
 
@@ -601,7 +680,18 @@ def _tail_text(text: str, limit: int) -> str:
 
 
 async def _git_push(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
-    """把当前分支推到远端；只在宿主进程执行，令牌来自 PORTICO_GIT_TOKEN。"""
+    """把当前分支推到远端；只在宿主进程执行。
+
+    凭据两条路，按远端形态选：
+
+    - 远端是 GitHub 的 SSH 地址、且这台机器上配了可用的 SSH 私钥 → 直接走 SSH
+      推（密钥在 `~/.ssh`，不落 URL、不落进程参数，也不需要令牌）；
+    - 否则（远端是 HTTPS，或这台机器没有可用密钥）→ 走 HTTPS + `PORTICO_GIT_TOKEN`
+      令牌，令牌放在 HTTP header 里而不是 URL 里。
+
+    选了 SSH 但推送失败（多半是密钥没在 GitHub 那边授权）时，只要令牌还在就自动
+    回退一次 HTTPS：不能让一把没配好的钥匙把 agent 的推送能力整个卡死。
+    """
     root = fs.root
     if not (root / ".git").exists():
         raise ToolError("not_a_repo", "当前工作区不是 git 仓库，无法推送。")
@@ -636,8 +726,15 @@ async def _git_push(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
     if code != 0:
         raise ToolError("git_push_failed", f"没有配置远端 {remote}：{err.decode(errors='replace')[-300:]}")
     remote_url = out.decode(errors="replace").strip()
-    push_url = _github_https_push_url(remote_url)
-    target = push_url or remote_url
+    ssh_target = _github_ssh_url(remote_url)
+    use_ssh = ssh_target is not None and await asyncio.to_thread(
+        _ssh_identity_available, "github.com", env=base_env
+    )
+    if use_ssh:
+        target = ssh_target
+    else:
+        push_url = _github_https_push_url(remote_url)
+        target = push_url or remote_url
     if target.startswith(("http://", "https://")) and not re.fullmatch(
         r"https://github\.com/[^/]+/[^/]+(?:\.git)?", target
     ):
@@ -662,6 +759,30 @@ async def _git_push(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
         env=env,
         timeout_s=180.0,
     )
+    # 这次推送实际走的凭据：ssh（专用密钥）/ token（PAT）。
+    credential = "token" if target.startswith(("http://", "https://")) else "ssh"
+    fallback_note = ""
+    if use_ssh and code != 0 and token:
+        # SSH 推不动但令牌还在：退回 HTTPS 再推一次，别让一把没授权的钥匙卡死推送。
+        fallback_target = _github_https_push_url(remote_url) or remote_url
+        auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        fallback_env = dict(base_env)
+        fallback_env["GIT_CONFIG_COUNT"] = "1"
+        fallback_env["GIT_CONFIG_KEY_0"] = "http.extraHeader"
+        fallback_env["GIT_CONFIG_VALUE_0"] = f"Authorization: Basic {auth}"
+        retry_code, retry_out, retry_err = await _run_host_git(
+            root,
+            ["push", fallback_target, f"HEAD:refs/heads/{branch}"],
+            env=fallback_env,
+            timeout_s=180.0,
+        )
+        if retry_code == 0:
+            code, stdout, stderr = retry_code, retry_out, retry_err
+            credential = "token"
+            fallback_note = "\n[SSH 推送失败，已自动改用 HTTPS + 令牌重试并成功]"
+        else:
+            note = "\n[SSH 推送失败，改用 HTTPS + 令牌重试也失败]\n".encode()
+            stderr = stderr + note + retry_err
     duration_ms = int((time.monotonic() - started) * 1000)
     sections: list[str] = []
     if stdout:
@@ -670,6 +791,7 @@ async def _git_push(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
         sections.append("[stderr]\n" + _head_tail(stderr).decode("utf-8", errors="replace"))
     summary = "\n".join(sections) if sections else "（无输出）"
     summary += f"\n[exit code: {code}]"
+    summary += fallback_note
     return ToolResult(
         value=summary,
         meta={
@@ -677,6 +799,7 @@ async def _git_push(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
             "branch": branch,
             "exit_code": code,
             "duration_ms": duration_ms,
+            "credential": credential,
         },
     )
 
@@ -748,7 +871,10 @@ async def _git_sync(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
             meta={"branch": branch, "base": base, "up_to_date": True},
         )
 
-    code, out, err = await git("merge", "--no-edit", base, timeout=180.0)
+    # 合并可能生成一个 merge commit —— 同样要提交身份，否则宿主漏配身份时同步会卡住。
+    identity = git_identity_args(cwd=str(root), base_env=env)
+    identity_fallback = bool(identity)
+    code, out, err = await git(*identity, "merge", "--no-edit", base, timeout=180.0)
     if code != 0:
         with contextlib.suppress(Exception):
             await git("merge", "--abort", timeout=30.0)
@@ -768,7 +894,13 @@ async def _git_sync(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
             f"HEAD {head}\n"
             f"{detail[-2000:]}"
         ),
-        meta={"branch": branch, "base": base, "head": head, "up_to_date": False},
+        meta={
+            "branch": branch,
+            "base": base,
+            "head": head,
+            "up_to_date": False,
+            "identity_fallback": identity_fallback,
+        },
     )
 
 
@@ -1025,6 +1157,36 @@ class CodeTools:
                 self._logger.warning("解析项目沙箱覆盖失败（%s）：%s", session_id, exc)
             return {}
 
+    def _project_path_policy(self, session_id: str) -> dict[str, Any]:
+        """会话所属项目额外授权的目录（只读 / 可写）；拿不到就当没有。"""
+        getter = self._project_policy
+        if getter is None or not session_id:
+            return {}
+        try:
+            service = getter()
+            if service is None:
+                return {}
+            policy = service.session_policy(session_id) or {}
+            return path_policy(policy)
+        except Exception as exc:  # noqa: BLE001 - 覆盖解析失败就退回「只有工作区」
+            if self._logger is not None:
+                self._logger.warning("解析项目可访问目录失败（%s）：%s", session_id, exc)
+            return {}
+
+    def _workspace_fs(self, context: dict[str, Any], workspace: str) -> WorkspaceFS:
+        """按会话项目算出围栏：工作区 + 项目额外授权的只读/可写根。
+
+        失败一律退回「只有工作区」——授权信息读不出来时收紧，绝不放宽。
+        """
+        policy = self._project_path_policy(str(context.get("session_id") or ""))
+        if not policy:
+            return WorkspaceFS(workspace)
+        return WorkspaceFS(
+            workspace,
+            extra_read=policy.get("extra_read_roots") or (),
+            extra_write=policy.get("extra_write_roots") or (),
+        )
+
     def _effective_sandbox(self, context: dict[str, Any]) -> tuple[Config, list[str]]:
         """把「全局沙箱 + 项目收紧项」算成本次调用用的配置与遮蔽清单。
 
@@ -1068,7 +1230,8 @@ class CodeTools:
                 )
             except ToolError as exc:
                 raise ValueError(f"[{exc.code}] {exc.message}") from exc
-        fs = WorkspaceFS(workspace)
+        # 项目级「可访问目录」：围栏是「工作区 + 项目额外授权的根」，其余规则不变。
+        fs = self._workspace_fs(ctx, workspace)
         try:
             if name == "read":
                 return _read(arguments, fs)
@@ -1111,19 +1274,18 @@ class CodeTools:
         # write/edit 的 diff 由 Portico 侧计算（helper 不算 diff）：执行前后各读一次。
         old_text: str | None = None
         rel = str(arguments.get("path") or "")
-        fs = WorkspaceFS(workspace)
+        fs = self._workspace_fs(context or {}, workspace)
         if name in ("write", "edit"):
             target = fs.resolve(rel)
             if target.is_file():
                 with contextlib.suppress(Exception):
                     old_text = target.read_text(encoding="utf-8", errors="replace")
         # 项目级覆盖只影响 bash 的出网：文件工具走 jail，不受网络开关影响。
-        # 非 bash 调用不查库——这条路径在每次 read/grep/write 上都会走一遍。
+        # 额外授权目录则相反——只有文件工具用它，bash 另走沙箱挂载（见 _bash）。
         network: bool | None = None
+        session_id = str((context or {}).get("session_id") or "")
         if name == "bash":
-            policy = self._project_executor_policy(
-                str((context or {}).get("session_id") or "")
-            )
+            policy = self._project_executor_policy(session_id)
             raw = policy.get("sandbox_network")
             network = raw if isinstance(raw, bool) else None
         result = await self._backend.execute(
@@ -1132,6 +1294,8 @@ class CodeTools:
             workspace=workspace,
             timeout_s=timeout,
             allow_network=network,
+            allow_paths=fs.extra_roots if name != "bash" else (),
+            allow_write_paths=fs.extra_write_roots if name != "bash" else (),
         )
         if name in ("write", "edit"):
             with contextlib.suppress(Exception):

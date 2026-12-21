@@ -35,6 +35,7 @@ from portico.kernel.tooling import (
     TOOL_PROVIDER_CAPABILITY,
     TOOL_RUNTIME_CAPABILITY,
     ApprovalDecision,
+    HumanInput,
     ToolApproval,
     ToolCall,
     ToolDecision,
@@ -49,9 +50,13 @@ from portico.sdk import PluginBase
 
 LOGGER = logging.getLogger("portico.plugin.tool.runtime")
 
+#: 提问通道的内置工具名。它走的是「等答案」而不是「等许可」，所以在判定里单开一路。
+ASK_USER_TOOL = "ask_user"
 #: 挂起的调用被新消息顶掉（悬空收口）时回填给模型的话。
 EXPIRED_REASON = "这次工具调用没有等到确认就被新的消息顶掉了，已取消。"
 DENIED_REASON = "用户拒绝了这次工具调用。"
+#: 提问通道里没人能回答时（子 Agent 没有人工入口）回填给模型的话。
+NO_ANSWER_REASON = "这条提问没有人能回答（子 Agent 没有人工确认入口），已取消。"
 #: 内置读文件工具的工作区（相对 data_dir，与清单里的 `fs.read:workspace` 对应）。
 WORKSPACE_DIR = Path("workspace")
 
@@ -95,8 +100,8 @@ class Config(BaseModel):
     default_timeout_s: float = 30.0
     #: 回灌给模型的输出上限。
     max_output_chars: int = 20000
-    #: 启用哪些内置工具（`now` / `echo` / `read_text_file`）。
-    enabled_builtin: list[str] = ["now", "echo", "read_text_file"]
+    #: 启用哪些内置工具（`now` / `echo` / `read_text_file` / `ask_user`）。
+    enabled_builtin: list[str] = ["now", "echo", "read_text_file", "ask_user"]
 
 
 # ---------- 内置工具 ----------
@@ -133,6 +138,28 @@ _BUILTIN_SPECS: dict[str, dict[str, Any]] = {
         },
         "requires_approval": True,
     },
+    "ask_user": {
+        "description": (
+            "向用户提一个问题并等回答：可以给几个选项让用户点选，也可以只收自由文本。"
+            "适合需要用户拍板或补充信息时用（选一个方案、确认改哪个文件）。"
+            "答案会作为工具结果回给你。它问的是「你想要什么」，"
+            "不要用它问「要不要执行」这种自己能定的事。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "要问的问题（正文）"},
+                "options": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选的候选项，用户点选其一；不给就是自由文本回答",
+                },
+            },
+            "required": ["question"],
+            "additionalProperties": False,
+        },
+        "requires_approval": False,
+    },
 }
 
 
@@ -153,7 +180,6 @@ class BuiltinTools:
         ]
 
     async def execute(self, name: str, arguments: dict[str, Any], *, context: Any = None) -> Any:
-        del context
         if name == "now":
             now = datetime.now().astimezone()
             return {"iso": now.isoformat(), "weekday": now.strftime("%A")}
@@ -161,7 +187,23 @@ class BuiltinTools:
             return {"text": arguments.get("text", "")}
         if name == "read_text_file":
             return self._read_workspace_file(str(arguments.get("path") or ""))
+        if name == "ask_user":
+            return self._ask_user(arguments, context)
         raise KeyError(f"未知的内置工具：{name}")
+
+    def _ask_user(self, arguments: dict[str, Any], context: Any) -> dict[str, Any]:
+        """提问的结果：把用户的答案原样带回给模型。
+
+        答案由运行时注入（`human_answer`）：这条工具第一次执行时是「挂起等回答」，
+        用户答完后恢复执行，运行时才拿得到答案。
+        """
+        question = str(arguments.get("question") or "").strip()
+        if not question:
+            raise ValueError("question 不能为空")
+        answer = (context or {}).get("human_answer")
+        if answer is None:
+            raise ValueError("这条提问还没有拿到答案。")
+        return {"question": question, "answer": str(answer)}
 
     def _read_workspace_file(self, raw: str) -> dict[str, Any]:
         """读工作区里的文件。
@@ -280,6 +322,110 @@ class ApprovalStore:
             )
 
 
+class HumanInputStore:
+    """待用户回答的问题记录。与审批分表：问的是「你选哪个」，不是「准不准执行」。"""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    def _row(self, row: sqlite3.Row) -> HumanInput:
+        return HumanInput(
+            input_id=row["input_id"],
+            call_id=row["call_id"],
+            session_id=row["session_id"],
+            request_id=row["request_id"],
+            name=row["name"],
+            question=row["question"],
+            options=json.loads(row["options_json"] or "[]"),
+            status=row["status"],
+            answer=row["answer"],
+            created_at=row["created_at"],
+            decided_at=row["decided_at"],
+        )
+
+    def get(self, input_id: str) -> HumanInput | None:
+        row = self._conn.execute(
+            "SELECT * FROM human_inputs WHERE input_id = ?", (input_id,)
+        ).fetchone()
+        return self._row(row) if row is not None else None
+
+    def get_by_call(self, call_id: str) -> HumanInput | None:
+        row = self._conn.execute(
+            "SELECT * FROM human_inputs WHERE call_id = ? ORDER BY created_at DESC LIMIT 1",
+            (call_id,),
+        ).fetchone()
+        return self._row(row) if row is not None else None
+
+    def create(
+        self,
+        *,
+        call_id: str,
+        session_id: str,
+        request_id: str,
+        name: str,
+        question: str,
+        options: list[str],
+        input_id: str,
+    ) -> HumanInput:
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO human_inputs"
+                " (input_id, call_id, session_id, request_id, name, question, options_json,"
+                "  status, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                (
+                    input_id,
+                    call_id,
+                    session_id,
+                    request_id,
+                    name,
+                    question,
+                    json.dumps(options, ensure_ascii=False),
+                    utcnow_iso(),
+                ),
+            )
+        found = self.get(input_id)
+        if found is None:  # pragma: no cover - INSERT OR IGNORE 不会走到
+            raise RuntimeError("提问记录写入失败")
+        return found
+
+    def set_status(
+        self, input_id: str, *, status: str, answer: str | None = None
+    ) -> HumanInput | None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE human_inputs SET status = ?, answer = ?, decided_at = ? WHERE input_id = ?",
+                (status, answer, utcnow_iso(), input_id),
+            )
+        return self.get(input_id)
+
+    def list(
+        self, *, session_id: str, status: str | None = None, limit: int = 100
+    ) -> list[HumanInput]:
+        sql = "SELECT * FROM human_inputs WHERE session_id = ?"
+        params: list[Any] = [session_id]
+        if status:
+            sql += " AND status = ?"
+            params.append(status)
+        sql += " ORDER BY created_at ASC LIMIT ?"
+        params.append(limit)
+        return [self._row(row) for row in self._conn.execute(sql, params).fetchall()]
+
+    def list_all(self, *, status: str | None = None, limit: int = 100) -> list[HumanInput]:
+        sql = "SELECT * FROM human_inputs"
+        params: list[Any] = []
+        if status:
+            sql += " WHERE status = ?"
+            params.append(status)
+        sql += " ORDER BY created_at ASC LIMIT ?"
+        params.append(limit)
+        return [self._row(row) for row in self._conn.execute(sql, params).fetchall()]
+
+    def delete_for_session(self, session_id: str) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM human_inputs WHERE session_id = ?", (session_id,))
+
+
 # ---------- 运行时 ----------
 
 
@@ -295,6 +441,8 @@ class ToolRuntime:
         agent_config: Callable[[], Any] | None = None,
         project_policy: Callable[[], Any] | None = None,
         on_approval: Callable[[str, ToolApproval], None] | None = None,
+        human_store: HumanInputStore | None = None,
+        on_human_input: Callable[[str, HumanInput], None] | None = None,
     ) -> None:
         self._cfg = config
         self._caps = capabilities
@@ -308,6 +456,9 @@ class ToolRuntime:
         #: `asked` / `decided`。api_v1 用它把审批写进会话日志（判据 9 的成对审计）。
         #: 同步调用，实现方不得 await；抛异常也不能影响审批本身。
         self._on_approval = on_approval
+        #: 提问通道的存储与观察者：与审批分开，语义也不同（等答案 ≠ 等许可）。
+        self._human_store = human_store
+        self._on_human_input = on_human_input
 
     def _announce(self, kind: str, approval: ToolApproval | None) -> None:
         """通知审批状态变化；观察者出错只记日志，不影响审批语义。"""
@@ -318,6 +469,16 @@ class ToolRuntime:
             hook(kind, approval)
         except Exception as exc:  # noqa: BLE001 - 审计失败不能反过来搞坏审批
             LOGGER.warning("审批事件通知失败（%s/%s）：%s", kind, approval.call_id, exc)
+
+    def _announce_human_input(self, kind: str, record: HumanInput | None) -> None:
+        """通知提问状态变化；观察者出错只记日志，不影响提问本身。"""
+        hook = self._on_human_input
+        if hook is None or record is None:
+            return
+        try:
+            hook(kind, record)
+        except Exception as exc:  # noqa: BLE001 - 审计失败不能反过来搞坏提问
+            LOGGER.warning("提问事件通知失败（%s/%s）：%s", kind, record.call_id, exc)
 
     def _approval_policy(self, session_id: str = "") -> tuple[str, list[str]]:
         """审批策略：项目覆盖 > agent 段当前值 > 插件配置。
@@ -427,6 +588,9 @@ class ToolRuntime:
         if spec is None:
             return ToolDecision(action="passthrough", reason=f"工具 {call.name} 未在网关注册")
 
+        if spec.name == ASK_USER_TOOL:
+            return self._decide_human_input(call, session_id=session_id, request_id=request_id)
+
         if not self._needs_approval(spec, session_id, requested_approval):
             # 用户之前对本工具选了「本会话始终允许」时，后续并行调用直接执行；
             # 但旧的 pending approval 记录必须同步关闭，否则界面/轨迹会一直挂着。
@@ -465,6 +629,101 @@ class ToolRuntime:
 
     def has_grant(self, session_id: str, tool_name: str) -> bool:
         return self._store.has_grant(session_id, tool_name)
+
+    # ----- 提问通道 -----
+
+    def _decide_human_input(
+        self, call: ToolCall, *, session_id: str, request_id: str
+    ) -> ToolDecision:
+        """提问通道：等一个**答案**，而不是等「准不准执行」。
+
+        第一次判定时建一条 pending 记录并挂起；用户回答后恢复执行，这次判定看到
+        记录已是 answered，就放行执行，答案由 execute 注入给工具。
+        """
+        store = self._human_store
+        if store is None:  # pragma: no cover - 插件装配时一定会建
+            return ToolDecision(action="execute", reason="提问通道不可用")
+        record = store.get_by_call(call.call_id)
+        if record is not None:
+            if record.status == "answered":
+                return ToolDecision(
+                    action="execute", reason="用户已回答", human_input=record
+                )
+            return ToolDecision(
+                action="execute", reason=f"提问已{record.status}", human_input=record
+            )
+        question = str(call.arguments.get("question") or "").strip()
+        if not question:
+            # 问题本身是空的：让 execute 去报参数错，不要挂起等一个不会来的答案。
+            return ToolDecision(action="execute", reason="question 为空")
+        options = [str(item) for item in (call.arguments.get("options") or []) if str(item).strip()]
+        record = store.create(
+            call_id=call.call_id,
+            session_id=session_id,
+            request_id=request_id,
+            name=call.name,
+            question=question,
+            options=options,
+            input_id=f"hi_{call.call_id}",
+        )
+        self._announce_human_input("asked", record)
+        return ToolDecision(action="suspend", reason="等用户回答", human_input=record)
+
+    def answer_human_input(self, input_id: str, *, session_id: str, answer: str) -> HumanInput:
+        """记录用户的答案。同一个答案重复提交是幂等的，改成别的答案则冲突。"""
+        store = self._human_store
+        if store is None:
+            raise NotFound("提问通道不可用")
+        record = store.get(input_id)
+        if record is None or record.session_id != session_id:
+            raise NotFound(f"未知的提问：{input_id}")
+        if record.status == "answered":
+            if record.answer == answer:
+                return record
+            raise Conflict(f"提问 {input_id} 已回答（{record.answer}），不能改成 {answer}")
+        if record.status != "pending":
+            raise Conflict(f"提问 {input_id} 已处理（{record.status}），不能改答案")
+        updated = store.set_status(input_id, status="answered", answer=answer)
+        self._announce_human_input("decided", updated)
+        return updated  # type: ignore[return-value]
+
+    def deny_human_input(self, call_id: str, *, session_id: str) -> None:
+        """没有人能回答这条提问时（子 Agent 没有人工入口），把它收成 denied。"""
+        store = self._human_store
+        if store is None:
+            return
+        record = store.get_by_call(call_id)
+        if record is None or record.session_id != session_id:
+            return
+        if record.status != "pending":
+            return
+        updated = store.set_status(record.input_id, status="denied", answer=None)
+        self._announce_human_input("decided", updated)
+
+    def list_human_inputs(
+        self, *, session_id: str, status: str | None = None
+    ) -> list[HumanInput]:
+        store = self._human_store
+        if store is None:
+            return []
+        return store.list(session_id=session_id, status=status)
+
+    def list_all_human_inputs(self, *, status: str | None = None) -> list[HumanInput]:
+        store = self._human_store
+        if store is None:
+            return []
+        return store.list_all(status=status)
+
+    def resume_call(self, call_id: str, *, session_id: str, decision: str) -> None:
+        """恢复一个挂起的调用：审批走审批表，提问走提问表。"""
+        store = self._human_store
+        if store is not None:
+            record = store.get_by_call(call_id)
+            if record is not None:
+                if record.status != "answered":
+                    raise InvalidRequest(f"提问 {record.input_id} 还没有回答")
+                return
+        self.decide_approval(call_id, session_id=session_id, decision=decision)  # type: ignore[arg-type]
 
     # ----- 执行 -----
 
@@ -558,6 +817,38 @@ class ToolRuntime:
             if block is not None:
                 return block
 
+        # 提问通道：没拿到答案就不能「执行」——否则模型会拿到一条空结果，
+        # 以为用户没理它，然后自己瞎猜一个答案。
+        human_answer: str | None = None
+        if spec.name == ASK_USER_TOOL:
+            record = self._human_store.get_by_call(call.call_id) if self._human_store else None
+            if record is None:
+                return ToolOutcome(
+                    call_id=call.call_id,
+                    name=call.name,
+                    status="denied",
+                    output="找不到这次提问的记录，无法确认用户是否已经回答。",
+                    error=ToolFailure(
+                        name=call.name,
+                        code="APPROVAL_UNAVAILABLE",
+                        reason="找不到这次提问的记录。",
+                    ),
+                )
+            if record.status != "answered":
+                reason = (
+                    NO_ANSWER_REASON if record.status == "denied" else EXPIRED_REASON
+                )
+                return ToolOutcome(
+                    call_id=call.call_id,
+                    name=call.name,
+                    status="denied",
+                    output=reason,
+                    error=ToolFailure(
+                        name=call.name, code="APPROVAL_UNAVAILABLE", reason=reason
+                    ),
+                )
+            human_answer = record.answer or ""
+
         errors = validate_arguments(spec.parameters, call.arguments)
         if errors:
             detail = "；".join(errors)
@@ -582,6 +873,8 @@ class ToolRuntime:
         started = time.monotonic()
         timeout = spec.timeout_s if spec.timeout_s > 0 else self._cfg.default_timeout_s
         call_context = dict(context) if context else {"session_id": session_id}
+        if human_answer is not None:
+            call_context["human_answer"] = human_answer
         try:
             raw = await asyncio.wait_for(
                 provider.execute(call.name, call.arguments, context=call_context),
@@ -732,6 +1025,8 @@ class Plugin(PluginBase):
             config=effective,
             capabilities=ctx.capabilities,
             store=ApprovalStore(conn),
+            # 提问通道：与审批分表分事件，语义不同（等答案 ≠ 等许可）。
+            human_store=HumanInputStore(conn),
             # 设置页/输入框切换审批模式只改 agent 段，不会重载本插件；
             # 判定时现读，避免「选了全放行仍弹审批卡」。
             agent_config=lambda: getattr(
@@ -742,8 +1037,26 @@ class Plugin(PluginBase):
             # 审批状态变化要能进会话日志（判据 9 的成对审计）：事件总线在这里
             # 拿到，运行时本身不依赖内核事件类型。
             on_approval=self._publish_approval,
+            on_human_input=self._publish_human_input,
         )
         ctx.capabilities.provide(TOOL_RUNTIME_CAPABILITY, self._runtime, priority=10)
+
+    def _publish_human_input(self, kind: str, record: Any) -> None:
+        """把提问状态变化交给观察者（api_v1 写进会话日志）。
+
+        与审批同一个钩子、不同事件名：审计侧据此写 `question/asked` 与
+        `question/decided` 两条成对记录，审批的配对不受影响。
+        """
+        ctx = self._ctx
+        handler = None
+        if ctx is not None:
+            registry = getattr(getattr(ctx, "runtime", None), "approval_audit", None)
+            if registry is not None:
+                handler = registry
+        if handler is None:
+            return
+        event_name = "tool.human_input_asked" if kind == "asked" else "human_input.decided"
+        handler(event_name, record)
 
     def _publish_approval(self, kind: str, approval: Any) -> None:
         """把审批状态变化交给观察者（api_v1 负责写进会话日志，判据 9）。
@@ -777,4 +1090,11 @@ class Plugin(PluginBase):
             self._conn = None
 
 
-__all__ = ["ApprovalStore", "BuiltinTools", "Config", "Plugin", "ToolRuntime"]
+__all__ = [
+    "ApprovalStore",
+    "BuiltinTools",
+    "Config",
+    "HumanInputStore",
+    "Plugin",
+    "ToolRuntime",
+]

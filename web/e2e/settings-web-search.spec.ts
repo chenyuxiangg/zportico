@@ -4,7 +4,7 @@ import { login } from './helpers'
 
 test('设置 → Web 搜索：能看到当前生效后端，切换后端并保存', async ({ page }) => {
   await login(page)
-  await page.getByRole('button', { name: '设置' }).first().click()
+  await page.getByRole('button', { name: '设置', exact: true }).first().click()
   await page.getByRole('button', { name: 'Web 搜索' }).click()
 
   await expect(page.getByText('当前生效：')).toBeVisible()

@@ -22,6 +22,7 @@ from portico.kernel.sandbox_policy import (
     effective_policy,
     executor_policy,
     inherited_values,
+    path_policy,
     policy_from_payload,
     resolved_values,
     validate_project_policy,
@@ -180,3 +181,133 @@ def test_policy_from_payload_ignores_junk():
     assert policy_from_payload({"bash_sandbox": "bwrap", "x": 1}) == {"bash_sandbox": "bwrap"}
     assert policy_from_payload(None) == {}
     assert policy_from_payload(["nope"]) == {}
+
+
+# ---------- 额外授权目录（项目级「可访问目录」） ----------
+
+
+def _roots(tmp_path):
+    """部署方划定的 allowed_roots 内部布局：一个父目录 + 两个子目录 + 外面的邻居。"""
+    base = tmp_path / "code"
+    base.mkdir()
+    shared = base / "shared"
+    shared.mkdir()
+    scratch = base / "scratch"
+    scratch.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    return str(base), str(shared), str(scratch), str(outside)
+
+
+def test_extra_roots_rejected_when_relax_disabled(tmp_path):
+    """额外授权目录 = 碰工作区之外 = 放宽：开关没开就不许存。"""
+    base, shared, _, _ = _roots(tmp_path)
+    kept, problems = check_project_policy(
+        {"extra_read_roots": [shared]}, agent(allowed_roots=[base])
+    )
+    assert kept == {}
+    assert any("超出了会话工作区" in problem for problem in problems)
+    with pytest.raises(ProjectPolicyError) as exc:
+        validate_project_policy(
+            {"extra_read_roots": [shared]}, agent(allowed_roots=[base])
+        )
+    assert "allow_project_relax" in str(exc.value)
+
+
+def test_extra_roots_allowed_when_relax_enabled(tmp_path):
+    base, shared, scratch, _ = _roots(tmp_path)
+    cfg = agent(allowed_roots=[base], allow_project_relax=True)
+    kept, problems = check_project_policy(
+        {"extra_read_roots": [shared], "extra_write_roots": [scratch]}, cfg
+    )
+    assert problems == []
+    assert kept == {"extra_read_roots": [shared], "extra_write_roots": [scratch]}
+
+
+def test_extra_roots_outside_allowed_roots_rejected_even_with_relax(tmp_path):
+    """硬上限：就算放宽开关打开，也不能越出部署方划定的 allowed_roots。"""
+    base, _, _, outside = _roots(tmp_path)
+    cfg = agent(allowed_roots=[base], allow_project_relax=True)
+    kept, problems = check_project_policy({"extra_read_roots": [outside]}, cfg)
+    assert kept == {}
+    assert any("不在部署方允许的目录范围内" in problem for problem in problems)
+    # 写入口同样拒绝，且提示里点明是硬上限，而不是让部署方去开开关。
+    with pytest.raises(ProjectPolicyError) as exc:
+        validate_project_policy({"extra_write_roots": [outside]}, cfg)
+    assert "allowed_roots 是硬上限" in str(exc.value)
+
+
+def test_extra_roots_rejected_when_allowed_roots_unset(tmp_path):
+    """没配 allowed_roots 就无从证明在范围内：fail-closed。"""
+    _, shared, _, _ = _roots(tmp_path)
+    cfg = agent(allowed_roots=[], allow_project_relax=True)
+    kept, problems = check_project_policy({"extra_read_roots": [shared]}, cfg)
+    assert kept == {}
+    assert any("不在部署方允许的目录范围内" in problem for problem in problems)
+
+
+def test_extra_root_equal_to_allowed_root_is_fine(tmp_path):
+    """授权 allowed_roots 本身是合法上界（等于把整个允许区开放）。"""
+    base, _, _, _ = _roots(tmp_path)
+    cfg = agent(allowed_roots=[base], allow_project_relax=True)
+    kept, problems = check_project_policy({"extra_read_roots": [base]}, cfg)
+    assert problems == []
+    assert kept == {"extra_read_roots": [base]}
+
+
+def test_extra_root_symlink_escaping_allowed_roots_rejected(tmp_path):
+    """符号链接指向 allowed_roots 之外：按 realpath 判，拒绝。"""
+    base, _, _, outside = _roots(tmp_path)
+    link = tmp_path / "code" / "sneaky"
+    link.symlink_to(outside)
+    cfg = agent(allowed_roots=[base], allow_project_relax=True)
+    kept, problems = check_project_policy({"extra_read_roots": [str(link)]}, cfg)
+    assert kept == {}
+    assert any("不在部署方允许的目录范围内" in problem for problem in problems)
+
+
+def test_extra_roots_do_not_leak_into_executor_or_approval_policy(tmp_path):
+    """额外根只影响文件围栏：不该被当成沙箱/审批字段传下去。"""
+    base, shared, scratch, _ = _roots(tmp_path)
+    policy = {
+        "extra_read_roots": [shared],
+        "extra_write_roots": [scratch],
+        "bash_sandbox": "bwrap",
+    }
+    assert "extra_read_roots" not in executor_policy(policy)
+    assert "extra_write_roots" not in executor_policy(policy)
+    assert "extra_read_roots" not in approval_policy(policy)
+    assert path_policy(policy) == {
+        "extra_read_roots": [shared],
+        "extra_write_roots": [scratch],
+    }
+
+
+def test_path_policy_empty_when_unset(tmp_path):
+    """没配额外根时 path_policy 为空 = 围栏行为与改动前完全一致。"""
+    assert path_policy({}) == {}
+    assert path_policy({"extra_read_roots": []}) == {}
+    assert path_policy(None) == {}
+
+
+def test_inherited_extra_roots_are_empty(tmp_path):
+    """全局没有额外根这个概念：继承值恒为空列表。"""
+    base, _, _, _ = _roots(tmp_path)
+    cfg = agent(allowed_roots=[base])
+    assert inherited_values(cfg)["extra_read_roots"] == []
+    assert inherited_values(cfg)["extra_write_roots"] == []
+    # 全局收紧 allowed_roots 之后，库里指向旧范围的额外根自动退化成空。
+    cfg_wide = agent(allowed_roots=[base], allow_project_relax=True)
+    overrides = {"extra_read_roots": [base + "/shared"]}
+    assert effective_policy(cfg_wide, overrides) == {"extra_read_roots": [base + "/shared"]}
+    cfg_narrow = agent(allowed_roots=[base + "/scratch"], allow_project_relax=True)
+    assert effective_policy(cfg_narrow, overrides) == {}
+
+
+def test_extra_roots_survive_payload_roundtrip(tmp_path):
+    base, shared, scratch, _ = _roots(tmp_path)
+    payload = check_project_policy(
+        {"extra_read_roots": [shared], "extra_write_roots": [scratch]},
+        agent(allowed_roots=[base], allow_project_relax=True),
+    )[0]
+    assert policy_from_payload(payload) == payload

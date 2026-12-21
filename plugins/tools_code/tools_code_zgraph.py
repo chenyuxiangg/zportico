@@ -21,6 +21,7 @@ import json
 import logging
 import shutil
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -139,10 +140,15 @@ class ZgraphBackend:
         workspace: str,
         timeout_s: float,
         allow_network: bool | None = None,
+        allow_paths: Sequence[str] = (),
+        allow_write_paths: Sequence[str] = (),
     ) -> ToolResult:
         """一次工具调用。`bash_timeout_ms` 按 timeout_s 换算交给 helper。
 
         `allow_network` 不给就用构造时的那份；项目级覆盖会按会话传更严的值。
+        `allow_paths` / `allow_write_paths` 是项目级「额外授权目录」：交给
+        helper 的 jail 一起做前缀校验，权限语义与 Python 侧 WorkspaceFS 一致
+        （可写路径隐含可读，只读路径不能写）。
         """
         if self._tool_names is None:
             await self.list_tools()
@@ -162,8 +168,8 @@ class ZgraphBackend:
             tool_args["overwrite"] = True
         payload: dict[str, Any] = {
             "workspace": workspace,
-            "allow_paths": [],
-            "allow_write_paths": [],
+            "allow_paths": [str(path) for path in allow_paths],
+            "allow_write_paths": [str(path) for path in allow_write_paths],
             # 只有 bash 需要 Seatbelt；文件工具走 jail，开启它反而在嵌套沙箱里连读都失败
             "allow_bash": bool(self._allow_bash and helper_name == "builtin__bash"),
             # zgraph-tool-exec 0.5.0 还不读这个字段（硬编码 deny）；协议先带上，

@@ -20,6 +20,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict
 
 from portico.kernel.sandbox import secret_mask_paths
+from portico.kernel.sandbox_policy import path_policy
 from portico.kernel.storage import migrate
 from portico.kernel.tooling import ToolResult, ToolSpec
 from portico.sdk import PluginBase
@@ -146,6 +147,23 @@ class JobProvider:
             return dict(service.session_executor_policy(session_id) or {})
         except Exception:  # noqa: BLE001 - 覆盖解析失败就退回全局
             return {}
+
+    def _project_extra_write_roots(self, session_id: str) -> list[str]:
+        """会话所属项目额外授权可写的目录；后台命令也要看得见同样的写入点。
+
+        拿不到就当没有——宁可少授权，不能多授权。
+        """
+        getter = self._project_policy
+        if getter is None or not session_id:
+            return []
+        try:
+            service = getter()
+            if service is None:
+                return []
+            policy = service.session_policy(session_id) or {}
+            return [str(item) for item in path_policy(policy).get("extra_write_roots") or []]
+        except Exception:  # noqa: BLE001 - 解析失败就退回「只有工作区」
+            return []
 
     def tools(self) -> list[ToolSpec]:
         return [
@@ -285,6 +303,9 @@ class JobProvider:
                     env=env,
                     mask_paths=mask_paths,
                     optional_mask_paths=self._optional_mask_paths,
+                    # 与前台 bash 一致：项目额外授权可写的目录也要挂进沙箱，
+                    # 否则同一个项目里前台能写、后台任务写不了。
+                    extra_write_roots=self._project_extra_write_roots(session_id),
                     bash=bash_bin,
                     mount_proc=not in_container(),
                     allow_network=cfg.sandbox_network,

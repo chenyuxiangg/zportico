@@ -17,6 +17,7 @@ import type {
   ToolCallDeltaEvent,
   ToolCallDoneEvent,
   ToolApprovalRequiredEvent,
+  ToolHumanInputRequiredEvent,
   ToolStartEvent,
   ToolResultEvent,
   UsageEvent,
@@ -170,6 +171,11 @@ export function decodeFrame(frame: SSEFrame): StreamEvent | null {
       return {
         type: 'tool.approval_required',
         data: data as unknown as ToolApprovalRequiredEvent,
+      }
+    case 'tool.human_input_required':
+      return {
+        type: 'tool.human_input_required',
+        data: data as unknown as ToolHumanInputRequiredEvent,
       }
     case 'tool_result':
       return { type: 'tool_result', data: data as unknown as ToolResultEvent }

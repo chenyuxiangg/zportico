@@ -123,9 +123,10 @@ macOS 的 Seatbelt 由 `zgraph-tool-exec` 执行；当前随包二进制仍把 `
 {"agent": {"bash_sandbox": "bwrap", "sandbox_network": false, "approval_mode": "always"}}
 ```
 
-能覆盖的只有五个字段：`bash_sandbox`、`sandbox_network`、`approval_mode`、
-`auto_approve`、`secret_masks`。`allowed_roots` / `default_workspace` / 预算 /
-worktree 根这些是部署级边界，项目改不了。
+能覆盖的只有这七个字段：`bash_sandbox`、`sandbox_network`、`approval_mode`、
+`auto_approve`、`secret_masks`、`extra_read_roots`、`extra_write_roots`。
+`allowed_roots` / `default_workspace` / 预算 / worktree 根这些是部署级边界，
+项目不能直接改（`allowed_roots` 只能作为下面额外目录的**上限**）。
 
 **默认只能更严**：项目可以把沙箱改成 `bwrap`、把网络关掉、把审批改成 `always`、
 把放行白名单收窄、把遮蔽清单加长；反过来会被 400 拒绝。要让某个项目真正放宽
@@ -142,6 +143,36 @@ agent:
 子 Agent（`tools.subagent`）与 workflow 用的是派生会话 id（`<会话>/subagent/<id>`），
 解析时沿 `/` 回溯到真实会话，因此派生上下文不会绕开项目边界——受限项目里派出去的
 子 Agent 一样离线、一样套沙箱。
+
+#### 按项目授权可访问目录
+
+会话默认只能碰自己的工作区。有些项目需要读一份共享规范、或往固定的缓存目录写产物，
+可以按项目额外授权（同样在盾牌弹窗里，或者直接调接口）：
+
+```json
+{
+  "agent": {
+    "extra_read_roots": ["/srv/shared-docs"],
+    "extra_write_roots": ["/srv/project-cache"]
+  }
+}
+```
+
+- **只读 / 可写分开**：`extra_read_roots` 只能读（`read`/`grep`/`glob` 与 bash 里都不
+  可写），`extra_write_roots` 隐含可读。默认只应该有“读”的需求，写要单独声明。
+- **`allowed_roots` 是硬上限**：这两项里的路径必须落在部署方 `agent.allowed_roots`
+  之内，且必须是**真实存在的目录**，否则 PUT 直接 400。越界的路径即使打开了
+  `allow_project_relax` 也不放过——被管对象不能把围栏开到部署方没划的范围。
+- **授权额外目录属于放宽**，因此同样受 `agent.allow_project_relax` 控制；没开门时
+  保存会被拒。清空这两项即回到“只碰工作区”。
+- **围栏规则一条不少**：`..` 仍然被词法拒绝，敏感文件（`.env`、`.git`、`id_rsa` 等）
+  在额外目录里**一样拒绝**，符号链接按 realpath 判定（指到未授权处即拒绝），
+  写入仍然不许穿过符号链接。
+- **bash 同步生效**：Linux 下额外**只读**目录靠 `--ro-bind / /` 天然可读，额外**可写**
+  目录会显式 `--bind` 进去；落在 `secret_masks` 里的路径不会被这里重新打开（遮蔽优先）。
+  后台任务（`job_start`）用的是同一套挂载。
+- **降级方向永远是收紧**：部署方事后收紧 `allowed_roots`，库里指向旧范围的额外目录
+  会自动失效退化成“只碰工作区”，而不是继续放行；解析出错时同样按“没有额外授权”处理。
 
 ### 联网搜索与抓取
 
@@ -404,6 +435,18 @@ systemd 可用一个简单的 unit（`WorkingDirectory=/opt/zportico`，`ExecSta
 在宿主上跑服务，agent 的 bash 仍然走 bwrap 沙箱 —— 沙箱的只读根绑的是**宿主根**，
 所以宿主装的 node / npm / rustc / uv 都能直接用，同时可写范围仍只有会话工作区。
 
+上面这几步用一条命令做完（幂等，可重复跑）：
+
+```bash
+# 以 root 在部署机上执行：建账号、装 git 身份、修工作区属主、装 systemd 单元、
+# 把审批模式纠正成 manual、重启并做健康检查
+bash scripts/install-host-service.sh \
+  --config /opt/zportico/config/portico.yaml \
+  --workspaces /workspaces \
+  --unit /etc/systemd/system/zportico.service
+```
+
+手工铺开就是这个：
 ```bash
 # 1) 专用账号（不要用 root：/root 下的凭据对 agent 全透明）
 useradd --create-home --shell /bin/bash portico
@@ -418,6 +461,10 @@ useradd --create-home --shell /bin/bash portico
 
 # 4) 工作区归服务账号所有
 chown -R portico:portico /workspaces
+
+# 5) 系统级 git 身份（容器镜像里是 git config --system user.name/email，宿主原生不能漏）
+git config --system user.name "ZPortico Agent"
+git config --system user.email "zportico-agent@localhost"
 ```
 
 systemd 单元要点（完整示例见 `docs/deploy-plan-host-native.html`）：
@@ -441,11 +488,43 @@ ReadWritePaths=/opt/zportico/data /workspaces
 
 **提交身份**：容器时代 `deploy/gitconfig` 顺带给了 `user.name/user.email`，切到宿主原生部署
 （`User=portico` + `ProtectHome=read-only`）后服务账号既没有 `~/.gitconfig` 也写不进去，
-agent 的 `git_commit` 与「合并到 main」会一律 `Author identity unknown`。内核
+agent 的 `git_commit`、`git_sync` 与「合并到 main」会一律 `Author identity unknown`。内核
 `src/portico/kernel/git_identity.py` 因此做了一层兜底：`git var GIT_AUTHOR_IDENT` 判不出身份时
-才补 `GIT_AUTHOR_*/GIT_COMMITTER_*`（沿用容器时代的 `ZPortico Agent <zportico-agent@localhost>`），
-环境变量或 `git config` 已配好身份时**完全不干预**。想用真实身份提交就把
-`user.name/user.email` 写进服务账号能读到的配置（例如 `git config --system`）。
+才按次补 `-c user.name/-c user.email`（沿用容器时代的 `ZPortico Agent <zportico-agent@localhost>`），
+环境变量或 `git config` 已配好身份时**完全不干预**，而且不写任何配置文件（用户仓库与
+`~/.gitconfig` 都不碰）。工具层把「这次是否用了兜底」记进结果 meta 的 `identity_fallback`，
+便于事后审计。想用真实身份提交就把 `user.name/user.email` 写进服务账号能读到的配置
+（例如 `git config --system`）；安装脚本 `scripts/install-host-service.sh` 里的
+`git config --system` 那两步就是补这个。
+
+**工作区属主必须是服务账号**：容器时代 git 以 root 跑，`.git/objects/` 里会留下
+root 属主的对象目录；切到宿主原生后服务账号写不动它们，`git add` 直接报
+`insufficient permission for adding an object to repository database`。
+`chown -R portico:portico /workspaces` 是必需步骤，不是可选项。
+
+**专用 SSH 密钥（可选，但推荐）**：服务账号可以配一把只给它自己用的 SSH 密钥，
+用来拉取和推送代码。远端写成 `git@github.com:<owner>/<repo>.git` 时，
+`git_push` 工具会**优先走这把密钥**（不改写地址、不需要令牌，密钥也不会出现在
+URL 或进程参数里）；这台机器上没有可用密钥时，才退回 HTTPS + `PORTICO_GIT_TOKEN`。
+判定「有没有可用密钥」用的是 `ssh -G <host>` 报出来的 identityfile 是否真的存在，
+与 ssh 自己会用哪把钥匙一致。
+
+要点：
+
+- 密钥放在服务账号的 `~/.ssh/`（`id_ed25519` + `config` + `known_hosts`），
+  私钥 600、`.ssh` 目录 700，属主是服务账号；
+- `~/.ssh/config` 里建议写 `IdentitiesOnly yes`（只认这一把）与
+  `StrictHostKeyChecking yes`（主机公钥必须已登记）；
+- systemd 单元的 `ProtectHome=read-only` 下服务**能读** `~/.ssh` 但不能写，
+  所以 `known_hosts` 要由部署方预先填好（用 GitHub 官方公布的主机公钥）；
+- 公钥登记在 GitHub 账号的 SSH keys（或仓库 deploy key）上；SSH 推送被拒时
+  工具会自动回退一次 HTTPS + 令牌，别让一把没配好的钥匙把推送能力卡死；
+- 结果 meta 里的 `credential` 字段会写明这次推送走的是 `ssh` 还是 `token`。
+
+**审批模式必须是 manual**：`auto` 意味着 bash / write / edit / git_* 一律不经人工
+确认直接执行 —— 容器里这只是「写容器内目录」，宿主原生之后它等于「直接在真实机器
+上动手」，界面上的确认选择框也不会再出现。安装脚本会检查并纠正这一项；内核启动时
+若仍是 `auto`/`never` 也会打一条告警日志（见 `src/portico/kernel/kernel.py`）。
 
 **秘密遮蔽**：`tools.code` / `tools.jobs` / `tools.workflow` 的 bwrap 遮蔽清单从运行期配置推导
 （数据目录 + 配置文件目录为必须遮蔽，缺失即报沙箱不可用），不再写死 `/data`、`/app/config`；

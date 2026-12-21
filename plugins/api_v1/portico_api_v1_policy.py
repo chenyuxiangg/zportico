@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from portico.kernel.sandbox_policy import (
+    EXTRA_ROOT_FIELDS,
     approval_policy,
     effective_policy,
     executor_policy,
@@ -105,6 +106,23 @@ class ProjectPolicyService:
             path = Path(str(raw)).expanduser()
             if not path.exists():
                 raise ValueError(f"要遮蔽的路径不存在：{path}")
+
+    @staticmethod
+    def check_extra_roots(overrides: dict[str, Any]) -> None:
+        """额外授权目录必须真实存在且是目录。
+
+        与遮蔽路径同理：写错的路径会让工具侧静默退回「只有工作区」，
+        用户在界面上看到「已授权」但实际读不到，是最难查的一类问题。
+        目录归属（必须在 `allowed_roots` 内）由 `sandbox_policy` 校验，
+        这里只管「这个路径现在确实是能用的目录」。
+        """
+        for field in EXTRA_ROOT_FIELDS:
+            for raw in overrides.get(field) or []:
+                path = Path(str(raw)).expanduser()
+                if not path.exists():
+                    raise ValueError(f"{field} 里的路径不存在：{path}")
+                if not path.is_dir():
+                    raise ValueError(f"{field} 里的路径不是目录：{path}")
 
 
 __all__ = ["PROJECT_POLICY_CAPABILITY", "ProjectPolicyService"]

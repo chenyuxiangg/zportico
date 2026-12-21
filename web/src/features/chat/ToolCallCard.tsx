@@ -11,8 +11,20 @@ interface ToolCallCardProps {
   sessionId?: string | null
   /** 挂起时给不给按钮（历史里的旧卡片不该再出现按钮）。 */
   onDecide?: (callId: string, decision: ApprovalDecision) => void
+  /** 回答一条提问（提问通道）：回答案文本，选项与自由文本都走这里。 */
+  onAnswer?: (inputId: string, callId: string, answer: string) => void
+  /** 服务端待回答的提问记录（刷新后靠轮询补回来）。 */
+  pendingQuestion?: PendingQuestion | null
   /** 正在提交决定，按钮置灰。 */
   deciding?: boolean
+}
+
+/** 一条待回答的问题：渲染成「问题 + 候选项 + 自由输入」。 */
+export interface PendingQuestion {
+  input_id: string
+  call_id: string
+  question: string
+  options: string[]
 }
 
 const STATUS_LABEL: Record<string, string> = {
@@ -67,10 +79,32 @@ function diffLines(diff: string): { kind: 'add' | 'del' | 'hunk' | 'ctx'; text: 
 }
 
 /** 工具卡（v2）：默认单行，点开看参数、diff 与输出；待确认时内嵌审批行。 */
-export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCardProps) {
+export function ToolCallCard({
+  tool,
+  sessionId,
+  onDecide,
+  onAnswer,
+  pendingQuestion,
+  deciding,
+}: ToolCallCardProps) {
   const [open, setOpen] = useState(false)
   const [diffOpen, setDiffOpen] = useState(false)
+  const [draft, setDraft] = useState('')
   const awaiting = Boolean(tool.awaitingApproval && onDecide)
+  // 提问通道：等答案，不给审批按钮——两件事的语义不同，卡片也不该长得一样。
+  // 优先用服务端轮询回来的记录（刷新后靠它补回来），没有才用流里的那份。
+  const question: PendingQuestion | null = pendingQuestion
+    ? pendingQuestion
+    : tool.awaitingAnswer
+      ? {
+          input_id: tool.inputId ?? '',
+          call_id: tool.call_id,
+          question: tool.question ?? '',
+          options: tool.options ?? [],
+        }
+      : null
+  const asking = Boolean(question && onAnswer)
+  const options = question?.options ?? []
   const summary = useMemo(() => argSummary(tool), [tool.arguments])
   const meta = tool.meta ?? {}
   const diff = typeof meta.diff === 'string' ? meta.diff : ''
@@ -88,8 +122,8 @@ export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCa
   return (
     <div
       className="overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface shadow-card"
-      // 待确认的卡片会被 MessageList 找出来滚进可视区（手机键盘弹起时尤其需要）
-      data-approval-pending={awaiting ? '' : undefined}
+      // 待确认/待回答的卡片会被 MessageList 找出来滚进可视区（手机键盘弹起时尤其需要）
+      data-approval-pending={awaiting || asking ? '' : undefined}
     >
       <button
         type="button"
@@ -205,6 +239,54 @@ export function ToolCallCard({ tool, sessionId, onDecide, deciding }: ToolCallCa
               <pre className="ade-diff max-h-72 overflow-auto text-ink-2">{outputText}</pre>
             </div>
           ) : null}
+        </div>
+      ) : null}
+
+      {asking ? (
+        <div className="border-t border-line bg-surface-2 px-3 py-2.5">
+          <p className="mb-1 flex min-w-0 items-center gap-1.5 text-13 font-medium text-ink">
+            <span className="shrink-0 text-warn" aria-hidden="true">
+              ⓘ
+            </span>
+            <span className="min-w-0 truncate">等你回答</span>
+          </p>
+          <p className="mb-2 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-ink">
+            {question?.question || '（模型想问你一件事）'}
+          </p>
+          {options.length > 0 ? (
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              {options.map((option) => (
+                <button
+                  key={option}
+                  type="button"
+                  disabled={deciding}
+                  onClick={() => onAnswer?.(question?.input_id ?? '', tool.call_id, option)}
+                  className="h-7 rounded-[var(--radius-control)] border border-line-strong bg-surface px-3 text-13 text-ink-2 hover:bg-surface-2 disabled:opacity-60"
+                >
+                  {option}
+                </button>
+              ))}
+            </div>
+          ) : null}
+          <div className="flex items-center gap-2">
+            <input
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && draft.trim()) onAnswer?.(question?.input_id ?? '', tool.call_id, draft.trim())
+              }}
+              placeholder="直接回答（可选）"
+              className="min-w-0 flex-1 rounded-[var(--radius-control)] border border-line bg-surface px-2 py-1 text-13 text-ink outline-none"
+            />
+            <button
+              type="button"
+              disabled={deciding || !draft.trim()}
+              onClick={() => onAnswer?.(question?.input_id ?? '', tool.call_id, draft.trim())}
+              className="h-7 rounded-[var(--radius-control)] bg-[#16181d] px-3 text-13 font-medium text-white hover:bg-[#26292e] disabled:opacity-60"
+            >
+              回答
+            </button>
+          </div>
         </div>
       ) : null}
 

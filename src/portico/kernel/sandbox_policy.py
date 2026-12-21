@@ -22,6 +22,8 @@
 
 from __future__ import annotations
 
+import contextlib
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -33,7 +35,21 @@ PROJECT_POLICY_FIELDS: tuple[str, ...] = (
     "approval_mode",
     "auto_approve",
     "secret_masks",
+    "extra_read_roots",
+    "extra_write_roots",
 )
+
+#: 列表型字段：继承/生效值缺失时按空列表处理（其余字段缺失即「继承全局」）。
+_LIST_POLICY_FIELDS: tuple[str, ...] = (
+    "auto_approve",
+    "secret_masks",
+    "extra_read_roots",
+    "extra_write_roots",
+)
+
+#: 这些字段只能通过「额外授权路径」放宽，且路径必须落在全局 allowed_roots 之内。
+#: 它们属于**放宽**方向：加一个目录 = 让这个项目能碰工作区之外的东西。
+EXTRA_ROOT_FIELDS: tuple[str, ...] = ("extra_read_roots", "extra_write_roots")
 
 #: 沙箱模式收紧方向：none < auto < bwrap（rank 越大越严）。
 _SANDBOX_RANK = {"none": 0, "auto": 1, "bwrap": 2}
@@ -60,6 +76,10 @@ class ProjectPolicy(BaseModel):
     auto_approve: list[str] | None = None
     #: 额外遮蔽的宿主敏感路径；只能是全局列表的超集（加遮蔽 = 收紧）。
     secret_masks: list[str] | None = None
+    #: 工作区之外**额外授权只读**的路径；必须落在全局 allowed_roots 内（放宽）。
+    extra_read_roots: list[str] | None = None
+    #: 工作区之外**额外授权可写**的路径（隐含可读）；同样受 allowed_roots 约束。
+    extra_write_roots: list[str] | None = None
 
 
 def _global_value(global_agent: Any, field: str) -> Any:
@@ -79,6 +99,33 @@ def _clean_list(value: list[str] | None) -> list[str] | None:
         text = str(item).strip()
         if text and text not in out:
             out.append(text)
+    return out
+
+
+def _outside_allowed_roots(paths: list[str] | None, allowed_roots: Any) -> list[str]:
+    """哪些路径不在部署方 `allowed_roots` 之内（返回原样字符串，用于报错）。
+
+    这是**硬上限**：额外授权根本来就是「碰工作区之外」的放宽，若还能越出
+    部署方给 agent 划定的范围，项目配置就等于能把围栏开到 `/`。所以这一条
+    与 `allow_project_relax` 无关，永远生效。
+
+    比较用 realpath：符号链接指到 allowed_roots 之外要按真实位置判定。
+    未配置 `allowed_roots` 时一律拒绝（fail-closed）——没划范围就没法证明
+    它在范围内。
+    """
+    roots: list[Path] = []
+    for raw in _clean_list(allowed_roots) or []:
+        with contextlib.suppress(OSError, RuntimeError):
+            roots.append(Path(str(raw)).expanduser().resolve())
+    out: list[str] = []
+    for item in _clean_list(paths) or []:
+        try:
+            target = Path(str(item)).expanduser().resolve()
+        except (OSError, RuntimeError):
+            out.append(str(item))
+            continue
+        if not any(target == root or root in target.parents for root in roots):
+            out.append(str(item))
     return out
 
 
@@ -109,6 +156,13 @@ def _relax_reason(field: str, value: Any, global_value: Any) -> str | None:
         missing = sorted(base - set(value or []))
         if missing:
             return f"遮蔽清单少了 {', '.join(missing)}（少遮蔽 = 放宽）"
+        return None
+    if field in EXTRA_ROOT_FIELDS:
+        # 全局没有对应字段可比，放宽方向固定：非空即越出「只碰工作区」。
+        added = [item for item in (value or []) if str(item).strip()]
+        if added:
+            kind = "只读" if field == "extra_read_roots" else "可写"
+            return f"额外授权{kind}目录 {', '.join(added)} 超出了会话工作区"
         return None
     return None
 
@@ -148,6 +202,23 @@ def check_project_policy(
             continue
         if isinstance(value, list):
             value = _clean_list(value)
+        if field in EXTRA_ROOT_FIELDS:
+            # 额外授权根：先看是否落在部署边界内（与开关无关，硬约束），
+            # 再看放宽开关是否打开。顺序不能反——越界的路径即使开了放宽也不许。
+            escaped = _outside_allowed_roots(value, _global_value(global_agent, "allowed_roots"))
+            if escaped:
+                problems.append(
+                    f"{field} 里的路径不在部署方允许的目录范围内：{', '.join(escaped)}"
+                    f"（agent.allowed_roots 是硬上限）"
+                )
+                continue
+            if not allow_relax:
+                reason = _relax_reason(field, value, None)
+                if reason is not None:
+                    problems.append(reason)
+                    continue
+            kept[field] = value
+            continue
         global_value = _global_value(global_agent, field)
         if not allow_relax and global_value is not None:
             reason = _relax_reason(field, value, global_value)
@@ -217,7 +288,7 @@ def resolved_values(
             out[field] = policy[field]
             continue
         value = _global_value(global_agent, field)
-        if field in ("auto_approve", "secret_masks"):
+        if field in _LIST_POLICY_FIELDS:
             value = _clean_list(value) or []
         out[field] = value
     return out
@@ -228,7 +299,7 @@ def inherited_values(global_agent: Any) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for field in PROJECT_POLICY_FIELDS:
         value = _global_value(global_agent, field)
-        if field in ("auto_approve", "secret_masks"):
+        if field in _LIST_POLICY_FIELDS:
             value = _clean_list(value) or []
         out[field] = value
     return out
@@ -238,6 +309,23 @@ def inherited_values(global_agent: Any) -> dict[str, Any]:
 EXECUTOR_POLICY_FIELDS: tuple[str, ...] = ("bash_sandbox", "sandbox_network", "secret_masks")
 #: 项目覆盖里会影响审批判定的字段（tool.runtime 只认这些）。
 APPROVAL_POLICY_FIELDS: tuple[str, ...] = ("approval_mode", "auto_approve")
+#: 项目覆盖里决定「文件工具能碰哪些路径」的字段（tools.code 的围栏只认这两个）。
+PATH_POLICY_FIELDS: tuple[str, ...] = EXTRA_ROOT_FIELDS
+
+
+def path_policy(policy: Any) -> dict[str, Any]:
+    """从上下文里那份策略中挑出围栏关心的字段（额外只读 / 可写根）。
+
+    返回的列表已去重、去空；字段缺省即「没有额外授权」，与改动前一致。
+    """
+    if not isinstance(policy, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for field in PATH_POLICY_FIELDS:
+        value = _clean_list(policy.get(field))
+        if value:
+            out[field] = value
+    return out
 
 
 def executor_policy(policy: Any) -> dict[str, Any]:
@@ -272,6 +360,7 @@ def policy_from_payload(payload: Any) -> dict[str, Any]:
 __all__ = [
     "APPROVAL_POLICY_FIELDS",
     "EXECUTOR_POLICY_FIELDS",
+    "EXTRA_ROOT_FIELDS",
     "PROJECT_POLICY_FIELDS",
     "ProjectPolicy",
     "ProjectPolicyError",
@@ -280,6 +369,7 @@ __all__ = [
     "effective_policy",
     "executor_policy",
     "inherited_values",
+    "path_policy",
     "policy_from_payload",
     "resolved_values",
     "validate_project_policy",

@@ -86,6 +86,7 @@ from portico.kernel.model_caps import capability_from_caps, effort_error
 from portico.kernel.plugins import affected_plugin_ids
 from portico.kernel.prompt import INSTRUCTION_MAX_BYTES, ORDER_RUNTIME_CONTEXT, build_prompt_plan
 from portico.kernel.sandbox_policy import (
+    EXTRA_ROOT_FIELDS,
     PROJECT_POLICY_FIELDS,
     ProjectPolicyError,
     effective_policy,
@@ -100,6 +101,7 @@ from portico.kernel.tooling import (
     SKILLS_CAPABILITY,
     TOOL_RUNTIME_CAPABILITY,
     ApprovalDecision,
+    HumanInput,
     ToolApproval,
     ToolResult,
     ToolSpec,
@@ -169,6 +171,7 @@ SYNC_DEFAULT_TYPES = (
     "tool_call.delta",
     "tool_call.done",
     "tool.approval_required",
+    "tool.human_input_required",
     "tool.start",
     "tool_result",
     "usage",
@@ -986,6 +989,22 @@ def _approval_out(approval: ToolApproval) -> ApprovalOut:
     )
 
 
+def _human_input_out(record: HumanInput) -> HumanInputOut:
+    return HumanInputOut(
+        input_id=record.input_id,
+        call_id=record.call_id,
+        session_id=record.session_id,
+        request_id=record.request_id,
+        name=record.name,
+        question=record.question,
+        options=list(record.options),
+        status=record.status,
+        answer=record.answer,
+        created_at=record.created_at,
+        decided_at=record.decided_at,
+    )
+
+
 def _tool_out(spec: ToolSpec) -> ToolOut:
     return ToolOut(
         name=spec.name,
@@ -1158,6 +1177,30 @@ class ApprovalOut(BaseModel):
 
 class ApprovalListOut(BaseModel):
     items: list[ApprovalOut] = Field(default_factory=list)
+
+
+class HumanInputOut(BaseModel):
+    """一条待用户回答的问题（与审批分开：这里等的是答案，不是许可）。"""
+
+    input_id: str
+    call_id: str
+    session_id: str
+    request_id: str = ""
+    name: str
+    question: str
+    options: list[str] = Field(default_factory=list)
+    status: str
+    answer: str | None = None
+    created_at: str = ""
+    decided_at: str | None = None
+
+
+class HumanInputListOut(BaseModel):
+    items: list[HumanInputOut] = Field(default_factory=list)
+
+
+class HumanInputAnswerIn(BaseModel):
+    answer: str = Field(min_length=1, description="用户的答案（选项文本或自由文本）")
 
 
 class InboxPostRequest(BaseModel):
@@ -2184,6 +2227,9 @@ class Plugin(PluginBase):
         # 事件总线也订阅一份：运行时若在别的进程/未接钩子，仍能从总线补记。
         ctx.events.subscribe("tool.approval_asked", self._on_approval_event)
         ctx.events.subscribe("approval.decided", self._on_approval_event)
+        # 提问通道同样成对落日志（question/asked 与 question/decided）。
+        ctx.events.subscribe("tool.human_input_asked", self._on_approval_event)
+        ctx.events.subscribe("human_input.decided", self._on_approval_event)
         # 压缩留痕：被裁掉的内容模型这一轮没看到，但要能查到
         ctx.events.subscribe("context.compacted", self._on_context_compacted)
         # 进程重启对账：有 turn.context 没有 turn.end 的轮次补 interrupted
@@ -3165,6 +3211,11 @@ class Plugin(PluginBase):
                     body.agent, agent_cfg, allow_relax=allow_relax
                 )
                 ProjectPolicyService.check_mask_paths(cleaned.get("secret_masks"))
+                # 额外授权目录必须真实存在且是目录：写错路径当场报错，
+                # 否则工具侧会静默退回「只有工作区」，界面上看不出来。
+                ProjectPolicyService.check_extra_roots(
+                    {field: cleaned.get(field) for field in EXTRA_ROOT_FIELDS}
+                )
             except (ProjectPolicyError, ValueError) as exc:
                 raise InvalidRequest(str(exc)) from exc
             updated = self.store.set_project_agent(project_id, cleaned)
@@ -4680,6 +4731,59 @@ class Plugin(PluginBase):
             records = runtime.list_approvals(session_id=session_id, status=status)
             return ApprovalListOut(items=[_approval_out(a) for a in records])
 
+        @router.get(
+            "/human-inputs",
+            response_model=HumanInputListOut,
+            summary="全局待回答的问题（跨会话，用于提问提示）",
+            responses=ERROR_RESPONSES,
+        )
+        async def list_all_human_inputs(
+            request: Request, status: str | None = Query(default=None)
+        ) -> HumanInputListOut:
+            del request
+            runtime = self._tool_runtime()
+            records = [
+                record
+                for record in runtime.list_all_human_inputs(status=status)
+                if self.store.get_session(record.session_id) is not None
+            ]
+            return HumanInputListOut(items=[_human_input_out(a) for a in records])
+
+        @router.get(
+            "/sessions/{session_id}/human-inputs",
+            response_model=HumanInputListOut,
+            summary="待用户回答的问题",
+            responses=ERROR_RESPONSES,
+        )
+        async def list_human_inputs(
+            request: Request,
+            session_id: str,
+            status: str | None = Query(default=None, description="按状态过滤，如 pending"),
+        ) -> HumanInputListOut:
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            runtime = self._tool_runtime()
+            records = runtime.list_human_inputs(session_id=session_id, status=status)
+            return HumanInputListOut(items=[_human_input_out(a) for a in records])
+
+        @router.post(
+            "/sessions/{session_id}/human-inputs/{input_id}/answer",
+            response_model=HumanInputOut,
+            summary="回答一条提问（选项文本或自由文本）",
+            responses=ERROR_RESPONSES,
+        )
+        async def answer_human_input(
+            request: Request, session_id: str, input_id: str, body: HumanInputAnswerIn
+        ) -> HumanInputOut:
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            runtime = self._tool_runtime()
+            answer = body.answer.strip()
+            if not answer:
+                raise InvalidRequest("答案不能为空")
+            record = runtime.answer_human_input(input_id, session_id=session_id, answer=answer)
+            return _human_input_out(record)
+
         @router.post(
             "/sessions/{session_id}/tool-approvals/{call_id}",
             response_model=ApprovalOut,
@@ -5478,10 +5582,11 @@ class Plugin(PluginBase):
         if resuming:
             tool_runtime = self._tool_runtime()
             for call_id, decision in body.tool_decisions.items():
-                tool_runtime.decide_approval(
+                # 恢复挂起的调用：审批走审批表，提问走提问表（回答已由回答端点落库）。
+                tool_runtime.resume_call(
                     call_id,
                     session_id=session_id,
-                    decision=decision,  # type: ignore[arg-type]
+                    decision=decision,
                 )
 
         # 会话正忙：不拒绝，把这条消息放进收件箱排队（对齐 DSH 的 inbox 语义），
@@ -5785,6 +5890,9 @@ class Plugin(PluginBase):
         顶掉而过期）时发出。两者都带 `call_id`，配对检查据此进行：
         每一条 asked 都必须有同 call_id 的 decided，否则这轮审批没有结论。
 
+        提问通道走同一个钩子、不同事件名，落成 `question/asked` 与
+        `question/decided` 两条独立记录——问题不是审批，配对判据各算各的。
+
         审计失败**不能**反过来搞坏审批——这里全部吞异常并记日志。
         """
         try:
@@ -5792,10 +5900,16 @@ class Plugin(PluginBase):
             call_id = str(getattr(payload, "call_id", "") or "")
             if not session_id or not call_id:
                 return
-            event_type = "approval/asked" if name in (
-                "tool.approval_asked",
-                "approval/asked",
-            ) else "approval/decided"
+            is_question = name in ("tool.human_input_asked", "human_input.decided")
+            if is_question:
+                event_type = "question/asked" if name == "tool.human_input_asked" else (
+                    "question/decided"
+                )
+            else:
+                event_type = "approval/asked" if name in (
+                    "tool.approval_asked",
+                    "approval/asked",
+                ) else "approval/decided"
             status = str(getattr(payload, "status", "") or "")
             # 幂等：同一个 (call_id, type, status) 只记一条。同步钩子与事件总线
             # 都会调到这儿（双通道保底），重复记录会让「成对」判据失去意义。
@@ -5815,6 +5929,11 @@ class Plugin(PluginBase):
                 "created_at": getattr(payload, "created_at", None),
                 "decided_at": getattr(payload, "decided_at", None),
             }
+            if is_question:
+                body["input_id"] = getattr(payload, "input_id", "")
+                body["question"] = getattr(payload, "question", "")
+                body["options"] = list(getattr(payload, "options", []) or [])
+                body["answer"] = getattr(payload, "answer", None)
             # 轮次归属：审批可能发生在挂起轮次里，日志按该轮次归档；
             # 找不到挂起轮次就落到 state 合成轮次（轨迹页按类型过滤看不到）。
             turn_id = self._approval_turn.get(session_id) or STATE_TURN

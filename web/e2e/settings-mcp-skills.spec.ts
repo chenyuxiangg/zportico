@@ -20,7 +20,7 @@ async function cleanup(request: import('@playwright/test').APIRequestContext): P
 test('设置 → 技能：上传 SKILL.md 后出现在列表里，删除后消失', async ({ page }) => {
   await login(page)
   await cleanup(page.request)
-  await page.getByRole('button', { name: '设置' }).first().click()
+  await page.getByRole('button', { name: '设置', exact: true }).first().click()
   await page.getByRole('button', { name: '技能', exact: true }).click()
 
   // 走真实的上传接口（裸流 + X-Portico-Filename），不经过 multipart
@@ -55,7 +55,7 @@ test('设置 → 技能：上传 SKILL.md 后出现在列表里，删除后消�
 test('设置 → 技能：覆盖同名技能需要勾选覆盖', async ({ page }) => {
   await login(page)
   await cleanup(page.request)
-  await page.getByRole('button', { name: '设置' }).first().click()
+  await page.getByRole('button', { name: '设置', exact: true }).first().click()
   await page.getByRole('button', { name: '技能', exact: true }).click()
 
   const input = page.locator('[data-testid=skill-upload-input]')
@@ -77,7 +77,7 @@ test('设置 → 技能：覆盖同名技能需要勾选覆盖', async ({ page }
 test('设置 → MCP：新增 stdio server、落盘、删除', async ({ page }) => {
   await login(page)
   await cleanup(page.request)
-  await page.getByRole('button', { name: '设置' }).first().click()
+  await page.getByRole('button', { name: '设置', exact: true }).first().click()
   await page.getByRole('button', { name: 'MCP', exact: true }).click()
 
   await expect(page.getByText('mcp_servers.json').first()).toBeVisible()
@@ -118,7 +118,7 @@ test('设置 → MCP：远程 server（Streamable HTTP）可拉取工具并落�
   // E2E server 自带一个最小 MCP 端点，让「拉取工具」走真实 HTTP
   const info = (await (await page.request.get('/api/v1/e2e/info')).json()) as { mcp_url: string }
 
-  await page.getByRole('button', { name: '设置' }).first().click()
+  await page.getByRole('button', { name: '设置', exact: true }).first().click()
   await page.getByRole('button', { name: 'MCP', exact: true }).click()
   await page.getByRole('button', { name: '新增 server' }).click()
 

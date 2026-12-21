@@ -48,6 +48,8 @@ import type {
   SettingsWriteResponse,
   ToolApproval,
   ToolApprovalListResponse,
+  HumanInput,
+  HumanInputListResponse,
   ToolListResponse,
   InboxItem,
   TurnIndexResponse,
@@ -548,6 +550,24 @@ export const api = {
     request<ToolApproval>(
       `/sessions/${encodeURIComponent(sessionId)}/tool-approvals/${encodeURIComponent(callId)}`,
       { method: 'POST', body: JSON.stringify({ decision }) },
+    ),
+
+  // ---------- 提问通道（等答案，不是等许可） ----------
+
+  /** 会话里待回答的问题。 */
+  listHumanInputs: (sessionId: string, status?: string) =>
+    request<HumanInputListResponse>(
+      `/sessions/${encodeURIComponent(sessionId)}/human-inputs${query({ status })}`,
+    ),
+
+  listAllHumanInputs: (status = 'pending') =>
+    request<HumanInputListResponse>(`/human-inputs${query({ status })}`),
+
+  /** 回答一条提问：选项文本或自由文本；同一个答案重复提交是幂等的。 */
+  answerHumanInput: (sessionId: string, inputId: string, answer: string) =>
+    request<HumanInput>(
+      `/sessions/${encodeURIComponent(sessionId)}/human-inputs/${encodeURIComponent(inputId)}/answer`,
+      { method: 'POST', body: JSON.stringify({ answer }) },
     ),
 
   // ---------- 配置平面 ----------

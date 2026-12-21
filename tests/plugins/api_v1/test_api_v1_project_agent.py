@@ -98,7 +98,14 @@ async def test_get_reports_inherited_and_effective(client):
         "approval_mode",
         "auto_approve",
         "secret_masks",
+        "extra_read_roots",
+        "extra_write_roots",
     ]
+    # 额外授权目录没有全局对应项：继承恒为空，未配置时不影响任何行为。
+    assert body["inherited"]["extra_read_roots"] == []
+    assert body["inherited"]["extra_write_roots"] == []
+    assert body["effective"]["extra_read_roots"] == []
+    assert body["effective"]["extra_write_roots"] == []
 
 
 async def test_project_out_carries_overrides(client):
@@ -328,3 +335,158 @@ async def test_derived_session_of_unknown_root_gets_no_override(client):
     service = harness.kernel.capabilities.require("project_policy")
     assert service.session_executor_policy("sess_missing/subagent/x") == {}
     assert service.session_executor_policy("") == {}
+
+
+# ---------- 项目级「可访问目录 / 文件」 ----------
+
+
+def _shared_dirs(code_root: Path) -> tuple[Path, Path]:
+    """在 allowed_roots（code_root）内造两个可授权的目录。"""
+    reads = code_root / "shared-docs"
+    reads.mkdir(parents=True, exist_ok=True)
+    (reads / "spec.md").write_text("# 共享规范\n", encoding="utf-8")
+    writes = code_root / "scratch"
+    writes.mkdir(parents=True, exist_ok=True)
+    return reads, writes
+
+
+async def test_extra_roots_require_relax_switch(client):
+    """授权额外目录 = 碰工作区之外 = 放宽：开关没开就 400，并点名提示。"""
+    http, _, code_root, repo = client
+    reads, _ = _shared_dirs(code_root)
+    project = await _make_project(http, code_root, repo, "roots-off")
+    resp = await http.put(
+        f"/api/v1/projects/{project['id']}/agent",
+        json={"agent": {"extra_read_roots": [str(reads)]}},
+    )
+    assert resp.status_code == 400, resp.text
+    assert "allow_project_relax" in resp.text
+
+
+async def test_extra_roots_outside_allowed_roots_rejected_even_with_relax(client, tmp_path):
+    """硬上限：即使开了放宽开关，也不能越出部署方的 allowed_roots。"""
+    http, harness, code_root, repo = client
+    harness.kernel.config.agent.allow_project_relax = True
+    outside = tmp_path / "outside-root"
+    outside.mkdir()
+    project = await _make_project(http, code_root, repo, "roots-escape")
+    resp = await http.put(
+        f"/api/v1/projects/{project['id']}/agent",
+        json={"agent": {"extra_read_roots": [str(outside)]}},
+    )
+    assert resp.status_code == 400, resp.text
+    assert "allowed_roots 是硬上限" in resp.text
+
+
+async def test_extra_roots_missing_path_rejected(client):
+    """写错路径要当场 400：否则工具侧静默退回「只有工作区」，界面上看不出来。"""
+    http, harness, code_root, repo = client
+    harness.kernel.config.agent.allow_project_relax = True
+    project = await _make_project(http, code_root, repo, "roots-typo")
+    resp = await http.put(
+        f"/api/v1/projects/{project['id']}/agent",
+        json={"agent": {"extra_read_roots": [str(code_root / "no-such-dir")]}},
+    )
+    assert resp.status_code == 400, resp.text
+    assert "不存在" in resp.text
+
+
+async def test_extra_roots_reject_plain_file(client):
+    """要的是目录：给一个文件应当被拒（围栏按目录前缀判定）。"""
+    http, harness, code_root, repo = client
+    harness.kernel.config.agent.allow_project_relax = True
+    a_file = code_root / "afile.txt"
+    a_file.write_text("x\n", encoding="utf-8")
+    project = await _make_project(http, code_root, repo, "roots-file")
+    resp = await http.put(
+        f"/api/v1/projects/{project['id']}/agent",
+        json={"agent": {"extra_read_roots": [str(a_file)]}},
+    )
+    assert resp.status_code == 400, resp.text
+    assert "不是目录" in resp.text
+
+
+async def test_extra_roots_persist_and_reach_the_fence(client):
+    """端到端：存进去的额外目录要能被执行侧读到，并且真的放开/收紧对了。"""
+    http, harness, code_root, repo = client
+    harness.kernel.config.agent.allow_project_relax = True
+    reads, writes = _shared_dirs(code_root)
+    project = await _make_project(http, code_root, repo, "roots-ok")
+    resp = await http.put(
+        f"/api/v1/projects/{project['id']}/agent",
+        json={
+            "agent": {
+                "extra_read_roots": [str(reads)],
+                "extra_write_roots": [str(writes)],
+            }
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["overrides"] == {
+        "extra_read_roots": [str(reads)],
+        "extra_write_roots": [str(writes)],
+    }
+
+    session = (await http.post("/api/v1/sessions", json={"project_id": project["id"]})).json()
+    service = harness.kernel.capabilities.require("project_policy")
+    policy = service.session_policy(session["id"])
+    assert policy["extra_read_roots"] == [str(reads)]
+    assert policy["extra_write_roots"] == [str(writes)]
+
+    # 围栏按这份授权算出「工作区 + 两个额外根」。
+    from portico.kernel.fs import WorkspaceFS
+
+    fs = WorkspaceFS(
+        session["workspace"],
+        extra_read=policy.get("extra_read_roots"),
+        extra_write=policy.get("extra_write_roots"),
+    )
+    assert fs.read_text(reads / "spec.md") == "# 共享规范\n"
+    fs.write_text(writes / "note.txt", "new\n")
+    assert (writes / "note.txt").read_text() == "new\n"
+    # 只读根不许写。
+    import pytest as _pytest
+
+    from portico.kernel.errors import PermissionDenied
+
+    with _pytest.raises(PermissionDenied):
+        fs.write_text(reads / "x.txt", "x")
+
+
+async def test_clearing_extra_roots_restores_fence(client):
+    """清空覆盖 = 回到「只碰工作区」。"""
+    http, harness, code_root, repo = client
+    harness.kernel.config.agent.allow_project_relax = True
+    reads, _ = _shared_dirs(code_root)
+    project = await _make_project(http, code_root, repo, "roots-clear")
+    await http.put(
+        f"/api/v1/projects/{project['id']}/agent",
+        json={"agent": {"extra_read_roots": [str(reads)]}},
+    )
+    session = (await http.post("/api/v1/sessions", json={"project_id": project["id"]})).json()
+    service = harness.kernel.capabilities.require("project_policy")
+    assert service.session_policy(session["id"]).get("extra_read_roots") == [str(reads)]
+
+    await http.put(f"/api/v1/projects/{project['id']}/agent", json={"agent": {}})
+    assert service.session_policy(session["id"]) == {}
+
+
+async def test_extra_roots_degrade_when_allowed_roots_tighten(client, tmp_path):
+    """部署方事后收紧 allowed_roots：库里指向旧范围的额外根自动失效（不放宽）。"""
+    http, harness, code_root, repo = client
+    harness.kernel.config.agent.allow_project_relax = True
+    reads, _ = _shared_dirs(code_root)
+    project = await _make_project(http, code_root, repo, "roots-degrade")
+    await http.put(
+        f"/api/v1/projects/{project['id']}/agent",
+        json={"agent": {"extra_read_roots": [str(reads)]}},
+    )
+    session = (await http.post("/api/v1/sessions", json={"project_id": project["id"]})).json()
+    service = harness.kernel.capabilities.require("project_policy")
+    assert service.session_policy(session["id"]).get("extra_read_roots") == [str(reads)]
+
+    # 全局收紧到一个不包含 reads 的地方。
+    narrow = tmp_path / "narrow"
+    narrow.mkdir()
+    harness.kernel.config.agent.allowed_roots = [str(narrow)]
+    assert service.session_policy(session["id"]) == {}

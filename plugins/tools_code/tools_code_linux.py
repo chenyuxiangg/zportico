@@ -56,6 +56,7 @@ def build_bwrap_argv(
     env: dict[str, str],
     mask_paths: Iterable[str],
     optional_mask_paths: Iterable[str] = (),
+    extra_write_roots: Iterable[str] = (),
     bash: str = "/bin/bash",
     mount_proc: bool = True,
     allow_network: bool = True,
@@ -65,8 +66,15 @@ def build_bwrap_argv(
     `mask_paths` 是**必须**遮蔽的宿主敏感路径：路径不存在就抛错（fail-closed），
     不能跳过——跳过等于遮蔽失效。`optional_mask_paths` 允许不存在（如容器里
     根本没有 ~/.ssh），存在才覆盖为空 tmpfs。
+
+    `extra_write_roots` 是项目级额外授权可写的目录：上面的 `--ro-bind / /`
+    已经让整个根只读可见（额外**只读**根因此天然可读），可写的那些要再
+    `--bind` 成读写。遮蔽优先：落在遮蔽路径里的额外根不会因为 `--bind`
+    又被打开——遮蔽在上面先挂了 tmpfs，后挂的 bind 会盖住，所以这里显式跳过。
     """
     root = str(workspace)
+    masked = {str(Path(raw).expanduser()) for raw in mask_paths}
+    masked |= {str(Path(raw).expanduser()) for raw in optional_mask_paths}
     argv = [
         bwrap,
         "--die-with-parent",
@@ -96,6 +104,18 @@ def build_bwrap_argv(
         root,
         root,
     ]
+    # 项目级额外授权可写的根：只读根不用管（`--ro-bind / /` 已可读），
+    # 可写的要显式再 bind 一次；落在遮蔽路径下的跳过，遮蔽优先。
+    for raw in extra_write_roots:
+        target = Path(raw).expanduser()
+        text = str(target)
+        if not target.is_dir():
+            continue  # 不存在的路径没有可写的东西，跳过比报错更安全
+        if any(text == masked_path or text.startswith(masked_path + "/") for masked_path in masked):
+            continue
+        if text == root:
+            continue
+        argv += ["--bind", text, text]
     if mount_proc:
         argv += ["--proc", "/proc"]
     argv += [

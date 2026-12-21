@@ -32,6 +32,9 @@ ApprovalDecision = Literal["approve", "deny", "always"]
 ApprovalStatus = Literal["pending", "approved", "denied", "expired"]
 #: 一次工具执行的结果状态。
 ToolStatus = Literal["ok", "error", "invalid", "denied", "timeout"]
+#: 待用户回答的问题的状态。`answered` = 用户给了答案（选项或自由文本）；
+#: `denied` = 没有人能回答这条（子 Agent 没有人工入口）；`expired` = 悬空被收口。
+HumanInputStatus = Literal["pending", "answered", "denied", "expired"]
 
 #: 工具失败的结构化错误码（判据 11）。前半段与 DSH 的码表逐项对齐；后半段是
 #: Portico 侧自己的扩展——DSH 把「参数不合 schema」「工具自己抛异常」放在工具实现
@@ -139,12 +142,39 @@ class ToolApproval(BaseModel):
         return self.status == "pending"
 
 
+class HumanInput(BaseModel):
+    """一条待用户回答的问题：某个调用在等一个答案。
+
+    与 `ToolApproval` 是两条独立通道——审批问的是「要不要执行」，这里问的是
+    「你选哪个 / 你说什么」。`options` 是给用户点选的候选项；空表示只收自由文本。
+    """
+
+    input_id: str
+    call_id: str
+    session_id: str
+    request_id: str = ""
+    name: str
+    question: str
+    options: list[str] = Field(default_factory=list)
+    status: HumanInputStatus = "pending"
+    answer: str | None = None
+    created_at: str = ""
+    decided_at: str | None = None
+
+    def is_pending(self) -> bool:
+        return self.status == "pending"
+
+
 class ToolDecision(BaseModel):
     """运行时对一次调用的判定。"""
 
     action: ToolAction
     reason: str = ""
     approval: ToolApproval | None = None
+    #: 提问通道的记录：这次调用在等一个**答案**，不是在等「准不准执行」。
+    #: 与审批分开，是因为两件事的语义不同——审批带粘性授权（始终允许），
+    #: 提问是一次性输入，把两者塞进同一张表会让「常驻许可」和「这次就这么答」混淆。
+    human_input: HumanInput | None = None
 
 
 # ---------- 参数校验 ----------
@@ -441,6 +471,8 @@ __all__ = [
     "TOOL_RUNTIME_CAPABILITY",
     "ApprovalDecision",
     "ApprovalStatus",
+    "HumanInput",
+    "HumanInputStatus",
     "ToolAction",
     "ToolApproval",
     "ToolCall",
