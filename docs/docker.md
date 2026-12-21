@@ -374,6 +374,18 @@ systemd 可用一个简单的 unit（`WorkingDirectory=/opt/zportico`，`ExecSta
 在宿主上跑服务，agent 的 bash 仍然走 bwrap 沙箱 —— 沙箱的只读根绑的是**宿主根**，
 所以宿主装的 node / npm / rustc / uv 都能直接用，同时可写范围仍只有会话工作区。
 
+上面这几步用一条命令做完（幂等，可重复跑）：
+
+```bash
+# 以 root 在部署机上执行：建账号、装 git 身份、修工作区属主、装 systemd 单元、
+# 把审批模式纠正成 manual、重启并做健康检查
+bash scripts/install-host-service.sh \
+  --config /opt/zportico/config/portico.yaml \
+  --workspaces /workspaces \
+  --unit /etc/systemd/system/zportico.service
+```
+
+手工铺开就是这个：
 ```bash
 # 1) 专用账号（不要用 root：/root 下的凭据对 agent 全透明）
 useradd --create-home --shell /bin/bash portico
@@ -388,6 +400,10 @@ useradd --create-home --shell /bin/bash portico
 
 # 4) 工作区归服务账号所有
 chown -R portico:portico /workspaces
+
+# 5) 系统级 git 身份（容器镜像里是 git config --system user.name/email，宿主原生不能漏）
+git config --system user.name "ZPortico Agent"
+git config --system user.email "portico-agent@localhost"
 ```
 
 systemd 单元要点（完整示例见 `docs/deploy-plan-host-native.html`）：
@@ -408,6 +424,23 @@ ReadWritePaths=/opt/zportico/data /workspaces
 `dubious ownership` 并拒绝一切操作。容器侧用 `GIT_CONFIG_SYSTEM=/app/config/gitconfig`
 放行（配置见 `deploy/gitconfig`，注意 git 2.39 只认字面量 `*`，不认 `/workspaces/*`）；
 宿主侧 git 2.34 不支持通配符，只能逐个 `git config --system --add safe.directory <路径>`。
+
+**git 身份**：容器镜像里有 `git config --system user.name/email`（见 `Dockerfile`），
+宿主原生少了这一步就直接踩坑：服务账号跑 git 时报 `Author identity unknown`，
+`git_commit` 工具必然失败。安装脚本里 `git config --system` 那两步就是补这个。
+工具侧另有兜底：仓库/全局/系统都没配身份时，提交与合并会用
+`ZPortico Agent <portico-agent@localhost>` 兜底署名，并在结果 meta 里标记
+`identity_fallback`。
+
+**工作区属主必须是服务账号**：容器时代 git 以 root 跑，`.git/objects/` 里会留下
+root 属主的对象目录；切到宿主原生后服务账号写不动它们，`git add` 直接报
+`insufficient permission for adding an object to repository database`。
+`chown -R portico:portico /workspaces` 是必需步骤，不是可选项。
+
+**审批模式必须是 manual**：`auto` 意味着 bash / write / edit / git_* 一律不经人工
+确认直接执行 —— 容器里这只是「写容器内目录」，宿主原生之后它等于「直接在真实机器
+上动手」，界面上的确认选择框也不会再出现。安装脚本会检查并纠正这一项；内核启动时
+若仍是 `auto`/`never` 也会打一条告警日志（见 `src/portico/kernel/kernel.py`）。
 
 **秘密遮蔽**：`tools.code` / `tools.jobs` / `tools.workflow` 的 bwrap 遮蔽清单从运行期配置推导
 （数据目录 + 配置文件目录为必须遮蔽，缺失即报沙箱不可用），不再写死 `/data`、`/app/config`；

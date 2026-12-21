@@ -158,11 +158,28 @@ class Kernel:
         self.storage.ensure_dirs()
         self.registry.load(self.config.models_file)
         self.registry.set_vendors(self.config.vendors)
+        self._check_approval_mode()
         self.plugins.discover()
         self.plugins.validate()
         await self.plugins.start_all()
         await self.refresh_catalog()
         self.started = True
+
+    def _check_approval_mode(self) -> None:
+        """审批模式是 auto 时明确告警。
+
+        auto 意味着 bash / write / edit / git_* 一律不经人工确认直接执行。
+        宿主原生部署下这就是「直接在真实机器上动手」，而它和容器里的差别只有一行
+        配置 —— 静默降级比报错更危险，所以启动时必须喊出来。
+        """
+        mode = self.config.agent.approval_mode
+        if mode not in ("auto", "never"):
+            return
+        self.logger.warning(
+            "agent.approval_mode=%s：所有工具（含 bash / write / edit / git_commit / git_push）"
+            "都不会弹人工确认，直接执行。宿主部署下请改回 manual（设置页或 config 的 agent 段）。",
+            mode,
+        )
 
     # ---------- 模型目录 ----------
 

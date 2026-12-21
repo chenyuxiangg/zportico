@@ -545,6 +545,39 @@ async def _run_host_git(
     return proc.returncode or 0, stdout, stderr
 
 
+#: 部署漏配 git 身份时的兜底署名（与容器镜像 `git config --system` 一致）。
+_FALLBACK_GIT_NAME = "ZPortico Agent"
+_FALLBACK_GIT_EMAIL = "portico-agent@localhost"
+
+
+async def _resolve_git_identity(
+    root: Path, *, env: dict[str, str], timeout_s: float = 15.0
+) -> tuple[list[str], bool]:
+    """解析生效的提交身份；仓库/全局/系统都没配就用兜底身份。
+
+    返回 (传给 git 的 `-c` 参数, 是否用了兜底)。宿主部署漏配身份时 git 会直接
+    报 `Author identity unknown`，agent 就提交不了 —— 兜底让提交照常进行，
+    署名与容器镜像一致，并在结果里标出来便于审计。
+    """
+    values: dict[str, str] = {}
+    for key in ("user.name", "user.email"):
+        code, out, _ = await _run_host_git(
+            root, ["config", "--get", key], env=env, timeout_s=timeout_s
+        )
+        values[key] = out.decode("utf-8", errors="replace").strip() if code == 0 else ""
+    if values["user.name"] and values["user.email"]:
+        return [], False
+    return (
+        [
+            "-c",
+            f"user.name={_FALLBACK_GIT_NAME}",
+            "-c",
+            f"user.email={_FALLBACK_GIT_EMAIL}",
+        ],
+        True,
+    )
+
+
 async def _git_commit(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
     """在宿主进程提交当前工作区；沙箱里不碰 `.git`（worktree 的 gitdir 在只读区）。"""
     root = fs.root
@@ -565,8 +598,9 @@ async def _git_commit(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
     if code != 0:
         detail = (out + err).decode("utf-8", errors="replace").strip()
         raise ToolError("git_commit_failed", f"git add 失败：{_tail_text(detail, 500)}")
+    identity_args, identity_fallback = await _resolve_git_identity(root, env=env)
     code, stdout, stderr = await _run_host_git(
-        root, ["commit", "-m", message], env=env, timeout_s=60
+        root, [*identity_args, "commit", "-m", message], env=env, timeout_s=60
     )
     text = (stdout + stderr).decode("utf-8", errors="replace").strip()
     if code != 0:
@@ -580,9 +614,18 @@ async def _git_commit(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
     summary = text or "（无输出）"
     if sha:
         summary += f"\n[commit {sha}]"
+    if identity_fallback:
+        summary += (
+            f"\n[提交身份 {_FALLBACK_GIT_NAME} <{_FALLBACK_GIT_EMAIL}>："
+            "部署未配置 git 身份，已用兜底署名]"
+        )
     return ToolResult(
         value=summary,
-        meta={"sha": sha, "duration_ms": duration_ms},
+        meta={
+            "sha": sha,
+            "duration_ms": duration_ms,
+            "identity_fallback": identity_fallback,
+        },
     )
 
 
@@ -741,7 +784,9 @@ async def _git_sync(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
             meta={"branch": branch, "base": base, "up_to_date": True},
         )
 
-    code, out, err = await git("merge", "--no-edit", base, timeout=180.0)
+    # 合并可能生成一个 merge commit —— 同样要提交身份，否则宿主漏配身份时同步会卡住。
+    identity_args, identity_fallback = await _resolve_git_identity(root, env=env)
+    code, out, err = await git(*identity_args, "merge", "--no-edit", base, timeout=180.0)
     if code != 0:
         with contextlib.suppress(Exception):
             await git("merge", "--abort", timeout=30.0)
@@ -761,7 +806,13 @@ async def _git_sync(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
             f"HEAD {head}\n"
             f"{detail[-2000:]}"
         ),
-        meta={"branch": branch, "base": base, "head": head, "up_to_date": False},
+        meta={
+            "branch": branch,
+            "base": base,
+            "head": head,
+            "up_to_date": False,
+            "identity_fallback": identity_fallback,
+        },
     )
 
 
