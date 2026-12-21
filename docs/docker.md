@@ -471,6 +471,25 @@ root 属主的对象目录；切到宿主原生后服务账号写不动它们，
 `insufficient permission for adding an object to repository database`。
 `chown -R portico:portico /workspaces` 是必需步骤，不是可选项。
 
+**专用 SSH 密钥（可选，但推荐）**：服务账号可以配一把只给它自己用的 SSH 密钥，
+用来拉取和推送代码。远端写成 `git@github.com:<owner>/<repo>.git` 时，
+`git_push` 工具会**优先走这把密钥**（不改写地址、不需要令牌，密钥也不会出现在
+URL 或进程参数里）；这台机器上没有可用密钥时，才退回 HTTPS + `PORTICO_GIT_TOKEN`。
+判定「有没有可用密钥」用的是 `ssh -G <host>` 报出来的 identityfile 是否真的存在，
+与 ssh 自己会用哪把钥匙一致。
+
+要点：
+
+- 密钥放在服务账号的 `~/.ssh/`（`id_ed25519` + `config` + `known_hosts`），
+  私钥 600、`.ssh` 目录 700，属主是服务账号；
+- `~/.ssh/config` 里建议写 `IdentitiesOnly yes`（只认这一把）与
+  `StrictHostKeyChecking yes`（主机公钥必须已登记）；
+- systemd 单元的 `ProtectHome=read-only` 下服务**能读** `~/.ssh` 但不能写，
+  所以 `known_hosts` 要由部署方预先填好（用 GitHub 官方公布的主机公钥）；
+- 公钥登记在 GitHub 账号的 SSH keys（或仓库 deploy key）上；SSH 推送被拒时
+  工具会自动回退一次 HTTPS + 令牌，别让一把没配好的钥匙把推送能力卡死；
+- 结果 meta 里的 `credential` 字段会写明这次推送走的是 `ssh` 还是 `token`。
+
 **审批模式必须是 manual**：`auto` 意味着 bash / write / edit / git_* 一律不经人工
 确认直接执行 —— 容器里这只是「写容器内目录」，宿主原生之后它等于「直接在真实机器
 上动手」，界面上的确认选择框也不会再出现。安装脚本会检查并纠正这一项；内核启动时
