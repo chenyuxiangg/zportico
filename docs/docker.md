@@ -404,6 +404,18 @@ systemd 可用一个简单的 unit（`WorkingDirectory=/opt/zportico`，`ExecSta
 在宿主上跑服务，agent 的 bash 仍然走 bwrap 沙箱 —— 沙箱的只读根绑的是**宿主根**，
 所以宿主装的 node / npm / rustc / uv 都能直接用，同时可写范围仍只有会话工作区。
 
+上面这几步用一条命令做完（幂等，可重复跑）：
+
+```bash
+# 以 root 在部署机上执行：建账号、装 git 身份、修工作区属主、装 systemd 单元、
+# 把审批模式纠正成 manual、重启并做健康检查
+bash scripts/install-host-service.sh \
+  --config /opt/zportico/config/portico.yaml \
+  --workspaces /workspaces \
+  --unit /etc/systemd/system/zportico.service
+```
+
+手工铺开就是这个：
 ```bash
 # 1) 专用账号（不要用 root：/root 下的凭据对 agent 全透明）
 useradd --create-home --shell /bin/bash portico
@@ -418,6 +430,10 @@ useradd --create-home --shell /bin/bash portico
 
 # 4) 工作区归服务账号所有
 chown -R portico:portico /workspaces
+
+# 5) 系统级 git 身份（容器镜像里是 git config --system user.name/email，宿主原生不能漏）
+git config --system user.name "ZPortico Agent"
+git config --system user.email "zportico-agent@localhost"
 ```
 
 systemd 单元要点（完整示例见 `docs/deploy-plan-host-native.html`）：
@@ -441,11 +457,24 @@ ReadWritePaths=/opt/zportico/data /workspaces
 
 **提交身份**：容器时代 `deploy/gitconfig` 顺带给了 `user.name/user.email`，切到宿主原生部署
 （`User=portico` + `ProtectHome=read-only`）后服务账号既没有 `~/.gitconfig` 也写不进去，
-agent 的 `git_commit` 与「合并到 main」会一律 `Author identity unknown`。内核
+agent 的 `git_commit`、`git_sync` 与「合并到 main」会一律 `Author identity unknown`。内核
 `src/portico/kernel/git_identity.py` 因此做了一层兜底：`git var GIT_AUTHOR_IDENT` 判不出身份时
-才补 `GIT_AUTHOR_*/GIT_COMMITTER_*`（沿用容器时代的 `ZPortico Agent <zportico-agent@localhost>`），
-环境变量或 `git config` 已配好身份时**完全不干预**。想用真实身份提交就把
-`user.name/user.email` 写进服务账号能读到的配置（例如 `git config --system`）。
+才按次补 `-c user.name/-c user.email`（沿用容器时代的 `ZPortico Agent <zportico-agent@localhost>`），
+环境变量或 `git config` 已配好身份时**完全不干预**，而且不写任何配置文件（用户仓库与
+`~/.gitconfig` 都不碰）。工具层把「这次是否用了兜底」记进结果 meta 的 `identity_fallback`，
+便于事后审计。想用真实身份提交就把 `user.name/user.email` 写进服务账号能读到的配置
+（例如 `git config --system`）；安装脚本 `scripts/install-host-service.sh` 里的
+`git config --system` 那两步就是补这个。
+
+**工作区属主必须是服务账号**：容器时代 git 以 root 跑，`.git/objects/` 里会留下
+root 属主的对象目录；切到宿主原生后服务账号写不动它们，`git add` 直接报
+`insufficient permission for adding an object to repository database`。
+`chown -R portico:portico /workspaces` 是必需步骤，不是可选项。
+
+**审批模式必须是 manual**：`auto` 意味着 bash / write / edit / git_* 一律不经人工
+确认直接执行 —— 容器里这只是「写容器内目录」，宿主原生之后它等于「直接在真实机器
+上动手」，界面上的确认选择框也不会再出现。安装脚本会检查并纠正这一项；内核启动时
+若仍是 `auto`/`never` 也会打一条告警日志（见 `src/portico/kernel/kernel.py`）。
 
 **秘密遮蔽**：`tools.code` / `tools.jobs` / `tools.workflow` 的 bwrap 遮蔽清单从运行期配置推导
 （数据目录 + 配置文件目录为必须遮蔽，缺失即报沙箱不可用），不再写死 `/data`、`/app/config`；

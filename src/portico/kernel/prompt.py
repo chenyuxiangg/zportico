@@ -298,7 +298,10 @@ def build_runtime_context(
         "- bash runs in the OS sandbox; network egress follows agent.sandbox_network "
         "(default on) and every bash call needs approval.\n\n"
         "## Approval policy\n"
-        "- write, edit, bash, git_commit, git_sync, git_push, and ship require explicit user approval."
+        "- write, edit, bash, git_commit, git_sync, git_push, and ship require explicit user approval.\n"
+        "- ask_user is different: it asks the user what they want (options or free text) "
+        "and the answer comes back as the tool result. Use it when the task needs the "
+        "user's choice; do not use it to ask whether you may act."
     )
     return Item(
         type="message",

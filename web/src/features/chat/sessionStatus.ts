@@ -16,11 +16,13 @@
  * 这个模块是纯函数：不碰 React、不碰网络，便于单测。
  */
 
-import type { ToolApproval } from '../../api/types'
+import type { HumanInput, ToolApproval } from '../../api/types'
 
 export interface SessionStatus {
   running: boolean
   pendingInteraction: boolean
+  /** 这次等人不是等审批，而是等一个答案（提问通道）。 */
+  pendingQuestion: boolean
   completionUnread: boolean
   completionFailed: boolean
 }
@@ -28,6 +30,8 @@ export interface SessionStatus {
 export const EMPTY_STATUS: SessionStatus = {
   running: false,
   pendingInteraction: false,
+  /** 这次等人不是等审批，而是等一个答案（提问通道）。 */
+  pendingQuestion: false,
   completionUnread: false,
   completionFailed: false,
 }
@@ -38,6 +42,8 @@ export interface StatusInput {
   running?: boolean
   /** 这个会话上还在等人的审批记录。 */
   pendingApprovals?: ToolApproval[]
+  /** 这个会话上还在等人回答的提问（等答案也是「等人」）。 */
+  pendingQuestions?: HumanInput[]
   /** 最近一次轮次的结局（来自 turn/end 或 SSE end 帧）。 */
   lastOutcome?: 'completed' | 'failed' | 'cancelled' | null
   /** 用户是否已经看过最近的结局（主动标记 / 切换会话 / 滚到底）。 */
@@ -53,9 +59,12 @@ export interface StatusInput {
  */
 export function deriveSessionStatus(input: StatusInput): SessionStatus {
   const pending = (input.pendingApprovals ?? []).filter((item) => item.status === 'pending')
+  // 提问也在等人：等答案的轮次同样没在干活，只是换了一种等人方式。
+  const asking = (input.pendingQuestions ?? []).filter((item) => item.status === 'pending')
   return {
     running: input.running === true,
-    pendingInteraction: pending.length > 0,
+    pendingInteraction: pending.length > 0 || asking.length > 0,
+    pendingQuestion: pending.length === 0 && asking.length > 0,
     completionUnread: input.lastOutcome === 'completed' && input.lastOutcomeSeen !== true,
     completionFailed: input.lastOutcome === 'failed' && input.lastOutcomeSeen !== true,
   }
@@ -88,6 +97,8 @@ export function isIdle(status: SessionStatus): boolean {
 
 /** 给定四字段，产出一句可直接显示的提示（有则提示，无则空串）。 */
 export function statusHint(status: SessionStatus): string {
+  // 等答案与等许可分开说：点的地方不一样，提示也要指对地方。
+  if (status.pendingQuestion) return '等你回答这个问题'
   if (status.pendingInteraction) return '等待你确认这次工具调用'
   if (status.running) return '正在生成'
   if (status.completionFailed) return '上一轮失败了，点开看看'

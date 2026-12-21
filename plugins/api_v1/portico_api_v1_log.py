@@ -107,6 +107,9 @@ CORE_EVENT_TYPES = frozenset(
         "agent/inbox/discarded",
         "approval/asked",
         "approval/decided",
+        # 提问通道：等答案的成对审计（与审批分开，各算各的）。
+        "question/asked",
+        "question/decided",
         "model/selection",
         "context/compacted",
     }

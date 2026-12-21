@@ -156,6 +156,32 @@ describe('streamReducer', () => {
     expect(state.status).toBe('done')
   })
 
+  it('提问挂起时进入等你回答状态（不是待确认）', () => {
+    const state = streamReducer(initialStreamState, {
+      type: 'event',
+      event: {
+        type: 'tool.human_input_required',
+        data: {
+          call_id: 'q1',
+          name: 'ask_user',
+          arguments: { question: '用哪个方案？' },
+          status: 'pending',
+          reason: '等用户回答',
+          meta: { input_id: 'hi_q1', question: '用哪个方案？', options: ['A', 'B'] },
+        },
+      },
+    })
+    expect(state.tools).toHaveLength(1)
+    expect(state.tools[0].awaitingAnswer).toBe(true)
+    // 提问不等许可：不能挂上审批标记，否则界面会同时给出「允许/拒绝」按钮。
+    expect(state.tools[0].awaitingApproval).toBeUndefined()
+    expect(state.tools[0].requires_approval).toBe(false)
+    expect(state.tools[0].question).toBe('用哪个方案？')
+    expect(state.tools[0].options).toEqual(['A', 'B'])
+    expect(state.tools[0].inputId).toBe('hi_q1')
+    expect(state.status).toBe('done')
+  })
+
   it('结果回来后清掉待确认标记', () => {
     let state = streamReducer(initialStreamState, {
       type: 'event',

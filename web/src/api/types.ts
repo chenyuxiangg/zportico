@@ -712,6 +712,13 @@ export interface ToolListResponse {
 
 /** 审批决定。 */
 export type ApprovalDecision = 'approve' | 'deny' | 'always'
+/**
+ * 恢复挂起调用时能带的决定。
+ *
+ * `answered` 只用于提问通道：答案已经由回答端点落库，这里只表示「可以继续」。
+ * 审批那边永远只有 approve / deny / always 三个值——两套语义不混。
+ */
+export type ToolDecisionValue = ApprovalDecision | 'answered'
 
 /** 一条工具审批记录。 */
 export interface ToolApproval {
@@ -729,6 +736,32 @@ export interface ToolApproval {
 /** GET /api/v1/sessions/{id}/tool-approvals 的响应。 */
 export interface ToolApprovalListResponse {
   items: ToolApproval[]
+}
+
+/**
+ * 一条待用户回答的问题。
+ *
+ * 与 `ToolApproval` 是两条通道：审批问的是「准不准执行」（还能「本会话始终
+ * 允许」），这里问的是「你选哪个 / 你说什么」——一次性输入，没有常驻授权。
+ */
+export interface HumanInput {
+  input_id: string
+  call_id: string
+  session_id: string
+  request_id: string
+  name: string
+  question: string
+  /** 给用户点选的候选项；空表示只收自由文本。 */
+  options: string[]
+  status: string
+  answer: string | null
+  created_at: string
+  decided_at: string | null
+}
+
+/** GET /api/v1/sessions/{id}/human-inputs 的响应。 */
+export interface HumanInputListResponse {
+  items: HumanInput[]
 }
 
 /** 请求级配置与凭证（`POST /chat/stream` 的 `overrides`）：只在这一轮生效。 */
@@ -763,7 +796,7 @@ export interface ChatStreamRequest {
    * 恢复挂起的工具调用：call_id → 决定。
    * 带上了就不再带 items，网关会跳过首轮模型调用，直接处理历史末尾的调用。
    */
-  tool_decisions?: Record<string, ApprovalDecision>
+  tool_decisions?: Record<string, ToolDecisionValue>
   /** 请求级配置与凭证；带上它网关会要求同源。 */
   overrides?: RequestOverrides
 }
@@ -860,6 +893,20 @@ export interface ToolApprovalRequiredEvent {
   reason: string
 }
 
+/** 提问通道的事件：等一个答案，不是等一个许可。 */
+export interface ToolHumanInputRequiredEvent {
+  call_id: string
+  name: string
+  arguments: Record<string, unknown>
+  status: string
+  reason: string
+  meta: {
+    input_id: string
+    question: string
+    options: string[]
+  }
+}
+
 export interface CitationEvent {
   doc_id: string
   title: string
@@ -901,6 +948,7 @@ export type StreamEvent =
   | { type: 'tool_call.delta'; data: ToolCallDeltaEvent }
   | { type: 'tool_call.done'; data: ToolCallDoneEvent }
   | { type: 'tool.approval_required'; data: ToolApprovalRequiredEvent }
+  | { type: 'tool.human_input_required'; data: ToolHumanInputRequiredEvent }
   | { type: 'tool.start'; data: ToolStartEvent }
   | { type: 'tool_result'; data: ToolResultEvent }
   | { type: 'citation'; data: CitationEvent }
