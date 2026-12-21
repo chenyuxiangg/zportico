@@ -4,7 +4,7 @@ import { attachmentUrl, referencedAttachments } from './attachments'
 import { ErrorBar } from './ErrorBar'
 import { isFailedMessage, messageError } from './messageFailure'
 import { ReasoningBlock } from './ReasoningBlock'
-import { ToolCallCard } from './ToolCallCard'
+import { ToolCallCard, type PendingQuestion } from './ToolCallCard'
 import { readToolFailure } from './toolFailure'
 import { UsageBadge } from './UsageBadge'
 
@@ -81,6 +81,10 @@ interface MessageBubbleProps {
   /** 还在等确认的 call_id：历史里的工具卡片据此显示审批按钮（刷新后也管用）。 */
   pendingCallIds?: Set<string>
   onDecideTool?: (callId: string, decision: ApprovalDecision) => void
+  /** 回答一条提问（提问通道）。 */
+  onAnswerQuestion?: (inputId: string, callId: string, answer: string) => void
+  /** 这条调用对应的待回答提问（服务端轮询回来的）。 */
+  pendingQuestion?: PendingQuestion | null
   decidingTool?: boolean
   sessionId?: string | null
 }
@@ -92,6 +96,8 @@ export function MessageBubble({
   outputItem,
   pendingCallIds,
   onDecideTool,
+  onAnswerQuestion,
+  pendingQuestion,
   decidingTool,
   sessionId,
 }: MessageBubbleProps) {
@@ -151,6 +157,8 @@ export function MessageBubble({
           }}
           sessionId={sessionId}
           onDecide={onDecideTool}
+          onAnswer={onAnswerQuestion}
+          pendingQuestion={pendingQuestion}
           deciding={decidingTool}
         />
       </div>

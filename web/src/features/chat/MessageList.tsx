@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 
-import type { ApprovalDecision, Message, ToolApproval } from '../../api/types'
+import type { ApprovalDecision, HumanInput, Message, ToolApproval } from '../../api/types'
 import { formatTime } from '../../lib/format'
 import { Markdown } from '../../components/Markdown'
 import { ErrorBar } from './ErrorBar'
 import { MessageBubble } from './MessageBubble'
 import { isRenderable } from './messageFailure'
 import { ReasoningBlock } from './ReasoningBlock'
-import { ToolCallCard } from './ToolCallCard'
+import { ToolCallCard, type PendingQuestion } from './ToolCallCard'
 import { TurnDeliverables } from './TurnDeliverables'
 import { collectTurnFiles } from './turnFiles'
 import { callIdOf, pairToolResults } from './toolItems'
@@ -34,6 +34,10 @@ interface MessageListProps {
   pendingCallIds?: Set<string>
   /** 服务端 pending 审批记录：即使消息里没有对应 function_call，也要显示卡片。 */
   pendingApprovals?: ToolApproval[]
+  /** 服务端 pending 提问记录：等答案的卡片（与审批分开）。 */
+  pendingQuestions?: HumanInput[]
+  /** 回答一条提问：input_id 用来打回答端点，call_id 用来恢复那一轮。 */
+  onAnswerQuestion?: (inputId: string, callId: string, answer: string) => void
   /** 轮次索引（由 buildTurnIndex 生成，顶栏与分隔线共用同一份）。 */
   turns?: TurnEntry[]
   /** 当前正在读的轮。 */
@@ -105,6 +109,8 @@ export function MessageList({
   decidingTool,
   pendingCallIds,
   pendingApprovals,
+  pendingQuestions,
+  onAnswerQuestion,
   turns,
   activeTurnId,
   onActiveTurnChange,
@@ -201,6 +207,16 @@ export function MessageList({
   )
   // 会话在“审批挂起”后结束/刷新时，function_call 消息可能不存在；
   // 用服务端 pending 记录补卡片，否则用户只看到对话停住。
+  // 待回答的提问按 call_id 归位：卡在消息里的调用要能就地渲染问题。
+  const questionByCallId = new Map<string, PendingQuestion>()
+  for (const item of pendingQuestions ?? []) {
+    questionByCallId.set(item.call_id, {
+      input_id: item.input_id,
+      call_id: item.call_id,
+      question: item.question,
+      options: item.options ?? [],
+    })
+  }
   const orphanApprovals = (pendingApprovals ?? []).filter(
     (approval) =>
       pending.has(approval.call_id) &&
@@ -271,6 +287,8 @@ export function MessageList({
               pendingCallIds={pendingCallIds}
               sessionId={sessionId}
               onDecideTool={onDecideTool}
+              onAnswerQuestion={onAnswerQuestion}
+              pendingQuestion={questionByCallId.get(callIdOf(message)) ?? null}
               decidingTool={decidingTool}
             />
             {message.turn_id &&
@@ -299,9 +317,40 @@ export function MessageList({
           }}
           sessionId={sessionId}
           onDecide={onDecideTool}
+          onAnswer={onAnswerQuestion}
+          pendingQuestion={questionByCallId.get(approval.call_id) ?? null}
           deciding={decidingTool}
         />
       ))}
+
+      {/* 消息里没有对应 function_call 时，提问也要有卡片可答。 */}
+      {(pendingQuestions ?? [])
+        .filter(
+          (item) =>
+            !visiblePendingCallIds.has(item.call_id) && !streamPendingIds.has(item.call_id),
+        )
+        .map((item) => (
+          <ToolCallCard
+            key={item.input_id}
+            tool={{
+              call_id: item.call_id,
+              name: item.name,
+              arguments: '{}',
+              requires_approval: false,
+              awaitingAnswer: true,
+              status: '等你回答',
+            }}
+            sessionId={sessionId}
+            onAnswer={onAnswerQuestion}
+            pendingQuestion={{
+              input_id: item.input_id,
+              call_id: item.call_id,
+              question: item.question,
+              options: item.options ?? [],
+            }}
+            deciding={decidingTool}
+          />
+        ))}
 
       {pendingUser ? (
         <div className="flex justify-end">
@@ -323,6 +372,8 @@ export function MessageList({
                 tool={tool}
                 sessionId={sessionId}
                 onDecide={onDecideTool}
+                onAnswer={onAnswerQuestion}
+                pendingQuestion={questionByCallId.get(tool.call_id) ?? null}
                 deciding={decidingTool}
               />
             ))}

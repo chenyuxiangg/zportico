@@ -23,7 +23,9 @@ function renderValue(value: unknown): string {
 
 /**
  * 会话图运行态条：轮询 `/sessions/{id}/graph`，按节点状态着色；
- * 点击节点展开状态/尝试/错误/产出；有 WaitingHuman 节点时提供批准/驳回 + 答案输入。
+ * 点击节点展开状态/尝试/错误/产出；有 WaitingHuman 节点时提供采纳/驳回 + 答案输入。
+ * 措辞与工具审批分开：这里判的是「这个节点算不算数」，审批那边判的是
+ * 「准不准执行」——都用「批准」会让人以为在同一个地方点两次。
  * 未绑定图（快照为 null）时不渲染。
  */
 export function GraphPanel({ sessionId }: { sessionId: string | null }) {
@@ -113,7 +115,7 @@ export function GraphPanel({ sessionId }: { sessionId: string | null }) {
             onClick={() => void decide('approved')}
             className="rounded bg-[#16181d] px-2 py-1 text-[11.5px] text-white disabled:opacity-50"
           >
-            批准
+            采纳
           </button>
           <button
             type="button"

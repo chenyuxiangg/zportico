@@ -93,6 +93,22 @@ def client_frame(ev: StreamEvent, context: dict[str, Any]) -> tuple[str, dict[st
             "status": ev.status or "pending",
             "reason": ev.message or "",
         }
+    if ev.type == "tool.human_input_required":
+        # 提问通道：问题正文与候选项放在 meta 里，界面渲染成可点选的卡片。
+        meta = ev.meta or {}
+        return ev.type, {
+            **base,
+            "call_id": ev.call_id,
+            "name": ev.name,
+            "arguments": ev.arguments or {},
+            "status": ev.status or "pending",
+            "reason": ev.message or "",
+            "meta": {
+                "input_id": str(meta.get("input_id") or ""),
+                "question": str(meta.get("question") or ""),
+                "options": list(meta.get("options") or []),
+            },
+        }
     if ev.type == "tool_result":
         return ev.type, {
             **base,

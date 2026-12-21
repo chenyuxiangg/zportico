@@ -113,3 +113,43 @@ async def test_commit_without_any_identity_uses_fallback(
     # 身份是 `-c` 一次性传的：HOME 与仓库配置里都不该留下作者信息。
     assert list(home.iterdir()) == [], f"不该写 ~/.gitconfig：{list(home.iterdir())}"
     assert "user.name" not in _git(work, "config", "--local", "--list")
+
+
+async def test_commit_uses_fallback_identity_when_none_configured(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """宿主部署漏配 git 身份时提交仍要能用（否则 agent 直接提交不了）。
+
+    git 自己会报 `Author identity unknown`；这里用兜底署名提交成功，并在
+    meta 里标出来，便于事后审计是谁签的名。
+    """
+    _git(repo, "config", "--unset", "user.email")
+    _git(repo, "config", "--unset", "user.name")
+    empty = tmp_path / "empty.gitconfig"
+    empty.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(empty))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (repo / "a.txt").write_text("changed\n")
+
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
+    result = await tools.execute(
+        "git_commit", {"message": "No identity configured"}, context={"workspace": str(repo)}
+    )
+    assert result.meta["sha"]
+    assert result.meta["identity_fallback"] is True
+    assert "zportico-agent@localhost" in result.value
+    author = _git(repo, "log", "-1", "--format=%an <%ae>").strip()
+    assert author == "ZPortico Agent <zportico-agent@localhost>"
+
+
+async def test_commit_keeps_configured_identity(repo: Path) -> None:
+    """配了身份就用配的，不被兜底覆盖。"""
+    (repo / "a.txt").write_text("changed\n")
+    tools = CodeTools(Config(), allow_bash=True, mask_paths=[])
+    result = await tools.execute(
+        "git_commit", {"message": "Keep identity"}, context={"workspace": str(repo)}
+    )
+    assert result.meta["identity_fallback"] is False
+    author = _git(repo, "log", "-1", "--format=%an <%ae>").strip()
+    assert author == "t <t@example.com>"

@@ -275,6 +275,54 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
   )
 
   /**
+   * 回答一条提问，然后接着把这一轮跑完。
+   *
+   * 与 `decideTool` 是两条通道：这里先走回答端点把答案落库（幂等），再发一次带
+   * `tool_decisions` 的请求——网关跳过首轮模型调用，直接把答案回填给那次提问。
+   * 决定值用 `answered`：它是「这条已经有答案了，可以继续」的意思，
+   * 不是审批里的「批准执行」。
+   */
+  const answerQuestion = useCallback(
+    async (
+      inputId: string,
+      callId: string,
+      answer: string,
+      options: DecideOptions = {},
+    ) => {
+      const { sessionId, model, params } = options
+      if (!sessionId) return
+      for (const item of runsRef.current.values()) {
+        if (item.key === sessionId) return
+      }
+      try {
+        await api.answerHumanInput(sessionId, inputId, answer)
+      } catch (err) {
+        dispatch({
+          type: 'stream',
+          key: sessionId,
+          action: {
+            type: 'fail',
+            code: err instanceof ApiError ? err.code : 'answer_failed',
+            message: err instanceof Error ? err.message : '提交回答失败',
+            retryable: false,
+          },
+        })
+        return
+      }
+      await run(
+        {
+          session_id: sessionId,
+          ...(model ? { model } : {}),
+          ...(params && Object.keys(params).length > 0 ? { params } : {}),
+          tool_decisions: { [callId]: 'answered' },
+        },
+        false,
+      )
+    },
+    [run],
+  )
+
+  /**
    * 停止：先让服务端真正取消这一轮，再断开本地 fetch。
    *
    * 只 abort 本地请求是不够的：网关仍在跑模型与工具，刷新过页面后本地连
@@ -372,6 +420,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     clearCreatedSession,
     send,
     decideTool,
+    answerQuestion,
     stop,
     reset,
     dispatchEvent,

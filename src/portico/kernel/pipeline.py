@@ -1174,11 +1174,17 @@ class ChatPipeline:
             phase.passthrough = True
             return
 
-        # 子 Agent 没有人工确认入口：审批范围在派发时固定，需审批的调用直接拒绝。
+        # 子 Agent 没有人工确认入口：审批范围在派发时固定，需审批的调用直接拒绝；
+        # 提问同理——没人能回答，直接收掉，别让它挂在那儿等一个不会来的答案。
         delegated = bool(req.metadata.get("node_id"))
         if delegated:
             for call, decision in decisions:
                 if decision.action != "suspend":
+                    continue
+                if getattr(decision, "human_input", None) is not None:
+                    deny_question = getattr(runtime, "deny_human_input", None)
+                    if deny_question is not None:
+                        deny_question(call.call_id, session_id=session_id)
                     continue
                 deny = getattr(runtime, "decide_approval", None)
                 if deny is not None:
@@ -1199,6 +1205,40 @@ class ChatPipeline:
         suspends = [(call, d) for call, d in decisions if d.action == "suspend"]
         if suspends:
             for call, decision in suspends:
+                human = getattr(decision, "human_input", None)
+                if human is not None:
+                    # 提问通道：等的是**答案**，不是「准不准执行」。事件类型分开，
+                    # 前端才不会拿审批卡去渲染一道问题。
+                    await self._k.events.publish(
+                        "tool.human_input_required",
+                        {
+                            "request_id": req.id,
+                            "trace_id": req.trace_id,
+                            "conversation_id": req.conversation_id,
+                            "call_id": call.call_id,
+                            "name": call.name,
+                            "arguments": call.arguments,
+                            "reason": decision.reason,
+                            "human_input": human.model_dump(mode="json"),
+                        },
+                    )
+                    yield StreamEvent(
+                        type="tool.human_input_required",
+                        seq=next(seq),
+                        request_id=req.id,
+                        call_id=call.call_id,
+                        name=call.name,
+                        arguments=call.arguments,
+                        status="pending",
+                        message=decision.reason,
+                        # 问题正文与候选项只给界面（meta 不回灌模型）。
+                        meta={
+                            "input_id": human.input_id,
+                            "question": human.question,
+                            "options": list(human.options),
+                        },
+                    )
+                    continue
                 await self._k.events.publish(
                     "tool.approval_required",
                     {

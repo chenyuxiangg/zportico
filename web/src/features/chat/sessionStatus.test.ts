@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import type { InboxItem, ToolApproval } from '../../api/types'
+import type { HumanInput, InboxItem, ToolApproval } from '../../api/types'
 import { inboxEntryView, inboxSummary, inboxViews } from './inboxSemantics'
 import {
   busyKind,
@@ -21,6 +21,22 @@ function inboxItem(overrides: Partial<InboxItem> = {}): InboxItem {
     state: 'queued',
     claim_id: null,
     ...overrides,
+  }
+}
+
+function question(status: string): HumanInput {
+  return {
+    input_id: 'hi_q1',
+    call_id: 'q1',
+    session_id: 's1',
+    request_id: 'r1',
+    name: 'ask_user',
+    question: '用哪个方案？',
+    options: ['A', 'B'],
+    status,
+    answer: null,
+    created_at: '2026-12-17T00:00:00Z',
+    decided_at: null,
   }
 }
 
@@ -87,6 +103,16 @@ describe('deriveSessionStatus（状态四字段）', () => {
       statusHint(deriveSessionStatus({ running: true, pendingApprovals: [approval('pending')] })),
     ).toBe('等待你确认这次工具调用')
     expect(statusHint(EMPTY_STATUS)).toBe('')
+  })
+
+  it('等人回答时提示指向问题，不指向工具确认', () => {
+    const status = deriveSessionStatus({
+      running: false,
+      pendingQuestions: [question('pending')],
+    })
+    expect(status.pendingInteraction).toBe(true)
+    expect(status.pendingQuestion).toBe(true)
+    expect(statusHint(status)).toBe('等你回答这个问题')
   })
 })
 
