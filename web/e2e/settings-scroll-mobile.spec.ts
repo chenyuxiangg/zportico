@@ -39,7 +39,7 @@ for (const viewport of [
   test(`${viewport.name}：设置页可以纵向滚到内容末尾`, async ({ page }) => {
     await page.setViewportSize({ width: viewport.width, height: viewport.height })
     await login(page)
-    await page.getByRole('complementary').getByRole('button', { name: '设置' }).click()
+    await page.getByRole('complementary').getByRole('button', { name: '设置', exact: true }).click()
 
     // 内容最长的两个 tab：沙箱与 agent、Web 搜索
     for (const tab of ['沙箱与 agent', 'Web 搜索']) {
@@ -63,7 +63,7 @@ for (const viewport of [
 test('iPhone 视口：设置页竖向滚动条不横向溢出', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 568 })
   await login(page)
-  await page.getByRole('complementary').getByRole('button', { name: '设置' }).click()
+  await page.getByRole('complementary').getByRole('button', { name: '设置', exact: true }).click()
   await page.getByRole('button', { name: '沙箱与 agent', exact: true }).click()
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,

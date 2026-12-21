@@ -47,6 +47,29 @@ def _git(git_bin: str, args: list[str], *, cwd: str, env: dict[str, str]) -> tup
     return proc.returncode, (proc.stdout or "").strip()
 
 
+def _configured_identity(
+    *, git_bin: str, cwd: str, env: dict[str, str]
+) -> tuple[str, str]:
+    """取出生效的提交身份 `(name, email)`；取不到就是空串。
+
+    只认**显式配过**的来源：环境变量（`GIT_AUTHOR_*` / `GIT_COMMITTER_*`）与
+    git 配置（仓库/全局/系统任一层的 `user.name` / `user.email`）。
+
+    刻意**不认 git 自己从操作系统账号合成的隐式身份**：那是 git 版本相关的
+    行为 —— git 2.35 之前缺身份会直接报 `Author identity unknown`，之后会拿
+    「OS 用户名 + 主机名」凑一个出来（`zyzs <zyzs@host>`）。拿它当「身份已配好」，
+    同一个部署换个 git 版本就换了行为：老版本走兜底署 `ZPortico Agent`，新版本
+    悄悄署成操作系统账号。判据必须与 git 版本无关，兜底才是确定的。
+    """
+    name = env.get("GIT_AUTHOR_NAME") or env.get("GIT_COMMITTER_NAME") or ""
+    email = env.get("GIT_AUTHOR_EMAIL") or env.get("GIT_COMMITTER_EMAIL") or ""
+    if not name:
+        _, name = _git(git_bin, ["config", "--get", "user.name"], cwd=cwd, env=env)
+    if not email:
+        _, email = _git(git_bin, ["config", "--get", "user.email"], cwd=cwd, env=env)
+    return name, email
+
+
 def git_identity_args(
     *,
     cwd: str,
@@ -58,19 +81,17 @@ def git_identity_args(
     """缺身份时返回 `["-c", "user.name=…", "-c", "user.email=…"]`，否则返回 `[]`。
 
     调用方把这些参数放在子命令**之前**（`git -c user.name=… commit …`）。
-    判据用 `git var GIT_AUTHOR_IDENT`：git 自己会把环境变量、`user.*` 配置与
-    系统配置一起算进去，它成功就说明身份齐了，我们什么都不加。
+    「缺身份」的判据只看显式配置（环境变量与 `user.*`），不看 git 自己合成的
+    隐式身份 —— 理由见 `_configured_identity`。
     """
     env = dict(base_env or {})
-    code, _ = _git(git_bin, ["var", "GIT_AUTHOR_IDENT"], cwd=cwd, env=env)
-    if code == 0:
+    name, email = _configured_identity(git_bin=git_bin, cwd=cwd, env=env)
+    if name and email:
         return []
 
     # 只有一项缺（常见：配了 user.name 没配 user.email）时只补缺的那项。
-    _, configured_name = _git(git_bin, ["config", "--get", "user.name"], cwd=cwd, env=env)
-    _, configured_email = _git(git_bin, ["config", "--get", "user.email"], cwd=cwd, env=env)
-    name = env.get("GIT_AUTHOR_NAME") or configured_name or default_name
-    email = env.get("GIT_AUTHOR_EMAIL") or configured_email or default_email
+    name = name or default_name
+    email = email or default_email
     LOGGER.info("git 身份缺失，本次操作内联使用兜底身份：%s <%s>（%s）", name, email, cwd)
     return ["-c", f"user.name={name}", "-c", f"user.email={email}"]
 
