@@ -169,6 +169,11 @@ class AgentConfig(BaseModel):
     #: 部署在宿主上时，data_dir 与配置文件目录由内核自动推导并遮蔽；
     #: 这里用于补上内核不知道的敏感目录（如另一个实例的密钥目录）。
     secret_masks: list[str] = Field(default_factory=list)
+    #: 允许项目级覆盖（`projects.agent_json`）把沙箱改得比全局**更宽**。
+    #: 默认 False：项目只能收紧（bwrap、断网、审批改成 always），不能放宽。
+    #: 被管对象（仓库里的代码、模型写出的配置）不该能拆掉自己头顶的墙；
+    #: 只有部署方明确接受「项目自己说了算」时才打开这一项。
+    allow_project_relax: bool = False
 
     @model_validator(mode="before")
     @classmethod

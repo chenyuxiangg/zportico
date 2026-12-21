@@ -51,6 +51,7 @@ import { useTransientNotice } from './useTransientNotice'
 import { RightPanel } from './RightPanel'
 import { ResizeHandle } from './ResizeHandle'
 import { ProjectAgentsDialog } from './ProjectAgentsDialog'
+import { ProjectSandboxDialog } from './ProjectSandboxDialog'
 import { ProjectDialog } from './ProjectDialog'
 import { SessionSidebar } from './SessionSidebar'
 import { TopBar, type MainView } from './TopBar'
@@ -126,6 +127,7 @@ export function ChatPage() {
   })
   const [projectDialogOpen, setProjectDialogOpen] = useState(false)
   const [agentsProject, setAgentsProject] = useState<Project | null>(null)
+  const [sandboxProject, setSandboxProject] = useState<Project | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(() =>
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('settings') === '1',
@@ -1288,6 +1290,10 @@ export function ChatPage() {
                 setAgentsProject(project)
                 toggleSidebar()
               }}
+              onEditProjectSandbox={(project) => {
+                setSandboxProject(project)
+                toggleSidebar()
+              }}
               onOpenSettings={() => {
                 setSettingsOpen(true)
                 toggleSidebar()
@@ -1316,6 +1322,7 @@ export function ChatPage() {
             onRename={handleRename}
             onSyncProject={handleSyncProject}
             onEditProjectAgents={setAgentsProject}
+            onEditProjectSandbox={setSandboxProject}
             onOpenSettings={() => setSettingsOpen(true)}
             workspaceLabel={workspaceLabel}
             graphModels={graphModelsQuery.data?.models ?? []}
@@ -1645,6 +1652,14 @@ export function ChatPage() {
 
       {agentsProject ? (
         <ProjectAgentsDialog project={agentsProject} onClose={() => setAgentsProject(null)} />
+      ) : null}
+
+      {sandboxProject ? (
+        <ProjectSandboxDialog
+          project={sandboxProject}
+          onClose={() => setSandboxProject(null)}
+          onSaved={() => void projectsQuery.refetch()}
+        />
       ) : null}
 
       {projectDialogOpen ? (

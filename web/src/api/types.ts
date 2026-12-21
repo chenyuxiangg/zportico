@@ -86,6 +86,42 @@ export interface Project {
   created_at: string
   updated_at: string
   session_count: number
+  /** 项目级沙箱覆盖（只含项目自己设的字段）；空对象 = 完全继承全局 agent 段。 */
+  agent?: ProjectSandboxOverrides
+}
+
+/** 项目能覆盖的沙箱字段：没设就是 `null`，表示继承全局。 */
+export interface ProjectSandboxOverrides {
+  /** Linux bash 沙箱模式；只能比全局更严。 */
+  bash_sandbox?: 'auto' | 'bwrap' | 'none' | null
+  /** 沙箱内 bash 是否允许出网；全局断网时不能单独放开。 */
+  sandbox_network?: boolean | null
+  /** 审批模式；只能比全局更严。 */
+  approval_mode?: 'manual' | 'auto' | 'partition' | 'always' | null
+  /** partition 模式的放行白名单；只能比全局更窄。 */
+  auto_approve?: string[] | null
+  /** 额外遮蔽的宿主路径；只能比全局更多。 */
+  secret_masks?: string[] | null
+}
+
+/** 已解析的沙箱值（没有「继承」这一态，服务端算好了给界面显示）。 */
+export interface ProjectSandboxResolved {
+  bash_sandbox: 'auto' | 'bwrap' | 'none'
+  sandbox_network: boolean
+  approval_mode: 'manual' | 'auto' | 'partition' | 'always'
+  auto_approve: string[]
+  secret_masks: string[]
+}
+
+/** `GET/PUT /projects/{id}/agent` 的返回：覆盖 + 全局默认 + 最终生效值。 */
+export interface ProjectSandboxPolicy {
+  project_id: string
+  overrides: ProjectSandboxOverrides
+  inherited: ProjectSandboxResolved
+  effective: ProjectSandboxResolved
+  /** 部署方是否允许项目放宽全局边界（默认不允许）。 */
+  allow_relax: boolean
+  fields: string[]
 }
 
 export interface ProjectsResponse {
@@ -455,6 +491,8 @@ export interface AgentSettingsResponse {
   graph_paths: string[]
   approval_mode: 'manual' | 'auto' | 'partition' | 'always'
   auto_approve: string[]
+  /** 允许项目级覆盖放宽全局沙箱边界；默认 false（项目只能收紧）。 */
+  allow_project_relax: boolean
 }
 
 /** GET/POST /api/v1/auto-resume：重启恢复卡。 */

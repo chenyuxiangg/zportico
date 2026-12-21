@@ -420,6 +420,13 @@ def test_flat_import_exposes_in_container():
     from pathlib import Path
 
     repo = Path(__file__).resolve().parents[3]
-    env = {**os.environ, "PYTHONPATH": str(repo / "plugins" / "tools_code")}
+    # src 也带上：子进程里 import portico 必须落在这份 checkout 上，否则测到的是
+    # site-packages 里的旧安装副本（插件里新增的 kernel 模块在旧包里根本没有）。
+    env = {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(
+            [str(repo / "src"), str(repo / "plugins" / "tools_code")]
+        ),
+    }
     code = "import portico_tools_code as m; assert callable(m.in_container)"
     subprocess.run([sys.executable, "-c", code], cwd=repo, env=env, check=True)

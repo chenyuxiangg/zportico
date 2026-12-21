@@ -293,6 +293,7 @@ class ToolRuntime:
         capabilities: Any,
         store: ApprovalStore,
         agent_config: Callable[[], Any] | None = None,
+        project_policy: Callable[[], Any] | None = None,
         on_approval: Callable[[str, ToolApproval], None] | None = None,
     ) -> None:
         self._cfg = config
@@ -300,6 +301,9 @@ class ToolRuntime:
         self._store = store
         #: 取「当前」agent 配置（设置页改完立即生效，不能只在 setup 时读一次）。
         self._agent_config = agent_config
+        #: 取项目级沙箱覆盖的解析服务（能力 `project_policy`，由 api.v1 提供）。
+        #: 现取而不是缓存：插件启停会让能力注册表变化。
+        self._project_policy = project_policy
         #: 审批状态变化的观察者 `on_approval(kind, approval)`：`kind` 是
         #: `asked` / `decided`。api_v1 用它把审批写进会话日志（判据 9 的成对审计）。
         #: 同步调用，实现方不得 await；抛异常也不能影响审批本身。
@@ -315,8 +319,13 @@ class ToolRuntime:
         except Exception as exc:  # noqa: BLE001 - 审计失败不能反过来搞坏审批
             LOGGER.warning("审批事件通知失败（%s/%s）：%s", kind, approval.call_id, exc)
 
-    def _approval_policy(self) -> tuple[str, list[str]]:
-        """审批策略：agent 段的当前值优先于插件配置。"""
+    def _approval_policy(self, session_id: str = "") -> tuple[str, list[str]]:
+        """审批策略：项目覆盖 > agent 段当前值 > 插件配置。
+
+        项目覆盖由 api.v1 的 `project_policy` 能力给出（没有这个能力就跳过，
+        行为与加项目级配置之前一致）。这是我唯一应该「更严」的地方：
+        项目不能把审批放宽，`effective_policy` 已经保证过。
+        """
         mode = self._cfg.approval_mode
         allowed = list(self._cfg.auto_approve)
         if self._agent_config is not None:
@@ -330,7 +339,27 @@ class ToolRuntime:
             values = getattr(agent, "auto_approve", None)
             if values is not None:
                 allowed = list(values)
+        if session_id:
+            policy = self._project_approval_policy(session_id)
+            if policy.get("approval_mode"):
+                mode = policy["approval_mode"]
+            if policy.get("auto_approve") is not None:
+                allowed = list(policy["auto_approve"])
         return mode, allowed
+
+    def _project_approval_policy(self, session_id: str) -> dict[str, Any]:
+        """会话所属项目的审批覆盖；拿不到能力 / 出错都当作「没有覆盖」。"""
+        getter = self._project_policy
+        if getter is None:
+            return {}
+        try:
+            service = getter()
+            if service is None:
+                return {}
+            return dict(service.session_approval_policy(session_id) or {})
+        except Exception as exc:  # noqa: BLE001 - 覆盖解析失败不能把审批搞崩
+            LOGGER.warning("解析项目审批覆盖失败（%s）：%s", session_id, exc)
+            return {}
 
     # ----- 注册表 -----
 
@@ -372,7 +401,7 @@ class ToolRuntime:
     # ----- 判定 -----
 
     def _needs_approval(self, spec: ToolSpec, session_id: str, requested: bool) -> bool:
-        mode, auto_approve = self._approval_policy()
+        mode, auto_approve = self._approval_policy(session_id)
         if mode in ("auto", "never"):
             return False
         if self._store.has_grant(session_id, spec.name):
@@ -708,6 +737,8 @@ class Plugin(PluginBase):
             agent_config=lambda: getattr(
                 getattr(getattr(ctx, "runtime", None), "config", None), "agent", None
             ),
+            # 项目级覆盖同理：按住话现取能力，没有 api.v1 时返回 None（全继承全局）。
+            project_policy=lambda: ctx.capabilities.get("project_policy"),
             # 审批状态变化要能进会话日志（判据 9 的成对审计）：事件总线在这里
             # 拿到，运行时本身不依赖内核事件类型。
             on_approval=self._publish_approval,

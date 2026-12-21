@@ -56,6 +56,7 @@ from portico_api_v1_inbox import (
 from portico_api_v1_inbox import Claim as InboxClaimBatch
 from portico_api_v1_log import project_model_selection
 from portico_api_v1_mcp import register_mcp_routes
+from portico_api_v1_policy import PROJECT_POLICY_CAPABILITY, ProjectPolicyService
 from portico_api_v1_store import STATE_TURN, SessionStore, new_id, utcnow_iso
 from portico_api_v1_trace import header_digest, is_slim, slim_request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
@@ -84,6 +85,14 @@ from portico.kernel.graph import GRAPH_ENGINE_CAPABILITY
 from portico.kernel.model_caps import capability_from_caps, effort_error
 from portico.kernel.plugins import affected_plugin_ids
 from portico.kernel.prompt import INSTRUCTION_MAX_BYTES, ORDER_RUNTIME_CONTEXT, build_prompt_plan
+from portico.kernel.sandbox_policy import (
+    PROJECT_POLICY_FIELDS,
+    ProjectPolicyError,
+    effective_policy,
+    inherited_values,
+    resolved_values,
+    validate_project_policy,
+)
 from portico.kernel.settings import SettingsError
 from portico.kernel.storage import migrate
 from portico.kernel.stream_compact import StreamPacker
@@ -1021,10 +1030,39 @@ class ProjectOut(BaseModel):
     created_at: str
     updated_at: str
     session_count: int = 0
+    #: 项目级沙箱覆盖（只含项目自己设的字段）；空字典 = 完全继承全局 `agent` 段。
+    agent: dict[str, Any] = Field(default_factory=dict)
 
 
 class ProjectsOut(BaseModel):
     items: list[ProjectOut]
+
+
+class ProjectAgentIn(BaseModel):
+    """项目沙箱覆盖的写入体。
+
+    只接受 `bash_sandbox / sandbox_network / approval_mode / auto_approve /
+    secret_masks`；空对象 = 清除覆盖、完全继承全局。放宽全局边界要部署方在
+    `agent.allow_project_relax` 里显式开门，否则 400。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent: dict[str, Any] = Field(default_factory=dict)
+
+
+class ProjectAgentOut(BaseModel):
+    project_id: str
+    #: 项目自己设的覆盖（写什么读什么）。
+    overrides: dict[str, Any] = Field(default_factory=dict)
+    #: 全局 `agent` 段里这些字段的当前值（界面「继承」一栏显示它）。
+    inherited: dict[str, Any] = Field(default_factory=dict)
+    #: 最终生效值（= 覆盖优先，未设的取 inherited）。
+    effective: dict[str, Any] = Field(default_factory=dict)
+    #: 部署方是否允许项目放宽全局边界。
+    allow_relax: bool = False
+    #: 可覆盖字段白名单，界面据此渲染而不是硬编码。
+    fields: list[str] = Field(default_factory=lambda: list(PROJECT_POLICY_FIELDS))
 
 
 class ProjectSyncOut(BaseModel):
@@ -1472,6 +1510,8 @@ class AgentSettingsOut(BaseModel):
     graph_paths: list[str] = Field(default_factory=list)
     approval_mode: Literal["manual", "auto", "partition", "always"] = "manual"
     auto_approve: list[str] = Field(default_factory=list)
+    #: 允许项目级覆盖把沙箱改得比全局更宽；默认 False（项目只能收紧）。
+    allow_project_relax: bool = False
 
 
 class PluginCounts(BaseModel):
@@ -2110,6 +2150,18 @@ class Plugin(PluginBase):
         )
 
         ctx.capabilities.provide("endpoint", self)
+        # 项目级沙箱覆盖的解析服务：tool.runtime / tools.code / tools.jobs 按会话问它。
+        # 现读全局 agent 段（设置页改完立即生效），不缓存解析结果。
+        ctx.capabilities.provide(
+            PROJECT_POLICY_CAPABILITY,
+            ProjectPolicyService(
+                self._store,
+                agent_config=lambda: getattr(
+                    getattr(getattr(ctx, "runtime", None), "config", None), "agent", None
+                ),
+            ),
+            priority=10,
+        )
         # 收件箱：正在生成时排队的消息 + step 边界的插话
         ctx.capabilities.provide("session_inbox", SessionInboxService(self), priority=50)
         # 单轮预算：掉线后自动收紧（0 = 用户不额外限制）
@@ -3061,6 +3113,64 @@ class Plugin(PluginBase):
             await asyncio.to_thread(_write)
             self.store.touch_project(project_id)
             return await asyncio.to_thread(_read_project_instructions, project)
+
+        def _project_agent_out(project_id: str) -> ProjectAgentOut:
+            """项目覆盖 + 全局默认 + 最终生效值，一次给全界面要显示的东西。"""
+            project = self.store.get_project(project_id)
+            if project is None:
+                raise NotFound(f"未知项目：{project_id}")
+            agent_cfg = runtime.config.agent
+            allow_relax = bool(getattr(agent_cfg, "allow_project_relax", False))
+            overrides = effective_policy(
+                agent_cfg, project.get("agent"), allow_relax=allow_relax
+            )
+            return ProjectAgentOut(
+                project_id=project_id,
+                overrides=overrides,
+                inherited=inherited_values(agent_cfg),
+                effective=resolved_values(
+                    agent_cfg, project.get("agent"), allow_relax=allow_relax
+                ),
+                allow_relax=allow_relax,
+                fields=list(PROJECT_POLICY_FIELDS),
+            )
+
+        @router.get(
+            "/projects/{project_id}/agent",
+            response_model=ProjectAgentOut,
+            summary="读取项目级沙箱权限覆盖（含全局继承值与最终生效值）",
+            responses=ERROR_RESPONSES,
+        )
+        async def get_project_agent(request: Request, project_id: str) -> ProjectAgentOut:
+            del request
+            return _project_agent_out(project_id)
+
+        @router.put(
+            "/projects/{project_id}/agent",
+            response_model=ProjectAgentOut,
+            summary="写入项目级沙箱权限覆盖（空对象 = 清除，下一轮工具调用即生效）",
+            responses=ERROR_RESPONSES,
+        )
+        async def put_project_agent(
+            request: Request, project_id: str, body: ProjectAgentIn
+        ) -> ProjectAgentOut:
+            _require_local_origin(request)
+            project = self.store.get_project(project_id)
+            if project is None:
+                raise NotFound(f"未知项目：{project_id}")
+            agent_cfg = runtime.config.agent
+            allow_relax = bool(getattr(agent_cfg, "allow_project_relax", False))
+            try:
+                cleaned = validate_project_policy(
+                    body.agent, agent_cfg, allow_relax=allow_relax
+                )
+                ProjectPolicyService.check_mask_paths(cleaned.get("secret_masks"))
+            except (ProjectPolicyError, ValueError) as exc:
+                raise InvalidRequest(str(exc)) from exc
+            updated = self.store.set_project_agent(project_id, cleaned)
+            if updated is None:  # pragma: no cover - 上面刚查过，只有并发删除会走到
+                raise NotFound(f"未知项目：{project_id}")
+            return _project_agent_out(project_id)
 
         @router.get(
             "/workspaces",
@@ -4365,6 +4475,7 @@ class Plugin(PluginBase):
                 graph_paths=list(agent.graph_paths),
                 approval_mode=agent.approval_mode,
                 auto_approve=list(agent.auto_approve),
+                allow_project_relax=agent.allow_project_relax,
             )
 
         @router.put(

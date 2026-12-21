@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { FileText, Pencil, RefreshCw, Settings } from 'lucide-react'
+import { FileText, Pencil, RefreshCw, Settings, ShieldCheck } from 'lucide-react'
 
 import type { GraphModelSummary, Project, Session } from '../../api/types'
 import { ChevronIcon, PlusIcon, TrashIcon } from '../../components/icons'
@@ -20,6 +20,7 @@ interface SessionSidebarProps {
   onCreateInProject: (projectId: string) => void
   onSyncProject: (projectId: string) => Promise<void>
   onEditProjectAgents: (project: Project) => void
+  onEditProjectSandbox: (project: Project) => void
   onDelete: (id: string) => void
   onRename: (id: string, title: string) => void
   onOpenSettings: () => void
@@ -152,6 +153,7 @@ export function SessionSidebar({
   onCreateInProject,
   onSyncProject,
   onEditProjectAgents,
+  onEditProjectSandbox,
   onDelete,
   onRename,
   onOpenSettings,
@@ -324,6 +326,15 @@ export function SessionSidebar({
                       className="shrink-0 rounded p-1 text-ink-3 hover:text-ink"
                     >
                       <FileText className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onEditProjectSandbox(project)}
+                      aria-label={`设置项目 ${project.name} 的沙箱权限`}
+                      title="项目沙箱权限（只能比全局更严，保存后下一轮工具调用生效）"
+                      className="shrink-0 rounded p-1 text-ink-3 hover:text-ink"
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"

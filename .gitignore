@@ -50,3 +50,6 @@ web/playwright-report/
 
 # 沙箱里 HOME 落在工作区时产生的本地目录（证书库、缓存等）
 .local/
+
+# 沙箱里 HOME 落在工作区时留下的 git 配置（身份只能写在这里，不进仓库）
+.gitconfig
