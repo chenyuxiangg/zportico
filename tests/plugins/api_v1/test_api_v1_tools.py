@@ -119,10 +119,20 @@ async def client_without_tools(make_harness):
 async def test_tools_endpoint_lists_registered_tools(client):
     http, _ = client
     body = (await http.get("/api/v1/tools")).json()
-    assert [t["name"] for t in body["items"]] == ["echo", "now", "read_text_file", "ship"]
+    assert [t["name"] for t in body["items"]] == [
+        "ask_user",
+        "echo",
+        "now",
+        "read_text_file",
+        "ship",
+    ]
     gated = next(t for t in body["items"] if t["name"] == "read_text_file")
     assert gated["requires_approval"] is True
     assert gated["parameters"]["required"] == ["path"]
+    # 提问工具不需要审批：它等的是答案，不是许可。
+    ask = next(t for t in body["items"] if t["name"] == "ask_user")
+    assert ask["requires_approval"] is False
+    assert ask["parameters"]["required"] == ["question"]
 
 
 async def test_tools_endpoint_returns_501_without_runtime(client_without_tools):

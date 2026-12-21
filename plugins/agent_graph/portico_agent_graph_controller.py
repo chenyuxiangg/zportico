@@ -203,7 +203,16 @@ _TOOLS: list[ToolSpec] = [
         },
         requires_approval=True,
     ),
-    _def("graph_human", "挂起节点等待人工决策（Pending→WaitingHuman）。", _NODE_PARAMS, requires_approval=True),
+    # graph_human 不再走工具审批：它要的是「这个节点等人工结论」，不是
+    # 「准不准执行这条命令」。挂在审批上会让同一个人工决策点两下（先批准工具、
+    # 再决定节点），第一下对用户没有任何决策含义。
+    _def(
+        "graph_human",
+        "挂起节点等待人工决策（Pending→WaitingHuman）。节点直接进入等待态，"
+        "用户在图面板上给出结论（采纳/驳回）后继续。",
+        _NODE_PARAMS,
+        requires_approval=False,
+    ),
     _def(
         "graph_ask_user",
         "向用户提出澄清问题并挂起节点（WaitingHuman）；用户回答经决策端点回填为该节点产出。",

@@ -143,3 +143,32 @@ async def test_human_decision_resumes(service, graph_controller_cls):
     recovered = service.run_for("s1")
     assert recovered.node_states["a"].status is NodeStatus.Completed
     assert recovered.node_states["b"].status is NodeStatus.Ready
+
+
+def test_graph_human_is_not_approval_gated(graph_controller_cls):
+    """graph_human 不再走工具审批。
+
+    它要的是「这个节点等人工结论」，不是「准不准执行这条命令」。挂在审批上会让
+    同一个决策点两下：先批准工具、再决定节点——第一下对用户没有决策含义。
+    """
+    controller = graph_controller_cls.__new__(graph_controller_cls)
+    specs = {spec.name: spec for spec in controller.tools()}
+    assert specs["graph_human"].requires_approval is False
+    # 隔壁的 graph_write_edge 是真要改图，审批仍然留着。
+    assert specs["graph_write_edge"].requires_approval is True
+
+
+async def test_graph_human_suspends_node_without_approval(service, graph_controller_cls):
+    """执行 graph_human 直接把节点推进 WaitingHuman，不需要任何审批记录。"""
+    controller = _bound(service, graph_controller_cls)
+    await controller.execute(
+        "graph_activate", {"node_id": "enter"}, context={"session_id": "s1"}
+    )
+    await controller.execute(
+        "graph_complete", {"node_id": "enter", "output": {}}, context={"session_id": "s1"}
+    )
+    result = await controller.execute(
+        "graph_human", {"node_id": "a"}, context={"session_id": "s1"}
+    )
+    assert result.meta["run_status"]
+    assert service.run_for("s1").node_states["a"].status is NodeStatus.WaitingHuman

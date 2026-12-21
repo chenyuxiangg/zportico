@@ -101,10 +101,14 @@ async def runtime(tmp_path: Path):
 
 async def test_builtin_tools_are_registered(runtime):
     names = [spec.name for spec in runtime.list_tools()]
-    assert names == ["echo", "now", "read_text_file"]
+    assert names == ["ask_user", "echo", "now", "read_text_file"]
     gated = runtime.resolve("read_text_file")
     assert gated is not None and gated.requires_approval is True
     assert runtime.resolve("echo").requires_approval is False  # type: ignore[union-attr]
+    # 提问走的是「等答案」的通道，不走审批：它不需要「准不准执行」的决定。
+    ask = runtime.resolve("ask_user")
+    assert ask is not None and ask.requires_approval is False  # type: ignore[union-attr]
+    assert ask.parameters["required"] == ["question"]  # type: ignore[union-attr]
 
 
 async def test_disabled_builtin_tools_are_not_registered(tmp_path):

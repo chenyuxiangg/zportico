@@ -250,6 +250,14 @@ export function ChatPage() {
     refetchInterval: 5_000,
     retry: false,
   })
+  // 待回答的提问：刷新页面后历史里的卡片也要能答，所以单独轮询。
+  const questionsQuery = useQuery({
+    queryKey: ['human-inputs', activeSessionId],
+    queryFn: () => api.listHumanInputs(activeSessionId ?? '', 'pending'),
+    enabled: Boolean(activeSessionId),
+    refetchInterval: 5_000,
+    retry: false,
+  })
   // 覆盖面板里要列出已有的密钥名；与设置页共用同一个查询键。
   const allApprovalsQuery = useQuery({
     queryKey: ['all-tool-approvals'],
@@ -267,6 +275,7 @@ export function ChatPage() {
     clearCreatedSession,
     send,
     decideTool,
+    answerQuestion,
     stop,
     reset,
     dispatchEvent,
@@ -281,6 +290,7 @@ export function ChatPage() {
         ['sessions'],
         ['tool-approvals'],
         ['all-tool-approvals'],
+        ['human-inputs'],
         ['worktree'],
         ['goal'],
         ['inbox'],
@@ -435,8 +445,13 @@ export function ChatPage() {
     [sessions, activeSessionId],
   )
   const pendingCallIds = useMemo(
-    () => new Set((approvalsQuery.data?.items ?? []).map((item) => item.call_id)),
-    [approvalsQuery.data],
+    () =>
+      new Set([
+        ...(approvalsQuery.data?.items ?? []).map((item) => item.call_id),
+        // 提问也在等人：这两个集合一起决定「哪些工具调用要保留卡片」。
+        ...(questionsQuery.data?.items ?? []).map((item) => item.call_id),
+      ]),
+    [approvalsQuery.data, questionsQuery.data],
   )
   // 状态四字段（规格 §2.9）：把「在跑」「等人确认」「完成未读」「失败未读」拆开。
   // 单靠 isStreaming 会把「审批挂起、在等你点按钮」显示成「正在生成」。
@@ -445,8 +460,9 @@ export function ChatPage() {
       deriveSessionStatus({
         running: isStreaming,
         pendingApprovals: approvalsQuery.data?.items ?? [],
+        pendingQuestions: questionsQuery.data?.items ?? [],
       }),
-    [isStreaming, approvalsQuery.data],
+    [isStreaming, approvalsQuery.data, questionsQuery.data],
   )
   const hint = statusHint(sessionStatus)
 
@@ -1137,6 +1153,37 @@ export function ChatPage() {
     })
   }, [draft, messages, isStreaming, activeSessionId, selectedModel, requestParams, send])
 
+  /** 回答一条提问：先落库答案，再恢复那一轮。 */
+  const handleAnswerQuestion = useCallback(
+    async (inputId: string, callId: string, answer: string) => {
+      if (decidingTool || isStreaming) return
+      setDecidingTool(true)
+      setRestError(null)
+      try {
+        await answerQuestion(inputId, callId, answer, {
+          sessionId: activeSessionId ?? state.sessionId,
+          model: selectedModel,
+          params: requestParams,
+        })
+        await queryClient.invalidateQueries({ queryKey: ['human-inputs'] })
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '提交回答失败')
+      } finally {
+        setDecidingTool(false)
+      }
+    },
+    [
+      decidingTool,
+      isStreaming,
+      answerQuestion,
+      activeSessionId,
+      state.sessionId,
+      selectedModel,
+      requestParams,
+      queryClient,
+    ],
+  )
+
   const handleDecideTool = useCallback(
     async (callId: string, decision: ApprovalDecision) => {
       if (decidingTool || isStreaming) return
@@ -1559,9 +1606,11 @@ export function ChatPage() {
                 stream={state}
                 onRetry={handleRetry}
                 onDecideTool={handleDecideTool}
+                onAnswerQuestion={handleAnswerQuestion}
                 decidingTool={decidingTool}
                 pendingCallIds={pendingCallIds}
                 pendingApprovals={approvalsQuery.data?.items ?? []}
+                pendingQuestions={questionsQuery.data?.items ?? []}
                 turns={turns}
                 activeTurnId={activeTurnId}
                 onActiveTurnChange={setActiveTurnId}

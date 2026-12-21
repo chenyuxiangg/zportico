@@ -24,6 +24,14 @@ export interface ToolCallState {
   requires_approval: boolean
   /** 正在等人工确认：网关已经挂起，等用户点批准或拒绝。 */
   awaitingApproval?: boolean
+  /** 正在等用户回答（提问通道）：网关挂起，等一个答案而不是一个许可。 */
+  awaitingAnswer?: boolean
+  /** 提问的记录 id（回答端点用它）。 */
+  inputId?: string
+  /** 提问正文（服务端给的）。 */
+  question?: string
+  /** 提问的候选项；空表示只收自由文本。 */
+  options?: string[]
   /** 挂起原因（服务端给的说明）。 */
   reason?: string
   output?: unknown
@@ -167,10 +175,13 @@ export function streamReducer(state: StreamState, action: StreamAction): StreamS
   }
 }
 
+// 审批的三个决定。措辞刻意与「人工节点的采纳/驳回」分开：审批问的是
+// 「准不准执行」，带「本会话始终允许」这种粘性授权；人工节点问的是
+// 「这个结论算不算数」。两处都用「批准」会让用户以为在同一个地方点两次。
 const DECISION_LABEL: Record<'approve' | 'deny' | 'always', string> = {
-  approve: '批准',
+  approve: '允许一次',
   deny: '拒绝',
-  always: '始终允许',
+  always: '本会话始终允许',
 }
 
 /** 把一个事件合并进状态。 */
@@ -259,6 +270,27 @@ export function applyEvent(state: StreamState, event: StreamEvent): StreamState 
           awaitingApproval: true,
           reason: event.data.reason,
           status: '待确认',
+        }),
+      }
+
+    case 'tool.human_input_required':
+      return {
+        ...state,
+        // 提问同样挂起，但等的是答案：状态回到 done，卡片上渲染问题与候选项。
+        status: 'done',
+        tools: upsertTool(state.tools, {
+          call_id: event.data.call_id,
+          name: event.data.name,
+          arguments: toText(event.data.arguments),
+          requires_approval: false,
+          awaitingAnswer: true,
+          inputId: String(event.data.meta?.input_id ?? ''),
+          question: String(event.data.meta?.question ?? ''),
+          options: Array.isArray(event.data.meta?.options)
+            ? (event.data.meta?.options as string[])
+            : [],
+          reason: event.data.reason,
+          status: '等你回答',
         }),
       }
 

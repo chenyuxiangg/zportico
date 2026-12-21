@@ -218,6 +218,7 @@ EventType = Literal[
     "tool_call.delta",
     "tool_call.done",
     "tool.approval_required",
+    "tool.human_input_required",
     "tool.start",
     "tool_result",
     "usage",
