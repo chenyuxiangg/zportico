@@ -86,6 +86,7 @@ from portico.kernel.model_caps import capability_from_caps, effort_error
 from portico.kernel.plugins import affected_plugin_ids
 from portico.kernel.prompt import INSTRUCTION_MAX_BYTES, ORDER_RUNTIME_CONTEXT, build_prompt_plan
 from portico.kernel.sandbox_policy import (
+    EXTRA_ROOT_FIELDS,
     PROJECT_POLICY_FIELDS,
     ProjectPolicyError,
     effective_policy,
@@ -3165,6 +3166,11 @@ class Plugin(PluginBase):
                     body.agent, agent_cfg, allow_relax=allow_relax
                 )
                 ProjectPolicyService.check_mask_paths(cleaned.get("secret_masks"))
+                # 额外授权目录必须真实存在且是目录：写错路径当场报错，
+                # 否则工具侧会静默退回「只有工作区」，界面上看不出来。
+                ProjectPolicyService.check_extra_roots(
+                    {field: cleaned.get(field) for field in EXTRA_ROOT_FIELDS}
+                )
             except (ProjectPolicyError, ValueError) as exc:
                 raise InvalidRequest(str(exc)) from exc
             updated = self.store.set_project_agent(project_id, cleaned)

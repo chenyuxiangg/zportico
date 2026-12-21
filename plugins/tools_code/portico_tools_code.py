@@ -38,6 +38,7 @@ from portico.kernel.errors import GatewayError
 from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS
 from portico.kernel.git_identity import git_identity_args
 from portico.kernel.sandbox import secret_mask_paths
+from portico.kernel.sandbox_policy import path_policy
 from portico.kernel.tooling import TOOL_PROVIDER_CAPABILITY, ToolResult, ToolSpec
 from portico.sdk import PluginBase
 
@@ -428,6 +429,9 @@ async def _bash(
                     env=env,
                     mask_paths=mask_paths,
                     optional_mask_paths=optional_mask_paths,
+                    # 项目级额外授权可写的目录：与文件工具的围栏保持一致，
+                    # 否则「read 能看、bash 里 cat 不到」会自相矛盾。
+                    extra_write_roots=fs.extra_write_roots,
                     bash=bash_bin,
                     # Docker 的嵌套 user namespace 里挂不了新 /proc；其余隔离不受影响
                     mount_proc=not in_container(),
@@ -1025,6 +1029,36 @@ class CodeTools:
                 self._logger.warning("解析项目沙箱覆盖失败（%s）：%s", session_id, exc)
             return {}
 
+    def _project_path_policy(self, session_id: str) -> dict[str, Any]:
+        """会话所属项目额外授权的目录（只读 / 可写）；拿不到就当没有。"""
+        getter = self._project_policy
+        if getter is None or not session_id:
+            return {}
+        try:
+            service = getter()
+            if service is None:
+                return {}
+            policy = service.session_policy(session_id) or {}
+            return path_policy(policy)
+        except Exception as exc:  # noqa: BLE001 - 覆盖解析失败就退回「只有工作区」
+            if self._logger is not None:
+                self._logger.warning("解析项目可访问目录失败（%s）：%s", session_id, exc)
+            return {}
+
+    def _workspace_fs(self, context: dict[str, Any], workspace: str) -> WorkspaceFS:
+        """按会话项目算出围栏：工作区 + 项目额外授权的只读/可写根。
+
+        失败一律退回「只有工作区」——授权信息读不出来时收紧，绝不放宽。
+        """
+        policy = self._project_path_policy(str(context.get("session_id") or ""))
+        if not policy:
+            return WorkspaceFS(workspace)
+        return WorkspaceFS(
+            workspace,
+            extra_read=policy.get("extra_read_roots") or (),
+            extra_write=policy.get("extra_write_roots") or (),
+        )
+
     def _effective_sandbox(self, context: dict[str, Any]) -> tuple[Config, list[str]]:
         """把「全局沙箱 + 项目收紧项」算成本次调用用的配置与遮蔽清单。
 
@@ -1068,7 +1102,8 @@ class CodeTools:
                 )
             except ToolError as exc:
                 raise ValueError(f"[{exc.code}] {exc.message}") from exc
-        fs = WorkspaceFS(workspace)
+        # 项目级「可访问目录」：围栏是「工作区 + 项目额外授权的根」，其余规则不变。
+        fs = self._workspace_fs(ctx, workspace)
         try:
             if name == "read":
                 return _read(arguments, fs)
@@ -1111,19 +1146,18 @@ class CodeTools:
         # write/edit 的 diff 由 Portico 侧计算（helper 不算 diff）：执行前后各读一次。
         old_text: str | None = None
         rel = str(arguments.get("path") or "")
-        fs = WorkspaceFS(workspace)
+        fs = self._workspace_fs(context or {}, workspace)
         if name in ("write", "edit"):
             target = fs.resolve(rel)
             if target.is_file():
                 with contextlib.suppress(Exception):
                     old_text = target.read_text(encoding="utf-8", errors="replace")
         # 项目级覆盖只影响 bash 的出网：文件工具走 jail，不受网络开关影响。
-        # 非 bash 调用不查库——这条路径在每次 read/grep/write 上都会走一遍。
+        # 额外授权目录则相反——只有文件工具用它，bash 另走沙箱挂载（见 _bash）。
         network: bool | None = None
+        session_id = str((context or {}).get("session_id") or "")
         if name == "bash":
-            policy = self._project_executor_policy(
-                str((context or {}).get("session_id") or "")
-            )
+            policy = self._project_executor_policy(session_id)
             raw = policy.get("sandbox_network")
             network = raw if isinstance(raw, bool) else None
         result = await self._backend.execute(
@@ -1132,6 +1166,8 @@ class CodeTools:
             workspace=workspace,
             timeout_s=timeout,
             allow_network=network,
+            allow_paths=fs.extra_roots if name != "bash" else (),
+            allow_write_paths=fs.extra_write_roots if name != "bash" else (),
         )
         if name in ("write", "edit"):
             with contextlib.suppress(Exception):

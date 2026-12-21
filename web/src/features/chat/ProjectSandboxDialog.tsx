@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
 
 import { api } from '../../api/client'
-import type { Project, ProjectSandboxOverrides, ProjectSandboxPolicy } from '../../api/types'
+import type { Project, ProjectSandboxPolicy } from '../../api/types'
 import { Button } from '../../components/Button'
+import type { ApprovalMode, Draft, SandboxMode } from './projectSandboxDraft'
+import { APPROVAL_RANK, SANDBOX_RANK, draftFrom, lines, toPayload } from './projectSandboxDraft'
 
 interface ProjectSandboxDialogProps {
   project: Project
@@ -10,13 +12,6 @@ interface ProjectSandboxDialogProps {
   /** 保存成功后通知外部（例如让侧栏重新拉项目列表）。 */
   onSaved?: () => void
 }
-
-type SandboxMode = 'auto' | 'bwrap' | 'none'
-type ApprovalMode = 'manual' | 'auto' | 'partition' | 'always'
-
-/** 沙箱模式从严到宽的次序：项目只能往「更严」的方向选。 */
-const SANDBOX_RANK: Record<SandboxMode, number> = { bwrap: 2, auto: 1, none: 0 }
-const APPROVAL_RANK: Record<ApprovalMode, number> = { always: 3, manual: 2, partition: 1, auto: 0 }
 
 const SANDBOX_LABEL: Record<SandboxMode, string> = {
   bwrap: 'bwrap（只读根 + 工作区可写）',
@@ -29,45 +24,6 @@ const APPROVAL_LABEL: Record<ApprovalMode, string> = {
   manual: 'manual（按工具定义）',
   partition: 'partition（白名单外全问）',
   auto: 'auto（全不问）',
-}
-
-/** 一项覆盖的三态：继承全局 / 已单独设置。 */
-type Draft = {
-  sandbox: SandboxMode | ''
-  network: boolean | null
-  approval: ApprovalMode | ''
-  autoApprove: string
-  secretMasks: string
-}
-
-const lines = (value: string): string[] =>
-  value
-    .split('\n')
-    .map((item) => item.trim())
-    .filter(Boolean)
-
-function draftFrom(policy: ProjectSandboxPolicy): Draft {
-  const o = policy.overrides ?? {}
-  return {
-    sandbox: (o.bash_sandbox ?? '') as Draft['sandbox'],
-    network: typeof o.sandbox_network === 'boolean' ? o.sandbox_network : null,
-    approval: (o.approval_mode ?? '') as Draft['approval'],
-    autoApprove: (o.auto_approve ?? []).join('\n'),
-    secretMasks: (o.secret_masks ?? []).join('\n'),
-  }
-}
-
-function toPayload(draft: Draft): ProjectSandboxOverrides {
-  const payload: ProjectSandboxOverrides = {}
-  if (draft.sandbox) payload.bash_sandbox = draft.sandbox
-  if (draft.network !== null) payload.sandbox_network = draft.network
-  if (draft.approval) payload.approval_mode = draft.approval
-  // 只有真的写过白名单才提交，否则「空列表」会被当成「收窄到空」。
-  const approve = lines(draft.autoApprove)
-  if (approve.length > 0) payload.auto_approve = approve
-  const masks = lines(draft.secretMasks)
-  if (masks.length > 0) payload.secret_masks = masks
-  return payload
 }
 
 /**
@@ -295,10 +251,62 @@ export function ProjectSandboxDialog({ project, onClose, onSaved }: ProjectSandb
               />
             </section>
 
+            <section>
+              <div className="flex items-baseline justify-between gap-2">
+                <h3 className="text-13 font-medium text-ink">额外可访问目录</h3>
+                <span className="tnum text-[11px] text-ink-3">
+                  当前：{(draft.extraReadRoots ? lines(draft.extraReadRoots).length : 0) +
+                    (draft.extraWriteRoots ? lines(draft.extraWriteRoots).length : 0)}{' '}
+                  个
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11px] leading-relaxed text-ink-3">
+                除会话工作区之外，这个项目还能读写的目录（必须是绝对路径、真实存在的目录，
+                且要在部署方 <code>agent.allowed_roots</code> 范围内）。一行一个。
+                授权额外目录属于<strong className="font-medium text-ink-2">放宽</strong>
+                {allowRelax ? '，当前已允许。' : '，需要部署方打开 allow_project_relax 才能保存。'}
+              </p>
+
+              <label className="mt-2 block text-[11px] font-medium text-ink-2">
+                只读目录
+              </label>
+              <textarea
+                value={draft.extraReadRoots}
+                disabled={saving}
+                onChange={(event) => update({ extraReadRoots: event.target.value })}
+                spellCheck={false}
+                rows={2}
+                placeholder={'/srv/shared-docs'}
+                aria-label="额外只读目录"
+                className="mt-1 w-full resize-y rounded-[var(--radius-control)] border border-line-strong bg-surface px-2.5 py-1.5 font-mono text-12 text-ink focus:outline-none disabled:opacity-60"
+              />
+              <p className="mt-1 text-[11px] text-ink-3">
+                只读：文件工具能 <code>read</code>/<code>grep</code>，bash 里也能看，但写不进去。
+              </p>
+
+              <label className="mt-2.5 block text-[11px] font-medium text-ink-2">
+                可写目录
+              </label>
+              <textarea
+                value={draft.extraWriteRoots}
+                disabled={saving}
+                onChange={(event) => update({ extraWriteRoots: event.target.value })}
+                spellCheck={false}
+                rows={2}
+                placeholder={'/srv/project-cache'}
+                aria-label="额外可写目录"
+                className="mt-1 w-full resize-y rounded-[var(--radius-control)] border border-line-strong bg-surface px-2.5 py-1.5 font-mono text-12 text-ink focus:outline-none disabled:opacity-60"
+              />
+              <p className="mt-1 text-[11px] text-ink-3">
+                可写目录隐含可读；落在「额外遮蔽路径」里的目录会被遮蔽，不会被这里打开。
+              </p>
+            </section>
+
             {!allowRelax ? (
               <p className="text-[11px] leading-relaxed text-ink-3">
-                想放宽某一项（例如让这个项目断网、别的项目照常）属于收紧；
-                真正需要放宽时要部署方在 <code>agent.allow_project_relax</code> 里显式打开。
+                想收紧某一项（例如让这个项目断网、别的项目照常）随时可以；
+                想放宽（含授权额外目录）要部署方在{' '}
+                <code>agent.allow_project_relax</code> 里显式打开。
               </p>
             ) : null}
           </div>

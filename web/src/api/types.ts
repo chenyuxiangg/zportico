@@ -102,6 +102,10 @@ export interface ProjectSandboxOverrides {
   auto_approve?: string[] | null
   /** 额外遮蔽的宿主路径；只能比全局更多。 */
   secret_masks?: string[] | null
+  /** 工作区之外额外授权**只读**的目录；必须落在部署方 allowed_roots 内。 */
+  extra_read_roots?: string[] | null
+  /** 工作区之外额外授权**可写**的目录（隐含可读）；同样受 allowed_roots 约束。 */
+  extra_write_roots?: string[] | null
 }
 
 /** 已解析的沙箱值（没有「继承」这一态，服务端算好了给界面显示）。 */
@@ -111,6 +115,8 @@ export interface ProjectSandboxResolved {
   approval_mode: 'manual' | 'auto' | 'partition' | 'always'
   auto_approve: string[]
   secret_masks: string[]
+  extra_read_roots: string[]
+  extra_write_roots: string[]
 }
 
 /** `GET/PUT /projects/{id}/agent` 的返回：覆盖 + 全局默认 + 最终生效值。 */

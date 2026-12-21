@@ -123,9 +123,10 @@ macOS 的 Seatbelt 由 `zgraph-tool-exec` 执行；当前随包二进制仍把 `
 {"agent": {"bash_sandbox": "bwrap", "sandbox_network": false, "approval_mode": "always"}}
 ```
 
-能覆盖的只有五个字段：`bash_sandbox`、`sandbox_network`、`approval_mode`、
-`auto_approve`、`secret_masks`。`allowed_roots` / `default_workspace` / 预算 /
-worktree 根这些是部署级边界，项目改不了。
+能覆盖的只有这七个字段：`bash_sandbox`、`sandbox_network`、`approval_mode`、
+`auto_approve`、`secret_masks`、`extra_read_roots`、`extra_write_roots`。
+`allowed_roots` / `default_workspace` / 预算 / worktree 根这些是部署级边界，
+项目不能直接改（`allowed_roots` 只能作为下面额外目录的**上限**）。
 
 **默认只能更严**：项目可以把沙箱改成 `bwrap`、把网络关掉、把审批改成 `always`、
 把放行白名单收窄、把遮蔽清单加长；反过来会被 400 拒绝。要让某个项目真正放宽
@@ -142,6 +143,36 @@ agent:
 子 Agent（`tools.subagent`）与 workflow 用的是派生会话 id（`<会话>/subagent/<id>`），
 解析时沿 `/` 回溯到真实会话，因此派生上下文不会绕开项目边界——受限项目里派出去的
 子 Agent 一样离线、一样套沙箱。
+
+#### 按项目授权可访问目录
+
+会话默认只能碰自己的工作区。有些项目需要读一份共享规范、或往固定的缓存目录写产物，
+可以按项目额外授权（同样在盾牌弹窗里，或者直接调接口）：
+
+```json
+{
+  "agent": {
+    "extra_read_roots": ["/srv/shared-docs"],
+    "extra_write_roots": ["/srv/project-cache"]
+  }
+}
+```
+
+- **只读 / 可写分开**：`extra_read_roots` 只能读（`read`/`grep`/`glob` 与 bash 里都不
+  可写），`extra_write_roots` 隐含可读。默认只应该有“读”的需求，写要单独声明。
+- **`allowed_roots` 是硬上限**：这两项里的路径必须落在部署方 `agent.allowed_roots`
+  之内，且必须是**真实存在的目录**，否则 PUT 直接 400。越界的路径即使打开了
+  `allow_project_relax` 也不放过——被管对象不能把围栏开到部署方没划的范围。
+- **授权额外目录属于放宽**，因此同样受 `agent.allow_project_relax` 控制；没开门时
+  保存会被拒。清空这两项即回到“只碰工作区”。
+- **围栏规则一条不少**：`..` 仍然被词法拒绝，敏感文件（`.env`、`.git`、`id_rsa` 等）
+  在额外目录里**一样拒绝**，符号链接按 realpath 判定（指到未授权处即拒绝），
+  写入仍然不许穿过符号链接。
+- **bash 同步生效**：Linux 下额外**只读**目录靠 `--ro-bind / /` 天然可读，额外**可写**
+  目录会显式 `--bind` 进去；落在 `secret_masks` 里的路径不会被这里重新打开（遮蔽优先）。
+  后台任务（`job_start`）用的是同一套挂载。
+- **降级方向永远是收紧**：部署方事后收紧 `allowed_roots`，库里指向旧范围的额外目录
+  会自动失效退化成“只碰工作区”，而不是继续放行；解析出错时同样按“没有额外授权”处理。
 
 ### 联网搜索与抓取
 

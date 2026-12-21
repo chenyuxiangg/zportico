@@ -194,3 +194,90 @@ def test_argv_masks_optional_paths_when_present(ws: Path, tmp_path: Path) -> Non
     )
     assert argv[argv.index(str(ssh)) - 1] == "--tmpfs"
     assert str(tmp_path / "nope") not in argv
+
+
+# ---------- 项目级额外授权可写目录 ----------
+
+
+def test_extra_write_roots_are_bound_readwrite(ws: Path, tmp_path: Path) -> None:
+    """额外可写根要显式 --bind：`--ro-bind / /` 只给了只读。"""
+    extra = tmp_path / "cache"
+    extra.mkdir()
+    argv = build_bwrap_argv(
+        bwrap="/usr/bin/bwrap",
+        workspace=ws,
+        command="echo hi",
+        env={"PATH": "/usr/bin:/bin"},
+        mask_paths=[],
+        extra_write_roots=[str(extra)],
+    )
+    flat = " ".join(argv)
+    assert f"--bind {extra} {extra}" in flat
+
+
+def test_mask_wins_over_extra_write_root(ws: Path, tmp_path: Path) -> None:
+    """落在遮蔽路径里的额外根必须跳过：遮蔽不能被 --bind 重新打开。
+
+    bwrap 按参数顺序生效，mask 先挂 tmpfs、后挂的 bind 会盖住它——所以这里
+    不是「靠顺序」而是**显式跳过**，避免以后调整顺序时悄悄漏掉。
+    """
+    secret = tmp_path / "secret-dir"
+    secret.mkdir()
+    inner = secret / "nested"
+    inner.mkdir()
+    argv = build_bwrap_argv(
+        bwrap="/usr/bin/bwrap",
+        workspace=ws,
+        command="echo hi",
+        env={"PATH": "/usr/bin:/bin"},
+        mask_paths=[str(secret)],
+        extra_write_roots=[str(secret), str(inner)],
+    )
+    flat = " ".join(argv)
+    assert f"--bind {secret} {secret}" not in flat
+    assert f"--bind {inner} {inner}" not in flat
+    # 遮蔽本身还在。
+    assert f"--tmpfs {secret}" in flat
+
+
+def test_extra_write_root_inside_workspace_is_not_duplicated(ws: Path) -> None:
+    """额外根等于工作区时不必再 bind 一次（已经在可写挂载里）。"""
+    argv = build_bwrap_argv(
+        bwrap="/usr/bin/bwrap",
+        workspace=ws,
+        command="echo hi",
+        env={"PATH": "/usr/bin:/bin"},
+        mask_paths=[],
+        extra_write_roots=[str(ws)],
+    )
+    assert argv.count("--bind") == 1
+
+
+def test_extra_write_roots_skip_nonexistent_and_files(ws: Path, tmp_path: Path) -> None:
+    """不存在或不是目录的路径直接跳过：挂不上还硬塞会让整个 bash 起不来。"""
+    missing = tmp_path / "gone"
+    a_file = tmp_path / "afile.txt"
+    a_file.write_text("x\n", encoding="utf-8")
+    argv = build_bwrap_argv(
+        bwrap="/usr/bin/bwrap",
+        workspace=ws,
+        command="echo hi",
+        env={"PATH": "/usr/bin:/bin"},
+        mask_paths=[],
+        extra_write_roots=[str(missing), str(a_file)],
+    )
+    flat = " ".join(argv)
+    assert str(missing) not in flat
+    assert str(a_file) not in flat
+
+
+def test_no_extra_write_roots_keeps_argv_unchanged(ws: Path) -> None:
+    """不传额外根时命令行与改动前一致（只有 /tmp 与工作区两处挂载）。"""
+    argv = build_bwrap_argv(
+        bwrap="/usr/bin/bwrap",
+        workspace=ws,
+        command="echo hi",
+        env={"PATH": "/usr/bin:/bin"},
+        mask_paths=[],
+    )
+    assert argv.count("--bind") == 1

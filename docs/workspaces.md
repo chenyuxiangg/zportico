@@ -69,6 +69,10 @@ PUT  /api/v1/projects/{id}/agent   # {"agent": {...}}；{} = 清除覆盖
   子 Agent 与 workflow 的派生上下文（`sess_x/subagent/...`、`sess_x/workflow/...`）
   沿 `/` 回溯到父会话，用的是同一份边界——在受限项目里派子 Agent 不会变宽松；
   详情见 [docker.md](docker.md#按项目收紧沙箱)。
+- 需要读工作区之外的共享目录（或往固定缓存写产物）时，用 `extra_read_roots` /
+  `extra_write_roots` 按项目授权；路径必须落在部署方 `allowed_roots` 内、必须真实
+  存在，且授权属于“放宽”，要部署方打开 `agent.allow_project_relax`。围栏规则
+  （拒绝 `..`、敏感文件、符号链接逃逸）一条不减。
 
 ```yaml
 # portico.yaml

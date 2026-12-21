@@ -245,3 +245,102 @@ def test_validate_rejects_relax_without_switch():
     assert validate_project_policy(
         {"bash_sandbox": "none"}, agent.model_copy(update={"allow_project_relax": True})
     ) == {"bash_sandbox": "none"}
+
+
+# ---------- tools.code：项目级「可访问目录」确实进到围栏里 ----------
+
+
+def _extra_layout(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """工作区 + 额外只读目录 + 额外可写目录。"""
+    workspace = tmp_path / "code" / "proj"
+    workspace.mkdir(parents=True)
+    (workspace / "main.py").write_text("print('hi')\n", encoding="utf-8")
+    reads = tmp_path / "code" / "shared-docs"
+    reads.mkdir()
+    (reads / "spec.md").write_text("# 规范\n", encoding="utf-8")
+    writes = tmp_path / "code" / "scratch"
+    writes.mkdir()
+    return workspace, reads, writes
+
+
+async def test_tools_code_fence_includes_project_extra_roots(tmp_path: Path):
+    """read 工具能读到额外授权目录里的文件——改之前这里会 path_escape。"""
+    workspace, reads, writes = _extra_layout(tmp_path)
+    harness = PluginHarness(root=tmp_path)
+    await harness.start()
+    try:
+        await harness.load(TOOL_RUNTIME_DIR)
+        await harness.load(TOOLS_CODE_DIR)
+        provider = harness.kernel.capabilities.require("tool_provider")
+        provider._project_policy = lambda: SimpleNamespace(
+            session_policy=lambda sid: {
+                "extra_read_roots": [str(reads)],
+                "extra_write_roots": [str(writes)],
+            }
+        )
+        ctx = {"session_id": "s1", "workspace": str(workspace)}
+        result = await provider.execute("read", {"path": str(reads / "spec.md")}, context=ctx)
+        assert "规范" in result.value
+
+        # 可写根：write 能落盘。
+        await provider.execute(
+            "write",
+            {"path": str(writes / "note.txt"), "content": "hello\n"},
+            context=ctx,
+        )
+        assert (writes / "note.txt").read_text() == "hello\n"
+
+        # 只读根仍然不许写。
+        with pytest.raises(ValueError) as excinfo:
+            await provider.execute(
+                "write",
+                {"path": str(reads / "x.txt"), "content": "nope\n"},
+                context=ctx,
+            )
+        assert "path_escape" in str(excinfo.value)
+    finally:
+        await harness.stop()
+
+
+async def test_tools_code_without_extra_roots_keeps_fence_closed(tmp_path: Path):
+    """没有授权时额外目录照样打不开：默认行为与改动前一致。"""
+    workspace, reads, _ = _extra_layout(tmp_path)
+    harness = PluginHarness(root=tmp_path)
+    await harness.start()
+    try:
+        await harness.load(TOOL_RUNTIME_DIR)
+        await harness.load(TOOLS_CODE_DIR)
+        provider = harness.kernel.capabilities.require("tool_provider")
+        provider._project_policy = None  # 没有项目覆盖
+        ctx = {"session_id": "s1", "workspace": str(workspace)}
+        with pytest.raises(ValueError) as excinfo:
+            await provider.execute("read", {"path": str(reads / "spec.md")}, context=ctx)
+        assert "path_escape" in str(excinfo.value)
+    finally:
+        await harness.stop()
+
+
+async def test_tools_code_fence_policy_failure_fails_closed(tmp_path: Path):
+    """解析可访问目录出错时收紧到「只有工作区」，绝不能放宽。"""
+    workspace, reads, _ = _extra_layout(tmp_path)
+
+    def boom(session_id: str) -> dict:
+        raise RuntimeError("db down")
+
+    harness = PluginHarness(root=tmp_path)
+    await harness.start()
+    try:
+        await harness.load(TOOL_RUNTIME_DIR)
+        await harness.load(TOOLS_CODE_DIR)
+        provider = harness.kernel.capabilities.require("tool_provider")
+        provider._project_policy = lambda: SimpleNamespace(session_policy=boom)
+        ctx = {"session_id": "s1", "workspace": str(workspace)}
+        # 工作区内照常可读。
+        result = await provider.execute("read", {"path": "main.py"}, context=ctx)
+        assert "print" in result.value
+        # 额外目录打不开。
+        with pytest.raises(ValueError) as excinfo:
+            await provider.execute("read", {"path": str(reads / "spec.md")}, context=ctx)
+        assert "path_escape" in str(excinfo.value)
+    finally:
+        await harness.stop()
