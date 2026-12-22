@@ -232,14 +232,22 @@ async def test_dangling_end_auto_continues_with_short_goal(client):
 
     state = harness.kernel.capabilities.require("agent_state")
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 5.0
-    while not (llm.rounds >= 4 and state.get_goal(session["id"]) is not None):
+    # 自动续行先建 goal、再跑完这一轮才标 blocked；Linux dev 镜像比本机慢，
+    # 只等「goal 出现」会在 phase 还是 active 时提前断言。等到最终态再断言。
+    deadline = loop.time() + 10.0
+    goal = None
+    while True:
+        goal = state.get_goal(session["id"])
+        if llm.rounds >= 4 and goal is not None and goal.phase == "blocked":
+            break
         if loop.time() > deadline:
-            raise AssertionError("等待可疑收尾自动续行超时")
+            raise AssertionError(
+                "等待可疑收尾自动续行超时"
+                f"（rounds={llm.rounds}, phase={getattr(goal, 'phase', None)}）"
+            )
         await asyncio.sleep(0.01)
 
     # 自动续行建的是一个 1 轮的短 goal：跑完就到 round-limit，不会无限续。
-    goal = state.get_goal(session["id"])
     assert goal is not None
     assert goal.max_rounds == 1
     assert goal.phase == "blocked"
