@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import type { Message } from '../../api/types'
-import { isFailedMessage, isRenderable, messageError } from './messageFailure'
+import { isFailedMessage, isRenderable, isSuspiciousEnd, messageError } from './messageFailure'
 
 function message(partial: Partial<Message>): Message {
   return {
@@ -71,6 +71,46 @@ describe('失败的一轮：判定与原因', () => {
           status: 'completed',
           item_type: 'function_call',
           meta: { call_id: 'call_1', name: 'bash', arguments: { command: 'ls' } },
+        }),
+      ),
+    ).toBe(true)
+  })
+})
+
+
+describe('可疑收尾：只回计划、没有工具调用', () => {
+  it('meta 带 suspicious_end 的正文要给出提示', () => {
+    expect(
+      isSuspiciousEnd(
+        message({
+          status: 'completed',
+          content: [{ type: 'text', text: '0.1.108 未被占用。版本一致性用例先跑一遍，再提交：' }],
+          meta: { suspicious_end: true, dangling_nudges: 2 },
+        }),
+      ),
+    ).toBe(true)
+  })
+
+  it('普通完成、失败轮、没有标记都不算可疑收尾', () => {
+    expect(isSuspiciousEnd(message({ status: 'completed' }))).toBe(false)
+    expect(
+      isSuspiciousEnd(
+        message({ status: 'completed', content: [{ type: 'text', text: '做完了。' }] }),
+      ),
+    ).toBe(false)
+    expect(
+      isSuspiciousEnd(message({ status: 'failed', meta: { suspicious_end: true } })),
+    ).toBe(false)
+  })
+
+  it('可疑收尾不影响「可渲染」判定', () => {
+    // 正文本来就有文本，提示只是附加的一条说明。
+    expect(
+      isRenderable(
+        message({
+          status: 'completed',
+          content: [{ type: 'text', text: '再提交：' }],
+          meta: { suspicious_end: true },
         }),
       ),
     ).toBe(true)

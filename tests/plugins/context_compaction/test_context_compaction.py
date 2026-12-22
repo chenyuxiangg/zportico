@@ -678,6 +678,131 @@ async def test_plugin_disabled_does_not_compact(tmp_path):
         await harness.stop()
 
 
+# ---------- 插件：按厂商真实 token 校准 ----------
+
+
+async def test_observed_tokens_trigger_pressure_compaction(tmp_path):
+    """字符估算偏小、但厂商真实 token 已经过线时，照样压。
+
+    线上实测：压缩到「估算 9 万」的请求，厂商实际计费 11.3 万~12.6 万
+    （中文字符估算 0.6 token/字偏低）。只看估算的话压力阈值会被放大 27%~40%，
+    flash 类模型已经在退化区里打转还没触发压缩。
+    """
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [_msg("user", "旧消息" * 5) for _ in range(20)]
+        items.append(_msg("user", "最新问题"))
+        req = make_request(items=items)
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+
+        estimated = estimate_request_tokens(req)
+        assert estimated < int(1000 * 0.75), "前提：估算值本身还没过压力线"
+
+        # 没有真实值：不压。
+        baseline = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert baseline.compacted is False
+
+        # 厂商回报的真实 token 过了压力线：压，并且留痕用真实值。
+        result = await compactor.compact(
+            req,
+            deployment=deployment,
+            trigger="pressure",
+            observed_tokens=800,
+        )
+        assert result.compacted is True
+        assert result.estimated_tokens_before == 800
+        assert result.estimated_tokens_after < 800
+        assert result.request.items[-1].text() == "最新问题"
+    finally:
+        await harness.stop()
+
+
+async def test_observed_tokens_scale_the_keep_budget(tmp_path):
+    """校准后按真实口径裁：同样的估算值，真实 token 越大留得越少。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [_msg("user", "旧消息" * 20) for _ in range(40)]
+        items.append(_msg("user", "最新问题"))
+        req = make_request(items=items)
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+
+        plain = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        calibrated = await compactor.compact(
+            req,
+            deployment=deployment,
+            trigger="pressure",
+            observed_tokens=2000,
+        )
+        assert plain.compacted is True and calibrated.compacted is True
+        assert calibrated.kept_items < plain.kept_items
+        assert calibrated.request.items[-1].text() == "最新问题"
+    finally:
+        await harness.stop()
+
+
+async def test_observed_tokens_do_not_inflate_below_estimate(tmp_path):
+    """真实值比估算还小（英文为主）时不要反向放大估算。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [_msg("user", "old message " * 400) for _ in range(10)]
+        items.append(_msg("user", "latest"))
+        req = make_request(items=items)
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        estimated = estimate_request_tokens(req)
+        result = await compactor.compact(
+            req,
+            deployment=deployment,
+            trigger="pressure",
+            observed_tokens=10,
+        )
+        assert result.estimated_tokens_before == estimated
+    finally:
+        await harness.stop()
+
+
+async def test_recompact_ratio_allows_repack_before_cache_friendly_ceiling(tmp_path):
+    """同一轮里重压线是 0.85：过了就重压，没过就复用旧 checkpoint。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [_msg("user", "旧消息" * 5) for _ in range(24)]
+        items.append(_msg("user", "最新问题"))
+        req = make_request(items=items)
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        # 已经在本轮压过一次：previous.compacted=True 让插件走「复用」分支。
+        previous = CompactionResult(request=req, dropped=[{"action": "drop", "index": 0}])
+
+        # 900 ≥ 0.85×1000：重压。
+        repacked = await compactor.compact(
+            req,
+            deployment=deployment,
+            trigger="pressure",
+            previous=previous,
+            observed_tokens=900,
+        )
+        assert repacked.compacted is True
+
+        # 800 < 0.85×1000：沿用旧 checkpoint，不再改写前缀。
+        reused = await compactor.compact(
+            req,
+            deployment=deployment,
+            trigger="pressure",
+            previous=previous,
+            observed_tokens=800,
+        )
+        assert reused.compacted is False
+        assert reused.request is req
+    finally:
+        await harness.stop()
+
+
 # ---------- 管线集成：溢出恢复 ----------
 
 
@@ -852,8 +977,8 @@ async def test_previous_compaction_is_reused_until_window_is_tight(tmp_path):
         first = await compactor.compact(heavy, deployment=deployment, trigger="pressure")
         assert first.compacted
 
-        # 900 token：没有 previous 时会裁掉两条；带 previous 且没到 95% 就复用 checkpoint
-        reuse = make_request(items=[_msg("user", "a" * 100) for _ in range(36)], model="small")
+        # 800 token（0.8×窗口）：没有 previous 时会裁；带 previous 且没到 85% 就复用 checkpoint
+        reuse = make_request(items=[_msg("user", "a" * 100) for _ in range(32)], model="small")
         alone = await compactor.compact(reuse, deployment=deployment, trigger="pressure")
         assert alone.compacted
         second = await compactor.compact(
@@ -861,8 +986,8 @@ async def test_previous_compaction_is_reused_until_window_is_tight(tmp_path):
         )
         assert not second.compacted
 
-        # 1000 token：超过 95%，允许再压一次
-        tight = make_request(items=[_msg("user", "a" * 100) for _ in range(40)], model="small")
+        # 900 token（0.9×窗口）：超过 85%，允许再压一次
+        tight = make_request(items=[_msg("user", "a" * 100) for _ in range(36)], model="small")
         third = await compactor.compact(
             tight, deployment=deployment, trigger="pressure", previous=first
         )

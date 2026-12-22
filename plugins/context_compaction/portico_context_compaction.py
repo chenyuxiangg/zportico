@@ -106,7 +106,10 @@ class Config(BaseModel):
     context_windows: dict[str, int] = Field(default_factory=dict)
     #: 同一个 turn 里允许再次压缩的阈值（占窗口比例）。低于它就复用上一轮的
     #: checkpoint：压缩会改写 prompt 前缀，厂商的提示缓存会整个失效，很贵。
-    recompact_ratio: float = Field(default=0.95, gt=0.0, le=1.0)
+    #: 0.85 是「缓存成本」与「退化风险」的折中：flash 类模型在 12 万 token 上下
+    #: 就开始只回计划、不调工具，0.95 会让同一轮涨到 15 万以上才重压（线上实测：
+    #: 82 回合的一轮从 12.2 万一路涨到 16.2 万，全程没有重压）。
+    recompact_ratio: float = Field(default=0.85, gt=0.0, le=1.0)
     #: 优先用当前模型生成结构化 checkpoint；失败/无效时回退裁剪。
     summarize: bool = True
     #: 摘要输出上限（token）；0 表示用适配器默认。
@@ -322,6 +325,7 @@ class ContextCompactor:
         deployment: Deployment | None = None,
         trigger: CompactionTrigger = "pressure",
         previous: CompactionResult | None = None,
+        observed_tokens: int | None = None,
     ) -> CompactionResult:
         """按预算裁剪历史；不需要压时原样返回。
 
@@ -331,6 +335,12 @@ class ContextCompactor:
         `previous` 是同一个 turn 里上一轮已经做过的压缩。只要请求还没逼近窗口，
         就直接复用它、不再改写前缀：每压一次，厂商的提示缓存就得从头建立一次，
         在工具循环里这是最贵的一笔钱。
+
+        `observed_tokens` 是上一轮厂商回报的输入 token（真实 prompt 大小）。
+        字符估算对中文低估 20%~40%（0.6 token/字是按 GLM 标定的），不校准的话
+        `pressure_ratio=0.75` 的 128K 窗口实际要到 12.5 万~14 万 token 才触发——
+        正好落在 flash 类模型「只回计划、不调工具」的退化区。这里用真实值做基准：
+        触发判断、重压判断、以及裁剪预算都按校准后的口径算。
         """
         if not self._cfg.enabled:
             return CompactionResult(request=req, trigger=trigger)
@@ -343,6 +353,11 @@ class ContextCompactor:
             min_kept_items=self._cfg.min_kept_items,
         )
         before = estimate_request_tokens(req)
+        #: 估算值换算成厂商口径的系数（≥1）。1.0 表示没有真实值可用、按估算走。
+        calibration = 1.0
+        if observed_tokens and 0 < before < int(observed_tokens):
+            calibration = int(observed_tokens) / before
+            before = int(observed_tokens)
         if trigger == "pressure" and window_source == "fallback":
             # 窗口是猜的：不拿猜出来的阈值去裁用户的内容。
             # 等上游真的报装不下（context-overflow）再压——那条路照样按分层
@@ -398,6 +413,8 @@ class ContextCompactor:
             req = req.model_copy(update={"items": pruned_items})
             items = pruned_items
             before = estimate_request_tokens(req)
+            if calibration > 1.0:
+                before = int(before * calibration)
         # 溢出触发：上游已经明说装不下了，这时候要压得比正常阈值更狠。
         # 预算取两者的较小值：
         # - 按窗口算的预算（窗口可能本来就填错了，但通常是上界）；
@@ -416,6 +433,10 @@ class ContextCompactor:
             budget = min(budget, max(1, int(window * self._cfg.target_ratio)))
             keep_recent = min(keep_recent, min_kept)
             min_kept = 1
+        # 预算按厂商口径算，`select_keep_slice` 里的条目成本是估算口径：
+        # 换成估算单位再切，切出来的实际大小才对得上预算。
+        if calibration > 1.0:
+            budget = max(1, int(budget / calibration))
 
         items = req.items
         if not items:
@@ -485,6 +506,8 @@ class ContextCompactor:
                 summarized_items = [checkpoint, *items[start:]]
                 summarized_req = req.model_copy(update={"items": summarized_items})
                 after = estimate_request_tokens(summarized_req)
+                if calibration > 1.0:
+                    after = int(after * calibration)
                 if after < before:
                     LOGGER.info(
                         "摘要压缩：裁掉 %d 条旧历史，%d → %d token",
@@ -541,6 +564,8 @@ class ContextCompactor:
         # 裁剪只动 items：system_blocks 与工具定义原样保留。
         compacted = req.model_copy(update={"items": kept_items})
         after = estimate_request_tokens(compacted)
+        if calibration > 1.0:
+            after = int(after * calibration)
         LOGGER.info(
             "压缩历史：触发 %s，裁掉 %d 条（其中 %d 条截断），估算 %d → %d token"
             "（窗口 %d，来源 %s）",
