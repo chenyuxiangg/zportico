@@ -11,6 +11,7 @@ test('工作令牌：新建、绑定会话、查看生效权限', async ({ page 
   const dialog = page.getByRole('dialog', { name: '编辑工作令牌' })
   await dialog.getByLabel('名称').fill('E2E 只读令牌')
   await dialog.getByLabel('描述').fill('只读工作区')
+  await dialog.getByLabel('启用').check()
   await dialog.getByRole('button', { name: '保存' }).click()
   await expect(page.getByText('E2E 只读令牌')).toBeVisible()
 

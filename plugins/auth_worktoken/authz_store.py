@@ -34,7 +34,7 @@ class WorkTokenStore:
         name: str,
         description: str,
         grants: dict[str, Any],
-        enabled: bool = True,
+        enabled: bool = False,
         expires_at: str | None = None,
         created_by: str = "local",
     ) -> dict[str, Any]:

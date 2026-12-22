@@ -76,7 +76,7 @@ const emptyDraft = (): Draft => ({
   id: null,
   name: '',
   description: '',
-  enabled: true,
+  enabled: false,
   expiresAt: '',
   grants: DEFAULT_GRANTS,
   version: null,

@@ -128,7 +128,8 @@ class TokenCreate(BaseModel):
     name: str
     description: str = ""
     grants: dict[str, Any] = Field(default_factory=dict)
-    enabled: bool = True
+    #: 新建默认禁用：先建令牌、核对权限，再显式启用。
+    enabled: bool = False
     expires_at: str | None = None
 
 
@@ -328,7 +329,7 @@ class WorkTokenService:
             "id": token["id"],
             "name": token["name"],
             "description": token.get("description", ""),
-            "enabled": bool(token.get("enabled", True)),
+            "enabled": bool(token.get("enabled", False)),
             "expires_at": token.get("expires_at"),
             "created_at": token.get("created_at"),
             "updated_at": token.get("updated_at"),
@@ -368,7 +369,7 @@ class WorkTokenService:
             name=f"{token['name']}（副本）",
             description=token.get("description", ""),
             grants=token.get("grants", {}),
-            enabled=bool(token.get("enabled", True)),
+            enabled=bool(token.get("enabled", False)),
             expires_at=token.get("expires_at"),
         )
         return self.create_token(body)
@@ -393,7 +394,7 @@ class WorkTokenService:
             if token is None:
                 warnings.append(f"绑定引用了不存在的令牌 {token_id}，已忽略")
                 continue
-            if not token.get("enabled", True):
+            if not token.get("enabled", False):
                 warnings.append(f"令牌 {token['name']} 已禁用，不生效")
                 continue
             expires = token.get("expires_at")

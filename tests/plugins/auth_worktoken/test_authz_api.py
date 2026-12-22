@@ -50,6 +50,7 @@ async def client(make_harness, tmp_path: Path):
 async def _token(http: httpx.AsyncClient, **overrides) -> dict:
     body = {
         "name": overrides.pop("name", "只读"),
+        "enabled": True,
         "grants": {
             "tools": {"allow": ["now", "echo"], "deny": []},
             "fs": [{"root": "$workspace", "mode": "rw"}],
