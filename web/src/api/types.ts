@@ -163,12 +163,25 @@ export interface WorkTokenListResponse {
   items: WorkTokenSummary[]
 }
 
+export interface WorkTokenCredentialOption {
+  name: string
+  /** 命中的白名单模式（精确名或通配前缀）。 */
+  pattern: string
+  platform: 'github' | 'gitlab' | 'generic' | string
+  kind: 'pat' | 'ssh' | 'api_key' | string
+  configured: boolean
+}
+
 export interface WorkTokenOptions {
   grantable_roots: string[]
   grantable_secrets: string[]
   allowed_repo_hosts: string[]
   high_risk_tools: string[]
   mode: 'off' | 'bound' | 'enforced'
+  /** 工具表里的名字（服务端给；为空时前端退回内置分组）。 */
+  tools: string[]
+  /** 凭证清单：名字 + 平台/类型 + 是否已填值（值永不出口）。 */
+  credentials: WorkTokenCredentialOption[]
 }
 
 export interface SessionWorkTokens {

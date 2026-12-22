@@ -140,6 +140,15 @@ def _check_absolute_roots(fs: list[FsGrant], allowed_roots: list[Path]) -> None:
             raise GrantError(f"目录 {item.root} 不在部署方 allowed_roots 内")
 
 
+def secret_grantable(name: str, patterns: list[str]) -> bool:
+    """`name` 是否落在部署方给的可授权凭证范围内。
+
+    `grantable_secrets` 支持通配（`github_pat_*`）：受管部署里没法预知用户
+    会创建哪一把 PAT，但可以限定前缀。精确名仍然是精确匹配。
+    """
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+
+
 def normalize_grants(
     raw: Any,
     *,
@@ -179,7 +188,9 @@ def normalize_grants(
         host = repo.remote.split("/", 1)[0]
         if not any(fnmatch.fnmatchcase(host, pattern) for pattern in allowed_repo_hosts):
             raise GrantError(f"仓库 host 不在允许范围：{host}")
-        if repo.credential_secret and repo.credential_secret not in grantable_secrets:
+        if repo.credential_secret and not secret_grantable(
+            repo.credential_secret, grantable_secrets
+        ):
             raise GrantError(f"凭证 {repo.credential_secret} 不在 grantable_secrets 白名单")
 
     grants.network.hosts = _dedupe([h.lower() for h in grants.network.hosts])
@@ -189,7 +200,7 @@ def normalize_grants(
 
     grants.secrets = _dedupe(grants.secrets)
     for name in grants.secrets:
-        if name not in grantable_secrets:
+        if not secret_grantable(name, grantable_secrets):
             raise GrantError(f"密钥 {name} 不在 grantable_secrets 白名单")
 
     grants.skills = _dedupe(grants.skills)
@@ -378,6 +389,7 @@ __all__ = [
     "parse_stored_grants",
     "path_match",
     "resolve_root",
+    "secret_grantable",
     "token_allows_host",
     "token_allows_repo",
     "token_allows_secret",

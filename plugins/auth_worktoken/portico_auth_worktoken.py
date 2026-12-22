@@ -22,6 +22,7 @@ from authz_grants import (
     normalize_grants,
     parse_stored_grants,
     resolve_root,
+    secret_grantable,
     token_allows_host,
     token_allows_repo,
     token_allows_secret,
@@ -51,6 +52,33 @@ PLUGIN_ID = "auth.worktoken"
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 #: 提问不是资源能力：令牌没写它也应允许，否则 agent 连问题都问不出来。
 _ALWAYS_ALLOWED_TOOLS = {"ask_user"}
+
+#: 凭证名前缀 → 平台。只用于界面分组与图标，安全判断仍走白名单。
+_SECRET_PLATFORMS = (
+    ("github_pat", "github"),
+    ("github_ssh", "github"),
+    ("github", "github"),
+    ("gitlab_pat", "gitlab"),
+    ("gitlab_ssh", "gitlab"),
+    ("gitlab", "gitlab"),
+)
+
+
+def _secret_platform(name: str) -> str:
+    lowered = name.lower()
+    for prefix, platform in _SECRET_PLATFORMS:
+        if lowered.startswith(prefix):
+            return platform
+    return "generic"
+
+
+def _secret_kind(name: str) -> str:
+    lowered = name.lower()
+    if "ssh" in lowered or "private_key" in lowered:
+        return "ssh"
+    if "pat" in lowered or "token" in lowered or "key" in lowered:
+        return "pat"
+    return "api_key"
 
 
 class Config(BaseModel):
@@ -198,6 +226,52 @@ class WorkTokenService:
     @property
     def allow_host_ssh(self) -> bool:
         return bool(self._config.allow_host_ssh)
+
+    def registered_tools(self) -> list[str]:
+        """当前工具表里的工具名（界面据此渲染可点选清单）。
+
+        工具运行时没起来时返回空列表，前端退回内置分组；不能因此让编辑器打不开。
+        """
+        try:
+            runtime = self._ctx.capabilities.get("tool_runtime")
+            specs = runtime.list_tools(None) if runtime is not None else []
+        except Exception:  # noqa: BLE001 - 读工具表失败不该挡住配置界面
+            return []
+        return sorted({str(spec.name) for spec in specs})
+
+    def configured_secrets(self) -> list[str]:
+        """部署白名单范围内**已经填过值**的凭证名（值不出内核）。"""
+        with contextlib.suppress(Exception):
+            return sorted(self._ctx.secrets.names())
+        return []
+
+    def credential_options(self) -> list[dict[str, Any]]:
+        """给界面用的凭证清单：名字 + 猜出来的平台/类型 + 是否已配置。
+
+        平台只按名字前缀推断（`github_pat_*` / `github_ssh_*` / `gitlab_*`），
+        不作安全判断——真正的权限仍由 `grantable_secrets` 白名单决定。
+        """
+        configured = set(self.configured_secrets())
+        out: list[dict[str, Any]] = []
+        for pattern in self.grantable_secrets():
+            # 通配项（`github_pat_*`）只列出已存在的密钥；精确项即使没填也列出来，
+            # 用户才知道「这个槽位存在但还空着」。
+            names = (
+                [name for name in sorted(configured) if fnmatch.fnmatchcase(name, pattern)]
+                if "*" in pattern
+                else [pattern]
+            )
+            for name in names:
+                out.append(
+                    {
+                        "name": name,
+                        "pattern": pattern,
+                        "platform": _secret_platform(name),
+                        "kind": _secret_kind(name),
+                        "configured": name in configured,
+                    }
+                )
+        return out
 
     def _validate_grants(self, raw: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -653,7 +727,7 @@ class WorkTokenService:
             return self._decision(True, "未绑定令牌", "legacy", access)
         if access.mode == "enforced":
             return self._decision(False, "会话未绑定工作令牌", "no_token", access)
-        if name not in self.grantable_secrets():
+        if not secret_grantable(name, self.grantable_secrets()):
             return self._decision(False, "凭证不在部署白名单", "secret_ceiling", access)
         for index, grants in enumerate(access.grants):
             if token_allows_secret(grants, name):
@@ -854,6 +928,9 @@ class Plugin(PluginBase):
                 "allowed_repo_hosts": service.allowed_repo_hosts(),
                 "high_risk_tools": list(config.high_risk_tools),
                 "mode": config.mode,
+                # 界面据此渲染「工具」分组与「凭证」下拉，不再前端硬编码。
+                "tools": service.registered_tools(),
+                "credentials": service.credential_options(),
             }
 
         @router.post("/work-tokens", status_code=201, summary="新建工作令牌")

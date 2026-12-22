@@ -1,0 +1,505 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="2880" viewBox="0 0 1600 2880"
+     font-family="Inter, 'PingFang SC', 'Noto Sans SC', system-ui, -apple-system, sans-serif">
+  <style>
+    text { fill:#1a1b1e; font-size:13px }
+    .h1  { font-size:20px; font-weight:600 }
+    .h   { font-size:15px; font-weight:600 }
+    .h2  { font-size:14px; font-weight:600 }
+    .mid { font-size:13px; font-weight:500 }
+    .s   { font-size:12px }
+    .sm  { font-size:12px; font-weight:500 }
+    .xs  { font-size:11px }
+    .mono { font-family: ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:11px }
+    .mono-s { font-family: ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:10.5px }
+    .i2 { fill:#5b6168 } .i3 { fill:#71767f }
+    .acc { fill:#4176e6 } .ok { fill:#1a7f4b } .warn { fill:#a05c00 } .bad { fill:#c03434 }
+    .w { fill:#ffffff }
+    .card { fill:#ffffff; stroke:#e2e5e9 }
+    .soft { fill:#fafbfc; stroke:#e2e5e9 }
+    .field { fill:#ffffff; stroke:#dfe2e6 }
+    .chip { fill:#ffffff; stroke:#dfe2e6 }
+    .chip-on { fill:#eef4ff; stroke:#4176e6 }
+    .seg { fill:#f2f4f6 }
+    .seg-on { fill:#ffffff; stroke:#dfe2e6 }
+    .dash { fill:none; stroke:#cfd4da; stroke-dasharray:5 4 }
+    .divider { stroke:#e2e5e9; stroke-width:1 }
+    .hair { stroke:#eceef1; stroke-width:1 }
+    .primary { fill:#16181d }
+    .warnbox { fill:#fdf3dd; stroke:#f0d9a8 }
+  </style>
+
+  <rect width="1600" height="2880" fill="#eceef1"/>
+
+  <!-- ============ 页头 ============ -->
+  <text class="h1" x="40" y="52">工作令牌配置 · 优化方案 v2</text>
+  <text class="s i2" x="40" y="78">不再让用户填 JSON：凭证按平台添加，工具与目录在界面上点选，JSON 退成只读镜像。</text>
+  <g>
+    <rect x="972" y="32" width="184" height="30" rx="15" class="card"/>
+    <text class="xs i2" x="1064" y="52" text-anchor="middle">① 平台化凭证</text>
+    <rect x="1168" y="32" width="188" height="30" rx="15" class="card"/>
+    <text class="xs i2" x="1262" y="52" text-anchor="middle">② 工具 / 目录点选</text>
+    <rect x="1368" y="32" width="204" height="30" rx="15" class="card"/>
+    <text class="xs i2" x="1470" y="52" text-anchor="middle">③ 右侧实时预览</text>
+  </g>
+
+  <!-- ============ 1. 列表页 ============ -->
+  <rect x="40" y="104" width="1520" height="470" rx="12" class="card"/>
+  <text class="h" x="72" y="142">工作令牌</text>
+  <text class="xs i3" x="72" y="162">令牌是一张授权包：绑定到会话或项目后，决定 agent 能用哪些工具、目录、仓库与凭证。</text>
+  <rect x="1372" y="122" width="156" height="36" rx="8" class="primary"/>
+  <text class="s w" x="1450" y="145" text-anchor="middle">＋ 新建令牌</text>
+  <text class="xs i3" x="72" y="190">勾选式配置 · 保存后服务端按部署上限复校 · 新令牌默认禁用</text>
+
+  <rect x="72" y="204" width="1456" height="36" rx="8" fill="#fafbfc"/>
+  <text class="xs i3" x="88" y="227">名称</text>
+  <text class="xs i3" x="430" y="227">权限概览</text>
+  <text class="xs i3" x="770" y="227">凭证</text>
+  <text class="xs i3" x="1010" y="227">绑定</text>
+  <text class="xs i3" x="1150" y="227">状态</text>
+  <text class="xs i3" x="1512" y="227" text-anchor="end">操作</text>
+
+  <!-- 行 1 -->
+  <text class="mid" x="88" y="274">只读代码审查</text>
+  <text class="xs i3" x="88" y="292">读代码、查目录，不能写</text>
+  <text class="xs i2" x="430" y="278">工具 3 · 目录 1 · 无网络</text>
+  <text class="xs i3" x="770" y="278">—</text>
+  <text class="xs i2" x="1010" y="278">2 项目 / 5 会话</text>
+  <text class="xs ok" x="1150" y="274">启用</text>
+  <text class="xs i3" x="1150" y="292">不过期</text>
+  <text class="xs acc" x="1362" y="278">编辑</text>
+  <text class="xs i2" x="1400" y="278">复制</text>
+  <text class="xs i2" x="1440" y="278">禁用</text>
+  <text class="xs bad" x="1482" y="278">删除</text>
+  <line x1="72" y1="344" x2="1528" y2="344" class="hair"/>
+
+  <!-- 行 2 -->
+  <text class="mid" x="88" y="374">本地开发</text>
+  <text class="xs i3" x="88" y="392">读写工作区，禁推送</text>
+  <text class="xs i2" x="430" y="378">工具 12 · 目录 2 · 仓库 1 · 网络 白名单</text>
+  <text class="xs i2" x="770" y="378">github_pat_acme</text>
+  <rect x="766" y="388" width="34" height="18" rx="9" fill="#eef4ff"/>
+  <text class="xs acc" x="783" y="401" text-anchor="middle">PAT</text>
+  <text class="xs i2" x="1010" y="378">1 项目 / 12 会话</text>
+  <text class="xs ok" x="1150" y="374">启用</text>
+  <text class="xs i3" x="1150" y="392">至 2027-03-01</text>
+  <text class="xs acc" x="1362" y="378">编辑</text>
+  <text class="xs i2" x="1400" y="378">复制</text>
+  <text class="xs i2" x="1440" y="378">禁用</text>
+  <text class="xs bad" x="1482" y="378">删除</text>
+  <line x1="72" y1="444" x2="1528" y2="444" class="hair"/>
+
+  <!-- 行 3 -->
+  <text class="mid" x="88" y="474">GitHub 推送</text>
+  <text class="xs i3" x="88" y="492">只推 feat/* fix/*</text>
+  <text class="xs i2" x="430" y="478">工具 8 · 目录 1 · 仓库 1 · 凭证 2</text>
+  <text class="xs i2" x="770" y="478">github_pat_acme · id_ed25519</text>
+  <text class="xs i2" x="1010" y="478">0 项目 / 3 会话</text>
+  <text class="xs i3" x="1150" y="474">禁用</text>
+  <text class="xs i3" x="1150" y="492">不过期</text>
+  <text class="xs acc" x="1362" y="478">编辑</text>
+  <text class="xs i2" x="1400" y="478">复制</text>
+  <text class="xs i2" x="1440" y="478">启用</text>
+  <text class="xs bad" x="1482" y="478">删除</text>
+  <text class="xs i3" x="72" y="540">空状态：还没有工作令牌 → 提供「只读代码审查 / 本地开发 / GitHub 推送」三张模板卡，一键起步后再改。</text>
+
+  <!-- ============ 2. 新建 / 编辑令牌（抽屉式主编辑器） ============ -->
+  <rect x="40" y="600" width="1520" height="1330" rx="12" class="card"/>
+  <text class="h" x="72" y="636">新建工作令牌</text>
+  <text class="xs i3" x="196" y="636">模板：本地开发</text>
+  <text class="s i3" x="1528" y="636" text-anchor="end">✕</text>
+  <line x1="40" y1="656" x2="1560" y2="656" class="divider"/>
+
+  <!-- == 左列 == -->
+  <!-- ① 基本信息 -->
+  <text class="h2" x="64" y="692">① 基本信息</text>
+  <text class="xs i3" x="64" y="714">名称</text>
+  <rect x="64" y="720" width="470" height="34" rx="8" class="field"/>
+  <text class="s" x="78" y="742">本地开发</text>
+  <text class="xs i3" x="556" y="714">有效期</text>
+  <rect x="556" y="720" width="200" height="34" rx="8" class="field"/>
+  <text class="s i2" x="570" y="742">永不过期</text>
+  <text class="xs i3" x="732" y="742">▾</text>
+  <rect x="786" y="727" width="36" height="20" rx="10" class="primary"/>
+  <circle cx="810" cy="737" r="8" fill="#ffffff"/>
+  <text class="xs i2" x="832" y="742">保存后立即启用</text>
+  <text class="xs i3" x="64" y="774">描述</text>
+  <rect x="64" y="780" width="976" height="34" rx="8" class="field"/>
+  <text class="s i2" x="78" y="802">读写工作区；禁止推送，凭证走 github_pat_acme</text>
+
+  <!-- ② 代码托管与凭证 -->
+  <text class="h2" x="64" y="846">② 代码托管与凭证</text>
+  <text class="xs acc" x="1040" y="846" text-anchor="end">＋ 添加平台</text>
+  <rect x="64" y="858" width="976" height="196" rx="10" class="soft"/>
+  <rect x="88" y="878" width="26" height="26" rx="6" fill="#16181d"/>
+  <text class="xs w" x="101" y="896" text-anchor="middle">GH</text>
+  <text class="h2" x="126" y="892">GitHub</text>
+  <text class="xs i3" x="126" y="910">github.com · 部署方允许的 host</text>
+  <rect x="902" y="876" width="114" height="24" rx="12" class="chip"/>
+  <text class="xs ok" x="959" y="892" text-anchor="middle">✓ 凭证就绪</text>
+
+  <text class="xs i3" x="88" y="948">认证方式</text>
+  <rect x="88" y="956" width="196" height="30" rx="8" class="seg"/>
+  <rect x="90" y="958" width="96" height="26" rx="6" class="seg-on"/>
+  <text class="sm" x="138" y="976" text-anchor="middle">PAT</text>
+  <text class="sm i2" x="232" y="976" text-anchor="middle">SSH 私钥</text>
+  <rect x="300" y="956" width="150" height="30" rx="8" class="chip"/>
+  <text class="mono" x="375" y="976" text-anchor="middle">github_pat_acme</text>
+  <rect x="462" y="956" width="270" height="30" rx="8" class="field"/>
+  <text class="s i3" x="476" y="976">••••••••••••••••••</text>
+  <rect x="762" y="956" width="62" height="30" rx="8" class="chip"/>
+  <text class="xs i2" x="793" y="976" text-anchor="middle">替换</text>
+  <rect x="832" y="956" width="62" height="30" rx="8" class="chip"/>
+  <text class="xs i2" x="863" y="976" text-anchor="middle">测试</text>
+  <text class="xs i3" x="88" y="1008">PAT 需 repo 作用域（可推送）；SSH 用只读 deploy key，推送请用 PAT。凭证只写不回显，存 secrets.yaml，不进模型上下文。</text>
+  <rect x="88" y="1018" width="140" height="28" rx="14" class="dash"/>
+  <text class="xs i3" x="158" y="1036" text-anchor="middle">＋ GitLab（未配置）</text>
+  <rect x="236" y="1018" width="130" height="28" rx="14" class="dash"/>
+  <text class="xs i3" x="301" y="1036" text-anchor="middle">＋ 通用 API 密钥</text>
+
+  <!-- ③ 工具 -->
+  <text class="h2" x="64" y="1084">③ 允许的工具</text>
+  <text class="xs i2" x="968" y="1084">全选</text>
+  <text class="xs i3" x="1040" y="1084" text-anchor="end">清空</text>
+
+  <text class="xs i3" x="64" y="1110">文件与检索</text>
+  <rect x="64" y="1118" width="66" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="97" y="1136" text-anchor="middle">read</text>
+  <rect x="136" y="1118" width="70" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="171" y="1136" text-anchor="middle">write</text>
+  <rect x="212" y="1118" width="62" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="243" y="1136" text-anchor="middle">edit</text>
+  <rect x="280" y="1118" width="64" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="312" y="1136" text-anchor="middle">glob</text>
+  <rect x="350" y="1118" width="64" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="382" y="1136" text-anchor="middle">grep</text>
+
+  <text class="xs i3" x="560" y="1110">命令与任务</text>
+  <text class="xs warn" x="628" y="1110">⚠ 高风险</text>
+  <rect x="560" y="1118" width="66" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="593" y="1136" text-anchor="middle">bash</text>
+  <rect x="632" y="1118" width="86" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="675" y="1136" text-anchor="middle">job_start</text>
+  <rect x="724" y="1118" width="92" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="770" y="1136" text-anchor="middle">job_output</text>
+  <rect x="822" y="1118" width="82" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="863" y="1136" text-anchor="middle">job_kill</text>
+
+  <text class="xs i3" x="64" y="1172">Git</text>
+  <rect x="64" y="1180" width="86" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="107" y="1198" text-anchor="middle">git_commit</text>
+  <rect x="156" y="1180" width="80" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="196" y="1198" text-anchor="middle">git_sync</text>
+  <rect x="242" y="1180" width="78" height="28" rx="14" class="chip"/>
+  <text class="xs i3" x="281" y="1198" text-anchor="middle">git_push</text>
+  <text class="xs i3" x="330" y="1198">未授予 · 推送会被拒绝</text>
+
+  <text class="xs i3" x="560" y="1172">网络与技能</text>
+  <rect x="560" y="1180" width="92" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="606" y="1198" text-anchor="middle">web_search</text>
+  <rect x="658" y="1180" width="118" height="28" rx="14" class="chip"/>
+  <text class="xs i3" x="717" y="1198" text-anchor="middle">ask_user 常开</text>
+  <text class="xs i3" x="64" y="1232">未勾选的工具在会话里直接拒绝（deny 优先于 allow）。高风险工具每次调用仍要你在对话里逐个审批。</text>
+
+  <!-- ④ 目录 -->
+  <text class="h2" x="64" y="1268">④ 可访问目录</text>
+  <text class="xs i3" x="1040" y="1268" text-anchor="end">只列出部署方 allowed_roots 内的路径</text>
+  <rect x="64" y="1280" width="976" height="46" rx="8" class="soft"/>
+  <rect x="80" y="1294" width="18" height="18" rx="4" fill="#f2f4f6"/>
+  <text class="mono" x="108" y="1300">$workspace</text>
+  <text class="xs i3" x="108" y="1316">工作区根 · 读写</text>
+  <rect x="792" y="1288" width="164" height="30" rx="8" class="seg"/>
+  <rect x="874" y="1290" width="80" height="26" rx="6" class="seg-on"/>
+  <text class="sm i2" x="833" y="1308" text-anchor="middle">只读</text>
+  <text class="sm" x="914" y="1308" text-anchor="middle">读写</text>
+  <text class="xs i3" x="1024" y="1308" text-anchor="end">移除</text>
+
+  <rect x="64" y="1334" width="976" height="46" rx="8" class="soft"/>
+  <rect x="80" y="1348" width="18" height="18" rx="4" fill="#f2f4f6"/>
+  <text class="mono" x="108" y="1354">/home/me/projects/acme</text>
+  <text class="xs i3" x="108" y="1370">allowed_roots 内 · 只读</text>
+  <rect x="792" y="1342" width="164" height="30" rx="8" class="seg"/>
+  <rect x="794" y="1344" width="80" height="26" rx="6" class="seg-on"/>
+  <text class="sm" x="834" y="1362" text-anchor="middle">只读</text>
+  <text class="sm i2" x="914" y="1362" text-anchor="middle">读写</text>
+  <text class="xs i3" x="1024" y="1362" text-anchor="end">移除</text>
+
+  <rect x="64" y="1388" width="976" height="40" rx="8" class="dash"/>
+  <text class="sm acc" x="96" y="1413">＋ 添加目录</text>
+  <text class="xs i3" x="1024" y="1413" text-anchor="end">$workspace / $project 是会话与项目根，其余为绝对路径</text>
+
+  <!-- ⑤ 仓库 -->
+  <text class="h2" x="64" y="1468">⑤ 仓库与分支</text>
+  <text class="xs i3" x="64" y="1490">仓库</text>
+  <rect x="64" y="1496" width="430" height="34" rx="8" class="field"/>
+  <text class="mono" x="78" y="1518">github.com/acme/widgets</text>
+  <rect x="508" y="1500" width="58" height="26" rx="13" class="chip"/>
+  <text class="xs i2" x="537" y="1517" text-anchor="middle">读</text>
+  <rect x="574" y="1500" width="70" height="26" rx="13" class="chip-on"/>
+  <text class="xs" x="609" y="1517" text-anchor="middle">推送</text>
+  <text class="xs i3" x="672" y="1517">动作</text>
+  <rect x="792" y="1496" width="248" height="34" rx="8" class="field"/>
+  <text class="mono" x="806" y="1518">github_pat_acme</text>
+  <text class="xs i3" x="978" y="1518">凭据 ▾</text>
+
+  <text class="xs i3" x="64" y="1560">推送分支（支持通配）</text>
+  <rect x="64" y="1568" width="42" height="28" rx="14" class="chip"/>
+  <text class="xs i3" x="85" y="1586" text-anchor="middle">*</text>
+  <rect x="114" y="1568" width="70" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="149" y="1586" text-anchor="middle">feat/*</text>
+  <rect x="192" y="1568" width="64" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="224" y="1586" text-anchor="middle">fix/*</text>
+  <rect x="264" y="1568" width="104" height="28" rx="14" class="dash"/>
+  <text class="xs i3" x="316" y="1586" text-anchor="middle">＋ 分支模式</text>
+  <text class="xs i3" x="386" y="1586">受保护分支由部署方单独限制，这里授权也不会放开。</text>
+
+  <!-- ⑥ 网络 -->
+  <text class="h2" x="64" y="1628">⑥ 网络</text>
+  <rect x="64" y="1640" width="270" height="32" rx="8" class="seg"/>
+  <rect x="154" y="1642" width="92" height="28" rx="6" class="seg-on"/>
+  <text class="sm i2" x="109" y="1661" text-anchor="middle">禁止</text>
+  <text class="sm" x="200" y="1661" text-anchor="middle">白名单</text>
+  <text class="sm i2" x="292" y="1661" text-anchor="middle">任意</text>
+  <rect x="352" y="1642" width="112" height="28" rx="14" class="chip"/>
+  <text class="mono" x="408" y="1661" text-anchor="middle">api.github.com</text>
+  <rect x="472" y="1642" width="76" height="28" rx="14" class="chip"/>
+  <text class="mono" x="510" y="1661" text-anchor="middle">pypi.org</text>
+  <rect x="556" y="1642" width="160" height="28" rx="14" class="chip"/>
+  <text class="mono" x="636" y="1661" text-anchor="middle">files.pythonhosted.org</text>
+  <rect x="724" y="1642" width="104" height="28" rx="14" class="dash"/>
+  <text class="xs i3" x="776" y="1661" text-anchor="middle">＋ 添加 host</text>
+  <text class="xs i3" x="64" y="1690">「任意」需部署方打开 sandbox_network；白名单只写 host，不含端口与路径。</text>
+
+  <!-- 高级 -->
+  <rect x="64" y="1710" width="976" height="44" rx="8" class="soft"/>
+  <text class="s i2" x="88" y="1737">▸ 高级：执行限制（bash 超时 / 并发任务）、额外密钥、技能范围、后端原文</text>
+  <text class="xs acc" x="1024" y="1737" text-anchor="end">展开</text>
+  <text class="xs i3" x="64" y="1790">权限变更会写进审计（authz_audit）；列表里的「复制」会连授权一起复制，凭证只复制名字。</text>
+
+  <!-- 底部操作 -->
+  <line x1="40" y1="1846" x2="1560" y2="1846" class="divider"/>
+  <text class="xs i3" x="72" y="1888">保存后令牌默认禁用：核对右侧预览与校验结果，再在列表里启用。</text>
+  <rect x="1300" y="1868" width="88" height="38" rx="8" class="chip"/>
+  <text class="s i2" x="1344" y="1893" text-anchor="middle">取消</text>
+  <rect x="1400" y="1868" width="136" height="38" rx="8" class="primary"/>
+  <text class="s w" x="1468" y="1893" text-anchor="middle">保存令牌</text>
+
+  <!-- == 右列：生效预览 == -->
+  <rect x="1064" y="676" width="472" height="1124" rx="12" fill="#fafbfc" stroke="#e2e5e9"/>
+  <text class="h2" x="1092" y="710">生效预览</text>
+  <text class="xs i3" x="1092" y="728">随左侧选择实时更新 · 只读</text>
+
+  <text class="xs i3" x="1092" y="772">工具</text>
+  <text class="s" x="1170" y="772">12 项 · 4 组</text>
+  <text class="xs i3" x="1092" y="798">目录</text>
+  <text class="s" x="1170" y="798">2 个 · $workspace 读写 / acme 只读</text>
+  <text class="xs i3" x="1092" y="824">仓库</text>
+  <text class="s" x="1170" y="824">1 个 · 读 + 推送 · feat/*, fix/*</text>
+  <text class="xs i3" x="1092" y="850">凭证</text>
+  <text class="s" x="1170" y="850">1 个 · github_pat_acme（PAT）</text>
+  <text class="xs i3" x="1092" y="876">网络</text>
+  <text class="s" x="1170" y="876">白名单 3 个 host</text>
+  <line x1="1092" y1="898" x2="1508" y2="898" class="hair"/>
+
+  <text class="xs i3" x="1092" y="924">授权明细</text>
+  <text class="s" x="1092" y="948">文件 read / write / edit / glob / grep</text>
+  <text class="s" x="1092" y="972">命令 bash / job_start / job_output / job_kill</text>
+  <text class="s" x="1092" y="996">Git git_commit / git_sync（未授予 git_push）</text>
+  <text class="s" x="1092" y="1020">网络 api.github.com / pypi.org</text>
+  <text class="s" x="1092" y="1044">/ files.pythonhosted.org</text>
+  <line x1="1092" y1="1066" x2="1508" y2="1066" class="hair"/>
+
+  <rect x="1092" y="1082" width="416" height="72" rx="8" class="warnbox"/>
+  <text class="xs warn" x="1110" y="1106">⚠ 含高风险工具</text>
+  <text class="xs" x="1110" y="1128">bash / job_start 每次调用仍要在对话里逐个审批，</text>
+  <text class="xs" x="1110" y="1144">不能靠令牌免审。</text>
+
+  <rect x="1092" y="1170" width="416" height="64" rx="8" class="card"/>
+  <text class="xs ok" x="1110" y="1194">✓ 已通过部署上限校验</text>
+  <text class="xs i3" x="1110" y="1216">目录都在 allowed_roots 内；凭证在 grantable_secrets 内。</text>
+  <line x1="1092" y1="1256" x2="1508" y2="1256" class="hair"/>
+
+  <text class="xs i3" x="1092" y="1280">保存后</text>
+  <text class="s" x="1092" y="1304">• 令牌默认禁用，需在列表里启用</text>
+  <text class="s" x="1092" y="1328">• 绑定到会话或项目后才对 agent 生效</text>
+  <text class="s" x="1092" y="1352">• 会话顶部「权限」可查本次命中的规则</text>
+
+  <text class="xs i3" x="1092" y="1394">JSON 镜像（只读，高级里可展开编辑）</text>
+  <rect x="1092" y="1404" width="416" height="252" rx="8" class="card"/>
+  <text class="mono-s i2" x="1106" y="1428">{</text>
+  <text class="mono-s i2" x="1106" y="1448">  "tools": { "allow": ["read","write","edit",</text>
+  <text class="mono-s i2" x="1106" y="1466">     "glob","grep","bash",…], "deny": ["git_push"] },</text>
+  <text class="mono-s i2" x="1106" y="1486">  "fs": [ { "root": "$workspace", "mode": "rw" },</text>
+  <text class="mono-s i2" x="1106" y="1504">          { "root": "/home/me/projects/acme", "mode": "ro" } ],</text>
+  <text class="mono-s i2" x="1106" y="1524">  "repos": [ { "remote": "github.com/acme/widgets",</text>
+  <text class="mono-s i2" x="1106" y="1542">      "actions": ["read","push"],</text>
+  <text class="mono-s i2" x="1106" y="1560">      "branches": ["feat/*","fix/*"],</text>
+  <text class="mono-s i2" x="1106" y="1578">      "credential_secret": "github_pat_acme" } ],</text>
+  <text class="mono-s i2" x="1106" y="1598">  "network": { "mode": "allowlist", "hosts": [ … ] },</text>
+  <text class="mono-s i2" x="1106" y="1616">  "secrets": ["github_pat_acme"], "skills": [] }</text>
+  <text class="xs i3" x="1092" y="1682">改界面即改 JSON；手写 JSON 只作为逃生口（展开后双向同步）。</text>
+  <line x1="1092" y1="1704" x2="1508" y2="1704" class="hair"/>
+  <text class="xs i3" x="1092" y="1728">绑定入口</text>
+  <text class="s" x="1092" y="1752">会话顶部「权限」→ 选令牌；项目设置里可设为默认。</text>
+  <text class="s" x="1092" y="1776">会话可选择「不继承项目令牌」。</text>
+
+  <!-- ============ 3. 添加凭证弹窗 ============ -->
+  <rect x="40" y="1970" width="720" height="600" rx="12" class="card"/>
+  <text class="h" x="72" y="2010">添加凭证</text>
+  <text class="s i3" x="728" y="2010" text-anchor="end">✕</text>
+  <line x1="40" y1="2028" x2="760" y2="2028" class="divider"/>
+
+  <text class="xs i3" x="72" y="2058">平台</text>
+  <rect x="72" y="2066" width="656" height="32" rx="8" class="seg"/>
+  <rect x="74" y="2068" width="108" height="28" rx="6" class="seg-on"/>
+  <text class="sm" x="128" y="2087" text-anchor="middle">GitHub</text>
+  <text class="sm i2" x="240" y="2087" text-anchor="middle">GitLab</text>
+  <text class="sm i2" x="369" y="2087" text-anchor="middle">通用 API 密钥</text>
+
+  <text class="xs i3" x="72" y="2124">认证方式</text>
+  <rect x="72" y="2132" width="316" height="92" rx="8" fill="#ffffff" stroke="#4176e6" stroke-width="1.5"/>
+  <circle cx="94" cy="2152" r="7" fill="#ffffff" stroke="#4176e6" stroke-width="1.5"/>
+  <circle cx="94" cy="2152" r="3.5" fill="#4176e6"/>
+  <text class="sm" x="112" y="2156">Personal Access Token</text>
+  <text class="xs i3" x="112" y="2176">HTTPS 拉取 + 推送，按仓库授权</text>
+  <text class="xs i3" x="112" y="2200">作用域：repo（read:org 可选）</text>
+
+  <rect x="404" y="2132" width="316" height="92" rx="8" class="field"/>
+  <circle cx="426" cy="2152" r="7" fill="#ffffff" stroke="#cfd4da" stroke-width="1.5"/>
+  <text class="sm" x="444" y="2156">SSH 私钥</text>
+  <text class="xs i3" x="444" y="2176">deploy key，通常只读</text>
+  <text class="xs i3" x="444" y="2200">私钥托管在令牌里，不落到 ~/.ssh</text>
+
+  <text class="xs i3" x="72" y="2252">名称（写进 secrets.yaml 的名字）</text>
+  <rect x="72" y="2258" width="656" height="34" rx="8" class="field"/>
+  <text class="mono" x="86" y="2280">github_pat_acme</text>
+  <text class="xs i3" x="72" y="2310">只写不回显；不进模型上下文；审计与日志只记名字。</text>
+
+  <text class="xs i3" x="72" y="2340">密钥值</text>
+  <text class="xs i2" x="728" y="2340" text-anchor="end">显示</text>
+  <rect x="72" y="2346" width="496" height="34" rx="8" class="field"/>
+  <text class="s i3" x="86" y="2368">••••••••••••••••••••••••••••</text>
+  <rect x="580" y="2346" width="68" height="34" rx="8" class="chip"/>
+  <text class="xs i2" x="614" y="2368" text-anchor="middle">粘贴</text>
+  <rect x="656" y="2346" width="72" height="34" rx="8" class="chip"/>
+  <text class="xs i2" x="692" y="2368" text-anchor="middle">测试</text>
+
+  <rect x="72" y="2396" width="56" height="28" rx="14" class="chip-on"/>
+  <text class="xs" x="100" y="2414" text-anchor="middle">repo</text>
+  <rect x="136" y="2396" width="80" height="28" rx="14" class="chip"/>
+  <text class="xs i2" x="176" y="2414" text-anchor="middle">read:org</text>
+  <rect x="224" y="2396" width="80" height="28" rx="14" class="chip"/>
+  <text class="xs i2" x="264" y="2414" text-anchor="middle">workflow</text>
+  <text class="xs acc" x="728" y="2414" text-anchor="end">去 GitHub 生成 →</text>
+
+  <rect x="72" y="2438" width="656" height="56" rx="8" class="card"/>
+  <text class="xs ok" x="88" y="2462">✓ 已验证：acme/widgets 可读 / 可推送（2026-12-22 12:04）</text>
+  <text class="xs i3" x="88" y="2482">探测只在本次请求头里带凭证，不保存返回内容。</text>
+
+  <line x1="40" y1="2508" x2="760" y2="2508" class="divider"/>
+  <rect x="532" y="2524" width="88" height="38" rx="8" class="chip"/>
+  <text class="s i2" x="576" y="2549" text-anchor="middle">取消</text>
+  <rect x="632" y="2524" width="96" height="38" rx="8" class="primary"/>
+  <text class="s w" x="680" y="2549" text-anchor="middle">保存并引用</text>
+
+  <!-- ============ 4. 手机视图 ============ -->
+  <rect x="800" y="1970" width="393" height="852" rx="24" class="card"/>
+  <text class="sm" x="824" y="2016">← 新建令牌</text>
+  <text class="xs i3" x="1168" y="2016" text-anchor="end">模板 ▾</text>
+  <line x1="800" y1="2034" x2="1193" y2="2034" class="hair"/>
+
+  <text class="xs i3" x="816" y="2058">名称</text>
+  <rect x="816" y="2064" width="361" height="40" rx="8" class="field"/>
+  <text class="s" x="830" y="2090">本地开发</text>
+
+  <text class="h2" x="816" y="2136">GitHub · PAT</text>
+  <rect x="816" y="2146" width="361" height="76" rx="8" class="soft"/>
+  <text class="mono" x="832" y="2174">github_pat_acme</text>
+  <text class="xs ok" x="832" y="2194">✓ 凭证就绪</text>
+  <rect x="1088" y="2160" width="72" height="30" rx="8" class="chip"/>
+  <text class="xs i2" x="1124" y="2180" text-anchor="middle">替换</text>
+
+  <text class="xs i3" x="816" y="2252">工具 12 项</text>
+  <rect x="816" y="2260" width="56" height="30" rx="15" class="chip-on"/>
+  <text class="xs" x="844" y="2280" text-anchor="middle">read</text>
+  <rect x="880" y="2260" width="60" height="30" rx="15" class="chip-on"/>
+  <text class="xs" x="910" y="2280" text-anchor="middle">write</text>
+  <rect x="948" y="2260" width="62" height="30" rx="15" class="chip-on"/>
+  <text class="xs" x="979" y="2280" text-anchor="middle">bash</text>
+  <rect x="1018" y="2260" width="96" height="30" rx="15" class="chip-on"/>
+  <text class="xs" x="1066" y="2280" text-anchor="middle">job_start</text>
+  <rect x="816" y="2298" width="76" height="30" rx="15" class="chip-on"/>
+  <text class="xs" x="854" y="2318" text-anchor="middle">git_sync</text>
+  <rect x="900" y="2298" width="90" height="30" rx="15" class="chip-on"/>
+  <text class="xs" x="945" y="2318" text-anchor="middle">git_commit</text>
+  <text class="xs i3" x="998" y="2318">+6 更多</text>
+
+  <text class="xs i3" x="816" y="2360">目录</text>
+  <rect x="816" y="2368" width="361" height="44" rx="8" class="soft"/>
+  <text class="mono" x="830" y="2394">$workspace</text>
+  <text class="xs i3" x="1145" y="2394" text-anchor="end">读写 ▾</text>
+  <rect x="816" y="2418" width="361" height="44" rx="8" class="soft"/>
+  <text class="mono" x="830" y="2444">/home/me/projects/acme</text>
+  <text class="xs i3" x="1145" y="2444" text-anchor="end">只读 ▾</text>
+
+  <text class="xs i3" x="816" y="2492">网络</text>
+  <rect x="816" y="2500" width="361" height="32" rx="8" class="seg"/>
+  <rect x="816" y="2502" width="120" height="28" rx="6" class="seg-on"/>
+  <text class="xs i2" x="876" y="2521" text-anchor="middle">禁止</text>
+  <text class="xs" x="996" y="2521" text-anchor="middle">白名单</text>
+  <text class="xs i2" x="1116" y="2521" text-anchor="middle">任意</text>
+
+  <rect x="816" y="2552" width="361" height="44" rx="8" class="soft"/>
+  <text class="xs i2" x="830" y="2579">▸ 高级：限制、额外密钥、技能、JSON</text>
+
+  <text class="xs i3" x="816" y="2628">保存后默认禁用 · 需在列表里启用</text>
+  <rect x="816" y="2644" width="361" height="36" rx="8" class="warnbox"/>
+  <text class="xs warn" x="830" y="2667">⚠ bash / job_start 每次仍要审批</text>
+
+  <rect x="800" y="2704" width="393" height="118" rx="0" fill="#ffffff"/>
+  <line x1="800" y1="2704" x2="1193" y2="2704" class="divider"/>
+  <text class="h2" x="816" y="2736">4 组 · 2 目录 · 1 仓库 · 1 凭证</text>
+  <text class="xs acc" x="1168" y="2736" text-anchor="end">展开预览</text>
+  <rect x="816" y="2756" width="120" height="44" rx="8" class="chip"/>
+  <text class="s i2" x="876" y="2783" text-anchor="middle">取消</text>
+  <rect x="948" y="2756" width="229" height="44" rx="8" class="primary"/>
+  <text class="s w" x="1062" y="2783" text-anchor="middle">保存令牌</text>
+
+  <!-- ============ 5. 字段映射与后端缺口 ============ -->
+  <rect x="1210" y="1970" width="350" height="672" rx="12" class="card"/>
+  <text class="h2" x="1234" y="2006">界面字段 → grants 映射</text>
+
+  <text class="xs i3" x="1234" y="2038">名称 / 描述 / 有效期</text>
+  <text class="mono-s i2" x="1234" y="2054">令牌元数据（name / expires_at）</text>
+
+  <text class="xs i3" x="1234" y="2086">认证方式 + 凭证名</text>
+  <text class="mono-s i2" x="1234" y="2102">repos[].credential_secret，值在</text>
+  <text class="mono-s i2" x="1234" y="2118">secrets.yaml（0600）</text>
+
+  <text class="xs i3" x="1234" y="2150">工具勾选</text>
+  <text class="mono-s i2" x="1234" y="2166">tools.allow / tools.deny</text>
+
+  <text class="xs i3" x="1234" y="2198">目录 + 只读/读写</text>
+  <text class="mono-s i2" x="1234" y="2214">fs[].root / fs[].mode</text>
+
+  <text class="xs i3" x="1234" y="2246">仓库 + 动作 + 分支</text>
+  <text class="mono-s i2" x="1234" y="2262">repos[].remote / actions / branches</text>
+
+  <text class="xs i3" x="1234" y="2294">网络</text>
+  <text class="mono-s i2" x="1234" y="2310">network.mode / network.hosts</text>
+
+  <text class="xs i3" x="1234" y="2342">高级区</text>
+  <text class="mono-s i2" x="1234" y="2358">limits / secrets / skills</text>
+
+  <line x1="1234" y1="2382" x2="1536" y2="2382" class="hair"/>
+
+  <text class="h2" x="1234" y="2412">需要后端补的接口</text>
+  <text class="xs i2" x="1234" y="2440">1. POST /work-tokens/{id}/credentials</text>
+  <text class="xs i3" x="1246" y="2456">写 secrets.yaml + 并入白名单</text>
+  <text class="xs i2" x="1234" y="2482">2. GET /settings/credentials</text>
+  <text class="xs i3" x="1246" y="2498">名字 / 平台 / 是否已配置 / 校验时间</text>
+  <text class="xs i2" x="1234" y="2524">3. POST /credentials/{name}/verify</text>
+  <text class="xs i3" x="1246" y="2540">只读探测 PAT 与 SSH key</text>
+  <text class="xs i2" x="1234" y="2566">4. options 增加工具分组 + roots 树</text>
+  <text class="xs i2" x="1234" y="2592">5. 前端表单 → grants 的构造函数</text>
+  <text class="xs i3" x="1246" y="2608">JSON 只在高级里双向同步</text>
+</svg>
