@@ -24,14 +24,18 @@ import { Button } from '../../components/Button'
 import { ChevronIcon } from '../../components/icons'
 import { McpSettings } from './McpSettings'
 import { WebSearchSettings } from './WebSearchSettings'
+import { WorkTokenSettings } from './WorkTokenSettings'
+import { AuthzAuditSettings } from './AuthzAuditSettings'
 import { draftsFromSnapshot, emptyVendorDraft, vendorsPayload, type VendorDraft } from './settingsDraft'
 
-type Tab = 'models' | 'search' | 'sandbox' | 'skills' | 'mcp' | 'appearance' | 'advanced'
+type Tab = 'models' | 'search' | 'sandbox' | 'tokens' | 'audit' | 'skills' | 'mcp' | 'appearance' | 'advanced'
 
 const TABS: { key: Tab; label: string }[] = [
   { key: 'models', label: '模型' },
   { key: 'search', label: 'Web 搜索' },
   { key: 'sandbox', label: '沙箱与 agent' },
+  { key: 'tokens', label: '工作令牌' },
+  { key: 'audit', label: '授权审计' },
   { key: 'skills', label: '技能' },
   { key: 'mcp', label: 'MCP' },
   { key: 'appearance', label: '外观' },
@@ -719,6 +723,10 @@ export function SettingsPage({
             {tab === 'search' ? (
               <WebSearchSettings busy={busy} run={run} describe={describe} />
             ) : null}
+
+            {tab === 'tokens' ? <WorkTokenSettings /> : null}
+
+            {tab === 'audit' ? <AuthzAuditSettings /> : null}
 
             {tab === 'mcp' ? <McpSettings busy={busy} run={run} /> : null}
 

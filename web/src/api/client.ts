@@ -56,6 +56,14 @@ import type {
   TurnResponse,
   VendorSetting,
   WebSettings,
+  WorkTokenDetail,
+  WorkTokenListResponse,
+  WorkTokenOptions,
+  SessionWorkTokens,
+  ProjectWorkTokens,
+  SessionAccessPayload,
+  AuthzDecision,
+  AuthzAuditResponse,
 } from './types'
 
 const BASE = '/api/v1'
@@ -245,6 +253,110 @@ export const api = {
 
   syncProject: (id: string) =>
     request<ProjectSyncResponse>(`/projects/${encodeURIComponent(id)}/sync`, { method: 'POST' }),
+
+  // ---------- 工作令牌 ----------
+
+  listWorkTokens: () => request<WorkTokenListResponse>('/work-tokens'),
+
+  workTokenOptions: () => request<WorkTokenOptions>('/work-tokens/options'),
+
+  getWorkToken: (id: string) =>
+    request<WorkTokenDetail>(`/work-tokens/${encodeURIComponent(id)}`),
+
+  createWorkToken: (body: {
+    name: string
+    description?: string
+    grants: Record<string, unknown>
+    enabled?: boolean
+    expires_at?: string | null
+  }) =>
+    request<WorkTokenDetail>('/work-tokens', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateWorkToken: (
+    id: string,
+    body: {
+      name?: string
+      description?: string
+      grants?: Record<string, unknown>
+      enabled?: boolean
+      expires_at?: string | null
+      expected_version?: number
+    },
+  ) =>
+    request<WorkTokenDetail>(`/work-tokens/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+
+  disableWorkToken: (id: string) =>
+    request<WorkTokenDetail>(`/work-tokens/${encodeURIComponent(id)}/disable`, {
+      method: 'POST',
+    }),
+
+  enableWorkToken: (id: string) =>
+    request<WorkTokenDetail>(`/work-tokens/${encodeURIComponent(id)}/enable`, {
+      method: 'POST',
+    }),
+
+  duplicateWorkToken: (id: string) =>
+    request<WorkTokenDetail>(`/work-tokens/${encodeURIComponent(id)}/duplicate`, {
+      method: 'POST',
+    }),
+
+  deleteWorkToken: (id: string) =>
+    request<void>(`/work-tokens/${encodeURIComponent(id)}?confirm=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  getSessionWorkTokens: (sessionId: string) =>
+    request<SessionWorkTokens>(`/sessions/${encodeURIComponent(sessionId)}/work-tokens`),
+
+  putSessionWorkTokens: (sessionId: string, tokenIds: string[], inheritProject?: boolean) =>
+    request<SessionWorkTokens>(`/sessions/${encodeURIComponent(sessionId)}/work-tokens`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        token_ids: tokenIds,
+        ...(inheritProject === undefined ? {} : { inherit_project: inheritProject }),
+      }),
+    }),
+
+  getProjectWorkTokens: (projectId: string) =>
+    request<ProjectWorkTokens>(`/projects/${encodeURIComponent(projectId)}/work-tokens`),
+
+  putProjectWorkTokens: (projectId: string, tokenIds: string[]) =>
+    request<ProjectWorkTokens>(`/projects/${encodeURIComponent(projectId)}/work-tokens`, {
+      method: 'PUT',
+      body: JSON.stringify({ token_ids: tokenIds }),
+    }),
+
+  getSessionAccess: (sessionId: string) =>
+    request<SessionAccessPayload>(`/sessions/${encodeURIComponent(sessionId)}/access`),
+
+  checkSessionAccess: (
+    sessionId: string,
+    body: {
+      resource_type: 'tool' | 'path' | 'repo' | 'host' | 'secret' | 'skill'
+      resource: string
+      action?: string
+      branch?: string
+    },
+  ) =>
+    request<AuthzDecision>(`/sessions/${encodeURIComponent(sessionId)}/access/check`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  listAuthzAudit: (params: { sessionId?: string; decision?: 'allow' | 'deny'; limit?: number } = {}) => {
+    const query = new URLSearchParams()
+    if (params.sessionId) query.set('session_id', params.sessionId)
+    if (params.decision) query.set('decision', params.decision)
+    if (params.limit) query.set('limit', String(params.limit))
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return request<AuthzAuditResponse>(`/authz/audit${suffix}`)
+  },
 
   workspaces: () => request<WorkspacesResponse>('/workspaces'),
 

@@ -134,6 +134,101 @@ export interface ProjectsResponse {
   items: Project[]
 }
 
+/** 工作令牌的列表摘要（GET /work-tokens）。 */
+export interface WorkTokenSummary {
+  id: string
+  name: string
+  description: string
+  enabled: boolean
+  expires_at: string | null
+  created_at: string
+  updated_at: string
+  version: number
+  summary: {
+    tools: number
+    fs: number
+    repos: number
+    network: 'none' | 'allowlist' | 'any'
+    secrets: number
+    skills: number
+  }
+  bound: { projects: number; sessions: number }
+}
+
+export interface WorkTokenDetail extends WorkTokenSummary {
+  grants: Record<string, unknown>
+}
+
+export interface WorkTokenListResponse {
+  items: WorkTokenSummary[]
+}
+
+export interface WorkTokenOptions {
+  grantable_roots: string[]
+  grantable_secrets: string[]
+  allowed_repo_hosts: string[]
+  high_risk_tools: string[]
+  mode: 'off' | 'bound' | 'enforced'
+}
+
+export interface SessionWorkTokens {
+  direct: WorkTokenSummary[]
+  inherited: (WorkTokenSummary & { project_id?: string })[]
+  effective: WorkTokenSummary[]
+  inherit_project: boolean
+  warnings: string[]
+}
+
+export interface ProjectWorkTokens {
+  direct: WorkTokenSummary[]
+  effective: WorkTokenSummary[]
+  warnings: string[]
+}
+
+export interface AuthzDecision {
+  allowed: boolean
+  reason: string
+  rule: string
+  token_ids: string[]
+  token_names: string[]
+}
+
+export interface SessionAccessPayload {
+  mode: 'legacy' | 'bound' | 'enforced'
+  session_id: string
+  root_session_id: string
+  tokens: WorkTokenSummary[]
+  effective: {
+    tools: string[]
+    fs: Record<string, unknown>[]
+    repos: Record<string, unknown>[]
+    network: { mode: 'none' | 'allowlist' | 'any'; hosts: string[] }
+    secrets: string[]
+    skills: string[]
+  }
+  warnings: string[]
+}
+
+export interface AuthzAuditItem {
+  id: number
+  at: string
+  session_id: string
+  root_session_id: string
+  request_id: string
+  call_id: string
+  resource_type: string
+  resource: string
+  action: string
+  decision: 'allow' | 'deny'
+  reason: string
+  rule: string
+  token_ids: string[]
+}
+
+export interface AuthzAuditResponse {
+  items: AuthzAuditItem[]
+}
+
 export interface WorkspaceChild {
   name: string
   path: string

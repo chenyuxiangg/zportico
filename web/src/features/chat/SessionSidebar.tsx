@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { FileText, Pencil, RefreshCw, Settings, ShieldCheck } from 'lucide-react'
+import { FileText, KeyRound, Pencil, RefreshCw, Settings, ShieldCheck } from 'lucide-react'
 
 import type { GraphModelSummary, Project, Session } from '../../api/types'
 import { ChevronIcon, PlusIcon, TrashIcon } from '../../components/icons'
@@ -21,6 +21,7 @@ interface SessionSidebarProps {
   onSyncProject: (projectId: string) => Promise<void>
   onEditProjectAgents: (project: Project) => void
   onEditProjectSandbox: (project: Project) => void
+  onEditProjectTokens: (project: Project) => void
   onDelete: (id: string) => void
   onRename: (id: string, title: string) => void
   onOpenSettings: () => void
@@ -154,6 +155,7 @@ export function SessionSidebar({
   onSyncProject,
   onEditProjectAgents,
   onEditProjectSandbox,
+  onEditProjectTokens,
   onDelete,
   onRename,
   onOpenSettings,
@@ -335,6 +337,15 @@ export function SessionSidebar({
                       className="shrink-0 rounded p-1 text-ink-3 hover:text-ink"
                     >
                       <ShieldCheck className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onEditProjectTokens(project)}
+                      aria-label={`设置项目 ${project.name} 的工作令牌`}
+                      title="项目工作令牌（项目下会话实时继承）"
+                      className="shrink-0 rounded p-1 text-ink-3 hover:text-ink"
+                    >
+                      <KeyRound className="h-3.5 w-3.5" />
                     </button>
                     <button
                       type="button"
