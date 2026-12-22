@@ -267,6 +267,14 @@ class _Turn:
     stalled: bool = False
     #: 本 turn 累计工具调用数（进度展示用）。
     tool_calls: int = 0
+    #: 上一轮厂商回报的输入 token（真实 prompt 大小，给下一轮压缩校准用）。
+    last_input_tokens: int = 0
+    #: 为「只回计划、不调工具」追加过几次催促。
+    dangling_nudges: int = 0
+    #: 为「todo 里有做完没勾的项」提醒过没有（每轮最多一次）。
+    todo_reminded: bool = False
+    #: 这一轮是不是以「悬空计划」收尾（正文停在「：」后面、没有任何工具调用）。
+    suspicious_end: bool = False
     #: 已领取、尚未落定的插话领取号：下一步开始时落定，轮次提前结束时放回。
     pending_claim: str | None = None
 
@@ -318,6 +326,25 @@ def _looks_like_write_command(command: str) -> bool:
         if target not in ("/dev/null", "&1", "&2"):
             return True
     return False
+
+
+#: 「悬空计划」的句尾：模型写完「接下来/现在…」的预告就停了，工具调用没发出来。
+_DANGLING_TAILS = ("：", ":")
+#: 只认短句：真正的长回答偶尔以冒号结尾（列表引导句），不该被误判成退化。
+_DANGLING_MAX_CHARS = 300
+
+
+def _looks_like_dangling_plan(text: str) -> bool:
+    """这一轮是不是「只回了计划、没调工具」。
+
+    线上真实退化：flash 类模型在长上下文里会输出
+    「0.1.108 未被占用。版本一致性用例先跑一遍，再提交：」然后直接结束，
+    一个 tool_call 都没有发；内核以前把这种收尾当成本轮正常完成。
+    """
+    stripped = (text or "").rstrip()
+    if not stripped or len(stripped) > _DANGLING_MAX_CHARS:
+        return False
+    return stripped.endswith(_DANGLING_TAILS)
 
 
 def _repeat_reminders(turn: _Turn, calls: list[ToolCall]) -> list[str]:
@@ -495,6 +522,7 @@ class ChatPipeline:
         *,
         trigger: CompactionTrigger,
         previous: CompactionResult | None = None,
+        observed_tokens: int | None = None,
     ) -> CompactionResult | None:
         """调用压缩能力；没装压缩插件时返回 None（请求原样发给模型）。
 
@@ -502,21 +530,25 @@ class ChatPipeline:
 
         `previous` 是同一个 turn 里上一次压缩的结果。插件据此决定「继续复用已有
         checkpoint」还是「再压一次」——每压一次都会改写 prompt 前缀，缓存全失效。
+
+        `observed_tokens` 是上一轮厂商回报的输入 token（真实 prompt 大小）。
+        字符估算对中文会低估 20%~40%，拿真实值校准才能让压力阈值说实话。
         """
         compactor = self._k.capabilities.get(COMPACTOR_CAPABILITY)
         if compactor is None:
             return None
         compact = compactor.compact
         try:
-            accepts_previous = "previous" in inspect.signature(compact).parameters
+            params = inspect.signature(compact).parameters
         except (TypeError, ValueError):  # 签名拿不到就按旧接口调用
-            accepts_previous = False
-        if accepts_previous:
-            result = await compact(
-                req, deployment=deployment, trigger=trigger, previous=previous
-            )
-        else:  # 兼容不认 previous 的第三方压缩插件
-            result = await compact(req, deployment=deployment, trigger=trigger)
+            params = {}
+        kwargs: dict[str, Any] = {"deployment": deployment, "trigger": trigger}
+        if "previous" in params:
+            kwargs["previous"] = previous
+        if "observed_tokens" in params and observed_tokens:
+            kwargs["observed_tokens"] = int(observed_tokens)
+        # 兼容不认 previous / observed_tokens 的第三方压缩插件。
+        result = await compact(req, **kwargs)
         return result if isinstance(result, CompactionResult) else None
 
     # ---------- 单轮预算 ----------
@@ -1013,6 +1045,105 @@ class ChatPipeline:
             stop = remind * 2
         return remind, stop
 
+    def _dangling_limits(self) -> int:
+        """本轮最多为「只回计划」催几次；0 = 关闭。"""
+        agent = getattr(self._k.config, "agent", None)
+        return max(0, int(getattr(agent, "dangling_nudge_limit", 2) or 0))
+
+    def _dangling_nudge(self, turn: _Turn, text: str) -> Item | None:
+        """给「停在冒号后面」的模型补一条系统催办（不落用户消息）。
+
+        只在这一轮确实动过工具、且催促次数没用完时触发：新开的纯问答轮里
+        一句以冒号结尾的话不该被打断。
+        """
+        if self._dangling_limits() <= 0 or turn.dangling_nudges >= self._dangling_limits():
+            return None
+        if turn.tool_calls <= 0:
+            return None
+        if not _looks_like_dangling_plan(text):
+            return None
+        return Item(
+            type="message",
+            role="system",
+            content=[
+                ContentPart(
+                    type="text",
+                    text=(
+                        "[续行提醒] 你上一条消息停在「：」后面，但没有发出任何工具调用，"
+                        "这一轮就要结束了。不要只描述计划：现在直接调用需要的工具"
+                        "（bash / read / grep / edit / write …）执行下一步。"
+                        "如果确实已经做完，请给出明确结论，不要留下悬空的句子。"
+                    ),
+                )
+            ],
+        )
+
+    def _todo_close_enabled(self) -> bool:
+        """收尾时是否提醒「做完的 todo 勾掉」；默认开。"""
+        agent = getattr(self._k.config, "agent", None)
+        return bool(getattr(agent, "todo_close_reminder", True))
+
+    def _todo_close_nudge(
+        self, turn: _Turn, req: CanonicalRequest, text: str
+    ) -> Item | None:
+        """收尾前提醒模型把已经做完的 todo 勾掉（每轮最多一次）。
+
+        线上真实案例：一轮里功能、测试、提交都做完了，todo 里还挂着 3 条
+        pending / in_progress（模型只在开头写过一次 todo，之后没再更新）。
+        这些陈旧项会被下一轮的「续行决策」当成「还没做完」：goal 会被重新
+        arm、`_continue_after_dangling` 会据此再开 4 轮，白烧 token。
+
+        触发条件刻意收窄，避免把「模型正在等用户回答」当成没做完：
+
+        - 这一轮确实动过手（写过文件，或至少两次工具调用）；
+        - 正文不是在向用户提问（以问号收尾就跳过）；
+        - 每轮只提醒一次：模型不理它就直接收尾，不会循环。
+        """
+        if not self._todo_close_enabled() or turn.todo_reminded:
+            return None
+        if not (turn.written_files or turn.created_files or turn.tool_calls >= 2):
+            return None
+        if (text or "").rstrip().endswith(("？", "?")):
+            return None
+        state = self._k.capabilities.get("agent_state")
+        session_id = req.conversation_id or ""
+        if state is None or not session_id:
+            return None
+        try:
+            todos = list(state.list_todos(session_id))
+        except Exception:  # noqa: BLE001 - 读 todo 失败不该影响这一轮收尾
+            return None
+        pending = [
+            todo
+            for todo in todos
+            if str(getattr(todo, "status", "")) in ("pending", "in_progress")
+        ]
+        if not pending:
+            return None
+        turn.todo_reminded = True
+        marks = {"in_progress": "进行中", "pending": "待办"}
+        shown = "；".join(
+            f"{str(getattr(todo, 'content', '')).strip()[:60]}（"
+            f"{marks.get(str(getattr(todo, 'status', '')), '未完成')}）"
+            for todo in pending[:5]
+        )
+        tail = f"，共 {len(pending)} 项" if len(pending) > 5 else ""
+        return Item(
+            type="message",
+            role="system",
+            content=[
+                ContentPart(
+                    type="text",
+                    text=(
+                        f"[收尾提醒] 这一轮你动过手，但 todo 里还有未完成项：{shown}{tail}。"
+                        "如果它们其实已经做完（代码改了、测试过了），请立刻调用 todo_write "
+                        "把这些项标成 completed，再给结论；如果确实没做完，直接继续做，"
+                        "不要只给结论。"
+                    ),
+                )
+            ],
+        )
+
     def _stall_reminder(self, turn: _Turn) -> Item | None:
         """到提醒阈值时给下一轮模型注入一条系统消息（不落用户消息）。"""
         limits = self._stall_limits()
@@ -1410,7 +1541,11 @@ class ChatPipeline:
             # 同一个 turn 里复用已有的压缩结果（见 previous）：只有逼近窗口才重压，
             # 否则每轮都改写前缀会让厂商的提示缓存全部失效。
             compaction = await self._compact(
-                bound, deployment, trigger="pressure", previous=turn.compaction
+                bound,
+                deployment,
+                trigger="pressure",
+                previous=turn.compaction,
+                observed_tokens=turn.last_input_tokens or None,
             )
             if compaction is not None and compaction.compacted:
                 turn.compaction = compaction
@@ -1465,6 +1600,10 @@ class ChatPipeline:
             )
             turn.usage = _merge_usage(turn.usage, state.usage)
             turn.rounds += 1
+            # 厂商回报的输入 token 是本轮真实 prompt 大小：下一轮压缩拿它校准
+            # 字符估算（中文按 0.6 字/token 估会低估 20%~40%），否则压力阈值
+            # 实际被放大到十几万 token，flash 类模型已经在退化区里打转了。
+            turn.last_input_tokens = int(round_usage.input_tokens or 0)
             calls = [
                 ToolCall(call_id=item.call_id, name=item.name or "", arguments=item.arguments or {})
                 for item in round_items
@@ -1542,6 +1681,50 @@ class ChatPipeline:
                     turn.bound = bound
                     turn.pending_claim = steering.claim_id
                     continue
+                # 「只回计划、不调工具」：模型把下一步写成一句以「：」结尾的预告就
+                # 结束了本回合。线上真实退化（flash 类长上下文）：正文停在「再提交：」
+                # 之后没有 tool_call，用户只能自己补一句「继续」。
+                # 这里先催一次/两次，催不动才按 dangling 收尾（api.v1 决定要不要续）。
+                dangling = (
+                    runtime is not None
+                    and turn.tool_calls > 0
+                    and self._dangling_limits() > 0
+                    and _looks_like_dangling_plan(assistant_text)
+                )
+                nudge = self._dangling_nudge(turn, assistant_text) if dangling else None
+                if nudge is not None:
+                    turn.dangling_nudges += 1
+                    bound = _append_items(bound, [nudge])
+                    turn.bound = bound
+                    continue
+                # 「做完了但没勾」：收尾前提醒一次，让模型自己把 todo 收干净。
+                # 不接在 dangling 之前：悬空计划先催「去动手」，催完再谈收尾。
+                todo_nudge = self._todo_close_nudge(turn, req, assistant_text)
+                if todo_nudge is not None:
+                    bound = _append_items(bound, [todo_nudge])
+                    turn.bound = bound
+                    continue
+                if dangling:
+                    turn.suspicious_end = True
+                    await self._k.events.publish(
+                        "turn.suspicious",
+                        {
+                            "request_id": req.id,
+                            "trace_id": req.trace_id,
+                            "conversation_id": req.conversation_id,
+                            "round": round_no,
+                            "nudges": turn.dangling_nudges,
+                            "tail": assistant_text[-120:],
+                        },
+                    )
+                    # 收尾帧也标成 dangling：SSE 的 done 与 turn.end 口径一致，
+                    # 客户端不用再去猜「stop 是答完了还是说到一半停了」。
+                    yield StreamEvent(
+                        type="end",
+                        seq=next(seq),
+                        request_id=req.id,
+                        finish_reason="dangling",
+                    )
                 # 模型没有任何工具调用，本轮到此结束。goal 续行由 api.v1 在
                 # turn.end 之后以「新的 user turn」形式调度（对齐 DSH 的
                 # goal-round-driver），内核不再在同一 turn 里插续行。
@@ -1729,6 +1912,11 @@ class ChatPipeline:
             finish_reason = state.finish_reason
             if turn.suspended:
                 finish_reason = "tool_calls"
+            elif turn.suspicious_end and status == "completed":
+                # 模型停在「：」后面、没有任何工具调用：这一轮不是「答完了」，
+                # 而是「说要做却没做」。单独一个 finish_reason 让上层（api.v1
+                # 的续行决策、前端提示）能认出这种收尾。
+                finish_reason = "dangling"
             resp = CanonicalResponse(
                 request_id=req.id,
                 trace_id=req.trace_id,
@@ -1763,6 +1951,8 @@ class ChatPipeline:
                 duration_ms=int((time.monotonic() - started) * 1000),
                 rounds=turn.rounds,
                 suspended=turn.suspended,
+                suspicious_end=turn.suspicious_end,
+                dangling_nudges=turn.dangling_nudges,
                 usage=turn.usage.model_dump(),
                 finish_reason=finish_reason,
             )

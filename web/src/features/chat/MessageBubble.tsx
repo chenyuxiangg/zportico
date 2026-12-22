@@ -2,7 +2,7 @@ import type { ApprovalDecision, Message } from '../../api/types'
 import { Markdown } from '../../components/Markdown'
 import { attachmentUrl, referencedAttachments } from './attachments'
 import { ErrorBar } from './ErrorBar'
-import { isFailedMessage, messageError } from './messageFailure'
+import { isFailedMessage, isSuspiciousEnd, messageError } from './messageFailure'
 import { ReasoningBlock } from './ReasoningBlock'
 import { ToolCallCard, type PendingQuestion } from './ToolCallCard'
 import { readToolFailure } from './toolFailure'
@@ -198,6 +198,16 @@ export function MessageBubble({
         <div className="w-full text-14 leading-relaxed text-ink">
           <Markdown>{messageText(message)}</Markdown>
         </div>
+      ) : null}
+
+      {isSuspiciousEnd(message) ? (
+        <p className="flex items-start gap-1.5 text-12 text-warn">
+          <span aria-hidden="true">⚠</span>
+          <span>
+            这一轮停在「：」后面，没有继续调用工具（模型只回了计划）。
+            回一句「继续」它就会接着做。
+          </span>
+        </p>
       ) : null}
 
       {isFailedMessage(message) ? (

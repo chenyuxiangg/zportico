@@ -402,3 +402,73 @@ async def test_degenerate_output_blocks_an_active_goal(client):
     assert goal.phase == "blocked"
     assert goal.blocked_code == "output-degenerate"
     assert state.is_armed(session["id"]) is False
+
+
+async def test_completed_goal_is_recreated_for_the_next_long_task(client):
+    """旧 goal 标 complete 之后，同一会话再来的长任务要能重新建 goal。
+
+    线上真实案例（`sess_bff00e72a34648ae`）：goal 在 00:09 标 complete 之后，
+    `_auto_arm_goal` 见 goal 非空就无条件 return，后面十三轮再没有续行——
+    模型停在半句时也没有任何 driver 把它推起来。
+    """
+    http, harness = client
+    llm = harness.fake_llm
+    llm.scripts = [
+        tool_call_script(
+            "t1",
+            "todo_write",
+            {
+                "todos": [
+                    {"id": "1", "content": "改 fs.py", "status": "in_progress"},
+                    {"id": "2", "content": "补测试", "status": "pending"},
+                ]
+            },
+        ),
+        text_script("先停一下。"),
+        text_script("收到，继续。"),
+        text_script("又停一下。"),
+    ]
+
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    state = harness.kernel.capabilities.require("agent_state")
+
+    # 第 1 轮：落两条 pending todo（此时还没有 goal）。
+    await _ask(http, session["id"])
+    pending = [
+        todo for todo in state.list_todos(session["id"]) if todo.status in ("pending", "in_progress")
+    ]
+    assert len(pending) >= 2
+
+    # 旧 goal 做完（模型在 goal round 里 complete 的等价形态）。
+    old = state.create_goal(session["id"], objective="旧任务", max_rounds=5)
+    state.update_goal(
+        session["id"],
+        goal_id=old.id,
+        revision=old.revision,
+        action="complete",
+        human=True,
+        goal_round=True,
+    )
+    assert state.get_goal(session["id"]).phase == "complete"
+
+    # 第 2 轮：新的长任务进来，应当重新建一个 goal（而不是永远只认第一个）。
+    harness.kernel.config.agent.auto_goal_max_rounds = 1
+    response = await http.post(
+        "/api/v1/chat/stream",
+        json={
+            "session_id": session["id"],
+            "items": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "text", "text": "继续开发：把项目级可访问目录做完"}],
+                }
+            ],
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    fresh = state.get_goal(session["id"])
+    assert fresh is not None
+    assert fresh.id != old.id, "旧 goal 已 complete，应当新建而不是复用"
+    assert "项目级可访问目录" in fresh.objective

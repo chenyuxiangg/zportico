@@ -574,6 +574,10 @@ export interface AgentSettingsResponse {
   stall_reminder_rounds: number
   /** 连续多少个回合没有进度就按 stalled 收尾；0 = 只提醒不停止。 */
   stall_stop_rounds: number
+  /** 模型只回计划就收尾时，本轮最多追加几次「继续，直接做」的催促；0 = 关闭。 */
+  dangling_nudge_limit: number
+  /** 催促用尽后仍只回计划时，用 pending todo 自动续行的 goal 轮次上限；0 = 不续。 */
+  dangling_auto_continue_rounds: number
   /** 进程重启后的续跑策略。 */
   auto_resume: 'off' | 'ask' | 'resume'
   /** 只自动续跑最近这么多秒内开始的中断轮；0 = 不按时间过滤。 */

@@ -125,6 +125,16 @@ class AgentConfig(BaseModel):
     #: 连续多少个回合没有进度就按 finish_reason=stalled 收尾并输出进度报告；
     #: 0 = 只提醒不停止。默认 24 回合（再给 12 回合机会）。
     stall_stop_rounds: int = 24
+    #: 模型只回一句「接下来要做…：」却没发任何工具调用就收尾时，本轮最多追加
+    #: 几次「继续，直接做」的催促；0 = 关闭。线上真实退化：flash 类模型在长上下文
+    #: 下会停在「：」后面直接结束本轮，用户只能自己补一句「继续」。
+    dangling_nudge_limit: int = 2
+    #: 催促用尽后仍只回计划（finish_reason=dangling）：若没有 armed goal 但 todo
+    #: 里还有未完成项，自动建一个最多这么多轮的 goal 把活接着做完；0 = 不自动续。
+    dangling_auto_continue_rounds: int = 4
+    #: 收尾时 todo 里还有未完成项（实际可能早已做完、只是没勾）就在本轮结束前
+    #: 提醒模型一次「做完的调用 todo_write 勾掉」。只提醒一次，不强制续跑。
+    todo_close_reminder: bool = True
     #: 用户直接发起的轮次里，todo 还有多个未完成项（或指令像长任务）时，
     #: 自动创建并 arm 一个 goal，让 goal round driver 接管后续续行。
     auto_goal: bool = True

@@ -56,3 +56,15 @@ export function isRenderable(message: Message): boolean {
       referencedAttachments([part]).length > 0,
   )
 }
+
+/**
+ * 这一轮是不是「停在半句、没有继续调工具」。
+
+ * 线上真实退化：flash 类模型写完「…先跑一遍，再提交：」就结束了本轮，
+ * 一个工具调用都没发。内核识别后会给最后一条正文打 `suspicious_end`：
+ * 它不是失败（内容都是真的），只是需要用户补一句话才能继续。
+ */
+export function isSuspiciousEnd(message: Message): boolean {
+  const flag = (message.meta ?? {}).suspicious_end
+  return flag === true && !isFailedMessage(message)
+}

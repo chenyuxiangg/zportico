@@ -2127,6 +2127,8 @@ class Plugin(PluginBase):
         self._auto_resume = AutoResumeService(self)
         #: 人工 /chat/stop 的 request_id：turn.end 时据此删掉 marker。
         self._user_stops: set[str] = set()
+        #: 会话 → 已经因为「只回计划就收尾」自动续过几次：防止空转烧钱。
+        self._dangling_continues: dict[str, int] = {}
         self._stopping = False
         #: 会话同步流的等待器：写入后 set 全部，订阅者自己从库里读增量。
         #: 用 Event 而不是 per-client 队列——慢客户端只会变慢，不会丢帧。
@@ -2221,6 +2223,9 @@ class Plugin(PluginBase):
         for event_name in TURN_EVENT_TYPES:
             ctx.events.subscribe(event_name, self._on_turn_event)
         ctx.events.subscribe("turn.progress", self._on_turn_progress)
+        # 「只回计划就收尾」：管线在放弃催促时发一条，用来给最后一条正文打标记，
+        # 让界面能提示「这一轮像是没说完」。
+        ctx.events.subscribe("turn.suspicious", self._on_turn_suspicious)
         # 审批审计（判据 9）：asked / decided 成对写进会话日志。
         # 注册成**同步**钩子：审批状态必须在运行时返回前就落库，否则「挂起已建立、
         # 日志里还没有 asked」这个窗口会让配对检查漏判。
@@ -2257,6 +2262,7 @@ class Plugin(PluginBase):
         self._streams.clear()
         self._runs_by_request.clear()
         self._user_stops.clear()
+        self._dangling_continues.clear()
         self._pending.clear()
         self._resume_claims.clear()
         for events in self._waiters.values():
@@ -2877,6 +2883,25 @@ class Plugin(PluginBase):
                 if str(raw_items[index].get("type") or "message") == "message":
                     tail_index = index
                     break
+        # 「只回计划就收尾」：给最后一条有正文的助手消息打标记。这不是失败，
+        # 只是告诉界面「这一轮停在半句，模型没有继续调工具」。
+        suspicious_meta: dict[str, Any] = {}
+        suspicious_tail = -1
+        if pending.get("suspicious_end"):
+            suspicious_meta = {
+                "suspicious_end": True,
+                "dangling_nudges": int(pending.get("dangling_nudges") or 0),
+            }
+            for index in range(len(raw_items) - 1, -1, -1):
+                raw = raw_items[index]
+                if str(raw.get("type") or "message") != "message":
+                    continue
+                if str(raw.get("role") or "assistant") != "assistant":
+                    continue
+                parts = [part for part in raw.get("content") or [] if isinstance(part, dict)]
+                if any(str(part.get("text") or "").strip() for part in parts):
+                    suspicious_tail = index
+                    break
         try:
             for index, raw in enumerate(raw_items):
                 kind = str(raw.get("type") or "message")
@@ -2895,15 +2920,20 @@ class Plugin(PluginBase):
                         ident = str(raw.get("id") or "") or None
                         item_usage = None
                     content = list(raw.get("content") or [])
+                    item_meta: dict[str, Any] = (
+                        _failure_meta(payload.get("error"), status=message_status)
+                        if not content and message_status != "completed"
+                        else {}
+                    )
+                    if index == suspicious_tail:
+                        item_meta = {**item_meta, **suspicious_meta}
                     self.store.add_item(
                         session_id=pending["session_id"],
                         item_type="message",
                         role=role,
                         content=content,
                         # 正文为空的一轮（失败/取消）也要带上原因：界面显示得出来。
-                        meta=_failure_meta(payload.get("error"), status=message_status)
-                        if not content and message_status != "completed"
-                        else {},
+                        meta=item_meta,
                         parent_id=parent_id,
                         usage=item_usage,
                         status="stalled" if index == tail_index else item_status,
@@ -5148,12 +5178,20 @@ class Plugin(PluginBase):
         if goal is not None:
             is_armed = getattr(state, "is_armed", None)
             armed = bool(is_armed(session_id)) if callable(is_armed) else False
-            if goal.phase == "active" and not armed:
-                rearm = getattr(state, "rearm_active", None)
-                if callable(rearm):
-                    with contextlib.suppress(Exception):
-                        rearm(session_id)
-            return
+            if goal.phase == "active":
+                if not armed:
+                    rearm = getattr(state, "rearm_active", None)
+                    if callable(rearm):
+                        with contextlib.suppress(Exception):
+                            rearm(session_id)
+                return
+            if goal.phase != "complete":
+                # paused / blocked 是用户或系统明确停的：不抢着复活。
+                return
+            # complete：旧目标已经做完，但 todo 里还有未完成项（或这次又是长任务）。
+            # 以前这里无条件 return，等于「一个会话一辈子只可能有一个自动 goal」——
+            # 线上真实案例：goal 在 00:09 标 complete 之后，同一会话里再来的长任务
+            # （项目级可访问目录）永远得不到续行，模型停在半句就再没人推它。
         objective_parts = [
             str(getattr(todo, "content", "")).strip() for todo in pending[:8]
         ]
@@ -5250,6 +5288,9 @@ class Plugin(PluginBase):
         reason = (finish_reason or "").strip()
         if reason in ("stalled", "budget", "cancelled", "error", "degenerate"):
             return
+        if reason != "dangling":
+            # 正常收尾：把「可疑收尾自动续行」的计数清零，下次退化重新给额度。
+            self._dangling_continues.pop(session_id, None)
         if self._runner.paused(session_id):
             return
         try:
@@ -5264,6 +5305,10 @@ class Plugin(PluginBase):
         except Exception as exc:  # noqa: BLE001 - 续行决策失败不该影响落库
             LOGGER.warning("goal round 决策失败（%s）：%s", session_id, exc)
             return
+        if not plan and reason == "dangling":
+            # 模型只回了一句计划就收尾，又没有 armed goal：用 pending todo 兜一手，
+            # 免得会话就这么停到用户下次开口（线上 82 回合那次就是这样停住的）。
+            plan = self._continue_after_dangling(session_id, state)
         if not plan:
             return
         if plan.get("action") == "blocked":
@@ -5290,6 +5335,65 @@ class Plugin(PluginBase):
         )
         self._runner.resume(session_id)
         self._runner.kick(session_id)
+
+    def _continue_after_dangling(self, session_id: str, state: Any) -> dict[str, Any] | None:
+        """「只回计划就收尾」且没有 armed goal 时，用 pending todo 兜一手续一轮。
+
+        只在这几条同时成立时才自动续，避免把「模型想收尾」误当成「还要跑」：
+
+        - 配置允许（`dangling_auto_continue_rounds > 0`）；
+        - 没有 armed 的 goal（有的话 goal round driver 自己会续）；
+        - todo 里确实还有 pending / in_progress 的活；
+        - 同一段空闲里自动续行的次数还没到上限（默认 2 次），防止空转烧钱。
+
+        建出来的 goal 轮次上限就是 `dangling_auto_continue_rounds`（默认 4），
+        跑完自动 blocked，不会无限续。
+        """
+        agent = getattr(self._ctx.runtime.config, "agent", None)
+        rounds = max(0, int(getattr(agent, "dangling_auto_continue_rounds", 4) or 0))
+        if rounds <= 0:
+            return None
+        if self._dangling_continues.get(session_id, 0) >= 2:
+            return None
+        try:
+            if state.is_armed(session_id):
+                return None
+            goal = state.get_goal(session_id)
+            todos = list(state.list_todos(session_id))
+        except Exception:  # noqa: BLE001 - 状态读不出来就不续
+            return None
+        if goal is not None and goal.phase != "complete":
+            return None
+        pending = [
+            todo
+            for todo in todos
+            if str(getattr(todo, "status", "")) in ("pending", "in_progress")
+        ]
+        tail = "；".join(
+            str(getattr(todo, "content", "")).strip()
+            for todo in pending[:8]
+            if str(getattr(todo, "content", "")).strip()
+        )
+        if not tail:
+            return None
+        try:
+            created = state.create_goal(
+                session_id,
+                objective=f"继续把未完成的待办做完：{tail}",
+                max_rounds=rounds,
+            )
+        except Exception as exc:  # noqa: BLE001 - 建不出来就停在这里等用户
+            LOGGER.warning("可疑收尾自动续行建 goal 失败（%s）：%s", session_id, exc)
+            return None
+        self._dangling_continues[session_id] = self._dangling_continues.get(session_id, 0) + 1
+        with contextlib.suppress(Exception):
+            self.store.append_state_event(
+                session_id=session_id,
+                type="goal.updated",
+                payload={"goal": created.model_dump(), "armed": True, "source": "dangling"},
+            )
+        LOGGER.info("可疑收尾自动续行：session=%s rounds=%s", session_id, rounds)
+        return state.next_goal_round(session_id, finish_reason="dangling")
 
     async def _prepare_turn(
         self,
@@ -6105,6 +6209,20 @@ class Plugin(PluginBase):
             )
         }
 
+    def _on_turn_suspicious(self, name: str, payload: dict[str, Any]) -> None:
+        """记下「模型只回计划、没有工具调用」的收尾信号。
+
+        这一步发生在 `llm.completed` 之前，所以 `_on_llm_completed` 落库时
+        可以给最后一条正文打上 `suspicious_end`，界面据此提示「像是没说完」。
+        """
+        del name
+        request_id = str(payload.get("request_id") or "")
+        pending = self._pending.get(request_id)
+        if pending is None:
+            return
+        pending["suspicious_end"] = True
+        pending["dangling_nudges"] = int(payload.get("nudges") or 0)
+
     def _trace_request(self, session_id: str, summary: Any) -> Any:
         """把内核发来的完整请求摘要换成落库用的形式。
 
@@ -6278,21 +6396,45 @@ class Plugin(PluginBase):
         if pending is None:
             return
         records = pending.setdefault("compactions", [])
-        records.append(
-            {
-                "trigger": payload.get("trigger"),
-                "dropped_count": payload.get("dropped_count"),
-                "kept_items": payload.get("kept_items"),
-                "estimated_tokens_before": payload.get("estimated_tokens_before"),
-                "estimated_tokens_after": payload.get("estimated_tokens_after"),
-                "context_window": payload.get("context_window"),
-                # 窗口这个数字从哪来：`fallback` 表示是猜的（查不到型号窗口）。
-                "context_window_source": payload.get("context_window_source"),
-                "summarized": bool(payload.get("summarized")),
-                "summary_chars": int(payload.get("summary_chars") or 0),
-                "dropped": payload.get("dropped") or [],
-            }
-        )
+        record = {
+            "trigger": payload.get("trigger"),
+            "dropped_count": payload.get("dropped_count"),
+            "kept_items": payload.get("kept_items"),
+            "estimated_tokens_before": payload.get("estimated_tokens_before"),
+            "estimated_tokens_after": payload.get("estimated_tokens_after"),
+            "context_window": payload.get("context_window"),
+            # 窗口这个数字从哪来：`fallback` 表示是猜的（查不到型号窗口）。
+            "context_window_source": payload.get("context_window_source"),
+            "summarized": bool(payload.get("summarized")),
+            "summary_chars": int(payload.get("summary_chars") or 0),
+            "dropped": payload.get("dropped") or [],
+        }
+        records.append(record)
+        # `turn.context` 每轮只写一次，第二次以后的压缩以前查不到。这里补一条
+        # 状态事件：事件流里每次压缩都看得见（不带 dropped 明细，避免事件膨胀）。
+        with contextlib.suppress(Exception):
+            self.store.append_state_event(
+                session_id=str(pending["session_id"]),
+                type="context.compacted",
+                payload={
+                    "request_id": request_id,
+                    "conversation_id": payload.get("conversation_id"),
+                    **{
+                        key: record[key]
+                        for key in (
+                            "trigger",
+                            "dropped_count",
+                            "kept_items",
+                            "estimated_tokens_before",
+                            "estimated_tokens_after",
+                            "context_window",
+                            "context_window_source",
+                            "summarized",
+                            "summary_chars",
+                        )
+                    },
+                },
+            )
 
     def _resume(
         self,
