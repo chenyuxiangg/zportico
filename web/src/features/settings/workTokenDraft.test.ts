@@ -1,0 +1,375 @@
+import { describe, expect, it } from 'vitest'
+
+import type { WorkTokenOptions } from '../../api/types'
+import {
+  emptyForm,
+  formToGrants,
+  grantsToForm,
+  groupTools,
+  fromLocalInput,
+  normalizeRemote,
+  remoteHost,
+  hasBlockingIssue,
+  secretAllowed,
+  splitTokens,
+  summarizeForm,
+  toLocalInput,
+  validateForm,
+  type WorkTokenForm,
+} from './workTokenDraft'
+
+const OPTIONS: WorkTokenOptions = {
+  grantable_roots: ['/home/me/projects'],
+  grantable_secrets: ['github_pat_acme', 'tavily_api_key'],
+  allowed_repo_hosts: ['github.com'],
+  high_risk_tools: ['bash', 'job_start'],
+  mode: 'bound',
+  tools: ['read', 'write', 'edit', 'glob', 'grep', 'bash', 'git_commit', 'git_push', 'web_search'],
+  credentials: [
+    {
+      name: 'github_pat_acme',
+      pattern: 'github_pat_acme',
+      platform: 'github',
+      kind: 'pat',
+      configured: true,
+    },
+    {
+      name: 'tavily_api_key',
+      pattern: 'tavily_api_key',
+      platform: 'generic',
+      kind: 'api_key',
+      configured: false,
+    },
+  ],
+}
+
+const form = (patch: Partial<WorkTokenForm> = {}): WorkTokenForm => ({
+  ...emptyForm(),
+  name: '本地开发',
+  ...patch,
+})
+
+describe('grantsToForm', () => {
+  it('读回完整 grants', () => {
+    const out = grantsToForm({
+      version: 1,
+      tools: { allow: ['read', 'write'], deny: ['git_push'] },
+      fs: [{ root: '$workspace', mode: 'rw' }],
+      repos: [
+        {
+          remote: 'github.com/acme/widgets',
+          actions: ['read', 'push'],
+          branches: ['feat/*'],
+          credential_secret: 'github_pat_acme',
+        },
+      ],
+      network: { mode: 'allowlist', hosts: ['api.github.com'] },
+      secrets: ['tavily_api_key'],
+      skills: ['ade-ui'],
+      limits: { max_bash_seconds: 60 },
+    })
+    expect(out.toolsAllow).toEqual(['read', 'write'])
+    expect(out.toolsDeny).toEqual(['git_push'])
+    expect(out.fs).toEqual([{ root: '$workspace', mode: 'rw' }])
+    expect(out.repos).toEqual([
+      {
+        remote: 'github.com/acme/widgets',
+        actions: ['read', 'push'],
+        branches: ['feat/*'],
+        credentialSecret: 'github_pat_acme',
+      },
+    ])
+    expect(out.networkMode).toBe('allowlist')
+    expect(out.networkHosts).toEqual(['api.github.com'])
+    expect(out.secrets).toEqual(['tavily_api_key'])
+    expect(out.skills).toEqual(['ade-ui'])
+    // 本界面不编辑的字段要原样保留，别在保存时丢掉。
+    expect(out.extra).toEqual({ limits: { max_bash_seconds: 60 } })
+  })
+
+  it('坏数据降级成空值而不抛错', () => {
+    const out = grantsToForm({
+      tools: 'oops',
+      fs: [null, { root: 42 }],
+      repos: [{ actions: ['delete'], remote: 1 }],
+      network: { mode: 'surprise' },
+      secrets: [1, 'ok'],
+    } as unknown as Record<string, unknown>)
+    expect(out.toolsAllow).toEqual([])
+    // 坏行留成空行，让用户自己删，而不是悄悄少一行对不上账。
+    expect(out.fs).toEqual([
+      { root: '', mode: 'ro' },
+      { root: '', mode: 'ro' },
+    ])
+    expect(out.repos).toEqual([
+      { remote: '', actions: ['read'], branches: [], credentialSecret: '' },
+    ])
+    expect(out.networkMode).toBe('none')
+    expect(out.secrets).toEqual(['ok'])
+  })
+
+  it('空 grants 读成空白表单（默认值只给新令牌用）', () => {
+    const out = grantsToForm(null)
+    expect(out.toolsAllow).toEqual([])
+    expect(out.fs).toEqual([])
+    expect(out.repos).toEqual([])
+    expect(out.extra).toEqual({})
+    // 新令牌才有「只读三件套 + $workspace」的预填。
+    expect(emptyForm().toolsAllow).toEqual(['read', 'glob', 'grep'])
+    expect(emptyForm().fs).toEqual([{ root: '$workspace', mode: 'ro' }])
+  })
+})
+
+describe('formToGrants', () => {
+  it('只写有内容的行，空的仓库/目录被丢掉', () => {
+    const grants = formToGrants(
+      form({
+        fs: [
+          { root: '$workspace', mode: 'rw' },
+          { root: '   ', mode: 'ro' },
+        ],
+        repos: [
+          { remote: ' ', actions: ['read'], branches: [], credentialSecret: '' },
+          { remote: 'github.com/acme/x', actions: ['read'], branches: [], credentialSecret: '' },
+        ],
+        toolsAllow: ['read', 'read', ' grep '],
+        networkMode: 'none',
+        networkHosts: ['api.github.com'],
+      }),
+    )
+    expect(grants.fs).toEqual([{ root: '$workspace', mode: 'rw' }])
+    expect(grants.repos).toEqual([{ remote: 'github.com/acme/x', actions: ['read'], branches: [] }])
+    expect(grants.tools).toEqual({ allow: ['read', 'grep'], deny: [] })
+    // 不是 allowlist 时不写 host，免得读者以为网络是开的。
+    expect(grants.network).toEqual({ mode: 'none', hosts: [] })
+  })
+
+  it('凭证只在选了之后才写字段', () => {
+    const grants = formToGrants(
+      form({
+        repos: [
+          {
+            remote: 'github.com/acme/x',
+            actions: ['read', 'push'],
+            branches: ['feat/*'],
+            credentialSecret: 'github_pat_acme',
+          },
+        ],
+      }),
+    )
+    expect((grants.repos as Record<string, unknown>[])[0]).toEqual({
+      remote: 'github.com/acme/x',
+      actions: ['read', 'push'],
+      branches: ['feat/*'],
+      credential_secret: 'github_pat_acme',
+    })
+  })
+
+  it('往返一轮不丢信息', () => {
+    const first = formToGrants(
+      form({
+        toolsAllow: ['read', 'bash'],
+        fs: [{ root: '$workspace', mode: 'rw' }],
+        repos: [
+          {
+            remote: 'github.com/acme/widgets',
+            actions: ['read', 'push'],
+            branches: ['feat/*'],
+            credentialSecret: 'github_pat_acme',
+          },
+        ],
+        networkMode: 'allowlist',
+        networkHosts: ['api.github.com'],
+        secrets: ['tavily_api_key'],
+        skills: ['ade-ui'],
+        extra: { limits: { max_jobs: 3 } },
+      }),
+    )
+    const second = formToGrants(grantsToForm(first))
+    expect(second).toEqual(first)
+  })
+})
+
+describe('validateForm', () => {
+  it('目录越界、host 越界、凭证不在白名单都是错误', () => {
+    const issues = validateForm(
+      form({
+        fs: [{ root: '/etc', mode: 'ro' }],
+        repos: [
+          {
+            remote: 'gitlab.com/acme/x',
+            actions: ['read'],
+            branches: [],
+            credentialSecret: 'nope',
+          },
+        ],
+      }),
+      OPTIONS,
+    )
+    const texts = issues.map((issue) => issue.text).join('\n')
+    expect(texts).toContain('/etc')
+    expect(texts).toContain('gitlab.com')
+    expect(texts).toContain('nope')
+    expect(hasBlockingIssue(issues)).toBe(true)
+  })
+
+  it('高风险工具与推送缺凭证只是警告', () => {
+    const issues = validateForm(
+      form({
+        toolsAllow: ['read', 'bash'],
+        repos: [
+          { remote: 'github.com/acme/x', actions: ['push'], branches: [], credentialSecret: '' },
+        ],
+      }),
+      OPTIONS,
+    )
+    expect(hasBlockingIssue(issues)).toBe(false)
+    expect(issues.some((issue) => issue.text.includes('bash'))).toBe(true)
+    expect(issues.some((issue) => issue.text.includes('推送'))).toBe(true)
+  })
+
+  it('$workspace / $project 与 allowed_roots 内路径都算合法', () => {
+    const issues = validateForm(
+      form({
+        fs: [
+          { root: '$workspace', mode: 'rw' },
+          { root: '$project', mode: 'ro' },
+          { root: '/home/me/projects/acme', mode: 'ro' },
+        ],
+      }),
+      OPTIONS,
+    )
+    expect(hasBlockingIssue(issues)).toBe(false)
+  })
+
+  it('名称为空是错误', () => {
+    expect(hasBlockingIssue(validateForm(form({ name: '  ' }), OPTIONS))).toBe(true)
+  })
+})
+
+describe('summarizeForm', () => {
+  it('与列表胶囊同口径：凭证含仓库用的那一把', () => {
+    const summary = summarizeForm(
+      form({
+        toolsAllow: ['read', 'bash'],
+        fs: [{ root: '$workspace', mode: 'ro' }],
+        repos: [
+          {
+            remote: 'github.com/acme/x',
+            actions: ['read'],
+            branches: [],
+            credentialSecret: 'github_pat_acme',
+          },
+        ],
+        secrets: ['github_pat_acme', 'tavily_api_key'],
+        networkMode: 'allowlist',
+        networkHosts: ['api.github.com'],
+        skills: ['ade-ui'],
+      }),
+    )
+    expect(summary).toEqual({
+      tools: 2,
+      fs: 1,
+      repos: 1,
+      network: 'allowlist',
+      secrets: 2,
+      skills: 1,
+    })
+  })
+})
+
+describe('小工具', () => {
+  it('splitTokens 去重并按逗号/空白切分', () => {
+    expect(splitTokens('a, b，a\nc')).toEqual(['a', 'b', 'c'])
+  })
+
+  it('时间转换往返稳定', () => {
+    const local = toLocalInput('2027-03-01T10:00:00.000Z')
+    expect(local).not.toBe('')
+    expect(fromLocalInput(local)?.slice(0, 10)).toBe(new Date(local).toISOString().slice(0, 10))
+    expect(fromLocalInput('')).toBeNull()
+    expect(toLocalInput(null)).toBe('')
+    expect(toLocalInput('not-a-date')).toBe('')
+  })
+})
+
+describe('groupTools', () => {
+  it('只列工具表里真的有的工具，未知工具落到「其他」', () => {
+    const groups = groupTools(['read', 'grep', 'bash', 'mcp__gh__pr', 'ask_user'], OPTIONS)
+    expect(groups.map((group) => group.id)).toEqual(['files', 'shell', 'other'])
+    expect(groups[0].tools).toEqual(['read', 'grep'])
+    // 高风险组按部署配置标出来。
+    expect(groups[1].risky).toBe(true)
+    // `ask_user` 常开，不该出现在可点选清单里。
+    expect(groups.flatMap((group) => group.tools)).not.toContain('ask_user')
+    expect(groups[2].tools).toEqual(['mcp__gh__pr'])
+  })
+
+  it('服务端没给清单时返回内置兜底分组', () => {
+    const groups = groupTools([], OPTIONS)
+    expect(groups.map((group) => group.id)).toEqual(['files', 'shell', 'git', 'web'])
+  })
+})
+
+describe('secretAllowed', () => {
+  it('精确名与通配前缀都按同一套语义', () => {
+    expect(secretAllowed('github_pat_ci', ['github_pat_*'])).toBe(true)
+    expect(secretAllowed('github_ssh_ci', ['github_pat_*'])).toBe(false)
+    expect(secretAllowed('tavily_api_key', ['tavily_api_key'])).toBe(true)
+    expect(secretAllowed(' tavily_api_key ', ['tavily_api_key'])).toBe(true)
+    expect(secretAllowed('', ['*'])).toBe(false)
+  })
+
+  it('通配里的正则元字符按字面匹配', () => {
+    expect(secretAllowed('a.c', ['a.c'])).toBe(true)
+    expect(secretAllowed('abc', ['a.c'])).toBe(false)
+  })
+
+  it('白名单外的凭证在表单校验里报错', () => {
+    const issues = validateForm(
+      form({ secrets: ['tavily_api_key', 'gitlab_pat_other'] }),
+      OPTIONS,
+    )
+    expect(issues.filter((issue) => issue.level === 'error')).toHaveLength(1)
+    expect(issues[0].text).toContain('gitlab_pat_other')
+  })
+})
+
+describe('normalizeRemote', () => {
+  it('SSH / HTTPS / 裸写法收敛到同一串', () => {
+    for (const raw of [
+      'git@github.com:acme/widgets.git',
+      'ssh://git@github.com/acme/widgets.git',
+      'https://github.com/acme/widgets.git',
+      'https://github.com/acme/widgets',
+      'github.com/acme/widgets',
+    ]) {
+      expect(normalizeRemote(raw)).toBe('github.com/acme/widgets')
+    }
+  })
+
+  it('保留 glob 并取得到 host', () => {
+    expect(normalizeRemote('github.com/acme/*')).toBe('github.com/acme/*')
+    expect(remoteHost('git@github.com:acme/widgets.git')).toBe('github.com')
+    expect(remoteHost('')).toBe('')
+  })
+
+  it('host 不在白名单时校验报错（SSH 写法也算）', () => {
+    const issues = validateForm(
+      form({
+        repos: [
+          {
+            remote: 'git@gitlab.com:acme/widgets.git',
+            actions: ['read'],
+            branches: [],
+            credentialSecret: '',
+          },
+        ],
+      }),
+      OPTIONS,
+    )
+    const errors = issues.filter((issue) => issue.level === 'error')
+    expect(errors).toHaveLength(1)
+    expect(errors[0].text).toContain('gitlab.com')
+  })
+})

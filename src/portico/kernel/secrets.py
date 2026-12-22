@@ -5,6 +5,7 @@ M0 使用 0600 权限的本地文件后端，age 加密 / 系统钥匙串计划�
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -153,6 +154,20 @@ class ScopedSecrets:
     def resolve(self, text: str) -> str:
         """把 `${secret:NAME}` 替换为明文；未声明的名字直接拒绝。"""
         return _SECRET_RE.sub(lambda m: self.require(m.group(1)), text)
+
+    def names(self) -> list[str]:
+        """自己声明范围内**已配置**的密钥名（只给名字，值永不出口）。
+
+        界面要显示「哪把凭证填好了」，但又不能看到值：这个方法给的就是
+        `secrets.yaml` 里已有、且命中本插件声明模式的那些名字。
+        """
+        with contextlib.suppress(Exception):
+            return [
+                name
+                for name in self._store.names()
+                if any(fnmatchcase(name, pattern) for pattern in self._allowed)
+            ]
+        return []
 
 
 def build_secret_store(config: Any, *, logger: logging.Logger | None = None) -> SecretStore:

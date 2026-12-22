@@ -1,95 +1,100 @@
 import { useEffect, useMemo, useState } from 'react'
 
 import { api } from '../../api/client'
-import type {
-  WorkTokenDetail,
-  WorkTokenOptions,
-  WorkTokenSummary,
-} from '../../api/types'
+import type { WorkTokenDetail, WorkTokenOptions, WorkTokenSummary } from '../../api/types'
 import { Button } from '../../components/Button'
+import { WorkTokenCredentialDialog } from './WorkTokenCredentialDialog'
+import { WorkTokenFormBody } from './WorkTokenForm'
+import {
+  emptyForm,
+  formToGrants,
+  fromLocalInput,
+  grantsToForm,
+  hasBlockingIssue,
+  summarizeForm,
+  toLocalInput,
+  validateForm,
+  type WorkTokenForm,
+} from './workTokenDraft'
 
-const INPUT =
-  'w-full rounded-md border border-line-strong bg-surface px-2 py-1 text-13 text-ink placeholder:text-ink-3 focus:outline-none'
-const MONO =
-  'w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-[12px] text-ink focus:outline-none'
-
-const DEFAULT_GRANTS = `{
-  "version": 1,
-  "tools": { "allow": ["read", "glob", "grep"], "deny": [] },
-  "fs": [{ "root": "$workspace", "mode": "ro" }],
-  "repos": [],
-  "network": { "mode": "none" },
-  "secrets": [],
-  "skills": []
-}`
-
-const TEMPLATES: { name: string; grants: string }[] = [
+/** 模板 = 一份部分表单；用户点一下就落进表单，之后随便改。 */
+const TEMPLATES: { name: string; hint: string; patch: Partial<WorkTokenForm> }[] = [
   {
     name: '只读代码审查',
-    grants: DEFAULT_GRANTS,
+    hint: '读工作区、只读三件套、不出网',
+    patch: {
+      toolsAllow: ['read', 'glob', 'grep'],
+      // 模板是一份完整意图：连 deny 一起重置，不然上一次模板留下的黑名单会跟过来。
+      toolsDeny: [],
+      fs: [{ root: '$workspace', mode: 'ro' }],
+      repos: [],
+      networkMode: 'none',
+    },
   },
   {
     name: '本地开发',
-    grants: `{
-  "version": 1,
-  "tools": {
-    "allow": ["read", "write", "edit", "glob", "grep", "bash", "git_commit", "git_sync", "job_start", "job_list", "job_output", "job_kill"],
-    "deny": ["git_push"]
-  },
-  "fs": [{ "root": "$workspace", "mode": "rw" }],
-  "repos": [{ "remote": "github.com/acme/*", "actions": ["read"] }],
-  "network": { "mode": "any" },
-  "secrets": [],
-  "skills": []
-}`,
+    hint: '读写工作区、可跑 bash、不推送',
+    patch: {
+      toolsAllow: [
+        'read',
+        'write',
+        'edit',
+        'glob',
+        'grep',
+        'bash',
+        'job_start',
+        'job_list',
+        'job_output',
+        'job_kill',
+        'git_commit',
+        'git_sync',
+      ],
+      toolsDeny: ['git_push'],
+      fs: [{ root: '$workspace', mode: 'rw' }],
+      repos: [],
+      networkMode: 'any',
+    },
   },
   {
     name: 'GitHub 推送',
-    grants: `{
-  "version": 1,
-  "tools": { "allow": ["read", "write", "edit", "glob", "grep", "git_commit", "git_sync", "git_push"], "deny": ["bash"] },
-  "fs": [{ "root": "$workspace", "mode": "rw" }],
-  "repos": [{
-    "remote": "github.com/acme/widgets",
-    "actions": ["read", "push"],
-    "branches": ["feat/*", "fix/*"],
-    "credential_secret": "github_pat_acme"
-  }],
-  "network": { "mode": "none" },
-  "secrets": [],
-  "skills": []
-}`,
+    hint: '改代码 + 可推送；记得在仓库行选凭证和分支',
+    patch: {
+      toolsAllow: [
+        'read',
+        'write',
+        'edit',
+        'glob',
+        'grep',
+        'git_commit',
+        'git_sync',
+        'git_push',
+      ],
+      toolsDeny: ['bash'],
+      fs: [{ root: '$workspace', mode: 'rw' }],
+      repos: [],
+      networkMode: 'none',
+    },
   },
 ]
 
 type Draft = {
   id: string | null
-  name: string
-  description: string
-  enabled: boolean
-  expiresAt: string
-  grants: string
+  form: WorkTokenForm
   version: number | null
 }
 
-const emptyDraft = (): Draft => ({
-  id: null,
-  name: '',
-  description: '',
-  enabled: false,
-  expiresAt: '',
-  grants: DEFAULT_GRANTS,
-  version: null,
-})
+const blankDraft = (): Draft => ({ id: null, form: emptyForm(), version: null })
 
 function draftFrom(token: WorkTokenDetail): Draft {
   return {
     id: token.id,
-    name: token.name,
-    description: token.description,
-    enabled: token.enabled,
-    expiresAt: token.expires_at ? token.expires_at.slice(0, 16) : '',
-    grants: JSON.stringify(token.grants ?? {}, null, 2),
+    form: {
+      ...grantsToForm(token.grants),
+      name: token.name,
+      description: token.description,
+      enabled: token.enabled,
+      expiresAt: toLocalInput(token.expires_at),
+    },
     version: token.version,
   }
 }
@@ -104,15 +109,17 @@ function badges(token: WorkTokenSummary): string[] {
 }
 
 /**
- * 设置页「工作令牌」：列表 + 编辑器。
+ * 设置页「工作令牌」：列表 + 表单式编辑器。
  *
- * 授权包结构复杂，表单只做基本信息，grants 用 JSON 编辑并实时校验；保存前
- * 服务端会再按部署上限校验一次。模板只是预填，不锁定字段。
+ * 编辑器不再让人手写 grants JSON：六段式表单是唯一编辑面，右侧实时跑部署上限
+ * 检查并给出预览，JSON 只作为「高级」里的只读镜像。保存前服务端仍会再校验一次
+ * （这里只把能提前告知的越界变成编辑期提示）。
  */
 export function WorkTokenSettings() {
   const [items, setItems] = useState<WorkTokenSummary[]>([])
   const [options, setOptions] = useState<WorkTokenOptions | null>(null)
   const [draft, setDraft] = useState<Draft | null>(null)
+  const [credentialOpen, setCredentialOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -139,10 +146,22 @@ export function WorkTokenSettings() {
     }
   }, [])
 
+  useEffect(() => {
+    if (!draft && !credentialOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return
+      // 弹窗叠弹窗时先关最上层，别一次退掉整个编辑器。
+      if (credentialOpen) setCredentialOpen(false)
+      else setDraft(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [draft, credentialOpen])
+
   const openNew = () => {
     setError(null)
     setNotice(null)
-    setDraft(emptyDraft())
+    setDraft(blankDraft())
   }
 
   const openEdit = async (id: string) => {
@@ -155,39 +174,52 @@ export function WorkTokenSettings() {
     }
   }
 
+  const patchForm = (patch: Partial<WorkTokenForm>) => {
+    setDraft((prev) => (prev ? { ...prev, form: { ...prev.form, ...patch } } : prev))
+  }
+
+  const issues = useMemo(
+    () => (draft ? validateForm(draft.form, options) : []),
+    [draft, options],
+  )
+  const blocked = hasBlockingIssue(issues)
+  const preview = useMemo(() => (draft ? summarizeForm(draft.form) : null), [draft])
+
   const save = async () => {
     if (!draft || busy) return
-    let grants: Record<string, unknown>
-    try {
-      grants = JSON.parse(draft.grants) as Record<string, unknown>
-    } catch {
-      setError('grants 不是合法 JSON')
+    if (blocked) {
+      setError('先修掉下面的错误再保存')
       return
     }
     setBusy(true)
     setError(null)
     setNotice(null)
+    const grants = formToGrants(draft.form)
     try {
       if (draft.id) {
         await api.updateWorkToken(draft.id, {
-          name: draft.name.trim(),
-          description: draft.description,
+          name: draft.form.name.trim(),
+          description: draft.form.description,
           grants,
-          enabled: draft.enabled,
-          expires_at: draft.expiresAt ? new Date(draft.expiresAt).toISOString() : null,
+          enabled: draft.form.enabled,
+          expires_at: fromLocalInput(draft.form.expiresAt),
           expected_version: draft.version ?? undefined,
         })
       } else {
         await api.createWorkToken({
-          name: draft.name.trim(),
-          description: draft.description,
+          name: draft.form.name.trim(),
+          description: draft.form.description,
           grants,
-          enabled: draft.enabled,
-          expires_at: draft.expiresAt ? new Date(draft.expiresAt).toISOString() : null,
+          enabled: draft.form.enabled,
+          expires_at: fromLocalInput(draft.form.expiresAt),
         })
       }
       setDraft(null)
-      setNotice('已保存')
+      setNotice(
+        draft.form.enabled
+          ? '已保存并启用'
+          : '已保存（默认禁用）：核对预览无误后，在列表里点「启用」才会对会话生效',
+      )
       await reload()
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败')
@@ -240,7 +272,7 @@ export function WorkTokenSettings() {
   const limits = useMemo(() => {
     if (!options) return null
     return (
-      <div className="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[11px] leading-5 text-ink-3">
+      <div className="rounded-[var(--radius-card)] border border-line bg-surface-2 px-3 py-2 text-13 leading-5 text-ink-3">
         可授权目录：{options.grantable_roots.join('、') || '（未配置）'}
         <br />
         可引用凭证：{options.grantable_secrets.join('、') || '（未配置）'}
@@ -255,7 +287,7 @@ export function WorkTokenSettings() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-15 font-semibold text-ink">工作令牌</h2>
-          <p className="mt-0.5 text-[11px] text-ink-3">
+          <p className="mt-0.5 text-13 text-ink-3">
             令牌是服务端授权包；绑定到会话或项目后，其工具/目录/仓库/网络/凭证权限对该会话的 agent 生效。
           </p>
         </div>
@@ -264,13 +296,13 @@ export function WorkTokenSettings() {
         </Button>
       </div>
 
-      {error ? <p className="text-[12px] text-bad">{error}</p> : null}
-      {notice ? <p className="text-[12px] text-ok">✓ {notice}</p> : null}
+      {error ? <p className="text-13 text-bad">{error}</p> : null}
+      {notice ? <p className="text-13 text-ok">✓ {notice}</p> : null}
       {limits}
 
-      <div className="overflow-hidden rounded-lg border border-line">
+      <div className="overflow-hidden rounded-[var(--radius-card)] border border-line">
         <table className="w-full text-13">
-          <thead className="bg-surface-2 text-left text-[11px] text-ink-3">
+          <thead className="bg-surface-2 text-left text-13 text-ink-3">
             <tr>
               <th className="px-3 py-2">名称</th>
               <th className="px-3 py-2">权限</th>
@@ -291,15 +323,15 @@ export function WorkTokenSettings() {
               <tr key={token.id} className="border-t border-line align-top">
                 <td className="px-3 py-2">
                   <div className="font-medium text-ink">{token.name}</div>
-                  <div className="max-w-[280px] truncate text-[11px] text-ink-3">
+                  <div className="max-w-[280px] truncate text-13 text-ink-3">
                     {token.description || token.id}
                   </div>
                 </td>
-                <td className="px-3 py-2 text-[11px] text-ink-2">{badges(token).join(' · ')}</td>
-                <td className="px-3 py-2 text-[11px] text-ink-2">
+                <td className="px-3 py-2 text-13 text-ink-2">{badges(token).join(' · ')}</td>
+                <td className="px-3 py-2 text-13 text-ink-2">
                   {token.bound.projects} 项目 / {token.bound.sessions} 会话
                 </td>
-                <td className="px-3 py-2 text-[11px]">
+                <td className="px-3 py-2 text-13">
                   <span className={token.enabled ? 'text-ok' : 'text-ink-3'}>
                     {token.enabled ? '启用' : '禁用'}
                   </span>
@@ -309,16 +341,32 @@ export function WorkTokenSettings() {
                 </td>
                 <td className="px-3 py-2">
                   <div className="flex justify-end gap-1">
-                    <button type="button" className="rounded px-1.5 py-1 text-[11px] text-accent hover:bg-surface-2" onClick={() => void openEdit(token.id)}>
+                    <button
+                      type="button"
+                      className="rounded px-1.5 py-1 text-13 text-accent hover:bg-surface-2"
+                      onClick={() => void openEdit(token.id)}
+                    >
                       编辑
                     </button>
-                    <button type="button" className="rounded px-1.5 py-1 text-[11px] text-ink-2 hover:bg-surface-2" onClick={() => void duplicate(token)}>
+                    <button
+                      type="button"
+                      className="rounded px-1.5 py-1 text-13 text-ink-2 hover:bg-surface-2"
+                      onClick={() => void duplicate(token)}
+                    >
                       复制
                     </button>
-                    <button type="button" className="rounded px-1.5 py-1 text-[11px] text-ink-2 hover:bg-surface-2" onClick={() => void toggle(token)}>
+                    <button
+                      type="button"
+                      className="rounded px-1.5 py-1 text-13 text-ink-2 hover:bg-surface-2"
+                      onClick={() => void toggle(token)}
+                    >
                       {token.enabled ? '禁用' : '启用'}
                     </button>
-                    <button type="button" className="rounded px-1.5 py-1 text-[11px] text-bad hover:bg-surface-2" onClick={() => void remove(token)}>
+                    <button
+                      type="button"
+                      className="rounded px-1.5 py-1 text-13 text-bad hover:bg-surface-2"
+                      onClick={() => void remove(token)}
+                    >
                       删除
                     </button>
                   </div>
@@ -330,66 +378,154 @@ export function WorkTokenSettings() {
       </div>
 
       {draft ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4" role="dialog" aria-modal="true" aria-label="编辑工作令牌">
-          <div className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-xl">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="编辑工作令牌"
+        >
+          <div className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface shadow-[var(--shadow-pop)]">
             <div className="flex items-center justify-between border-b border-line px-4 py-3">
-              <h3 className="text-14 font-semibold text-ink">{draft.id ? '编辑工作令牌' : '新建工作令牌'}</h3>
-              <button type="button" className="text-ink-3 hover:text-ink" onClick={() => setDraft(null)}>
-                关闭
-              </button>
-            </div>
-            <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
-              <div className="grid gap-3 sm:grid-cols-2">
-                <label className="flex flex-col gap-1 text-[11px] text-ink-3">
-                  名称
-                  <input className={INPUT} value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
-                </label>
-                <label className="flex flex-col gap-1 text-[11px] text-ink-3">
-                  过期时间（可选）
-                  <input className={INPUT} type="datetime-local" value={draft.expiresAt} onChange={(e) => setDraft({ ...draft, expiresAt: e.target.value })} />
-                </label>
-              </div>
-              <label className="flex flex-col gap-1 text-[11px] text-ink-3">
-                描述
-                <input className={INPUT} value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} />
-              </label>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-[11px] text-ink-3">模板：</span>
+              <h3 className="text-15 font-semibold text-ink">
+                {draft.id ? '编辑工作令牌' : '新建工作令牌'}
+              </h3>
+              <div className="flex items-center gap-2">
+                <span className="text-13 text-ink-3">模板</span>
                 {TEMPLATES.map((template) => (
                   <button
                     key={template.name}
                     type="button"
-                    className="rounded-full border border-line px-2 py-0.5 text-[11px] text-ink-2 hover:bg-surface-2"
-                    onClick={() => setDraft({ ...draft, grants: template.grants })}
+                    title={template.hint}
+                    className="rounded-full border border-line px-2.5 py-1 text-13 text-ink-2 hover:bg-surface-2"
+                    onClick={() => patchForm(template.patch)}
                   >
                     {template.name}
                   </button>
                 ))}
-                <label className="ml-auto flex items-center gap-1 text-[11px] text-ink-2">
-                  <input type="checkbox" checked={draft.enabled} onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })} />
-                  启用
-                </label>
               </div>
-              <label className="flex flex-col gap-1 text-[11px] text-ink-3">
-                grants（JSON，保存前服务端按部署上限校验）
-                <textarea
-                  className={`${MONO} min-h-[320px]`}
-                  spellCheck={false}
-                  value={draft.grants}
-                  onChange={(e) => setDraft({ ...draft, grants: e.target.value })}
-                />
-              </label>
             </div>
-            <div className="flex items-center justify-end gap-2 border-t border-line px-4 py-3">
-              <Button type="button" variant="ghost" onClick={() => setDraft(null)}>
-                取消
-              </Button>
-              <Button type="button" disabled={busy || !draft.name.trim()} onClick={() => void save()}>
-                {busy ? '保存中…' : '保存'}
-              </Button>
+
+            {/* 手机：整块一起滚（两列会挤成两个小滚动区）；桌面：各列独立滚。 */}
+            <div className="grid min-h-0 flex-1 gap-0 overflow-y-auto md:grid-cols-[1.6fr_1fr] md:overflow-hidden">
+              <div className="min-w-0 border-line p-4 md:min-h-0 md:overflow-y-auto md:border-r">
+                <WorkTokenFormBody
+                  form={draft.form}
+                  options={options}
+                  onChange={patchForm}
+                  onRequestCredential={() => setCredentialOpen(true)}
+                />
+              </div>
+
+              <aside className="flex flex-col gap-3 border-t border-line bg-surface-2 p-4 md:min-h-0 md:overflow-y-auto md:border-t-0">
+                <div className="flex flex-col gap-1">
+                  <span className="text-15 font-semibold text-ink">生效预览</span>
+                  {preview ? (
+                    <p className="text-13 text-ink-2">
+                      工具 {preview.tools} · 目录 {preview.fs} · 仓库 {preview.repos} · 网络{' '}
+                      {preview.network} · 凭证 {preview.secrets} · 技能 {preview.skills}
+                    </p>
+                  ) : null}
+                </div>
+
+                {issues.length === 0 ? (
+                  <p className="text-13 text-ok">✓ 通过部署上限检查</p>
+                ) : (
+                  <ul className="flex flex-col gap-1.5">
+                    {issues.map((issue) => (
+                      <li
+                        key={issue.text}
+                        className={`text-13 ${issue.level === 'error' ? 'text-bad' : 'text-warn'}`}
+                      >
+                        {issue.level === 'error' ? '✕' : '!'} {issue.text}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                <div className="rounded-[length:var(--radius-control)] border border-line bg-surface px-3 py-2 text-13 leading-5 text-ink-3">
+                  <p>
+                    目录：{draft.form.fs.map((rule) => `${rule.root}(${rule.mode})`).join('、') || '（无）'}
+                  </p>
+                  <p>
+                    仓库：
+                    {draft.form.repos
+                      .filter((repo) => repo.remote.trim())
+                      .map(
+                        (repo) =>
+                          `${repo.remote}[${repo.actions.join('/')}]${
+                            repo.credentialSecret ? ` ← ${repo.credentialSecret}` : ' ← 无凭证'
+                          }`,
+                      )
+                      .join('、') || '（无）'}
+                  </p>
+                  <p className="mt-1">
+                    启用开关当前是
+                    <span className={draft.form.enabled ? 'text-ok' : 'text-ink-2'}>
+                      {draft.form.enabled ? '开' : '关'}
+                    </span>
+                    ；保存后仍在列表里可随时停用。
+                  </p>
+                </div>
+              </aside>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 border-t border-line px-4 py-3">
+              <span className="text-13 text-ink-3">
+                服务端保存时会按部署上限再校验一次；凭证值不进令牌。
+              </span>
+              <div className="flex items-center gap-2">
+                <Button type="button" variant="ghost" onClick={() => setDraft(null)}>
+                  取消
+                </Button>
+                <Button
+                  type="button"
+                  variant="primary"
+                  disabled={busy || blocked}
+                  onClick={() => void save()}
+                >
+                  {busy ? '保存中…' : '保存'}
+                </Button>
+              </div>
             </div>
           </div>
         </div>
+      ) : null}
+
+      {credentialOpen ? (
+        <WorkTokenCredentialDialog
+          options={options}
+          onClose={() => setCredentialOpen(false)}
+          onSaved={(name) => {
+            setCredentialOpen(false)
+            setNotice('凭证已写入 secrets.yaml')
+            // 「保存并引用」：落盘后顺手勾进当前令牌，用户不用再找一遍。
+            setDraft((prev) =>
+              prev && !prev.form.secrets.includes(name)
+                ? { ...prev, form: { ...prev.form, secrets: [...prev.form.secrets, name] } }
+                : prev,
+            )
+            // 先把新凭证塞进本地 options，仓库行的下拉立刻能选到它；
+            // 随后 reload() 用服务端结果覆盖（拿到正确的 configured / platform）。
+            setOptions((prev) =>
+              prev && !prev.credentials.some((item) => item.name === name)
+                ? {
+                    ...prev,
+                    credentials: [
+                      ...prev.credentials,
+                      {
+                        name,
+                        pattern: name,
+                        platform: name.startsWith('github') ? 'github' : 'generic',
+                        kind: name.includes('ssh') ? 'ssh' : 'pat',
+                        configured: true,
+                      },
+                    ],
+                  }
+                : prev,
+            )
+            void reload()
+          }}
+        />
       ) : null}
     </section>
   )
