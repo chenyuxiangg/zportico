@@ -52,7 +52,9 @@ import { RightPanel } from './RightPanel'
 import { ResizeHandle } from './ResizeHandle'
 import { ProjectAgentsDialog } from './ProjectAgentsDialog'
 import { ProjectSandboxDialog } from './ProjectSandboxDialog'
+import { ProjectTokensDialog } from './ProjectTokensDialog'
 import { ProjectDialog } from './ProjectDialog'
+import { SessionAuthzDialog } from './SessionAuthzDialog'
 import { SessionSidebar } from './SessionSidebar'
 import { TopBar, type MainView } from './TopBar'
 import { TurnNav } from './TurnNav'
@@ -128,6 +130,8 @@ export function ChatPage() {
   const [projectDialogOpen, setProjectDialogOpen] = useState(false)
   const [agentsProject, setAgentsProject] = useState<Project | null>(null)
   const [sandboxProject, setSandboxProject] = useState<Project | null>(null)
+  const [authzOpen, setAuthzOpen] = useState(false)
+  const [tokensProject, setTokensProject] = useState<Project | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(() =>
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('settings') === '1',
@@ -1341,6 +1345,10 @@ export function ChatPage() {
                 setSandboxProject(project)
                 toggleSidebar()
               }}
+              onEditProjectTokens={(project) => {
+                setTokensProject(project)
+                toggleSidebar()
+              }}
               onOpenSettings={() => {
                 setSettingsOpen(true)
                 toggleSidebar()
@@ -1370,6 +1378,7 @@ export function ChatPage() {
             onSyncProject={handleSyncProject}
             onEditProjectAgents={setAgentsProject}
             onEditProjectSandbox={setSandboxProject}
+            onEditProjectTokens={setTokensProject}
             onOpenSettings={() => setSettingsOpen(true)}
             workspaceLabel={workspaceLabel}
             graphModels={graphModelsQuery.data?.models ?? []}
@@ -1408,6 +1417,7 @@ export function ChatPage() {
               panelOpen={panelOpen}
               onTogglePanel={togglePanel}
               onOpenSettings={() => setSettingsOpen(true)}
+              onOpenAuthz={() => setAuthzOpen(true)}
               mobile={isMobile}
               onOpenPanel={() => setPanelDrawerOpen(true)}
               turnNav={
@@ -1707,6 +1717,21 @@ export function ChatPage() {
         <ProjectSandboxDialog
           project={sandboxProject}
           onClose={() => setSandboxProject(null)}
+          onSaved={() => void projectsQuery.refetch()}
+        />
+      ) : null}
+
+      {authzOpen && activeSessionId ? (
+        <SessionAuthzDialog
+          sessionId={activeSessionId}
+          onClose={() => setAuthzOpen(false)}
+        />
+      ) : null}
+
+      {tokensProject ? (
+        <ProjectTokensDialog
+          project={tokensProject}
+          onClose={() => setTokensProject(null)}
           onSaved={() => void projectsQuery.refetch()}
         />
       ) : null}

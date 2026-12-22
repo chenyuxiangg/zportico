@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import html as html_lib
 import ipaddress
 import json
@@ -33,10 +34,16 @@ from urllib.parse import parse_qs, urljoin, urlparse
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from portico.kernel.access import ACCESS_CONTROL_CAPABILITY
 from portico.kernel.tooling import ToolResult, ToolSpec
 from portico.sdk import PluginBase
 
 PLUGIN_ID = "tools.web"
+
+#: 当前 web 调用所属会话；工具有并发，不能用实例字段。
+_CURRENT_SESSION: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "tools_web_session", default=""
+)
 
 MAX_URL_CHARS = 2048
 MAX_QUERY_CHARS = 400
@@ -265,6 +272,7 @@ class WebTools:
         http: httpx.AsyncClient,
         secrets: Any = None,
         logger: Any = None,
+        access: Any = None,
     ) -> None:
         self._cfg = cfg
         self._http = http
@@ -272,6 +280,7 @@ class WebTools:
         self._search_failures: dict[str, tuple[float, str]] = {}
         self._secrets = secrets
         self._logger = logger
+        self._access = access
 
     # ---------- 工具定义 ----------
 
@@ -330,16 +339,19 @@ class WebTools:
     # ---------- 分发 ----------
 
     async def execute(self, name: str, arguments: dict[str, Any], *, context: Any = None) -> Any:
-        del context
+        ctx = context or {}
+        token = _CURRENT_SESSION.set(str(ctx.get("session_id") or ""))
         try:
             if name == "web_search":
                 return await self._search(arguments)
             if name == "web_fetch":
-                return await self._fetch(arguments)
+                return await self._fetch(arguments, session_id=str(ctx.get("session_id") or ""))
         except ValueError:
             raise
         except httpx.HTTPError as exc:
             raise ValueError(f"[web_network_error] 请求失败：{exc}") from exc
+        finally:
+            _CURRENT_SESSION.reset(token)
         raise KeyError(f"未知的 web 工具：{name}")
 
     # ---------- 搜索 ----------
@@ -455,7 +467,18 @@ class WebTools:
         return "duckduckgo"
 
     def _key(self, secret_name: str, env_name: str) -> str:
-        """密钥来源：secrets.yaml（小写声明名或大写环境名都认）→ 进程环境变量。"""
+        """密钥来源：工作令牌凭证 → secrets.yaml → 进程环境变量。"""
+        session_id = _CURRENT_SESSION.get()
+        getter = self._access
+        if getter is not None and session_id:
+            try:
+                service = getter()
+                if service is not None:
+                    value = service.resolve_secret(session_id, secret_name)
+                    if value:
+                        return value
+            except Exception:  # noqa: BLE001 - 凭证解析失败回退部署密钥
+                pass
         for name in (secret_name, env_name):
             if self._secrets is not None:
                 try:
@@ -604,8 +627,9 @@ class WebTools:
 
     # ---------- 抓取 ----------
 
-    async def _fetch(self, arguments: dict[str, Any]) -> ToolResult:
+    async def _fetch(self, arguments: dict[str, Any], *, session_id: str = "") -> ToolResult:
         url, host, port = _parse_target(str(arguments.get("url") or ""))
+        self._check_host(session_id, host)
         await _resolve_public(host, port, allow_private=self._cfg.allow_private_hosts)
 
         current = url
@@ -624,11 +648,36 @@ class WebTools:
                         f"请直接抓取目标 URL：{target}"
                     )
                 url, host, port = _parse_target(target)
+                self._check_host(session_id, host)
                 await _resolve_public(host, port, allow_private=self._cfg.allow_private_hosts)
                 current = target
                 continue
             return self._render_fetch(current, fetched)
         raise ValueError(f"[web_redirect_blocked] 重定向超过 {self._cfg.max_redirects} 跳")
+
+    def _check_host(self, session_id: str, host: str) -> None:
+        getter = self._access
+        if getter is None or not session_id or not host:
+            return
+        try:
+            service = getter()
+            if service is None:
+                return
+            decision = service.check_host(session_id, host)
+        except Exception as exc:  # noqa: BLE001 - 授权失败 fail-closed
+            raise ValueError(f"[permission_denied] 授权服务不可用：{exc}") from exc
+        if not decision.allowed:
+            try:
+                service.audit_decision(
+                    session_id,
+                    resource_type="host",
+                    resource=host,
+                    action="fetch",
+                    decision=decision,
+                )
+            except Exception:  # noqa: BLE001 - 审计失败不影响拒绝
+                pass
+            raise ValueError(f"[permission_denied] {decision.reason}")
 
     async def _fetch_once(self, url: str) -> _Fetched:
         """流式抓取：最多读 max_fetch_bytes，绝不把整个大文件读进内存。"""
@@ -813,6 +862,7 @@ class Plugin(PluginBase):
             http=ctx.http,
             secrets=ctx.secrets,
             logger=ctx.logger,
+            access=lambda: ctx.capabilities.get(ACCESS_CONTROL_CAPABILITY),
         )
         ctx.capabilities.provide("tool_provider", self._provider, priority=40)
 

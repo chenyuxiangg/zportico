@@ -1,4 +1,4 @@
-import { PanelRightClose, PanelRightOpen, Settings } from 'lucide-react'
+import { PanelRightClose, PanelRightOpen, Settings, ShieldCheck } from 'lucide-react'
 
 import type { ReactNode } from 'react'
 
@@ -18,6 +18,8 @@ interface TopBarProps {
   panelOpen: boolean
   onTogglePanel: () => void
   onOpenSettings: () => void
+  /** 打开会话授权面板（工作令牌）。 */
+  onOpenAuthz?: () => void
   /** 手机端：打开右栏（文件/Worktree）抽屉。 */
   mobile?: boolean
   onOpenPanel?: () => void
@@ -73,6 +75,7 @@ export function TopBar({
   panelOpen,
   onTogglePanel,
   onOpenSettings,
+  onOpenAuthz,
   mobile = false,
   onOpenPanel,
   turnNav,
@@ -136,6 +139,17 @@ export function TopBar({
               )}
             </button>
           )}
+          {onOpenAuthz ? (
+            <button
+              type="button"
+              onClick={onOpenAuthz}
+              aria-label="会话授权"
+              title="会话授权（工作令牌）"
+              className="flex h-9 w-9 items-center justify-center rounded-[8px] text-ink-3 hover:bg-surface-2 hover:text-ink"
+            >
+              <ShieldCheck className="h-[20px] w-[20px]" strokeWidth={1.5} aria-hidden="true" />
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={onOpenSettings}

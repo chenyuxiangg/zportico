@@ -34,6 +34,7 @@ PRESENT_DIR = REPO / "plugins" / "tools_present"
 WEB_DIR = REPO / "plugins" / "web_static"
 SKILLS_DIR = REPO / "plugins" / "skills"
 MCP_DIR = REPO / "plugins" / "mcp_runtime"
+AUTH_DIR = REPO / "plugins" / "auth_worktoken"
 
 PORT = int(os.environ.get("E2E_PORT", "8798"))
 PASSWORD = os.environ.get("PORTICO_AUTH_PASSWORD", "e2e-password")
@@ -270,10 +271,21 @@ async def prepare() -> tuple[PluginHarness, object]:
     await harness.kernel.startup(app)
     for name, directory in (
         ("api", API_DIR), ("sse", SSE_DIR), ("tools", TOOL_DIR),
-        ("code", CODE_DIR), ("present", PRESENT_DIR), ("web", WEB_DIR),
+        ("code", CODE_DIR), ("present", PRESENT_DIR),
     ):
         print(f"e2e: load {name}", flush=True)
         await harness.load(directory)
+    # 工作令牌：默认 bound，不绑令牌的会话走旧行为；E2E 只验证界面与绑定链路。
+    # 必须在 web_static 挂到 / 之前加载，否则 /api/v1/work-tokens 会被静态路由吃掉。
+    await harness.load(
+        AUTH_DIR,
+        config={
+            "mode": "bound",
+            "grantable_secrets": ["github_pat_e2e"],
+            "allowed_repo_hosts": ["github.com"],
+        },
+    )
+    await harness.load(WEB_DIR)
     # 技能与 MCP：上传/注册表都写临时目录，用例之间互不影响，也不碰真实 ~/.ade
     await harness.load(SKILLS_DIR, config={"user_dir": str(root / "skills")})
     await harness.load(MCP_DIR, config={"registry_path": str(root / "mcp_servers.json")})

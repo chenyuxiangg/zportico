@@ -19,6 +19,7 @@ const ERROR_CODE_LABEL: Record<string, string> = {
   TOOL_CONTEXT_UNAVAILABLE: '工具不可用',
   INVALID_ARGUMENTS: '参数不合法',
   TOOL_FAILED: '执行失败',
+  PERMISSION_DENIED: '缺少授权',
 }
 
 /** 码 → 中文；没登记的码原样返回（宁可显示原码，也不要猜）。 */

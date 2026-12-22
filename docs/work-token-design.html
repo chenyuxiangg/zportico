@@ -257,9 +257,9 @@ main tbody tr:hover td{background:#f7f9fd}
     <h1>工作令牌（Work Token）鉴权插件设计方案</h1>
     <p class="lede">把「会话里的 agent 能做什么」从散落在各工具、各目录、各仓库配置里的判断，收拢成一个服务端授权对象：按会话/项目绑定、多令牌并集、部署上限裁剪、统一判定与审计。</p>
     <div class="meta">
-      <span class="warn">草案 v0.1</span>
-      <span>2026-12-21</span>
-      <span class="ok">仅设计 · 未落代码</span>
+      <span class="warn">评审稿 v0.2 · 决策已定</span>
+      <span>2026-12-22</span>
+      <span class="ok">决策已定 · 未落代码</span>
       <span>ZPortico</span>
       <button class="ghost-btn" id="printBtn" type="button">打印 / 另存 PDF</button>
     </div>
@@ -292,17 +292,17 @@ main tbody tr:hover td{background:#f7f9fd}
         <a href="#16-%E6%B5%8B%E8%AF%95%E8%AE%A1%E5%88%92">16. 测试计划</a>
         <a href="#17-%E9%AA%8C%E6%94%B6%E6%A0%87%E5%87%86">17. 验收标准</a>
         <a href="#18-%E9%A3%8E%E9%99%A9%E4%B8%8E%E5%8F%96%E8%88%8D">18. 风险与取舍</a>
-        <a href="#19-%E5%BE%85%E7%A1%AE%E8%AE%A4%E7%9A%84%E5%86%B3%E7%AD%96">19. 待确认的决策</a>
+        <a href="#19-%E5%86%B3%E7%AD%96%E8%AE%B0%E5%BD%95">19. 决策记录（已拍板）</a>
         <a href="#%E9%99%84%E5%BD%95-a%E9%85%8D%E7%BD%AE%E7%A4%BA%E4%BE%8B">附录 A：配置示例</a>
         <a href="#%E9%99%84%E5%BD%95-b%E5%85%B8%E5%9E%8B%E4%BB%A4%E7%89%8C%E6%A8%A1%E6%9D%BF">附录 B：典型令牌模板</a>
       </nav>
     </details>
-    <div class="side-foot">工作令牌鉴权插件<br>草案 v0.1 · 2026-12-21</div>
+    <div class="side-foot">工作令牌鉴权插件<br>评审稿 v0.2 · 2026-12-22</div>
   </aside>
 
   <main id="doc">
 <blockquote>
-<p>状态：草案 v0.1 · 2026-12-21 · 仅设计，未落代码</p><p>相关现状：<a
+<p>状态：评审稿 v0.2 · 2026-12-22 · 8 项决策已拍板，未落代码</p><p>相关现状：<a
 href="auth.md">auth.md</a>、<a
 href="workspaces.md">workspaces.md</a>、<code>src/portico/kernel/sandbox_policy.py</code>、<code>plugins/tool_runtime/</code>、<code>plugins/api_v1/</code></p>
 </blockquote>
@@ -311,11 +311,10 @@ href="workspaces.md">workspaces.md</a>、<code>src/portico/kernel/sandbox_policy
 <li>新增插件 <code>auth.worktoken</code>，提供能力
 <code>access_control</code>；令牌只存在服务端，<strong>不是给模型持有的
 bearer 字符串</strong>。</li>
-<li>令牌 = 一份授权包（工具 + 目录 + 仓库 + 网络 +
-预留密钥/技能），用户可建多张、复用、随时改。</li>
+<li>令牌 = 一份授权包（工具 + 目录 + 仓库 + 网络 + GitHub 凭证；通用密钥/技能预留），用户可建多张、复用、随时改。</li>
 <li>会话绑定令牌；项目也可绑定，项目下会话<strong>实时继承</strong>；多个令牌的权限取<strong>并集</strong>。</li>
 <li>生效权限 = 并集 ∩ 部署上限（<code>allowed_roots</code>/断网/仓库
-host/密钥白名单）；沙箱和审批是<strong>约束</strong>，不是授权，令牌不能放宽。</li>
+host/凭证/密钥白名单）；沙箱和审批是<strong>约束</strong>，不是授权，令牌不能放宽。</li>
 <li>粗粒度：<code>tool_runtime</code>
 统一决定工具“看不看得见、调不调得动”；细粒度：工具插件在落地资源前调同一个
 <code>access_control</code> 查路径/仓库/域名。</li>
@@ -326,10 +325,8 @@ host/密钥白名单）；沙箱和审批是<strong>约束</strong>，不是授�
 回溯到根会话，继承同一份授权，不能自带令牌。</li>
 <li>未授权调用返回
 <code>PERMISSION_DENIED</code>，不创建审批记录；界面给“去授权”卡片，审计可查“哪个会话、哪张令牌、缺什么”。</li>
-<li>必须看清的边界：<code>bash</code> 是高权限工具；同一 OS
-用户下它不能靠 Python 层完全约束，强隔离要靠独立账号/容器。</li>
-<li>需要你拍板的三件事：并集语义、项目实时继承、P1 是否继续用全局 GitHub
-PAT（见 §19）。</li>
+<li>必须看清的边界：<code>bash</code> 允许使用，但每次调用都由审批强制把关；同一 OS 用户下它不能靠 Python 层完全约束，强隔离要靠独立账号/容器。</li>
+<li><strong>8 项决策已拍板</strong>：并集、项目实时继承、bash 强制审批、按令牌区分 GitHub 凭证、额外目录只对文件工具、先 bound 再 enforced、令牌默认禁用、不做多用户（见 §19）。</li>
 </ul>
 <h2 id="0-一句话">0. 一句话</h2>
 <p>把「会话里的 agent
@@ -405,7 +402,7 @@ agent（含其派生子会话）；换会话即换授权。</li>
 一处收口；细粒度资源（路径/仓库/域名）通过同一个
 <code>access_control</code> 能力判定，工具插件不再自造权限逻辑。</li>
 <li><strong>不可越过部署上限</strong>：令牌只能在部署方允许的范围内授权；全局
-<code>allowed_roots</code>、沙箱、网络、审批、密钥白名单仍是天花板。</li>
+<code>allowed_roots</code>、沙箱、网络、审批、凭证/密钥白名单仍是天花板。</li>
 <li><strong>可审计、可解释</strong>：每次拒绝都能说清「哪个会话、哪张令牌、哪条规则、缺什么权限」。</li>
 <li><strong>向后兼容</strong>：没绑令牌的存量会话行为不变；可以分批启用，不需要一次性迁移。</li>
 </ol>
@@ -419,9 +416,7 @@ agent（含其派生子会话）；换会话即换授权。</li>
 §12。</li>
 <li><strong>不把令牌做成给模型持有的字符串</strong>。模型不接触令牌
 id，更不接触密钥；授权是服务端环境属性（ambient authority）。</li>
-<li><strong>不在 P1 做按令牌切换 GitHub 身份</strong>。P1
-只控制「能不能对哪个仓库做 read/push」，实际 PAT
-仍是部署级；按令牌凭证放 P2。</li>
+<li><strong>P1 只做受控的 GitHub 凭证</strong>。按令牌引用 <code>credential_secret</code>，不做通用任意密钥授权、也不做令牌自带加密凭证库；通用 <code>secrets</code> 与技能白名单放 P2。</li>
 <li><strong>不追求一次覆盖所有权限类型</strong>。先工具/目录/仓库/网络，MCP、技能、模型白名单作为扩展点。</li>
 </ul>
 <hr />
@@ -551,8 +546,10 @@ requires = []
 depends = [&quot;api.v1&quot;]                 # 需要 sessions/projects 表
 optional = [&quot;tool.runtime&quot;, &quot;tools.code&quot;, &quot;tools.jobs&quot;, &quot;tools.web&quot;, &quot;mcp.runtime&quot;, &quot;skills.ade&quot;]
 isolation = &quot;inproc&quot;
-permissions = [&quot;storage:sqlite&quot;]</code></pre>
+permissions = [&quot;storage:sqlite&quot;, &quot;secrets:read&quot;]
+secrets = [&quot;github_pat*&quot;]        # 需 ScopedSecrets 支持通配；只用于 GitHub 凭证</code></pre>
 <blockquote>
+<p><code>github_pat*</code> 需要 <code>ScopedSecrets</code> 支持模式匹配（P1 的小改动）；凭证读取集中在这个插件里，<code>tools.code</code> 不直接碰 <code>secrets.yaml</code>。</p>
 <p>依赖 <code>api.v1</code> 是因为令牌解析要查
 <code>sessions.project_id</code>
 与派生会话根；如果不想强依赖，可以把「会话根/项目」做成 api.v1
@@ -634,7 +631,7 @@ JSON（<code>extra="forbid"</code>，未知字段直接拒绝）：</p>
       &quot;remote&quot;: &quot;github.com/acme/widgets&quot;,
       &quot;actions&quot;: [&quot;read&quot;, &quot;push&quot;],
       &quot;branches&quot;: [&quot;feat/*&quot;, &quot;fix/*&quot;],
-      &quot;credential_secret&quot;: null
+      &quot;credential_secret&quot;: &quot;github_pat_acme&quot;
     }
   ],
   &quot;network&quot;: {&quot;mode&quot;: &quot;allowlist&quot;, &quot;hosts&quot;: [&quot;api.github.com&quot;, &quot;*.npmjs.org&quot;]},
@@ -675,7 +672,7 @@ JSON（<code>extra="forbid"</code>，未知字段直接拒绝）：</p>
 <tr class="odd">
 <td><code>secrets</code></td>
 <td>允许工具使用的密钥名</td>
-<td>预留，P2</td>
+<td>P1 只开 GitHub 凭证（<code>credential_secret</code>）；通用密钥 P2</td>
 </tr>
 <tr class="even">
 <td><code>skills</code></td>
@@ -757,8 +754,8 @@ bash」，那不是令牌的职责，用项目沙箱/审批或部署上限表达
 <code>rw</code> 优先。<code>include/exclude</code> 里
 <code>exclude</code> 优先。</li>
 <li><code>.git</code>、<code>.ssh</code>、<code>.env*</code>、<code>*.pem</code>、<code>id_rsa*</code>
-等敏感路径仍然硬拒绝，令牌不能放开——需要读密钥就走 <code>secrets</code>
-授权，而不是把密钥文件暴露给模型。</li>
+等敏感路径仍然硬拒绝，令牌不能放开——需要读密钥就走凭证授权（P1 仅 GitHub
+<code>credential_secret</code>），而不是把密钥文件暴露给模型。</li>
 <li><code>mode</code>：<code>ro</code> 只允许读；<code>rw</code>
 允许写。<code>bash</code>/<code>job_start</code> 要求
 <code>$workspace</code> 为 <code>rw</code>（P1 不支持只读 bash；P2 可让
@@ -786,10 +783,9 @@ push；<code>main</code>/<code>master</code> 仍然全局禁止直推（沿用
 <li>推送前先 <code>git remote get-url &lt;remote&gt;</code>
 规范化；解析失败、非允许 host、未命中授权，一律拒绝，<strong>不执行 git
 命令</strong>。</li>
-<li><code>credential_secret</code>：P1 忽略，统一用部署级
-<code>PORTICO_GIT_TOKEN</code>；P2 再实现按令牌凭证。P1
-的语义是「控制能对哪个仓库做什么」，不是「控制用哪个 GitHub
-身份」。</li>
+<li><code>credential_secret</code>：<strong>P1 就按令牌区分 GitHub 凭证</strong>。仓库规则引用 <code>authz.grantable_secrets</code> 白名单里的密钥名（如 <code>github_pat_acme</code>）；push/sync 时由 <code>access_control.resolve_secret(session, name)</code> 解析，值只注入本次 <code>git</code> 子进程的 <code>http.extraHeader</code>，不写 URL、不进 bash 环境，也不进模型上下文。未配置凭证的 push 直接拒绝；全局 <code>PORTICO_GIT_TOKEN</code> 仅在部署方显式打开 <code>authz.allow_global_git_token: true</code> 时作为回退。</li>
+<li>同一 remote 命中多条令牌规则时，取<strong>最具体的 remote 模式</strong>，再按令牌顺序取第一条带 <code>credential_secret</code> 的规则；凭证名随结果写入 <code>meta.credential</code>，值不落日志。</li>
+<li><strong>P1 的凭证是 HTTPS PAT</strong>。令牌授权生效时，<code>git_push</code>/<code>git_sync</code> 把 GitHub SSH 远端规范化为 HTTPS 再操作，确保身份由令牌决定，而不是回落到宿主 SSH 密钥。宿主 SSH 密钥只有在部署方显式打开 <code>authz.allow_host_ssh: true</code>（等于放弃按令牌区分身份）时才使用；按令牌切换 SSH 身份放 P2。</li>
 </ul>
 <h3 id="55-网络授权语义">5.5 网络授权语义</h3>
 <pre class="json"><code>{&quot;mode&quot;: &quot;none&quot; | &quot;allowlist&quot; | &quot;any&quot;, &quot;hosts&quot;: [&quot;api.github.com&quot;, &quot;*.npmjs.org&quot;]}</code></pre>
@@ -830,20 +826,11 @@ web_search」这个工具；不按域名细分</td>
 <p><code>any</code> 不等于「无条件放行」：全局
 <code>sandbox_network=false</code> 时，令牌不能把网络打开；这是 ceiling
 裁剪。</p>
-<h3 id="56-密钥授权语义">5.6 密钥授权语义</h3>
-<p>P1 令牌的 <code>secrets</code> 字段保留但默认不生效：令牌不能凭空读取
-<code>secrets.yaml</code> 里的任意密钥，尤其是模型厂商 key。</p>
-<p>P2 再落地两种模式（见 §15）：</p>
-<ol type="1">
-<li><strong>引用部署密钥</strong>：<code>credential_secret</code> 指向
-<code>authz.grantable_secrets</code> 白名单里的名字；工具执行时通过
-<code>access_control.resolve_secret(session, name)</code>
-取用，值只进工具实现，不进模型上下文。</li>
-<li><strong>令牌自带凭证</strong>：单独的
-<code>work_token_credentials</code>
-表，值加密存储，按令牌授权解析。</li>
-</ol>
-<p>无论哪种，模型和 SSE 事件里都只出现密钥名，不出现值。</p>
+<h3 id="56-凭证与密钥授权语义">5.6 凭证与密钥授权语义</h3>
+<p><strong>P1 只开 GitHub 凭证这一条受控路径。</strong>令牌的 <code>repos[].credential_secret</code> 引用 <code>authz.grantable_secrets</code> 白名单里的名字；白名单默认空，未列入的名字在保存令牌时 400。凭证值本身仍放在 <code>secrets.yaml</code>（0600，已被沙箱遮蔽），不进 <code>grants_json</code>。</p>
+<p>解析链路：<code>auth.worktoken</code> 以 <code>secrets:read</code> 权限、<code>github_pat*</code> 声明的 scoped secrets 读取凭证；<code>tools.code</code> 在 push/sync 前调用 <code>access_control.resolve_secret(session_id, name)</code>。authz 先确认「该会话的生效令牌中确实有一条命中的 repo 规则引用了这个名字」，再返回凭证值；值只拼进本次 git 子进程的 <code>http.extraHeader</code>，不写 remote URL，不进入 bash 的 <code>_build_env</code>，不进入模型/SSE/审计。</p>
+<p>通用 <code>secrets</code> 授权（任意工具按名取密钥）、令牌自带加密凭证库、按令牌切换 SSH 密钥，均放 P2/P3；P1 不做第二个密钥库，避免把部署密钥和令牌策略混在一起。</p>
+<p>无论哪种凭证，模型和 SSE 事件里都只出现密钥名，不出现值；审计只记 <code>credential_secret</code> 的名字与命中规则。</p>
 <h3 id="57-上限ceiling">5.7 上限（ceiling）</h3>
 <p>令牌保存时校验、运行时再裁剪一次（防止升级后旧数据越界）：</p>
 <blockquote>
@@ -887,6 +874,11 @@ A。</p>
 <td>密钥</td>
 <td><code>authz.grantable_secrets</code>，默认空</td>
 <td>保存 400</td>
+</tr>
+<tr class="even">
+<td>GitHub 凭证</td>
+<td><code>authz.grantable_secrets</code>；全局 PAT 回退默认关闭</td>
+<td>未列入保存 400；运行时解析不到 → push/sync 拒绝</td>
 </tr>
 <tr class="even">
 <td>技能</td>
@@ -985,7 +977,7 @@ inherited    = bindings(scope=&#39;project&#39;, id=project_id) if inherit_proje
     grants = GrantSet.empty()
     for token in tokens:
         grants = grants.union(token.grants)          # 每张令牌内部先算 deny
-    grants = grants.intersect(ceiling(session_id))   # 目录/网络/密钥/仓库 host
+    grants = grants.intersect(ceiling(session_id))   # 目录/网络/凭证/仓库 host
     grants = grants.tighten(constraints(session_id)) # 沙箱/审批不改权限，只影响执行
 
     return EffectiveAccess(root, tokens, grants, warnings=...)</code></pre>
@@ -1163,8 +1155,15 @@ fs = WorkspaceFS(workspace, extra_roots=guard.extra_roots, guard=guard)</code></
 <code>ToolError("permission_denied", ...)</code>，不执行 git</td>
 </tr>
 <tr class="even">
+<td>凭证</td>
+<td>按命中的 repo 规则取 <code>credential_secret</code>；未配置则拒绝；GitHub SSH 远端在 authz 生效时
+先规范化为 HTTPS；全局 <code>PORTICO_GIT_TOKEN</code> 仅 <code>allow_global_git_token=true</code> 时回退；
+<code>meta.credential</code> 只写名字</td>
+</tr>
+<tr class="even">
 <td><code>git_sync</code></td>
-<td><code>check_repo(session, origin, "read")</code>；不通过直接拒绝</td>
+<td><code>check_repo(session, origin, "read")</code>；不通过直接拒绝；私有仓库用同一
+<code>credential_secret</code> 做 HTTPS 认证</td>
 </tr>
 <tr class="odd">
 <td><code>git_commit</code></td>
@@ -1173,8 +1172,8 @@ fs = WorkspaceFS(workspace, extra_roots=guard.extra_roots, guard=guard)</code></
 </tr>
 <tr class="even">
 <td><code>_clone_repo</code> / <code>_sync_project_workspace</code></td>
-<td>用户界面发起的项目动作，按登录态授权；如果项目已绑令牌，优先用令牌里的仓库规则做「可见性提示」，P1
-不强制（否则「先建项目再绑令牌」的流程会被卡死）</td>
+<td>用户界面发起的项目动作，按登录态授权；如果项目已绑令牌且命中 repo 规则，clone/sync 用它的
+<code>credential_secret</code>；否则用部署级凭证（用户动作，不强制令牌）</td>
 </tr>
 <tr class="odd">
 <td><code>WorktreeService.push_ref</code></td>
@@ -1236,6 +1235,7 @@ grant 授权；子会话 id 含父 id，解析时回溯</td>
 可以提示「本会话曾允许该工具，但当前令牌未授权」。</li>
 <li>项目 <code>approval_mode=always</code>
 仍然生效：令牌给了权限，也要每次点头。</li>
+<li><strong><code>bash</code>/<code>job_start</code> 硬性审批</strong>：只要令牌授予了这两个工具，即使 <code>approval_mode=auto</code>，<code>tool_runtime</code> 也强制挂起等人工确认；用户显式点「本会话始终允许」后，本会话后续同名调用才可跳过。这是固定约束，不由项目覆盖或令牌放宽。</li>
 </ul>
 <hr />
 <h2 id="8-数据模型">8. 数据模型</h2>
@@ -1351,7 +1351,8 @@ class AccessController(Protocol):
     def filter_tools(self, session_id: str, specs: Sequence[ToolSpec]) -&gt; list[ToolSpec]: ...
     def check_path(self, session_id: str, path: str | Path, mode: str) -&gt; AccessDecision: ...
     def check_repo(self, session_id: str, remote: str, action: str, branch: str = &quot;&quot;) -&gt; AccessDecision: ...
-    def check_host(self, session_id: str, host: str) -&gt; AccessDecision: ...</code></pre>
+    def check_host(self, session_id: str, host: str) -&gt; AccessDecision: ...
+    def resolve_secret(self, session_id: str, name: str) -&gt; str | None: ...</code></pre>
 <pre class="python"><code>@dataclass(frozen=True)
 class EffectiveAccess:
     session_id: str
@@ -1364,6 +1365,7 @@ class EffectiveAccess:
 
     def allows_tool(self, name: str) -&gt; AccessDecision: ...
     def path_guard(self, *, workspace: str, project: str | None = None) -&gt; PathGuard: ...</code></pre>
+<p><code>resolve_secret</code> 只接受 <code>repos[].credential_secret</code> 引用的名字，先校验命中规则与 <code>grantable_secrets</code> 白名单，再返回凭证值；拿不到就返回 <code>None</code>，调用方按「未配置凭证」拒绝，不能回退到任意密钥。</p>
 <p><code>GrantSet</code>
 的匹配方法放在内核还是插件？建议放插件（<code>authz_grants.py</code>），内核只保留
 Protocol/Decision/<code>GrantSet</code> 的最小接口；这样内核不被令牌
@@ -1375,6 +1377,7 @@ class，只要满足 Protocol 的方法。</p>
 ├── portico_auth_worktoken.py   # Plugin、HTTP 路由、服务装配
 ├── authz_grants.py             # pydantic schema、规范化、匹配、并集/裁剪
 ├── authz_store.py              # SQLite CRUD + 审计
+├── authz_credentials.py        # 凭证白名单、命中规则、resolve_secret
 └── migrations/
     └── 001_work_tokens.sql</code></pre>
 <h3 id="93-注册与消费">9.3 注册与消费</h3>
@@ -1410,8 +1413,13 @@ access = ctx.capabilities.get(ACCESS_CONTROL_CAPABILITY)</code></pre>
 POST   /api/v1/work-tokens                      # 创建
 GET    /api/v1/work-tokens/{id}                 # 详情（含完整 grants）
 PUT    /api/v1/work-tokens/{id}                 # 全量更新，带 expected_version
-DELETE /api/v1/work-tokens/{id}                 # 删除（级联解绑）
+POST   /api/v1/work-tokens/{id}/disable         # 禁用（默认的“删除”语义）
+POST   /api/v1/work-tokens/{id}/enable          # 重新启用
+DELETE /api/v1/work-tokens/{id}?confirm={id}    # 物理删除（显式危险操作，级联解绑）
 POST   /api/v1/work-tokens/{id}/duplicate       # 复制（可选）</code></pre>
+<pre class="http"><code>GET    /api/v1/work-tokens/options                # 编辑器选项：可授权目录根、可引用凭证名、允许的仓库 host（只给名字，不给值）</code></pre>
+<p>令牌默认「禁用」而不是物理删除：禁用立即生效，但保留绑定与审计；<code>DELETE</code>
+必须带 <code>confirm=&lt;id&gt;</code>，并在界面展示影响面。绑定写接口同样要求登录态与来源校验。</p>
 <p>创建请求：</p>
 <pre class="json"><code>{
   &quot;name&quot;: &quot;只读代码审查&quot;,
@@ -1493,7 +1501,7 @@ N+1；详情仍走 <code>/work-tokens</code>。</li>
 <h3 id="111-设置页工作令牌">11.1 设置页：工作令牌</h3>
 <p>新增一个「工作令牌」分区（与 MCP、Web 搜索并列），包含：</p>
 <ul>
-<li><strong>列表</strong>：名称、权限摘要徽章（工具 6 / 目录 1 / 仓库 1
+<li><strong>列表</strong>：名称、权限摘要徽章（工具 6 / 目录 1 / 仓库 1 / 凭证 1
 / 网络 none）、绑定项目/会话数、启用/过期状态、更新时间；</li>
 <li><strong>新建/编辑抽屉</strong>：
 <ul>
@@ -1502,14 +1510,13 @@ N+1；详情仍走 <code>/work-tokens</code>。</li>
 <code>mcp__github__*</code> 这类模式；</li>
 <li>目录：<code>$workspace</code> / <code>$project</code> /
 绝对路径，读写模式，include/exclude 高级项；</li>
-<li>仓库：host/owner/repo + read/push + 分支模式；</li>
+<li>仓库：host/owner/repo + read/push + 分支模式 + <strong>凭证</strong>（从 <code>grantable_secrets</code> 选名字，不回显值）；</li>
 <li>网络：none / allowlist / any + 域名列表；</li>
 <li>高级：JSON 直接编辑（与表单双向同步，保存前 schema 校验）；</li>
 <li>右侧实时预览「这份令牌能让 agent 做什么」；</li>
 </ul></li>
 <li><strong>绑定管理</strong>：从令牌详情看「哪些项目/会话在用」，支持一键解绑；</li>
-<li><strong>危险操作</strong>：删除前二次确认，并显示影响面（N 个项目、M
-个会话）。</li>
+<li><strong>危险操作</strong>：默认用「禁用」；物理删除需二次确认、输入令牌名，并显示影响面（N 个项目、M 个会话）。</li>
 </ul>
 <p>建议内置模板（只是预填，不锁定）：</p>
 <div class="table-wrap"><table>
@@ -1527,12 +1534,12 @@ none</td>
 </tr>
 <tr class="even">
 <td>本地开发</td>
-<td><code>read/write/edit/glob/grep/bash/git_commit/git_sync</code>，<code>$workspace:rw</code>，网络跟随全局</td>
+<td><code>read/write/edit/glob/grep/bash/git_commit/git_sync</code>，<code>$workspace:rw</code>，网络跟随全局；<code>bash</code>/<code>job_start</code> 每次仍需审批</td>
 </tr>
 <tr class="odd">
 <td>GitHub 推送</td>
 <td><code>read/write/edit/git_commit/git_push</code>，<code>$workspace:rw</code>，repos
-<code>github.com/&lt;owner&gt;/*</code> push</td>
+<code>github.com/&lt;owner&gt;/*</code> push，<code>credential_secret=github_pat_acme</code></td>
 </tr>
 <tr class="even">
 <td>联网调研</td>
@@ -1640,9 +1647,9 @@ data_dir，仍可能读到管理凭证</td>
 </tr>
 <tr class="even">
 <td>GitHub PAT 泄露</td>
-<td>P1 PAT 只在服务端、只发给 github.com、不写 URL；P2 按令牌凭证</td>
-<td>获得 bash 的会话可能通过环境/进程读取部署 PAT；不要把 PAT 放进 agent
-可读文件</td>
+<td>P1 起按令牌凭证：只有命中 repo 规则才解析，值只进 git 子进程，不写 URL/模型；凭证名入审计；全局 PAT 回退默认关闭</td>
+<td>获得 bash 的会话仍可能读到 <code>secrets.yaml</code> 或进程环境；不要把 PAT 放进 agent
+可读文件，沙箱必须遮蔽 data_dir</td>
 </tr>
 <tr class="odd">
 <td>路径符号链接逃逸</td>
@@ -1680,10 +1687,7 @@ loopback</strong>。启用密码时要求登录 Cookie；未启用密码时要�
 <code>data_dir/authz-admin.token</code>，0600，日志只打印路径）。</li>
 <li><strong>令牌写操作全部审计</strong>，并在 UI
 显示「最近授权变更」。</li>
-<li><strong><code>bash</code>
-是高权限工具</strong>，模板默认不授予；<code>enforced</code>
-模式下建议对 <code>bash</code> 强制审批（项目
-<code>approval_mode=always</code> 或全局）。</li>
+<li><strong><code>bash</code>/<code>job_start</code> 是高权限工具</strong>：允许授予，但每次调用强制审批；<code>approval_mode=auto</code> 不能跳过，只有用户显式点「本会话始终允许」后才对该会话后续同名调用生效。</li>
 <li><strong>强隔离靠
 OS</strong>：多租户/不可信代码场景，使用独立服务账号、容器或
 VM；工作令牌不能替代这些。</li>
@@ -1736,13 +1740,13 @@ VM；工作令牌不能替代这些。</li>
 </tr>
 <tr class="even">
 <td><code>PORTICO_GIT_TOKEN</code></td>
-<td>GitHub 推送凭证</td>
-<td>P1 仍用它；令牌控制「能推哪个仓库/分支」</td>
+<td>部署级 GitHub 兜底凭证</td>
+<td>P1 默认不用；按令牌 <code>credential_secret</code> 解析，显式开关才回退</td>
 </tr>
 <tr class="odd">
 <td><code>secrets.yaml</code></td>
 <td>部署密钥</td>
-<td>P1 令牌不直接读；P2 按白名单引用</td>
+<td>P1 通过 <code>credential_secret</code> 白名单引用；凭证值不进令牌 JSON</td>
 </tr>
 </tbody>
 </table></div>
@@ -1766,12 +1770,14 @@ VM；工作令牌不能替代这些。</li>
 <li>验证工具过滤、拒绝卡片、审计；</li>
 <li>给项目绑定令牌，观察项目下会话下一轮生效；</li>
 <li>给关键项目补「本地开发」「GitHub 推送」等令牌；</li>
+<li>在 <code>secrets.yaml</code> 写 <code>github_pat_&lt;alias&gt;</code>，把名字加入
+<code>authz.grantable_secrets</code>，再在令牌的仓库规则里填 <code>credential_secret</code>；未配置时 push 会明确拒绝，不会静默改用全局 PAT；</li>
 <li>切 <code>mode: enforced</code>
 前，先跑一次「未授权会话清单」：所有没有直接或继承令牌的会话/项目；</li>
 <li>切 <code>enforced</code>，保留 <code>enforced_allowlist</code>（默认
 <code>[]</code>，即无工具）一段时间，观察拒绝事件；</li>
-<li>稳定后收紧 <code>enforced_allowlist</code>，把 <code>bash</code>
-等高权限工具纳入审批。</li>
+<li>稳定后收紧 <code>enforced_allowlist</code>；<code>bash</code>/<code>job_start</code>
+已在 P1 强制审批，不依赖 enforced 才生效。</li>
 </ol>
 <h3 id="143-为什么不做自动生成一张全量兼容令牌并绑到所有会话">14.3
 为什么不做「自动生成一张全量兼容令牌并绑到所有会话」</h3>
@@ -1781,7 +1787,7 @@ VM；工作令牌不能替代这些。</li>
 按项目逐步绑；如果部署方坚持要「切换后无感」，可以提供一次性脚本：</p>
 <pre class="text"><code>POST /api/v1/work-tokens/bootstrap
   → 创建「兼容（部署默认）」令牌：tools=[&quot;*&quot;]，fs=[{&quot;$workspace&quot;:&quot;rw&quot;}],
-    network=any，repos=[]，不授予 bash？→ 由部署方勾选
+    network=any，repos=[]，bash 默认不授予（授予则每次审批）
   → 可选：绑定到指定项目列表</code></pre>
 <p>这个接口要显式、可审计，不自动绑所有会话。</p>
 <h3 id="144-版本与回滚">14.4 版本与回滚</h3>
@@ -1806,39 +1812,27 @@ schema、解析、HTTP CRUD、绑定、审计；</li>
 <p><strong>验收</strong>：能创建令牌并绑到会话/项目；<code>GET /sessions/{id}/access</code>
 能算出并集；不影响任何现有行为（<code>mode: off</code> 或
 <code>bound</code> 无绑定）。</p>
-<h3 id="p1工具门--文件仓库网络强制约-34-天">P1：工具门 +
-文件/仓库/网络强制（约 3–4 天）</h3>
+<h3 id="p1工具门--文件仓库网络--凭证约-57-天">P1：工具门 + 文件/仓库/网络 + 凭证（约 5–7 天）</h3>
 <ul>
-<li><code>tool_runtime</code>：<code>list_tools(session_id)</code>、<code>decide/execute</code>
-授权门、<code>PERMISSION_DENIED</code>、审计；</li>
-<li><code>api_v1</code>：请求组装传
-<code>session_id</code>；<code>SessionCreate</code>/<code>ProjectCreate</code>
-可选 <code>work_token_ids</code>；</li>
-<li><code>tools_code</code>：<code>WorkspaceFS</code>
-guard、<code>git_push</code>/<code>git_sync</code>
-仓库检查、<code>bash</code> 网络开关；</li>
-<li><code>tools_jobs</code>：工作区/网络；</li>
+<li><code>tool_runtime</code>：<code>list_tools(session_id)</code>、<code>decide/execute</code> 授权门、<code>PERMISSION_DENIED</code>、审计；新增 <code>bash</code>/<code>job_start</code> 硬性审批，<code>approval_mode=auto</code> 不能跳过；</li>
+<li><code>api_v1</code>：请求组装传 <code>session_id</code>；<code>SessionCreate</code>/<code>ProjectCreate</code> 可选 <code>work_token_ids</code>；</li>
+<li><code>auth.worktoken</code>：凭证白名单、<code>resolve_secret</code>、<code>github_pat*</code> 通配 scoped secrets；<code>ScopedSecrets</code> 补模式匹配；</li>
+<li><code>tools_code</code>：<code>WorkspaceFS</code> guard、<code>git_push</code>/<code>git_sync</code> 仓库检查 + 按令牌凭证注入、<code>bash</code> 网络开关；<code>git_push</code> 的 <code>meta.credential</code> 只写名字；</li>
+<li><code>tools_jobs</code>：工作区/网络 + 与 bash 同样的硬性审批；</li>
 <li><code>tools_web</code>：host 白名单；</li>
-<li><code>tools_subagent</code> / <code>tools_workflow</code> /
-<code>agent_graph</code>：会话感知的工具过滤 + 根回溯；</li>
-<li>测试：工具不可见/不可执行、审批不创建、恢复执行仍拒绝、路径/仓库/域名、派生会话。</li>
+<li><code>tools_subagent</code> / <code>tools_workflow</code> / <code>agent_graph</code>：会话感知的工具过滤 + 根回溯；</li>
+<li>测试：工具不可见/不可执行、审批不创建、恢复执行仍拒绝、路径/仓库/域名、凭证命中与拒绝、派生会话。</li>
 </ul>
-<p><strong>验收</strong>：绑一张只读令牌，模型看不到
-write/bash，硬调返回
-<code>PERMISSION_DENIED</code>；项目绑令牌，所有会话生效；全局断网时令牌不能开网。</p>
-<h3 id="p2凭证与网络增强约-35-天">P2：凭证与网络增强（约 3–5 天）</h3>
+<p><strong>验收</strong>：绑只读令牌看不到 write/bash/git_push；项目绑令牌所有会话生效；不同令牌用不同 GitHub PAT，未配置凭证的 push 拒绝；<code>approval_mode=auto</code> 下 bash 仍挂起；全局断网时令牌不能开网。</p>
+<h3 id="p2通用密钥与网络增强约-24-天">P2：通用密钥与网络增强（约 2–4 天）</h3>
 <ul>
-<li>按令牌 GitHub 凭证：<code>credential_secret</code> +
-<code>authz.grantable_secrets</code>；</li>
-<li><code>secrets</code>
-授权：<code>resolve_secret(session, name)</code>，工具按需取用；</li>
-<li>bash 域名白名单：本地 egress 代理或 zgraph
-能力对接（若平台支持）；</li>
+<li><code>secrets</code> 通用授权：任意工具按名取密钥，仍受 <code>grantable_secrets</code> 白名单；</li>
+<li>bash 域名白名单：本地 egress 代理或 zgraph 能力对接（若平台支持）；</li>
 <li>技能白名单、MCP server 级限制；</li>
-<li>审计 UI、过期提醒、令牌模板、绑定影响面提示。</li>
+<li>审计 UI、过期提醒、令牌模板、绑定影响面提示；</li>
+<li>按令牌 SSH 密钥（P1 只做 HTTPS PAT；SSH 远端在 authz 生效时规范化为 HTTPS，宿主 SSH 密钥仅 <code>allow_host_ssh=true</code> 时使用）。</li>
 </ul>
-<p><strong>验收</strong>：不同令牌可以用不同 GitHub PAT（或显式
-<code>$global</code>）；密钥值不出现在模型/SSE/日志；审计页能按会话筛选。</p>
+<p><strong>验收</strong>：不同工具只能取到白名单内、令牌授权的密钥；密钥值不出现在模型/SSE/日志；审计页能按会话筛选。</p>
 <h3 id="p3默认强制与运营化约-23-天">P3：默认强制与运营化（约 2–3
 天）</h3>
 <ul>
@@ -1849,7 +1843,7 @@ write/bash，硬调返回
 <li>E2E：创建令牌 → 会话绑定 → 工具可用 → 解绑 → 拒绝卡片；</li>
 <li>性能压测：每轮工具过滤 + 每次调用解析的额外 SQLite 开销。</li>
 </ul>
-<p><strong>总工期</strong>：约 10–15 个工作日（不含评审与发布）。</p>
+<p><strong>总工期</strong>：约 12–18 个工作日（不含评审与发布）。</p>
 <hr />
 <h2 id="16-测试计划">16. 测试计划</h2>
 <h3 id="161-后端单元接口">16.1 后端单元/接口</h3>
@@ -1886,16 +1880,23 @@ guard</td>
 拒绝、恢复执行仍拒绝、审计记录、解析异常 fail-closed</td>
 </tr>
 <tr class="even">
+<td><code>tests/plugins/tool_runtime/test_authz_approval.py</code></td>
+<td><code>bash</code>/<code>job_start</code> 在 <code>approval_mode=auto</code> 下仍挂起、显式 always 后放行、项目无法放宽、未授权时不建审批</td>
+</tr>
+<tr class="odd">
 <td><code>tests/plugins/tools_code/test_authz_fs.py</code></td>
 <td><code>$workspace</code> ro/rw、额外 ro
 根、绝对路径、<code>..</code>/symlink、敏感文件、bash 要求 rw</td>
 </tr>
 <tr class="odd">
 <td><code>tests/plugins/tools_code/test_authz_git.py</code></td>
-<td>read/push、分支 glob、非 github 拒绝、protected branch
-仍拒、拒绝时未执行 git、P1 全局 PAT</td>
+<td>read/push、分支 glob、非 github 拒绝、protected branch 仍拒、拒绝时未执行 git、按令牌凭证命中/未配置拒绝/全局回退开关</td>
 </tr>
 <tr class="even">
+<td><code>tests/plugins/tools_code/test_authz_credential.py</code></td>
+<td>凭证白名单、命中「最具体 remote」规则、<code>resolve_secret</code> 只为命中规则的名字返回值、未授权名 400、值不落库/不返模型、SSH 远端规范化、回退开关</td>
+</tr>
+<tr class="odd">
 <td><code>tests/plugins/tools_web/test_authz_host.py</code></td>
 <td>allowlist、重定向复检、none、any + 全局断网</td>
 </tr>
@@ -1922,7 +1923,7 @@ guard</td>
 <h3 id="162-前端">16.2 前端</h3>
 <ul>
 <li><code>WorkTokenDialog</code> 表单 ↔︎ JSON
-双向同步、非法输入不提交；</li>
+双向同步、非法输入不提交；凭证下拉只显示白名单名字，不出现值；</li>
 <li><code>SessionAuthzDialog</code>
 直接/继承/生效三组渲染、解绑即时刷新；</li>
 <li><code>toolFailure</code> 映射 <code>PERMISSION_DENIED</code>；</li>
@@ -1966,6 +1967,8 @@ Agent/workflow/graph 节点继承同一份。</li>
 <li>任何令牌都不能超出：<code>allowed_roots</code>、全局断网、<code>grantable_secrets</code>、<code>allowed_repo_hosts</code>、受保护分支。</li>
 <li><code>git_push</code> 在未授权仓库/分支上拒绝，且没有执行任何 git
 写操作；非 github remote 拒绝。</li>
+<li><code>bash</code>/<code>job_start</code> 在 <code>approval_mode=auto</code> 下仍强制挂起等人工确认；用户显式「本会话始终允许」后，本会话后续同名调用才可跳过。</li>
+<li>不同令牌可以使用不同 GitHub 凭证：命中 <code>credential_secret</code> 才推送成功；未配置凭证时明确拒绝；全局 PAT 回退默认关闭；值不进入 URL/日志/模型。</li>
 <li>额外只读目录对 <code>read/glob/grep</code> 生效，对
 <code>write/edit</code> 拒绝；符号链接不能逃逸。</li>
 <li>令牌/绑定写接口只接受用户授权通道；agent
@@ -1989,10 +1992,14 @@ Agent/workflow/graph 节点继承同一份。</li>
 <td><code>bash</code> 是万能钥匙</td>
 <td>授权 <code>bash</code> 等于把 OS 用户能力交给 agent；Python
 层授权无法限制 bash 里的任意命令</td>
-<td>把 <code>bash</code> 标为高权限；模板默认不给；<code>enforced</code>
-下强制审批；强隔离靠独立账号/容器</td>
+<td>允许 <code>bash</code>，但每次调用强制审批；<code>auto</code> 模式不能跳过；强隔离靠独立账号/容器</td>
 </tr>
 <tr class="even">
+<td>按令牌凭证泄露</td>
+<td>凭证值存 <code>secrets.yaml</code>，只有命中 repo 规则的会话能解析</td>
+<td>白名单 + scoped secrets + 只注入 git 子进程；审计记名字不记值；bash 仍可能读宿主密钥，沙箱必须遮蔽 data_dir</td>
+</tr>
+<tr class="odd">
 <td>额外目录与 bash 不一致</td>
 <td>P1 文件工具能读额外根，bash 只能看工作区</td>
 <td>文档写明；P2 把额外根传给
@@ -2033,38 +2040,19 @@ bwrap/Seatbelt；或规定额外根只用于只读资料</td>
 </tbody>
 </table></div>
 <hr />
-<h2 id="19-待确认的决策">19. 待确认的决策</h2>
-<p>下面几项会直接影响实现，建议先拍板：</p>
+<h2 id="19-决策记录">19. 决策记录（2026-12-22 已拍板）</h2>
+<p>以下 8 项已确认，后续实现按此执行，不再作为开放问题：</p>
 <ol type="1">
-<li><strong>并集语义</strong>：多张令牌绑定后取并集（本文推荐），还是「项目令牌是上限，会话令牌只能在其内加权限」？
-<ul>
-<li>推荐并集：语义简单、可预测；收紧用沙箱/上限表达。</li>
-</ul></li>
-<li><strong>项目继承方式</strong>：实时继承（本文推荐）还是创建会话时快照？
-<ul>
-<li>推荐实时；如果更看重「项目改配置不影响已有会话」，改成快照只需在创建时复制绑定。</li>
-</ul></li>
-<li><strong><code>bash</code>
-的定位</strong>：是否允许普通「本地开发」令牌包含 <code>bash</code>？
-<ul>
-<li>推荐允许，但标为高权限、默认要求审批；「只读」模板不给。</li>
-</ul></li>
-<li><strong>GitHub 凭证</strong>：P1 继续用全局
-<code>PORTICO_GIT_TOKEN</code>（本文推荐），还是 P1 就要按令牌区分 PAT？
-<ul>
-<li>按令牌区分需要凭证库/密钥白名单，工作量约多 3–5 天。</li>
-</ul></li>
-<li><strong>额外本地目录</strong>：P1 只对文件工具生效（本文推荐），还是
-P1 就要让 bash 也能访问？
-<ul>
-<li>后者需要同时改 bwrap/Seatbelt 的挂载/放行，平台差异大。</li>
-</ul></li>
-<li><strong>无令牌默认</strong>：先 <code>bound</code> 再
-<code>enforced</code>（本文推荐），还是直接 <code>enforced</code>？</li>
-<li><strong>令牌删除</strong>：默认「禁用」而非物理删除（本文推荐），删除只给显式操作。</li>
-<li><strong>多用户</strong>：本期不做用户表；<code>created_by</code>
-预留。是否同意？</li>
+<li><strong>并集语义</strong>：多张令牌绑定后取并集；项目令牌不是上限。需要收紧时用沙箱/部署上限表达，不用令牌互相抵消。</li>
+<li><strong>项目继承方式</strong>：实时继承；项目加/撤令牌对已有会话下一轮工具调用即生效。会话可用 <code>inherit_project=0</code> 单独关闭继承。</li>
+<li><strong><code>bash</code> 的定位</strong>：允许普通「本地开发」令牌包含 <code>bash</code>；但 <code>bash</code>/<code>job_start</code> 每次调用强制人工审批，<code>approval_mode=auto</code> 不能跳过；用户显式点「本会话始终允许」后，本会话后续同名调用才可跳过。</li>
+<li><strong>GitHub 凭证</strong>：按令牌区分。令牌仓库规则引用 <code>credential_secret</code>，P1 落地；未配置凭证的 push 拒绝，全局 <code>PORTICO_GIT_TOKEN</code> 仅在 <code>authz.allow_global_git_token=true</code> 时回退；P1 只做 HTTPS PAT，SSH 远端规范化为 HTTPS，避免绕过按令牌身份。</li>
+<li><strong>额外本地目录</strong>：P1 只对文件工具（<code>read/glob/grep/write/edit</code>）生效；<code>bash</code> 仍只挂载工作区，P2 再扩展。</li>
+<li><strong>无令牌默认</strong>：先 <code>bound</code>（无令牌 = 旧行为）完成迁移，再切 <code>enforced</code>。</li>
+<li><strong>令牌删除</strong>：默认「禁用」而非物理删除；物理删除只作显式危险操作，删除前展示影响面。</li>
+<li><strong>多用户</strong>：本期不做用户表；保留 <code>created_by</code> 字段，后续再加用户维度。</li>
 </ol>
+<p><strong>对实施计划的影响</strong>：按令牌区分 GitHub 凭证从 P2 提前到 P1（约 +2 天）；bash 硬性审批并入 P1 工具门；总额约 12–18 个工作日。</p>
 <hr />
 <h2 id="附录-a配置示例">附录 A：配置示例</h2>
 <pre class="yaml"><code># portico.yaml
@@ -2074,7 +2062,10 @@ plugins:
     config:
       mode: bound                    # off | bound | enforced
       grantable_roots: []            # 空 = 继承 agent.allowed_roots
-      grantable_secrets: []          # 空 = 令牌不能引用任何密钥
+      grantable_secrets: [&quot;github_pat_acme&quot;, &quot;github_pat_personal&quot;]  # 空 = 不能引用任何凭证
+      allow_global_git_token: false  # true 才回退 PORTICO_GIT_TOKEN
+      allow_host_ssh: false          # true 才在 authz 生效时使用宿主 SSH 密钥（放弃按令牌区分）
+      high_risk_tools: [&quot;bash&quot;, &quot;job_start&quot;]  # 每次强制审批
       allowed_repo_hosts: [&quot;github.com&quot;]
       max_tokens_per_session: 8
       max_tokens_per_project: 16
@@ -2107,6 +2098,8 @@ PORTICO_AUTHZ_ADMIN_TOKEN=&lt;随机串&gt;</code></pre>
   &quot;secrets&quot;: []
 }</code></pre>
 <h3 id="b3-github-推送">B.3 GitHub 推送</h3>
+<p>「本地开发」模板包含 <code>bash</code>/<code>job_start</code>，每次调用仍强制挂起等确认，<code>approval_mode=auto</code> 不能跳过。</p>
+<p>仓库规则里的 <code>credential_secret</code> 必须是 <code>authz.grantable_secrets</code> 里的名字；未配置时 push 明确拒绝，不会静默使用全局 PAT。</p>
 <pre class="json"><code>{
   &quot;version&quot;: 1,
   &quot;tools&quot;: {&quot;allow&quot;: [&quot;read&quot;, &quot;write&quot;, &quot;edit&quot;, &quot;glob&quot;, &quot;grep&quot;, &quot;git_commit&quot;, &quot;git_sync&quot;, &quot;git_push&quot;], &quot;deny&quot;: [&quot;bash&quot;]},
@@ -2115,7 +2108,7 @@ PORTICO_AUTHZ_ADMIN_TOKEN=&lt;随机串&gt;</code></pre>
     &quot;remote&quot;: &quot;github.com/acme/widgets&quot;,
     &quot;actions&quot;: [&quot;read&quot;, &quot;push&quot;],
     &quot;branches&quot;: [&quot;feat/*&quot;, &quot;fix/*&quot;],
-    &quot;credential_secret&quot;: null
+    &quot;credential_secret&quot;: &quot;github_pat_acme&quot;
   }],
   &quot;network&quot;: {&quot;mode&quot;: &quot;none&quot;},
   &quot;secrets&quot;: []
@@ -2136,7 +2129,7 @@ PORTICO_AUTHZ_ADMIN_TOKEN=&lt;随机串&gt;</code></pre>
 
     <footer class="doc-footer">
       <span>ZPortico · 工作令牌（Work Token）鉴权插件设计方案</span>
-      <span>草案 v0.1 · 2026-12-21 · 仅设计，未落代码</span>
+      <span>评审稿 v0.2 · 2026-12-22 · 决策已定，未落代码</span>
     </footer>
   </main>
 </div>
@@ -2195,7 +2188,7 @@ PORTICO_AUTHZ_ADMIN_TOKEN=&lt;随机串&gt;</code></pre>
     h.appendChild(a);
   });
 
-  // 评审速览 / 待确认决策的卡片样式
+  // 评审速览 / 决策记录的卡片样式
   var h2s = Array.prototype.slice.call(main.querySelectorAll('h2'));
   var quick = h2s.filter(function (h) { return h.textContent.indexOf('评审速览') >= 0; })[0];
   if (quick && quick.nextElementSibling && quick.nextElementSibling.tagName === 'UL') {

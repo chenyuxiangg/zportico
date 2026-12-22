@@ -29,6 +29,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ConfigDict
 
+from portico.kernel.access import ACCESS_CONTROL_CAPABILITY
 from portico.kernel.storage import migrate
 from portico.kernel.tooling import SKILLS_CAPABILITY, TOOL_PROVIDER_CAPABILITY, ToolResult, ToolSpec
 from portico.sdk import CanonicalRequest, PluginBase, hook
@@ -207,12 +208,14 @@ class SkillService:
         bundled_dir: Path,
         extra_dirs: list[Path] | None = None,
         logger: logging.Logger | None = None,
+        access: Any = None,
     ) -> None:
         self._cfg = config
         self._store = store
         self._bundled = bundled_dir
         self._extra = list(extra_dirs or [])
         self._logger = logger or LOGGER
+        self._access = access
 
     # ---------- 发现 ----------
 
@@ -500,6 +503,20 @@ class SkillService:
             raise KeyError(f"未知工具：{name}")
         workspace = (context or {}).get("workspace")
         skill_name = str(arguments.get("name") or "").strip()
+        getter = self._access
+        if getter is not None:
+            try:
+                service = getter()
+                if service is not None:
+                    decision = service.check_skill(
+                        str((context or {}).get("session_id") or ""), skill_name
+                    )
+                    if not decision.allowed:
+                        raise ValueError(f"[permission_denied] {decision.reason}")
+            except ValueError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 授权失败 fail-closed
+                raise ValueError(f"[permission_denied] 授权服务不可用：{exc}") from exc
         try:
             skill = self.load(skill_name, str(workspace) if workspace else None)
         except SkillError as exc:
@@ -548,6 +565,7 @@ class Plugin(PluginBase):
             bundled_dir=bundled,
             extra_dirs=extra,
             logger=ctx.logger,
+            access=lambda: ctx.capabilities.get(ACCESS_CONTROL_CAPABILITY),
         )
         ctx.capabilities.provide(SKILLS_CAPABILITY, self._service, priority=10)
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, self._service, priority=30)

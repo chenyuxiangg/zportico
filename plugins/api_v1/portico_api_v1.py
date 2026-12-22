@@ -1031,6 +1031,8 @@ class SessionCreate(BaseModel):
     project_id: str | None = None
     #: 创建时绑定的图模型资产 id（设计 §8：会话创建时绑图，对话中禁止改绑）。
     graph_model_id: str | None = None
+    #: 创建时直接绑定的工作令牌；项目继承仍按项目绑定实时解析。
+    work_token_ids: list[str] = Field(default_factory=list)
 
 
 class ProjectCreate(BaseModel):
@@ -1039,6 +1041,7 @@ class ProjectCreate(BaseModel):
     name: str | None = None
     workspace: str
     repo_url: str
+    work_token_ids: list[str] = Field(default_factory=list)
 
 
 class ProjectOut(BaseModel):
@@ -3106,6 +3109,15 @@ class Plugin(PluginBase):
             project = self.store.create_project(
                 name=name, workspace=str(workspace), repo_url=repo_url
             )
+            access = self._access_control()
+            if access is not None and body.work_token_ids:
+                try:
+                    access.bind_project(str(project["id"]), list(body.work_token_ids))
+                except Exception:
+                    # 绑定失败不能留下「建了项目但授权没落」的半成品。
+                    with contextlib.suppress(Exception):
+                        self.store.delete_project(str(project["id"]))
+                    raise
             return ProjectOut(**project)
 
         @router.post(
@@ -3461,6 +3473,16 @@ class Plugin(PluginBase):
                 base_ref=body.base_ref,
                 project_id=project_id,
             )
+            access = self._access_control()
+            if access is not None and body.work_token_ids:
+                try:
+                    access.bind_session(str(session["id"]), list(body.work_token_ids), None)
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        access.purge_scope("session", str(session["id"]))
+                    with contextlib.suppress(Exception):
+                        self.store.delete_session(str(session["id"]))
+                    raise
             if repo:
                 # ADE：绑定仓库的会话自动开 worktree；失败降级为目录工作区并在状态里标出。
                 session = await self._setup_worktree(
@@ -3935,6 +3957,10 @@ class Plugin(PluginBase):
                     )
             if not self.store.delete_session(session_id):
                 raise NotFound(f"未知会话：{session_id}")
+            access = self._access_control()
+            if access is not None:
+                with contextlib.suppress(Exception):
+                    access.purge_scope("session", session_id)
             # 会话没了，磁盘上的附件字节也要清（库里靠外键级联，文件得自己扫）。
             with contextlib.suppress(Exception):
                 self.attachments.delete_session(session_id)
@@ -4710,8 +4736,13 @@ class Plugin(PluginBase):
             return await runtime.apply_settings()
 
         @router.get("/tools", response_model=ToolListOut, summary="已注册的工具")
-        async def list_tools(request: Request) -> ToolListOut:
+        async def list_tools(
+            request: Request,
+            session_id: str | None = Query(default=None, description="按会话过滤"),
+        ) -> ToolListOut:
+            del request
             runtime = self._tool_runtime()
+            specs = runtime.list_tools(session_id)
             return ToolListOut(
                 items=[
                     ToolOut(
@@ -4721,7 +4752,7 @@ class Plugin(PluginBase):
                         requires_approval=spec.requires_approval,
                         provider=spec.provider,
                     )
-                    for spec in runtime.list_tools()
+                    for spec in specs
                 ]
             )
 
@@ -4855,6 +4886,10 @@ class Plugin(PluginBase):
                 "工具运行时未启用（tool.runtime 插件未启动）", code="not_implemented", status=501
             )
         return runtime
+
+    def _access_control(self) -> Any:
+        """工作令牌鉴权能力；未装插件时返回 None（保持旧行为）。"""
+        return self._ctx.capabilities.get("access_control")
 
     def _close_dangling(self, session_id: str, items: list[Item]) -> list[Item]:
         """把历史里没拿到结果的工具调用收口成「已取消」。
@@ -5486,7 +5521,7 @@ class Plugin(PluginBase):
         if not metadata.get("skip_default_prompt"):
             tool_specs = []
             with contextlib.suppress(Exception):
-                tool_specs = list(self._tool_runtime().list_tools())
+                tool_specs = list(self._tool_runtime().list_tools(session_id))
             tool_names: list[str] = [spec.name for spec in tool_specs]
             # 提示词与请求工具同源：同一个列表派生出 tool:* 块与 req.tools，
             # 内核的 `_check_tool_consistency` 再兜一道底。

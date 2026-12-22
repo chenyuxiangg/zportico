@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
 
+from portico.kernel.access import ACCESS_CONTROL_CAPABILITY
 from portico.kernel.sandbox import secret_mask_paths
 from portico.kernel.sandbox_policy import path_policy
 from portico.kernel.storage import migrate
@@ -123,12 +124,14 @@ class JobProvider:
         mask_paths: Sequence[str] = (),
         optional_mask_paths: Sequence[str] = (),
         project_policy: Any = None,
+        access: Any = None,
     ) -> None:
         self._cfg = config
         self._store = store
         self._data_dir = data_dir
         #: 取项目级沙箱覆盖的解析服务（能力 `project_policy`）；拿不到 = 全继承全局。
         self._project_policy = project_policy
+        self._access = access
         # 与 tools.code 同一套遮蔽清单：后台命令同样不能读到宿主密钥目录。
         self._mask_paths = list(mask_paths)
         self._optional_mask_paths = list(optional_mask_paths)
@@ -163,6 +166,35 @@ class JobProvider:
             policy = service.session_policy(session_id) or {}
             return [str(item) for item in path_policy(policy).get("extra_write_roots") or []]
         except Exception:  # noqa: BLE001 - 解析失败就退回「只有工作区」
+            return []
+
+    def _authz_network_off(self, session_id: str) -> bool:
+        getter = self._access
+        if getter is None or not session_id:
+            return False
+        try:
+            service = getter()
+            if service is None:
+                return False
+            effective = service.effective(session_id)
+            if getattr(effective, "mode", "legacy") == "legacy":
+                return False
+            modes = [grants.network.mode for grants in getattr(effective, "grants", ())]
+            return not any(mode == "any" for mode in modes)
+        except Exception:  # noqa: BLE001 - 解析失败按最严
+            return True
+
+    def _authz_extra_write_roots(self, session_id: str, root: Path) -> list[str]:
+        getter = self._access
+        if getter is None or not session_id:
+            return []
+        try:
+            service = getter()
+            if service is None:
+                return []
+            _, writes = service.fs_roots(session_id, workspace=str(root))
+            return [str(item) for item in writes]
+        except Exception:  # noqa: BLE001
             return []
 
     def tools(self) -> list[ToolSpec]:
@@ -272,6 +304,30 @@ class JobProvider:
 
     async def _start(self, session_id: str, root: Path, arguments: dict[str, Any]) -> ToolResult:
         cfg, mask_paths = self._effective_sandbox(session_id)
+        if self._authz_network_off(session_id):
+            cfg = cfg.model_copy(update={"sandbox_network": False})
+        getter = self._access
+        if getter is not None:
+            try:
+                service = getter()
+                if service is not None:
+                    decision = service.check_path(
+                        session_id, root, "write", workspace=str(root)
+                    )
+                    if not decision.allowed:
+                        with contextlib.suppress(Exception):
+                            service.audit_decision(
+                                session_id,
+                                resource_type="path",
+                                resource=str(root),
+                                action="job_start",
+                                decision=decision,
+                            )
+                        raise ValueError(f"[permission_denied] {decision.reason}")
+            except ValueError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 授权失败 fail-closed
+                raise ValueError(f"[permission_denied] 授权服务不可用：{exc}") from exc
         command = str(arguments.get("command") or "")
         if not command.strip():
             raise ValueError("command 不能为空")
@@ -305,7 +361,10 @@ class JobProvider:
                     optional_mask_paths=self._optional_mask_paths,
                     # 与前台 bash 一致：项目额外授权可写的目录也要挂进沙箱，
                     # 否则同一个项目里前台能写、后台任务写不了。
-                    extra_write_roots=self._project_extra_write_roots(session_id),
+                    extra_write_roots=[
+                        *self._project_extra_write_roots(session_id),
+                        *self._authz_extra_write_roots(session_id, root),
+                    ],
                     bash=bash_bin,
                     mount_proc=not in_container(),
                     allow_network=cfg.sandbox_network,
@@ -457,6 +516,7 @@ class Plugin(PluginBase):
             optional_mask_paths=optional_masks,
             # 项目级沙箱覆盖：现取能力（api.v1 提供），拿不到就全继承全局。
             project_policy=lambda: ctx.capabilities.get("project_policy"),
+            access=lambda: ctx.capabilities.get(ACCESS_CONTROL_CAPABILITY),
         )
         ctx.capabilities.provide("tool_provider", self._provider, priority=50)
 

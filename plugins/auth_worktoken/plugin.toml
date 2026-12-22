@@ -1,0 +1,14 @@
+[plugin]
+id = "auth.worktoken"
+name = "Work Token Authorization"
+version = "0.1.0"
+api = "1"
+entry = "portico_auth_worktoken:Plugin"
+provides = ["access_control"]
+requires = []
+depends = ["api.v1"]
+optional = ["tool.runtime", "tools.code", "tools.jobs", "tools.web", "mcp.runtime", "skills.ade"]
+isolation = "inproc"
+permissions = ["storage:sqlite", "secrets:read"]
+# 统一凭证代理：只返回「令牌授权 + grantable_secrets 白名单」内的值。
+secrets = ["*"]

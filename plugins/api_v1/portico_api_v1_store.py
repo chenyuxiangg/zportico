@@ -418,6 +418,12 @@ class SessionStore:
         ).fetchall()
         return [_project_dict(row) for row in rows]
 
+    def delete_project(self, project_id: str) -> bool:
+        """删除项目（主要给创建回滚用；不级联删会话，调用方自己保证）。"""
+        with self._conn:
+            cur = self._conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+        return cur.rowcount > 0
+
     def set_project_agent(self, project_id: str, agent: dict[str, Any]) -> dict[str, Any] | None:
         """整体替换项目的沙箱覆盖（`{}` = 回到完全继承全局）。"""
         if self.get_project(project_id) is None:
