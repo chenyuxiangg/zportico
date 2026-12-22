@@ -115,9 +115,13 @@ class WorkflowProvider:
             return await self._run_script(arguments, context)
         return await self._run_steps(arguments, context)
 
-    def _tool_defs(self) -> list[ToolDef]:
+    def _tool_defs(self, session_id: str = "") -> list[ToolDef]:
         tool_runtime = self._runtime.capabilities.require("tool_runtime")
-        available = {spec.name: spec for spec in tool_runtime.list_tools()}
+        try:
+            candidates = tool_runtime.list_tools(session_id)
+        except TypeError:  # 兼容无参 list_tools 的外部运行时
+            candidates = tool_runtime.list_tools()
+        available = {spec.name: spec for spec in candidates}
         return [
             ToolDef(
                 name=spec.name,
@@ -131,7 +135,7 @@ class WorkflowProvider:
         ]
 
     async def _child(self, prompt: str, *, workspace: str | None, session_id: str) -> str:
-        tool_defs = self._tool_defs()
+        tool_defs = self._tool_defs(session_id)
         child_id = f"wf_{uuid4().hex[:10]}"
         plan = build_prompt_plan(workspace=workspace, tools=[t.name for t in tool_defs])
         req = CanonicalRequest(

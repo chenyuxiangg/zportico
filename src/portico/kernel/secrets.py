@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -136,7 +137,9 @@ class ScopedSecrets:
         self._logger = logger or logging.getLogger("portico")
 
     def get(self, name: str) -> str | None:
-        if name not in self._allowed:
+        # 清单里允许写通配（例如 `github_pat*`）：插件仍然只能读自己声明的
+        # 名字，但要支持「同一前缀下多把凭证」而不用改清单。
+        if not any(fnmatchcase(name, pattern) for pattern in self._allowed):
             self._logger.warning("插件 %s 读取了未声明的密钥 %s", self._plugin_id, name)
             raise PermissionDenied(f"插件 {self._plugin_id} 未声明密钥 {name}")
         return self._store.get(name)

@@ -75,7 +75,11 @@ class SubagentProvider:
         child_id = f"sub_{uuid4().hex[:12]}"
         # 只提供只读工具定义，避免子 agent 触发审批/写入/递归。
         tool_runtime = self._runtime.capabilities.require("tool_runtime")
-        available = {spec.name: spec for spec in tool_runtime.list_tools()}
+        try:
+            candidates = tool_runtime.list_tools(str(ctx.get("session_id") or ""))
+        except TypeError:  # 兼容无参 list_tools 的外部运行时
+            candidates = tool_runtime.list_tools()
+        available = {spec.name: spec for spec in candidates}
         allow_write = bool(arguments.get("allow_write"))
         selected = (*READONLY_TOOLS, *WRITE_TOOLS) if allow_write else READONLY_TOOLS
         tool_defs = [

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from .errors import InvalidRequest, PermissionDenied
@@ -101,6 +101,7 @@ class WorkspaceFS:
         *,
         extra_read: Sequence[str | Path] | None = None,
         extra_write: Sequence[str | Path] | None = None,
+        guard: Callable[[Path, bool], None] | None = None,
     ) -> None:
         self._root = Path(root).expanduser().resolve()
         if not self._root.is_dir():
@@ -109,6 +110,8 @@ class WorkspaceFS:
         self._write_roots = self._norm_roots(extra_write)
         #: 额外只读根（含可写根，读判定统一查这一份）。
         self._read_roots = self._norm_roots([*(extra_read or ()), *(extra_write or ())])
+        #: 授权层的最后一道检查（工作令牌）：围栏解析出真实路径后调用。
+        self._guard = guard
 
     def _norm_roots(self, roots: Sequence[str | Path] | None) -> tuple[Path, ...]:
         """额外根一律取 realpath：符号链接指到别处时按真实位置算归属。"""
@@ -199,6 +202,8 @@ class WorkspaceFS:
                 probe = probe.parent
             if probe != anchor and probe.resolve() != probe:
                 raise PermissionDenied(f"写入路径穿过符号链接：{raw}", code="path_escape")
+        if self._guard is not None:
+            self._guard(resolved, write)
         return resolved
 
     def _anchor_for(self, resolved: Path) -> Path:

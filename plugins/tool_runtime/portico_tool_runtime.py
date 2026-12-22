@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fnmatch
 import json
 import logging
@@ -29,6 +30,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
+from portico.kernel.access import ACCESS_CONTROL_CAPABILITY
 from portico.kernel.errors import Conflict, InvalidRequest, NotFound
 from portico.kernel.storage import migrate
 from portico.kernel.tooling import (
@@ -547,8 +549,19 @@ class ToolRuntime:
                     out[spec.name] = spec
         return out
 
-    def list_tools(self) -> list[ToolSpec]:
-        return sorted(self.registry().values(), key=lambda s: s.name)
+    def _access(self) -> Any:
+        return self._caps.get(ACCESS_CONTROL_CAPABILITY)
+
+    def list_tools(self, session_id: str | None = None) -> list[ToolSpec]:
+        specs = sorted(self.registry().values(), key=lambda s: s.name)
+        access = self._access()
+        if access is None or not session_id:
+            return specs
+        try:
+            return access.filter_tools(session_id, specs)
+        except Exception as exc:  # noqa: BLE001 - 授权解析失败按 fail-closed 处理
+            LOGGER.warning("按会话过滤工具失败（%s）：%s", session_id, exc)
+            return []
 
     def resolve(self, name: str) -> ToolSpec | None:
         return self.registry().get(name)
@@ -563,9 +576,19 @@ class ToolRuntime:
 
     def _needs_approval(self, spec: ToolSpec, session_id: str, requested: bool) -> bool:
         mode, auto_approve = self._approval_policy(session_id)
-        if mode in ("auto", "never"):
-            return False
         if self._store.has_grant(session_id, spec.name):
+            return False
+        access = self._access()
+        if access is not None:
+            try:
+                if access.requires_approval(session_id, spec.name):
+                    # 用户拍板：bash/job_start 即使 approval_mode=auto 也必须问；
+                    # 只有显式「本会话始终允许」的 has_grant 分支能跳过。
+                    return True
+            except Exception as exc:  # noqa: BLE001 - 授权服务坏了就按需要审批处理
+                LOGGER.warning("读取工具审批策略失败（%s/%s）：%s", session_id, spec.name, exc)
+                return True
+        if mode in ("auto", "never"):
             return False
         if mode == "always":
             return True
@@ -587,6 +610,18 @@ class ToolRuntime:
         spec = self.resolve(call.name)
         if spec is None:
             return ToolDecision(action="passthrough", reason=f"工具 {call.name} 未在网关注册")
+
+        access = self._access()
+        if access is not None:
+            try:
+                decision = access.check_tool(session_id, call.name)
+            except Exception as exc:  # noqa: BLE001 - 授权解析失败一律拒绝
+                LOGGER.warning("工具授权解析失败（%s/%s）：%s", session_id, call.name, exc)
+                decision = None
+            if decision is not None and not decision.allowed:
+                # 返回 execute：让管线拿到一条配对的 ToolOutcome，而不是悬空调用；
+                # execute 会再次检查并给出结构化的 PERMISSION_DENIED。
+                return ToolDecision(action="execute", reason=f"授权拒绝：{decision.reason}")
 
         if spec.name == ASK_USER_TOOL:
             return self._decide_human_input(call, session_id=session_id, request_id=request_id)
@@ -807,6 +842,46 @@ class ToolRuntime:
                 output=f"工具 {call.name} 未在网关注册，无法执行。",
                 error=ToolFailure(name=call.name, code="UNKNOWN_TOOL"),
             )
+
+        access = self._access()
+        if access is not None:
+            try:
+                authz = access.check_tool(session_id, call.name)
+            except Exception as exc:  # noqa: BLE001 - 授权解析失败 fail-closed
+                LOGGER.warning("工具授权解析失败（%s/%s）：%s", session_id, call.name, exc)
+                return ToolOutcome(
+                    call_id=call.call_id,
+                    name=call.name,
+                    status="denied",
+                    output=f"工具授权服务不可用，已拒绝执行：{call.name}",
+                    error=ToolFailure(
+                        name=call.name,
+                        code="PERMISSION_DENIED",
+                        reason="授权服务不可用",
+                    ),
+                )
+            if authz is not None and not authz.allowed:
+                with contextlib.suppress(Exception):
+                    access.audit_decision(
+                        session_id,
+                        resource_type="tool",
+                        resource=call.name,
+                        action="execute",
+                        decision=authz,
+                        call_id=call.call_id,
+                    )
+                return ToolOutcome(
+                    call_id=call.call_id,
+                    name=call.name,
+                    status="denied",
+                    output=f"未授权的工具调用：{call.name}。{authz.reason}",
+                    error=ToolFailure(
+                        name=call.name,
+                        code="PERMISSION_DENIED",
+                        reason=authz.reason,
+                    ),
+                    meta={"authz": authz.as_meta()},
+                )
 
         # 判据 10 的 fail-closed 只对**走过审批**的调用生效：没要求审批的工具
         # 本来就没有审批记录，把「查不到记录」当不可用会把所有工具都拦死。

@@ -651,7 +651,7 @@ class GraphController:
         token = uuid4().hex[:8]
         conversation_id = f"{session_id}/node/{node.id}/{state.attempt}-{token}"
         workspace = self._session_workspace.get(session_id)
-        node_tools = [_tool_to_def(spec) for spec in self._child_tool_specs(node)]
+        node_tools = [_tool_to_def(spec) for spec in self._child_tool_specs(node, session_id)]
         # 子 Agent 也走同一套 DSH 式 prompt：identity/persona/tool guidance +
         # runtime/instructions user context，然后叠加节点步骤与技能。
         plan = build_prompt_plan(
@@ -728,7 +728,7 @@ class GraphController:
             return ""
         return f"# 技能 {skill.name}\n\n{skill.body}"
 
-    def _child_tool_specs(self, node: Any) -> list[ToolSpec]:
+    def _child_tool_specs(self, node: Any, session_id: str = "") -> list[ToolSpec]:
         """子 Agent 工具集：工具运行时里除图控制工具外的全部工具 + 节点允许的 MCP 工具。"""
         caps = getattr(self._runtime, "capabilities", None)
         mcp_specs: list[ToolSpec] = []
@@ -742,7 +742,11 @@ class GraphController:
         specs: list[ToolSpec] = []
         tool_runtime = caps.get(TOOL_RUNTIME_CAPABILITY) if caps is not None else None
         if tool_runtime is not None:
-            for spec in tool_runtime.list_tools():
+            try:
+                candidates = tool_runtime.list_tools(session_id)
+            except TypeError:  # 兼容只实现无参 list_tools 的外部运行时
+                candidates = tool_runtime.list_tools()
+            for spec in candidates:
                 if spec.provider == PLUGIN_ID:
                     continue  # 图控制工具只给主 Agent
                 if spec.name.startswith("mcp__") and spec.name not in allowed_mcp:

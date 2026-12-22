@@ -36,7 +36,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from portico.kernel.errors import GatewayError
+from portico.kernel.access import ACCESS_CONTROL_CAPABILITY
+from portico.kernel.errors import GatewayError, PermissionDenied
 from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS
 from portico.kernel.git_identity import DEFAULT_EMAIL, DEFAULT_NAME, git_identity_args
 from portico.kernel.sandbox import secret_mask_paths
@@ -679,7 +680,15 @@ def _tail_text(text: str, limit: int) -> str:
     return "…[输出已截断]…\n" + text[-limit:]
 
 
-async def _git_push(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
+async def _git_push(
+    arguments: dict[str, Any],
+    fs: WorkspaceFS,
+    *,
+    access: Any = None,
+    session_id: str = "",
+    allow_global_token: bool = False,
+    allow_host_ssh: bool = False,
+) -> ToolResult:
     """把当前分支推到远端；只在宿主进程执行。
 
     凭据两条路，按远端形态选：
@@ -726,9 +735,36 @@ async def _git_push(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
     if code != 0:
         raise ToolError("git_push_failed", f"没有配置远端 {remote}：{err.decode(errors='replace')[-300:]}")
     remote_url = out.decode(errors="replace").strip()
+    authz_enforced = False
+    credential_name = ""
+    credential_value = ""
+    if access is not None and session_id:
+        try:
+            effective = access.effective(session_id)
+            authz_enforced = getattr(effective, "mode", "legacy") != "legacy"
+        except Exception as exc:  # noqa: BLE001 - 授权解析失败 fail-closed
+            raise ToolError("permission_denied", f"授权服务不可用：{exc}") from exc
+        if authz_enforced:
+            decision = access.check_repo(session_id, remote_url, "push", branch)
+            if not decision.allowed:
+                with contextlib.suppress(Exception):
+                    access.audit_decision(
+                        session_id,
+                        resource_type="repo",
+                        resource=remote_url,
+                        action="push",
+                        decision=decision,
+                    )
+                raise ToolError("permission_denied", decision.reason)
+            credential = access.repo_credential(session_id, remote_url, "push", branch)
+            if credential is not None:
+                credential_name = credential.name
+                credential_value = credential.value
     ssh_target = _github_ssh_url(remote_url)
-    use_ssh = ssh_target is not None and await asyncio.to_thread(
-        _ssh_identity_available, "github.com", env=base_env
+    use_ssh = (
+        ssh_target is not None
+        and (not authz_enforced or allow_host_ssh)
+        and await asyncio.to_thread(_ssh_identity_available, "github.com", env=base_env)
     )
     if use_ssh:
         target = ssh_target
@@ -742,6 +778,13 @@ async def _git_push(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
         raise ToolError("unsupported_remote", "git_push 只支持 github.com 的 HTTPS remote。")
     env = dict(base_env)
     if target.startswith(("http://", "https://")):
+        if credential_value:
+            token = credential_value
+        elif authz_enforced and not allow_global_token:
+            raise ToolError(
+                "credential_missing",
+                "当前工作令牌没有为这个仓库配置 credential_secret，且部署未允许回退全局令牌。",
+            )
         if not token:
             raise ToolError(
                 "git_token_missing",
@@ -800,11 +843,19 @@ async def _git_push(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
             "exit_code": code,
             "duration_ms": duration_ms,
             "credential": credential,
+            "credential_name": credential_name,
         },
     )
 
 
-async def _git_sync(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
+async def _git_sync(
+    arguments: dict[str, Any],
+    fs: WorkspaceFS,
+    *,
+    access: Any = None,
+    session_id: str = "",
+    allow_global_token: bool = False,
+) -> ToolResult:
     """由宿主机 fetch，并把远端基线合并进当前 worktree（不 force、不丢本地改动）。"""
     root = fs.root
     if not (root / ".git").exists():
@@ -812,12 +863,59 @@ async def _git_sync(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
     remote = str(arguments.get("remote") or "origin").strip()
     if not _REMOTE_RE.fullmatch(remote):
         raise ToolError("invalid_args", "remote 名称非法")
+    authz_enforced = False
+    credential_name = ""
+    credential_value = ""
+    if access is not None and session_id:
+        try:
+            effective = access.effective(session_id)
+            authz_enforced = getattr(effective, "mode", "legacy") != "legacy"
+        except Exception as exc:  # noqa: BLE001 - 授权解析失败 fail-closed
+            raise ToolError("permission_denied", f"授权服务不可用：{exc}") from exc
+        if authz_enforced:
+            code, out, err = await _run_host_git(
+                fs.root,
+                ["remote", "get-url", remote],
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false"},
+                timeout_s=30,
+            )
+            if code != 0:
+                raise ToolError(
+                    "git_sync_failed",
+                    f"没有配置远端 {remote}：{err.decode(errors='replace')[-300:]}",
+                )
+            remote_url = out.decode(errors="replace").strip()
+            decision = access.check_repo(session_id, remote_url, "read")
+            if not decision.allowed:
+                with contextlib.suppress(Exception):
+                    access.audit_decision(
+                        session_id,
+                        resource_type="repo",
+                        resource=remote_url,
+                        action="read",
+                        decision=decision,
+                    )
+                raise ToolError("permission_denied", decision.reason)
+            credential = access.repo_credential(session_id, remote_url, "read")
+            if credential is not None:
+                credential_name = credential.name
+                credential_value = credential.value
     base = str(arguments.get("base") or "").strip()
     env = {
         **os.environ,
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_ASKPASS": "/bin/false",
     }
+    token = credential_value or (
+        os.environ.get("PORTICO_GIT_TOKEN", "").strip()
+        if (not authz_enforced or allow_global_token)
+        else ""
+    )
+    if token:
+        auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = "http.extraHeader"
+        env["GIT_CONFIG_VALUE_0"] = f"Authorization: Basic {auth}"
 
     async def git(*args: str, timeout: float = 120.0) -> tuple[int, bytes, bytes]:
         return await _run_host_git(root, list(args), env=env, timeout_s=timeout)
@@ -868,7 +966,12 @@ async def _git_sync(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
     if code == 0:
         return ToolResult(
             value=f"已是最新：{branch} 已包含 {base}。",
-            meta={"branch": branch, "base": base, "up_to_date": True},
+            meta={
+                "branch": branch,
+                "base": base,
+                "up_to_date": True,
+                "credential_name": credential_name,
+            },
         )
 
     # 合并可能生成一个 merge commit —— 同样要提交身份，否则宿主漏配身份时同步会卡住。
@@ -900,6 +1003,7 @@ async def _git_sync(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
             "head": head,
             "up_to_date": False,
             "identity_fallback": identity_fallback,
+            "credential_name": credential_name,
         },
     )
 
@@ -1129,12 +1233,15 @@ class CodeTools:
         logger: logging.Logger | None = None,
         backend: ZgraphBackend | None = None,
         project_policy: Callable[[], Any] | None = None,
+        access: Callable[[], Any] | None = None,
     ) -> None:
         self._cfg = cfg
         self._logger = logger
         self._backend = backend
         #: 取项目级沙箱覆盖的解析服务（能力 `project_policy`）；拿不到 = 全继承全局。
         self._project_policy = project_policy
+        #: 取工作令牌鉴权服务（能力 `access_control`）；拿不到 = 旧行为。
+        self._access = access
         # 宿主敏感路径的遮蔽清单：必须遮蔽的路径不存在时沙箱直接不可用，
         # 不允许「不存在就跳过」——那会让遮蔽在换部署形态后静默失效。
         self._mask_paths = list(mask_paths)
@@ -1178,13 +1285,39 @@ class CodeTools:
 
         失败一律退回「只有工作区」——授权信息读不出来时收紧，绝不放宽。
         """
-        policy = self._project_path_policy(str(context.get("session_id") or ""))
-        if not policy:
+        session_id = str(context.get("session_id") or "")
+        policy = self._project_path_policy(session_id)
+        extra_read: list[str] = list(policy.get("extra_read_roots") or ())
+        extra_write: list[str] = list(policy.get("extra_write_roots") or ())
+        guard = None
+        access = self._access() if self._access is not None and session_id else None
+        if access is not None:
+            try:
+                roots_read, roots_write = access.fs_roots(session_id, workspace=workspace)
+                for root in roots_read:
+                    text = str(root)
+                    if text not in extra_read:
+                        extra_read.append(text)
+                for root in roots_write:
+                    text = str(root)
+                    if text not in extra_write:
+                        extra_write.append(text)
+                guard = access.path_guard(session_id, workspace=workspace)
+            except Exception as exc:  # noqa: BLE001 - 授权解析失败按 fail-closed
+                if self._logger is not None:
+                    self._logger.warning("解析工作令牌路径授权失败（%s）：%s", session_id, exc)
+
+                def deny_all(path: Path, write: bool) -> None:  # noqa: ARG001
+                    raise PermissionDenied("授权服务不可用，已拒绝文件访问")
+
+                guard = deny_all
+        if not extra_read and not extra_write and guard is None:
             return WorkspaceFS(workspace)
         return WorkspaceFS(
             workspace,
-            extra_read=policy.get("extra_read_roots") or (),
-            extra_write=policy.get("extra_write_roots") or (),
+            extra_read=extra_read,
+            extra_write=extra_write,
+            guard=guard,
         )
 
     def _effective_sandbox(self, context: dict[str, Any]) -> tuple[Config, list[str]]:
@@ -1193,8 +1326,10 @@ class CodeTools:
         只可能有三种变化：沙箱模式更严（已被 `effective_policy` 过滤过）、
         断网、遮蔽清单变长。`allow_bash` / 工具集合在 setup 时就定了，不按项目改。
         """
-        policy = self._project_executor_policy(str(context.get("session_id") or ""))
-        if not policy:
+        session_id = str(context.get("session_id") or "")
+        policy = self._project_executor_policy(session_id)
+        authz_off = self._authz_network_off(session_id)
+        if not policy and not authz_off:
             return self._cfg, self._mask_paths
         cfg = self._cfg
         updates: dict[str, Any] = {}
@@ -1204,6 +1339,8 @@ class CodeTools:
         network = policy.get("sandbox_network")
         if isinstance(network, bool):
             updates["sandbox_network"] = network
+        if authz_off:
+            updates["sandbox_network"] = False
         if updates:
             cfg = self._cfg.model_copy(update=updates)
         masks = list(self._mask_paths)
@@ -1212,6 +1349,42 @@ class CodeTools:
             if text not in masks:
                 masks.append(text)
         return cfg, masks
+
+    def _authz_network_off(self, session_id: str) -> bool:
+        """工作令牌的并集网络为 none 时，bash 本次强制断网。"""
+        access = self._access() if self._access is not None and session_id else None
+        if access is None:
+            return False
+        try:
+            effective = access.effective(session_id)
+        except Exception:  # noqa: BLE001 - 解析失败按最严处理
+            return True
+        if getattr(effective, "mode", "legacy") == "legacy":
+            return False
+        modes = [grants.network.mode for grants in getattr(effective, "grants", ())]
+        return not any(mode == "any" for mode in modes)
+
+    def _require_workspace_write(self, context: dict[str, Any], workspace: str) -> None:
+        session_id = str(context.get("session_id") or "")
+        access = self._access() if self._access is not None and session_id else None
+        if access is None:
+            return
+        try:
+            decision = access.check_path(
+                session_id, Path(workspace), "write", workspace=workspace
+            )
+        except Exception as exc:  # noqa: BLE001 - 授权解析失败 fail-closed
+            raise ToolError("permission_denied", f"授权服务不可用：{exc}") from exc
+        if not decision.allowed:
+            with contextlib.suppress(Exception):
+                access.audit_decision(
+                    session_id,
+                    resource_type="path",
+                    resource=str(Path(workspace)),
+                    action="write",
+                    decision=decision,
+                )
+            raise ToolError("permission_denied", decision.reason)
 
     def tools(self) -> list[ToolSpec]:
         return list(self._specs)
@@ -1223,6 +1396,8 @@ class CodeTools:
     async def execute(self, name: str, arguments: dict[str, Any], *, context: Any = None) -> Any:
         ctx = context if isinstance(context, dict) else {}
         workspace = _ctx_workspace(ctx)
+        if name == "bash":
+            self._require_workspace_write(ctx, workspace)
         if self._backend is not None:
             try:
                 return await self._execute_via_backend(
@@ -1232,6 +1407,7 @@ class CodeTools:
                 raise ValueError(f"[{exc.code}] {exc.message}") from exc
         # 项目级「可访问目录」：围栏是「工作区 + 项目额外授权的根」，其余规则不变。
         fs = self._workspace_fs(ctx, workspace)
+        access = self._access() if self._access is not None else None
         try:
             if name == "read":
                 return _read(arguments, fs)
@@ -1245,16 +1421,31 @@ class CodeTools:
                 return _edit(arguments, fs)
             if name == "bash":
                 # 项目级覆盖可能收紧沙箱（bwrap/断网/多遮蔽）；没配就是全局值。
+                self._require_workspace_write(ctx, workspace)
                 bash_cfg, mask_paths = self._effective_sandbox(ctx)
                 return await _bash(
                     arguments, fs, bash_cfg, mask_paths, self._optional_mask_paths
                 )
             if name == "git_commit":
+                self._require_workspace_write(ctx, workspace)
                 return await _git_commit(arguments, fs)
             if name == "git_push":
-                return await _git_push(arguments, fs)
+                return await _git_push(
+                    arguments,
+                    fs,
+                    access=access,
+                    session_id=str(ctx.get("session_id") or ""),
+                    allow_global_token=bool(getattr(access, "allow_global_git_token", False)),
+                    allow_host_ssh=bool(getattr(access, "allow_host_ssh", False)),
+                )
             if name == "git_sync":
-                return await _git_sync(arguments, fs)
+                return await _git_sync(
+                    arguments,
+                    fs,
+                    access=access,
+                    session_id=str(ctx.get("session_id") or ""),
+                    allow_global_token=bool(getattr(access, "allow_global_git_token", False)),
+                )
         except ToolError as exc:
             raise ValueError(f"[{exc.code}] {exc.message}") from exc
         except GatewayError as exc:
@@ -1275,6 +1466,12 @@ class CodeTools:
         old_text: str | None = None
         rel = str(arguments.get("path") or "")
         fs = self._workspace_fs(context or {}, workspace)
+        # zgraph 后端只吃路径白名单，不执行 Python 侧的 guard；这里先解析一遍，
+        # 保证工作令牌对 read/write/edit/glob/grep 的路径授权不会被后端绕过。
+        access = self._access() if self._access is not None else None
+        if access is not None and name in ("read", "write", "edit", "glob", "grep"):
+            path_arg = str(arguments.get("path") or rel or ".")
+            fs.resolve(path_arg, write=name in ("write", "edit"))
         if name in ("write", "edit"):
             target = fs.resolve(rel)
             if target.is_file():
@@ -1288,6 +1485,8 @@ class CodeTools:
             policy = self._project_executor_policy(session_id)
             raw = policy.get("sandbox_network")
             network = raw if isinstance(raw, bool) else None
+            if self._authz_network_off(session_id):
+                network = False
         result = await self._backend.execute(
             name,
             arguments,
@@ -1396,6 +1595,8 @@ class Plugin(PluginBase):
             backend=backend,
             # 项目级沙箱覆盖：现取能力（api.v1 提供），拿不到就全继承全局。
             project_policy=lambda: ctx.capabilities.get("project_policy"),
+            # 工作令牌鉴权：同样现取，插件停用后回退旧行为。
+            access=lambda: ctx.capabilities.get(ACCESS_CONTROL_CAPABILITY),
         )
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, self._provider, priority=20)
 

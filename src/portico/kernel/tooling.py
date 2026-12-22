@@ -52,6 +52,7 @@ ToolErrorCode = Literal[
     # —— Portico 扩展 ——
     "INVALID_ARGUMENTS",
     "TOOL_FAILED",
+    "PERMISSION_DENIED",
 ]
 
 
