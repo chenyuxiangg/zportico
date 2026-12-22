@@ -271,6 +271,8 @@ class _Turn:
     last_input_tokens: int = 0
     #: 为「只回计划、不调工具」追加过几次催促。
     dangling_nudges: int = 0
+    #: 为「todo 里有做完没勾的项」提醒过没有（每轮最多一次）。
+    todo_reminded: bool = False
     #: 这一轮是不是以「悬空计划」收尾（正文停在「：」后面、没有任何工具调用）。
     suspicious_end: bool = False
     #: 已领取、尚未落定的插话领取号：下一步开始时落定，轮次提前结束时放回。
@@ -1076,6 +1078,72 @@ class ChatPipeline:
             ],
         )
 
+    def _todo_close_enabled(self) -> bool:
+        """收尾时是否提醒「做完的 todo 勾掉」；默认开。"""
+        agent = getattr(self._k.config, "agent", None)
+        return bool(getattr(agent, "todo_close_reminder", True))
+
+    def _todo_close_nudge(
+        self, turn: _Turn, req: CanonicalRequest, text: str
+    ) -> Item | None:
+        """收尾前提醒模型把已经做完的 todo 勾掉（每轮最多一次）。
+
+        线上真实案例：一轮里功能、测试、提交都做完了，todo 里还挂着 3 条
+        pending / in_progress（模型只在开头写过一次 todo，之后没再更新）。
+        这些陈旧项会被下一轮的「续行决策」当成「还没做完」：goal 会被重新
+        arm、`_continue_after_dangling` 会据此再开 4 轮，白烧 token。
+
+        触发条件刻意收窄，避免把「模型正在等用户回答」当成没做完：
+
+        - 这一轮确实动过手（写过文件，或至少两次工具调用）；
+        - 正文不是在向用户提问（以问号收尾就跳过）；
+        - 每轮只提醒一次：模型不理它就直接收尾，不会循环。
+        """
+        if not self._todo_close_enabled() or turn.todo_reminded:
+            return None
+        if not (turn.written_files or turn.created_files or turn.tool_calls >= 2):
+            return None
+        if (text or "").rstrip().endswith(("？", "?")):
+            return None
+        state = self._k.capabilities.get("agent_state")
+        session_id = req.conversation_id or ""
+        if state is None or not session_id:
+            return None
+        try:
+            todos = list(state.list_todos(session_id))
+        except Exception:  # noqa: BLE001 - 读 todo 失败不该影响这一轮收尾
+            return None
+        pending = [
+            todo
+            for todo in todos
+            if str(getattr(todo, "status", "")) in ("pending", "in_progress")
+        ]
+        if not pending:
+            return None
+        turn.todo_reminded = True
+        marks = {"in_progress": "进行中", "pending": "待办"}
+        shown = "；".join(
+            f"{str(getattr(todo, 'content', '')).strip()[:60]}（"
+            f"{marks.get(str(getattr(todo, 'status', '')), '未完成')}）"
+            for todo in pending[:5]
+        )
+        tail = f"，共 {len(pending)} 项" if len(pending) > 5 else ""
+        return Item(
+            type="message",
+            role="system",
+            content=[
+                ContentPart(
+                    type="text",
+                    text=(
+                        f"[收尾提醒] 这一轮你动过手，但 todo 里还有未完成项：{shown}{tail}。"
+                        "如果它们其实已经做完（代码改了、测试过了），请立刻调用 todo_write "
+                        "把这些项标成 completed，再给结论；如果确实没做完，直接继续做，"
+                        "不要只给结论。"
+                    ),
+                )
+            ],
+        )
+
     def _stall_reminder(self, turn: _Turn) -> Item | None:
         """到提醒阈值时给下一轮模型注入一条系统消息（不落用户消息）。"""
         limits = self._stall_limits()
@@ -1627,6 +1695,13 @@ class ChatPipeline:
                 if nudge is not None:
                     turn.dangling_nudges += 1
                     bound = _append_items(bound, [nudge])
+                    turn.bound = bound
+                    continue
+                # 「做完了但没勾」：收尾前提醒一次，让模型自己把 todo 收干净。
+                # 不接在 dangling 之前：悬空计划先催「去动手」，催完再谈收尾。
+                todo_nudge = self._todo_close_nudge(turn, req, assistant_text)
+                if todo_nudge is not None:
+                    bound = _append_items(bound, [todo_nudge])
                     turn.bound = bound
                     continue
                 if dangling:

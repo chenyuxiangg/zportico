@@ -132,6 +132,9 @@ class AgentConfig(BaseModel):
     #: 催促用尽后仍只回计划（finish_reason=dangling）：若没有 armed goal 但 todo
     #: 里还有未完成项，自动建一个最多这么多轮的 goal 把活接着做完；0 = 不自动续。
     dangling_auto_continue_rounds: int = 4
+    #: 收尾时 todo 里还有未完成项（实际可能早已做完、只是没勾）就在本轮结束前
+    #: 提醒模型一次「做完的调用 todo_write 勾掉」。只提醒一次，不强制续跑。
+    todo_close_reminder: bool = True
     #: 用户直接发起的轮次里，todo 还有多个未完成项（或指令像长任务）时，
     #: 自动创建并 arm 一个 goal，让 goal round driver 接管后续续行。
     auto_goal: bool = True
