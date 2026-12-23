@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from portico.kernel.harness import PluginHarness
+from portico.kernel.types import ToolDef
 
 PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins" / "mcp_runtime"
 
@@ -243,8 +244,16 @@ async def test_mcp_tool_prompt_registers_system_section(tmp_path: Path, mcp_modu
         names = harness.kernel.system_prompt._sections
         assert "tool:mcp__thirdparty__write" in names
         assert "Confirm the target path first." in names["tool:mcp__thirdparty__write"].text
-        # 没有 prompt 的工具不注册 section，留给 generic fallback
+        # 没有 prompt 的工具不注册 section，只靠 ToolDef.description
         assert "tool:mcp__thirdparty__read" not in names
+        # 装配时只发本次请求真实提供的工具：会话访问策略过滤掉 MCP 工具后，
+        # 提示词里也不能继续出现它。
+        assembly = harness.kernel.system_prompt.assemble(
+            tools=[ToolDef(name="mcp__thirdparty__write")]
+        )
+        assert "tool:mcp__thirdparty__write" in {b.name for b in assembly.sections}
+        assembly = harness.kernel.system_prompt.assemble(tools=[ToolDef(name="read")])
+        assert "tool:mcp__thirdparty__write" not in {b.name for b in assembly.sections}
     finally:
         await harness.stop()
 

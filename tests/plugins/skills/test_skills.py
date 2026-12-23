@@ -17,7 +17,7 @@ import pytest
 from portico.kernel.app import create_app
 from portico.kernel.harness import FakeLLMProvider
 from portico.kernel.tooling import TOOL_PROVIDER_CAPABILITY
-from portico.kernel.types import StreamEvent, Usage
+from portico.kernel.types import CanonicalRequest, StreamEvent, ToolDef, Usage
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SKILLS_DIR = REPO_ROOT / "plugins" / "skills"
@@ -29,6 +29,7 @@ import sys  # noqa: E402
 
 sys.path.insert(0, str(SKILLS_DIR))
 from portico_skills import (  # noqa: E402
+    Plugin,
     SkillError,
     SkillService,
     SkillStore,
@@ -271,6 +272,32 @@ async def test_workspace_skill_injected_into_system_prompt(client):
     assert "skills" in blocks
     assert "demo-skill: 演示用技能" in blocks["skills"]
     assert "fake-bundled: 自带技能" in blocks["skills"]
+
+
+async def test_catalog_requires_skill_tool():
+    """skill 工具被访问策略过滤时，目录不应注入。"""
+
+    class _Catalog:
+        def catalog(self, workspace: str | None = None) -> str:
+            return "- demo: 演示技能"
+
+    plugin = Plugin()
+    plugin._service = _Catalog()  # type: ignore[assignment]  # noqa: SLF001 - 单测注入
+    without = await plugin.inject_catalog(
+        CanonicalRequest(id="r1", trace_id="r1", model="m", tools=[])
+    )
+    assert without is None
+
+    with_tool = await plugin.inject_catalog(
+        CanonicalRequest(
+            id="r2",
+            trace_id="r2",
+            model="m",
+            tools=[ToolDef(name="skill")],
+        )
+    )
+    assert with_tool is not None
+    assert any(block.name == "skills" for block in with_tool.system_blocks)
 
 
 # ---------- api.v1 技能面 ----------

@@ -93,7 +93,19 @@ class SubagentProvider:
             for name in selected
             if (spec := available.get(name)) is not None
         ]
-        plan = build_prompt_plan(workspace=workspace, tools=[tool.name for tool in tool_defs])
+        plan = build_prompt_plan(
+            workspace=workspace,
+            tools=[tool.name for tool in tool_defs],
+            approval_mode=str(
+                getattr(
+                    getattr(getattr(self._runtime, "config", None), "agent", None),
+                    "approval_mode",
+                    "manual",
+                )
+            ),
+            # 子请求的 write/edit 已由外层审批换过 grant，工具本身不再要求审批。
+            approval_tools=[],
+        )
         items = [
             *plan.context_items,
             Item(type="message", role="user", content=[ContentPart(type="text", text=prompt)]),

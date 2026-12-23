@@ -14,7 +14,9 @@ from portico.kernel.harness import FakeLLMProvider
 from portico.kernel.prompt import (
     INSTRUCTION_MAX_BYTES,
     build_prompt_plan,
+    build_runtime_context,
     build_system_blocks,
+    build_tool_blocks,
     load_instruction_text,
 )
 from portico.kernel.types import StreamEvent, Usage
@@ -75,6 +77,73 @@ def test_tools_get_their_own_guidance_section():
     assert "tool:bash" in names and "tool:read" in names
     bash = next(b for b in blocks if b.name == "tool:bash")
     assert "bash" in bash.text.lower()
+
+
+def test_generic_tool_guidance_is_not_emitted():
+    """没有专用 guidance 的工具不再复读同一句模板。"""
+    assert build_tool_blocks(None) == []
+    assert [b.name for b in build_tool_blocks(["read", "ask_user", "job_list"])] == ["tool:read"]
+
+
+def test_behavior_fragments_follow_tool_set():
+    blocks = build_system_blocks(workspace=None, tools=["read"])
+    names = [b.name for b in blocks]
+    assert "agent:behavior" in names
+    assert "behavior:task-tree" not in names
+    assert "behavior:present" not in names
+    assert "behavior:jobs" not in names
+
+    blocks = build_system_blocks(
+        workspace=None, tools=["read", "todo_write", "present", "job_start", "job_output"]
+    )
+    names = [b.name for b in blocks]
+    assert "behavior:task-tree" in names
+    assert "behavior:present" in names
+    assert "behavior:jobs" in names
+    assert "behavior:goals" not in names
+
+
+def test_behavior_does_not_name_missing_tools():
+    tools = ["read", "bash", "edit", "git_commit", "git_sync", "glob", "grep", "write", "ask_user"]
+    text = "\n".join(b.text for b in build_system_blocks(tools=tools))
+    for name in ("todo_write", "present", "create_goal", "update_goal", "subagent", "workflow"):
+        assert name not in text
+
+
+def test_task_planning_requires_todo_write_or_unknown_tools():
+    assert "task:planning" not in [b.name for b in build_system_blocks(tools=["read"])]
+    assert "task:planning" in [b.name for b in build_system_blocks(tools=["todo_write"])]
+    assert "task:planning" in [b.name for b in build_system_blocks(tools=None)]
+
+
+def test_runtime_context_only_lists_available_approval_tools(tmp_path: Path):
+    item = build_runtime_context(
+        tmp_path,
+        tools=["read", "bash", "ask_user"],
+        approval_mode="manual",
+        approval_tools=["bash", "git_push"],
+    )
+    assert item is not None
+    text = item.text()
+    assert "bash" in text
+    assert "git_push" not in text
+    assert "ask_user is different" in text
+
+    item = build_runtime_context(
+        tmp_path,
+        tools=["read"],
+        approval_mode="auto",
+        approval_tools=[],
+    )
+    assert item is not None
+    text = item.text()
+    assert "approval_mode=auto" in text
+    assert "ask_user is different" not in text
+    assert "explicit approval" not in text
+
+    item = build_runtime_context(tmp_path, tools=["read"], approval_mode="manual", approval_tools=[])
+    assert item is not None
+    assert "No tool in this request requires explicit approval" in item.text()
 
 
 def test_instruction_file_loaded_and_capped(tmp_path: Path):
@@ -154,8 +223,9 @@ async def test_workspace_session_gets_system_sections_and_context_items(client, 
     assert "deployment:persona-prefix" in names
     assert "agent:behavior" in names
     assert "runtime:context" in names
-    # 注册表装配不能吞掉 per-tool guidance（线上事故里模型没看到 read/bash 规则）
-    assert any(name.startswith("tool:") for name in names)
+    # 本 fixture 只有内置工具，没有专用 guidance；不应再出现 tool:generic 兜底。
+    # 专用 guidance 的合并由 test_tools_get_their_own_guidance_section 覆盖。
+    assert not any(name == "tool:generic" for name in names)
     # AGENTS.md 不再是 system block，而是 user 消息
     assert "instructions" not in names
     runtime_text = "\n".join(b.text for b in req.system_blocks if b.name == "runtime:context")

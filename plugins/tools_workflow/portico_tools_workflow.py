@@ -137,7 +137,19 @@ class WorkflowProvider:
     async def _child(self, prompt: str, *, workspace: str | None, session_id: str) -> str:
         tool_defs = self._tool_defs(session_id)
         child_id = f"wf_{uuid4().hex[:10]}"
-        plan = build_prompt_plan(workspace=workspace, tools=[t.name for t in tool_defs])
+        plan = build_prompt_plan(
+            workspace=workspace,
+            tools=[t.name for t in tool_defs],
+            approval_mode=str(
+                getattr(
+                    getattr(getattr(self._runtime, "config", None), "agent", None),
+                    "approval_mode",
+                    "manual",
+                )
+            ),
+            # workflow 子请求只带只读工具，不需要审批文案。
+            approval_tools=[],
+        )
         req = CanonicalRequest(
             id=child_id,
             trace_id=child_id,

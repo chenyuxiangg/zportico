@@ -572,9 +572,15 @@ class Plugin(PluginBase):
 
     @hook("on_llm_pre")
     async def inject_catalog(self, req: CanonicalRequest) -> CanonicalRequest | None:
-        """把技能目录作为系统块注入；工作区没有 .ade/skills 时也注入自带技能。"""
+        """把技能目录作为系统块注入；没有 skill 工具时不注入。
+
+        工作令牌/访问策略可能把 ``skill`` 工具过滤掉。此时目录只有成本没有收益：
+        模型看得到技能名却无法加载正文，只会多一次失败的调用。
+        """
         service = self._service
         if service is None:
+            return None
+        if not any(tool.name == "skill" for tool in req.tools):
             return None
         workspace = req.metadata.get("workspace")
         try:

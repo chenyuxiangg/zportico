@@ -18,6 +18,7 @@ import pytest
 
 from portico.kernel.app import create_app
 from portico.kernel.harness import FakeLLMProvider
+from portico.kernel.prompt import TOOL_GUIDANCE
 from portico.kernel.types import StreamEvent, Usage
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -82,7 +83,7 @@ async def _registry_tool_names(http: httpx.AsyncClient) -> list[str]:
 
 
 def _assert_same_source(req, expected: list[str]) -> None:
-    """请求工具集 == 注册表，且提示词里的 tool:* 块与它是同一份。"""
+    """请求工具集 == 注册表；tool:* 只覆盖带专用 guidance 的工具，且不超出请求。"""
     provided = sorted(tool.name for tool in req.tools)
     assert provided == expected, "请求工具集必须等于注册表"
     advertised = sorted(
@@ -90,7 +91,9 @@ def _assert_same_source(req, expected: list[str]) -> None:
         for block in req.system_blocks
         if block.name.startswith("tool:")
     )
-    assert advertised == expected, "提示词的 tool:* 块必须与请求工具同源"
+    specialized = sorted(name for name in expected if name in TOOL_GUIDANCE)
+    assert advertised == specialized, "提示词的 tool:* 块必须与专用 guidance 同源"
+    assert set(advertised) <= set(expected), "提示词不能宣传请求里没有的工具"
 
 
 async def test_http_entry_gets_the_registry_tool_set(client):

@@ -406,7 +406,7 @@ class Plugin(PluginBase):
         self._runtime = runtime
         ctx.capabilities.provide(MCP_RUNTIME_CAPABILITY, runtime, priority=10)
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, runtime, priority=20)
-        # 第三方 MCP 工具自注册 guidance；没写 prompt 的走 registry generic。
+        # 第三方 MCP 工具自注册 guidance；没写 prompt 的工具只靠 ToolDef.description。
         # 停用/重载时 PluginManager 会按来源摘掉这些 section，所以重载后能反映新注册表。
         registry = getattr(ctx, "system_prompt", None)
         if registry is not None:

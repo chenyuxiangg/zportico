@@ -101,13 +101,13 @@ class Kernel:
         import datetime as _dt
 
         from .prompt import (
+            BEHAVIOR_RULES,
             HARNESS_IDENTITY,
-            ORDER_BEHAVIOR,
             ORDER_HARNESS_SOURCE,
             ORDER_IDENTITY,
             ORDER_PERSONA,
             ORDER_WEB_SURFACE,
-            build_behavior_block,
+            behavior_rule_applies,
         )
 
         registry = self.system_prompt
@@ -124,12 +124,17 @@ class Kernel:
             ),
             source="portico.prompt",
         )
-        registry.section(
-            name="agent:behavior",
-            order=ORDER_BEHAVIOR,
-            text=build_behavior_block().text,
-            source="portico.prompt",
-        )
+        for rule in BEHAVIOR_RULES:
+            registry.section(
+                name=rule.name,
+                order=rule.order,
+                text=rule.text,
+                source="portico.prompt",
+                when=lambda ctx, rule=rule: behavior_rule_applies(
+                    rule,
+                    None if not ctx.get("tools_known") else ctx.get("tool_names", set()),
+                ),
+            )
         registry.section(
             name="harness:source",
             order=ORDER_HARNESS_SOURCE,

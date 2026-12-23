@@ -427,16 +427,15 @@ class ChatPipeline:
         没带工具定义，DeepSeek 吐了一整段 `<｜｜DSML｜｜ calls>`，这一轮还报了
         completed）。这种请求一律不发，直接失败——静默降级比报错坏得多。
 
-        反方向（请求有工具、提示词没有 per-tool 块）只记日志：图模式的子请求
-        用注册表 assembly 的 sections，本来就不带 per-tool guidance 块。
+        反方向（请求有工具、提示词没有 per-tool 块）是常态：只有带专用 guidance
+        的工具才生成 ``tool:*`` 段，其余工具以 ``ToolDef.description`` 为准。
         """
         advertised = {
             block.name[len("tool:") :]
             for block in req.system_blocks
             if block.name.startswith("tool:")
         }
-        # `tool:generic` 不是某个工具的名字：`build_tool_blocks` 在没拿到工具名单时
-        # 就会发这一块（src/portico/kernel/prompt.py:139），它不宣传任何具体工具。
+        # `tool:generic` 不是某个工具的名字；保留这段兼容旧插件注册的通用块。
         advertised.discard("generic")
         provided = {tool.name for tool in req.tools}
         missing = sorted(advertised - provided)
@@ -446,11 +445,6 @@ class ChatPipeline:
                 f"{', '.join(missing)}（请求共 {len(provided)} 个工具）。"
                 "这种请求会让模型把工具调用写成文本标记，已拒绝发送。",
                 details={"advertised": sorted(advertised), "provided": sorted(provided)},
-            )
-        extra = sorted(provided - advertised)
-        if extra:
-            self._k.logger.warning(
-                "请求带工具但提示词没有对应的 tool: 块：%s", ", ".join(extra)
             )
 
     @staticmethod

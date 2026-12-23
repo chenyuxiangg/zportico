@@ -4041,8 +4041,12 @@ class Plugin(PluginBase):
             # （同源不变量）。以前两边不一致，压缩模型同样可能被诱导吐文本标记。
             prompt_plan = build_prompt_plan(
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
-                tools=None,
+                tools=[],
                 instruction_root=self._instruction_root(session),
+                approval_mode=str(
+                    getattr(getattr(self._ctx.runtime.config, "agent", None), "approval_mode", "manual")
+                ),
+                approval_tools=[],
             )
             meta: dict[str, Any] = {}
             if session.get("workspace"):
@@ -5712,8 +5716,12 @@ class Plugin(PluginBase):
             ]
             prompt_plan = build_prompt_plan(
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
-                tools=tool_names or None,
+                tools=tool_names,
                 instruction_root=self._instruction_root(session),
+                approval_mode=str(
+                    getattr(getattr(self._ctx.runtime.config, "agent", None), "approval_mode", "manual")
+                ),
+                approval_tools=[spec.name for spec in tool_specs if spec.requires_approval],
             )
             registry = getattr(self._ctx.runtime, "system_prompt", None)
             if registry is not None:

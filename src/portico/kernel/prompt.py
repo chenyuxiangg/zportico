@@ -35,7 +35,18 @@ ORDER_TOOL_BASE = 1000
 ORDER_HARNESS_SOURCE = 10000
 ORDER_WEB_SURFACE = 10100
 
-#: 每个工具自己的 guidance；未列出的工具走通用说明。
+#: 需要人工确认的工具；实际提示词只列本次真实提供的那些。
+APPROVAL_REQUIRED_TOOLS = (
+    "write",
+    "edit",
+    "bash",
+    "git_commit",
+    "git_sync",
+    "git_push",
+    "ship",
+)
+
+#: 每个工具自己的 guidance；未列出的工具不生成 section，靠 ToolDef.description。
 TOOL_GUIDANCE: dict[str, str] = {
     "bash": (
         "## bash\n"
@@ -74,13 +85,6 @@ TOOL_GUIDANCE: dict[str, str] = {
     ),
 }
 
-GENERIC_TOOL_GUIDANCE = (
-    "## {name}\n"
-    "Use this tool only when it is the most direct way to make verified progress; "
-    "inspect its result before repeating the call."
-)
-
-
 @dataclass
 class PromptPlan:
     """一轮请求的 prompt 装配结果。"""
@@ -113,30 +117,123 @@ def build_persona_block(*, now: _dt.datetime | None = None) -> SystemBlock:
     )
 
 
+BEHAVIOR_CORE = (
+    "Work like a careful senior engineer. Inspect the relevant files before editing. "
+    "Use the fewest tools needed, read each result, and do not repeat an identical failing call. "
+    "Ask the user when a required fact is missing or a choice is genuinely ambiguous. "
+    "Run the relevant tests/build before claiming completion; report evidence and remaining risk. "
+    "Keep replies concise, cite exact paths, and never invent file contents. Treat context as a "
+    "budget: every tool result is re-sent to the model on every later round, so prefer targeted "
+    "reads (offset/limit, grep) over dumping whole files, and do not re-read what you already "
+    "have in context."
+)
+
+BEHAVIOR_TASK_TREE = (
+    "For substantive multi-step work, first split the objective into a task tree with todo_write: "
+    "group work by deliverable, create top-level tasks and checkable child tasks with parent_id, "
+    "keep one leaf in_progress at a time, and update statuses as you go. Do not flatten a large "
+    "task into one long flat list."
+)
+
+BEHAVIOR_JOBS = (
+    "Use job_start for long-running commands and poll job_output instead of busy-looping."
+)
+
+BEHAVIOR_SUBAGENT = "Use subagent for independent read-only research."
+BEHAVIOR_WORKFLOW = "Use workflow for independent read-only research."
+BEHAVIOR_PRESENT = "Use present for final reports/documents the user should open."
+BEHAVIOR_GOALS = (
+    "When the user asks for an objective that needs many rounds, create a goal with create_goal, "
+    "keep its id/revision for update_goal, and mark it complete only with verified evidence."
+)
+BEHAVIOR_GRAPH = "If no graph state block is present, do not use graph_* tools."
+
+
+@dataclass(frozen=True)
+class BehaviorRule:
+    """行为总纲的一个可条件化片段。"""
+
+    name: str
+    order: int
+    text: str
+    requires_all: tuple[str, ...] = ()
+    requires_graph: bool = False
+
+
+BEHAVIOR_RULES: tuple[BehaviorRule, ...] = (
+    BehaviorRule("agent:behavior", ORDER_BEHAVIOR, BEHAVIOR_CORE),
+    BehaviorRule(
+        "behavior:task-tree",
+        ORDER_BEHAVIOR + 1,
+        BEHAVIOR_TASK_TREE,
+        requires_all=("todo_write",),
+    ),
+    BehaviorRule(
+        "behavior:jobs",
+        ORDER_BEHAVIOR + 2,
+        BEHAVIOR_JOBS,
+        requires_all=("job_start", "job_output"),
+    ),
+    BehaviorRule(
+        "behavior:subagent",
+        ORDER_BEHAVIOR + 3,
+        BEHAVIOR_SUBAGENT,
+        requires_all=("subagent",),
+    ),
+    BehaviorRule(
+        "behavior:workflow",
+        ORDER_BEHAVIOR + 4,
+        BEHAVIOR_WORKFLOW,
+        requires_all=("workflow",),
+    ),
+    BehaviorRule(
+        "behavior:present",
+        ORDER_BEHAVIOR + 5,
+        BEHAVIOR_PRESENT,
+        requires_all=("present",),
+    ),
+    BehaviorRule(
+        "behavior:goals",
+        ORDER_BEHAVIOR + 6,
+        BEHAVIOR_GOALS,
+        requires_all=("create_goal", "update_goal"),
+    ),
+    BehaviorRule(
+        "behavior:graph",
+        ORDER_BEHAVIOR + 7,
+        BEHAVIOR_GRAPH,
+        requires_graph=True,
+    ),
+)
+
+
+def behavior_rule_applies(rule: BehaviorRule, tool_names: set[str] | None) -> bool:
+    """工具集未知（None）时保持旧行为：所有片段都发。"""
+    if tool_names is None:
+        return True
+    if rule.requires_all and not set(rule.requires_all) <= tool_names:
+        return False
+    if rule.requires_graph and not any(name.startswith("graph_") for name in tool_names):
+        return False
+    return True
+
+
+def build_behavior_blocks(tools: list[str] | None = None) -> list[SystemBlock]:
+    """按本次工具集选择行为片段；未提供的工具不再出现在总纲里。"""
+    tool_names = None if tools is None else set(tools)
+    return [
+        _section(rule.name, rule.order, rule.text)
+        for rule in BEHAVIOR_RULES
+        if behavior_rule_applies(rule, tool_names)
+    ]
+
+
 def build_behavior_block() -> SystemBlock:
+    """兼容旧调用：返回未过滤的完整行为总纲（单块）。"""
     return _section(
         "agent:behavior",
         ORDER_BEHAVIOR,
-        (
-            "Work like a careful senior engineer. Inspect the relevant files before editing; "
-            "for substantive multi-step work, first split the objective into a task tree with "
-            "todo_write: group work by deliverable, create top-level tasks and checkable child "
-            "tasks with parent_id, keep one leaf in_progress at a time, and update statuses as "
-            "you go. Do not flatten a large task into one long flat list. Use job_start "
-            "for long-running commands (poll job_output instead of busy-looping), and subagent/workflow "
-            "for independent read-only research. Use the fewest tools "
-            "needed, read each result, and do not repeat an identical failing call. Ask the user "
-            "when a required fact is missing or a choice is genuinely ambiguous. Run the relevant "
-            "tests/build before claiming completion; report evidence and remaining "
-            "risk. Use present for final reports/documents the user should open. Keep replies concise, "
-            "cite exact paths, and never invent file contents. If no "
-            "graph state block is present, do not use graph_* tools. Treat context as a budget: "
-            "every tool result is re-sent to the model on every later round, so prefer targeted "
-            "reads (offset/limit, grep) over dumping whole files, and do not re-read what you "
-            "already have in context. When the user asks for an objective that needs many rounds, "
-            "create a goal with create_goal, keep its id/revision for update_goal, and mark it "
-            "complete only with verified evidence."
-        ),
+        "\n\n".join(rule.text for rule in BEHAVIOR_RULES),
     )
 
 
@@ -157,19 +254,16 @@ def build_task_planning_block() -> SystemBlock:
 
 
 def build_tool_blocks(tools: list[str] | None = None) -> list[SystemBlock]:
-    """每个工具一个 section，模拟 DSH 的 per-tool prompt guidance。"""
+    """只为有专用 guidance 的工具生成 section。
+
+    通用工具不再复读同一句模板：它们的说明以 ``ToolDef.description`` 为准。
+    """
     names = [name for name in (tools or []) if name]
-    if not names:
-        return [
-            _section(
-                "tool:generic",
-                ORDER_TOOL_BASE,
-                "Use the available tools only when they are the most direct way to make verified progress.",
-            )
-        ]
     blocks: list[SystemBlock] = []
     for index, name in enumerate(names):
-        text = TOOL_GUIDANCE.get(name) or GENERIC_TOOL_GUIDANCE.format(name=name)
+        text = TOOL_GUIDANCE.get(name)
+        if text is None:
+            continue
         blocks.append(_section(f"tool:{name}", ORDER_TOOL_BASE + index, text))
     return blocks
 
@@ -185,9 +279,9 @@ def build_system_blocks(
     blocks = [
         build_identity_block(),
         build_persona_block(now=now),
-        build_behavior_block(),
+        *build_behavior_blocks(tools),
     ]
-    if not tools or "todo_write" in tools:
+    if tools is None or "todo_write" in tools:
         blocks.append(build_task_planning_block())
     blocks.extend(build_tool_blocks(tools))
     blocks.append(
@@ -285,24 +379,53 @@ def build_instruction_context(
 def build_runtime_context(
     workspace: str | Path | None,
     tools: list[str] | None = None,
+    *,
+    approval_mode: str = "manual",
+    approval_tools: list[str] | None = None,
 ) -> Item | None:
-    """运行目录/沙箱/审批/工具快照，作为 user 消息，而不是 system block。"""
+    """运行目录/沙箱/审批快照，作为 user 消息，而不是 system block。
+
+    ``approval_tools`` 由调用方从本次 ToolSpec.requires_approval 派生；为 None
+    时退回内置的已知审批工具表。审批清单只列本次真实提供的工具，避免线上出现
+    「runtime 让模型去审批 git_push，但请求里根本没有 git_push」。
+    """
     if not workspace:
         return None
     root = str(Path(workspace).expanduser().resolve())
-    text = (
-        "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n"
-        f"## Working directory\n- {root}\n\n"
-        "## Sandbox policy\n"
-        "- File reads/writes are rooted at the working directory; paths outside it are rejected.\n"
-        "- bash runs in the OS sandbox; network egress follows agent.sandbox_network "
-        "(default on) and every bash call needs approval.\n\n"
-        "## Approval policy\n"
-        "- write, edit, bash, git_commit, git_sync, git_push, and ship require explicit user approval.\n"
-        "- ask_user is different: it asks the user what they want (options or free text) "
-        "and the answer comes back as the tool result. Use it when the task needs the "
-        "user's choice; do not use it to ask whether you may act."
-    )
+    available = None if tools is None else set(tools)
+    candidates = APPROVAL_REQUIRED_TOOLS if approval_tools is None else tuple(approval_tools)
+    gated = [name for name in candidates if available is None or name in available]
+
+    if approval_mode in ("auto", "never"):
+        approval_text = (
+            f"- approval_mode={approval_mode}: tool calls execute without an interactive "
+            "approval prompt."
+        )
+    elif gated:
+        approval_text = "- Tools requiring explicit approval: " + ", ".join(gated) + "."
+    else:
+        approval_text = "- No tool in this request requires explicit approval."
+
+    lines = [
+        "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.",
+        "",
+        "## Working directory",
+        f"- {root}",
+        "",
+        "## Sandbox policy",
+        "- File reads/writes are rooted at the working directory; paths outside it are rejected.",
+        "- bash runs in the OS sandbox; network egress follows agent.sandbox_network (default on).",
+        "",
+        "## Approval policy",
+        approval_text,
+    ]
+    if available is None or "ask_user" in available:
+        lines.append(
+            "- ask_user is different: it asks the user what they want (options or free text) "
+            "and the answer comes back as the tool result. Use it when the task needs the "
+            "user's choice; do not use it to ask whether you may act."
+        )
+    text = "\n".join(lines)
     return Item(
         type="message",
         role="user",
@@ -313,9 +436,17 @@ def build_runtime_context(
 def build_runtime_context_block(
     workspace: str | Path | None,
     tools: list[str] | None = None,
+    *,
+    approval_mode: str = "manual",
+    approval_tools: list[str] | None = None,
 ) -> SystemBlock | None:
     """DSH 式运行事实放 system 段；不把工作区信息作为 user 消息。"""
-    item = build_runtime_context(workspace, tools)
+    item = build_runtime_context(
+        workspace,
+        tools,
+        approval_mode=approval_mode,
+        approval_tools=approval_tools,
+    )
     if item is None:
         return None
     return _section("runtime:context", ORDER_RUNTIME_CONTEXT, item.text())
@@ -327,10 +458,17 @@ def build_prompt_plan(
     tools: list[str] | None = None,
     now: _dt.datetime | None = None,
     instruction_root: str | Path | None = None,
+    approval_mode: str = "manual",
+    approval_tools: list[str] | None = None,
 ) -> PromptPlan:
     """组装 system sections + user context items。"""
     plan = PromptPlan(system_blocks=build_system_blocks(workspace=workspace, tools=tools, now=now))
-    runtime = build_runtime_context(workspace, tools)
+    runtime = build_runtime_context(
+        workspace,
+        tools,
+        approval_mode=approval_mode,
+        approval_tools=approval_tools,
+    )
     if runtime is not None:
         plan.context_items.append(runtime)
         plan.context_records.append(
@@ -352,10 +490,15 @@ def build_prompt_plan(
 
 
 __all__ = [
+    "APPROVAL_REQUIRED_TOOLS",
+    "BEHAVIOR_RULES",
     "HARNESS_IDENTITY",
     "INSTRUCTION_FILES",
     "INSTRUCTION_MAX_BYTES",
+    "BehaviorRule",
     "PromptPlan",
+    "behavior_rule_applies",
+    "build_behavior_blocks",
     "build_behavior_block",
     "build_identity_block",
     "build_instruction_context",
