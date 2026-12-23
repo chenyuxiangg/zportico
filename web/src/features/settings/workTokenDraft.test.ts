@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { WorkTokenOptions } from '../../api/types'
 import {
   emptyForm,
+  credentialAllowed,
   formToGrants,
   grantsToForm,
   groupTools,
@@ -32,6 +33,11 @@ const OPTIONS: WorkTokenOptions = {
       platform: 'github',
       kind: 'pat',
       configured: true,
+      registered: true,
+      label: '',
+      last_verified_at: null,
+      last_verify_ok: null,
+      last_verify_detail: '',
     },
     {
       name: 'tavily_api_key',
@@ -39,8 +45,14 @@ const OPTIONS: WorkTokenOptions = {
       platform: 'generic',
       kind: 'api_key',
       configured: false,
+      registered: false,
+      label: '',
+      last_verified_at: null,
+      last_verify_ok: null,
+      last_verify_detail: '',
     },
   ],
+  roots: [{ path: '/home/me/projects', writable: true, label: 'projects' }],
 }
 
 const form = (patch: Partial<WorkTokenForm> = {}): WorkTokenForm => ({
@@ -244,6 +256,50 @@ describe('validateForm', () => {
 
   it('名称为空是错误', () => {
     expect(hasBlockingIssue(validateForm(form({ name: '  ' }), OPTIONS))).toBe(true)
+  })
+
+  it('界面登记过的凭证即使不在白名单也可引用', () => {
+    const registeredOnly: WorkTokenOptions = {
+      ...OPTIONS,
+      grantable_secrets: ['tavily_api_key'],
+    }
+    const issues = validateForm(
+      form({
+        repos: [
+          {
+            remote: 'github.com/acme/x',
+            actions: ['push'],
+            branches: [],
+            credentialSecret: 'github_pat_acme',
+          },
+        ],
+        secrets: ['github_pat_acme'],
+      }),
+      registeredOnly,
+    )
+    expect(issues.some((issue) => issue.text.includes('github_pat_acme'))).toBe(false)
+  })
+
+  it('部署显式只读的目录不能申请 rw', () => {
+    const withReadonly: WorkTokenOptions = {
+      ...OPTIONS,
+      roots: [{ path: '/home/me/projects', writable: false, readonly: true, label: 'projects' }],
+    }
+    const issues = validateForm(
+      form({ fs: [{ root: '/home/me/projects', mode: 'rw' }] }),
+      withReadonly,
+    )
+    expect(issues.some((issue) => issue.text.includes('只读'))).toBe(true)
+    expect(hasBlockingIssue(issues)).toBe(true)
+  })
+})
+
+describe('credentialAllowed', () => {
+  it('登记过或命中白名单都算允许，否则拒绝', () => {
+    expect(credentialAllowed('github_pat_acme', OPTIONS)).toBe(true)
+    expect(credentialAllowed('tavily_api_key', OPTIONS)).toBe(true)
+    expect(credentialAllowed('ghp_other', OPTIONS)).toBe(false)
+    expect(credentialAllowed('', OPTIONS)).toBe(true)
   })
 })
 

@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import fnmatch
 import os
+import re
 import secrets as _secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -22,7 +24,7 @@ from authz_grants import (
     normalize_grants,
     parse_stored_grants,
     resolve_root,
-    secret_grantable,
+    secret_allowed,
     token_allows_host,
     token_allows_repo,
     token_allows_secret,
@@ -32,6 +34,7 @@ from authz_grants import (
     token_path_rule,
 )
 from authz_store import WorkTokenStore, new_token_id, utcnow_iso
+from credential_verify import VerifyError, verify_credential
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -41,7 +44,7 @@ from portico.kernel.access import (
     RepoCredential,
 )
 from portico.kernel.auth import auth_enabled, is_authenticated
-from portico.kernel.errors import InvalidRequest, NotFound, PermissionDenied
+from portico.kernel.errors import Conflict, InvalidRequest, NotFound, PermissionDenied
 from portico.kernel.fs import is_sensitive_path
 from portico.kernel.storage import migrate
 from portico.kernel.tooling import ToolSpec
@@ -61,6 +64,18 @@ _SECRET_PLATFORMS = (
     ("gitlab_pat", "gitlab"),
     ("gitlab_ssh", "gitlab"),
     ("gitlab", "gitlab"),
+)
+
+#: 允许界面登记的凭证名前缀。安全边界：部署密钥（`ZHIPUAI_API_KEY` 这类）不匹配，
+#: 因此永远进不了登记表、也不会被令牌引用；新增平台时把前缀加在这里。
+_CREDENTIAL_PREFIXES = (
+    "github_pat_",
+    "github_ssh_",
+    "github_key_",
+    "gitlab_pat_",
+    "gitlab_ssh_",
+    "gitlab_key_",
+    "api_key_",
 )
 
 
@@ -99,6 +114,10 @@ class Config(BaseModel):
     audit_retention_days: int = Field(default=90, ge=0, le=3650)
     enforced_allowlist: list[str] = Field(default_factory=list)
     admin_token_env: str = "PORTICO_AUTHZ_ADMIN_TOKEN"
+    #: 部署显式标记为只读的目录：令牌不能对它们申请 rw（$workspace/$project 不受影响）。
+    readonly_roots: list[str] = Field(default_factory=list)
+    #: 目录的显示名（界面目录选择器用），键是 allowed_roots 里的原始写法。
+    root_labels: dict[str, str] = Field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -179,6 +198,23 @@ class BindIn(BaseModel):
     inherit_project: bool | None = None
 
 
+class CredentialIn(BaseModel):
+    """登记一把已经写进 secrets.yaml 的凭证（只登记元数据，值不进来）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    platform: Literal["github", "gitlab", "generic"] = "generic"
+    kind: Literal["pat", "ssh", "api_key"] = "api_key"
+    label: str = ""
+
+
+class CredentialVerifyIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    remote: str | None = None
+
+
 class AccessCheckIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -213,6 +249,46 @@ class WorkTokenService:
     def grantable_roots(self) -> list[str]:
         return [str(item) for item in self._allowed_roots()]
 
+    def _readonly_roots(self) -> list[Path]:
+        roots: list[Path] = []
+        for item in self._config.readonly_roots:
+            with contextlib.suppress(OSError):
+                roots.append(Path(str(item)).expanduser().resolve())
+        return roots
+
+    def root_options(self) -> list[dict[str, Any]]:
+        """目录选择器的数据：路径 + 是否可写 + 显示名。
+
+        `writable` 只是部署侧建议（容器/bwrap 的只读绑定与宿主权限口径不同），
+        真正写不写得动仍以运行时为准；显式标进 `readonly_roots` 的目录会在保存时
+        硬拒 rw，这条不依赖推测。
+        """
+        readonly = self._readonly_roots()
+        out: list[dict[str, Any]] = []
+        for root in self._allowed_roots():
+            declared_readonly = any(
+                root == item or item in root.parents for item in readonly
+            )
+            writable = os.access(root, os.W_OK) and not declared_readonly
+            label = ""
+            for raw, text in self._config.root_labels.items():
+                with contextlib.suppress(OSError):
+                    if Path(str(raw)).expanduser().resolve() == root:
+                        label = str(text)
+                        break
+            out.append(
+                {
+                    "path": str(root),
+                    "writable": bool(writable),
+                    # 显式只读（保存时硬拒 rw）与「只是探测到不可写」要分开：
+                    # 后者在容器/bwrap 下可能是误判，只作提示。
+                    "readonly": bool(declared_readonly),
+                    "label": label or root.name or str(root),
+                    "source": "allowed_roots",
+                }
+            )
+        return out
+
     def grantable_secrets(self) -> list[str]:
         return [str(item) for item in self._config.grantable_secrets if str(item).strip()]
 
@@ -245,33 +321,143 @@ class WorkTokenService:
             return sorted(self._ctx.secrets.names())
         return []
 
-    def credential_options(self) -> list[dict[str, Any]]:
-        """给界面用的凭证清单：名字 + 猜出来的平台/类型 + 是否已配置。
+    def registered_secrets(self) -> set[str]:
+        """界面登记过的凭证名（值在 secrets.yaml，名字在 work_credentials）。"""
+        with contextlib.suppress(Exception):
+            return self._store.credential_names()
+        return set()
 
-        平台只按名字前缀推断（`github_pat_*` / `github_ssh_*` / `gitlab_*`），
-        不作安全判断——真正的权限仍由 `grantable_secrets` 白名单决定。
+    def secret_allowed_name(self, name: str) -> bool:
+        return secret_allowed(name, self.grantable_secrets(), self.registered_secrets())
+
+    def _credential_view(self, row: dict[str, Any], configured: set[str]) -> dict[str, Any]:
+        name = str(row["name"])
+        verified = row.get("last_verify_ok")
+        return {
+            "name": name,
+            "pattern": name,
+            "platform": str(row.get("platform") or "generic"),
+            "kind": str(row.get("kind") or "api_key"),
+            "label": str(row.get("label") or ""),
+            "configured": name in configured,
+            "registered": True,
+            "last_verified_at": row.get("last_verified_at"),
+            "last_verify_ok": None if verified is None else bool(verified),
+            "last_verify_detail": str(row.get("last_verify_detail") or ""),
+        }
+
+    def list_credentials(self) -> list[dict[str, Any]]:
+        """凭证清单：界面登记过的 + 部署白名单（老配置/运维托管）里已配置的。
+
+        值永远不会出现在返回里；平台/类型来自登记记录，没登记的按名字前缀推断。
         """
         configured = set(self.configured_secrets())
+        seen: set[str] = set()
         out: list[dict[str, Any]] = []
+        for row in self._store.list_credentials():
+            item = self._credential_view(row, configured)
+            seen.add(str(item["name"]))
+            out.append(item)
         for pattern in self.grantable_secrets():
             # 通配项（`github_pat_*`）只列出已存在的密钥；精确项即使没填也列出来，
-            # 用户才知道「这个槽位存在但还空着」。
+            # 运维才知道「这个槽位存在但还空着」。
             names = (
                 [name for name in sorted(configured) if fnmatch.fnmatchcase(name, pattern)]
                 if "*" in pattern
                 else [pattern]
             )
             for name in names:
+                if name in seen:
+                    continue
                 out.append(
                     {
                         "name": name,
                         "pattern": pattern,
                         "platform": _secret_platform(name),
                         "kind": _secret_kind(name),
+                        "label": "",
                         "configured": name in configured,
+                        "registered": False,
+                        "last_verified_at": None,
+                        "last_verify_ok": None,
+                        "last_verify_detail": "",
                     }
                 )
+                seen.add(name)
         return out
+
+    #: 兼容旧调用点（options 路由曾用这个名字）。
+    def credential_options(self) -> list[dict[str, Any]]:
+        return self.list_credentials()
+
+    def register_credential(
+        self, *, name: str, platform: str = "generic", kind: str = "api_key", label: str = ""
+    ) -> dict[str, Any]:
+        """登记一把已写入 secrets.yaml 的凭证，使其可被令牌引用。"""
+        name = (name or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name):
+            raise InvalidRequest("凭证名只允许字母、数字、下划线、点和短横，长度 1–128")
+        if not any(name.startswith(prefix) for prefix in _CREDENTIAL_PREFIXES):
+            raise InvalidRequest(
+                "凭证名要以平台前缀开头（github_pat_ / github_ssh_ / github_key_ / "
+                "gitlab_pat_ / gitlab_ssh_ / gitlab_key_ / api_key_）；"
+                "部署密钥不能登记成令牌凭证"
+            )
+        if platform not in ("github", "gitlab", "generic"):
+            raise InvalidRequest(f"未知凭证平台：{platform}")
+        if kind not in ("pat", "ssh", "api_key"):
+            raise InvalidRequest(f"未知凭证类型：{kind}")
+        if name not in set(self.configured_secrets()):
+            raise InvalidRequest(f"凭证 {name} 还没有值；先写入 secrets.yaml 再登记")
+        row = self._store.upsert_credential(
+            name=name,
+            platform=platform,
+            kind=kind,
+            label=(label or "").strip()[:200],
+        )
+        return self._credential_view(row, set(self.configured_secrets()))
+
+    async def verify_credential(self, name: str, remote: str | None = None) -> dict[str, Any]:
+        """只读探测一把已登记凭证；结果落库供界面显示「上次验证」。"""
+        row = self._store.get_credential(name)
+        if row is None:
+            raise NotFound(f"凭证未登记：{name}")
+        try:
+            secret = self._ctx.secrets.require(name)
+        except Exception as exc:  # noqa: BLE001 - 未配置/未声明统一按「还没值」
+            raise InvalidRequest(f"凭证 {name} 还没有值") from exc
+        remote = (remote or "").strip() or None
+        if remote:
+            host = remote.split("/", 1)[0].lower()
+            if not any(fnmatch.fnmatchcase(host, item) for item in self.allowed_repo_hosts()):
+                raise InvalidRequest(f"仓库 host 不在允许范围：{host}")
+        try:
+            result = await asyncio.to_thread(
+                verify_credential,
+                platform=str(row.get("platform") or "generic"),
+                kind=str(row.get("kind") or "api_key"),
+                secret=secret,
+                remote=remote,
+            )
+        except VerifyError as exc:
+            raise InvalidRequest(str(exc)) from exc
+        self._store.record_verify(
+            name, ok=bool(result.get("ok")), detail=str(result.get("detail") or "")
+        )
+        result["name"] = name
+        return result
+
+    def delete_credential(self, name: str, *, delete_secret: bool = False) -> None:
+        """解除登记；仍被令牌引用时拒绝，避免让令牌指向不存在的凭证。"""
+        if self._store.get_credential(name) is None:
+            raise NotFound(f"凭证未登记：{name}")
+        referencing = self._store.tokens_referencing_secret(name)
+        if referencing:
+            raise Conflict(f"凭证仍被令牌引用：{'、'.join(referencing)}")
+        self._store.delete_credential(name)
+        if delete_secret:
+            with contextlib.suppress(Exception):
+                self._ctx.secrets.delete(name)
 
     def _validate_grants(self, raw: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -280,6 +466,8 @@ class WorkTokenService:
                 allowed_roots=self._allowed_roots(),
                 grantable_secrets=self.grantable_secrets(),
                 allowed_repo_hosts=self.allowed_repo_hosts(),
+                registered_secrets=self.registered_secrets(),
+                readonly_roots=self._readonly_roots(),
             )
         except GrantError as exc:
             raise InvalidRequest(str(exc)) from exc
@@ -628,6 +816,10 @@ class WorkTokenService:
             if is_sensitive_path(resolved):
                 return self._decision(False, "敏感文件默认拒绝", "sensitive", access)
         write = mode == "write"
+        if write and any(
+            resolved == item or item in resolved.parents for item in self._readonly_roots()
+        ):
+            return self._decision(False, "该目录被部署方标记为只读", "readonly", access)
         for index, grants in enumerate(access.grants):
             ok, rule = token_path_rule(grants, resolved, workspace=ws, project=proj or None, write=write)
             if ok:
@@ -727,8 +919,8 @@ class WorkTokenService:
             return self._decision(True, "未绑定令牌", "legacy", access)
         if access.mode == "enforced":
             return self._decision(False, "会话未绑定工作令牌", "no_token", access)
-        if not secret_grantable(name, self.grantable_secrets()):
-            return self._decision(False, "凭证不在部署白名单", "secret_ceiling", access)
+        if not self.secret_allowed_name(name):
+            return self._decision(False, "凭证未登记且不在部署白名单", "secret_ceiling", access)
         for index, grants in enumerate(access.grants):
             if token_allows_secret(grants, name):
                 return self._decision(True, "令牌授权", f"token[{index}]:secret", access)
@@ -931,7 +1123,42 @@ class Plugin(PluginBase):
                 # 界面据此渲染「工具」分组与「凭证」下拉，不再前端硬编码。
                 "tools": service.registered_tools(),
                 "credentials": service.credential_options(),
+                # 目录选择器：可写建议 + 显示名，避免用户猜 ro/rw。
+                "roots": service.root_options(),
             }
+
+        @router.get("/work-credentials", summary="可被令牌引用的凭证登记表")
+        async def list_credentials(request: Request) -> dict[str, Any]:
+            del request
+            return {"items": service.list_credentials()}
+
+        @router.post("/work-credentials", status_code=201, summary="登记一把已写入的凭证")
+        async def register_credential(
+            request: Request, body: CredentialIn
+        ) -> dict[str, Any]:
+            self._require_write(request)
+            return service.register_credential(
+                name=body.name,
+                platform=body.platform,
+                kind=body.kind,
+                label=body.label,
+            )
+
+        @router.delete("/work-credentials/{name}", status_code=204, summary="解除凭证登记")
+        async def delete_credential(
+            request: Request,
+            name: str,
+            delete_secret: bool = Query(default=False, description="是否同时删掉 secrets.yaml 里的值"),
+        ) -> None:
+            self._require_write(request)
+            service.delete_credential(name, delete_secret=delete_secret)
+
+        @router.post("/work-credentials/{name}/verify", summary="只读探测凭证")
+        async def verify_credential_endpoint(
+            request: Request, name: str, body: CredentialVerifyIn | None = None
+        ) -> dict[str, Any]:
+            self._require_write(request)
+            return await service.verify_credential(name, body.remote if body else None)
 
         @router.post("/work-tokens", status_code=201, summary="新建工作令牌")
         async def create_token(request: Request, body: TokenCreate) -> dict[str, Any]:

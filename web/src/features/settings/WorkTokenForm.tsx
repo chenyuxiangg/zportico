@@ -86,8 +86,9 @@ function FsRow({
   onChange: (patch: Partial<WorkTokenForm['fs'][number]>) => void
   onRemove: () => void
 }) {
-  const roots = options?.grantable_roots ?? []
-  const known = rule.root === '$workspace' || rule.root === '$project' || roots.includes(rule.root)
+  const roots = options?.roots ?? []
+  const rootInfo = roots.find((item) => item.path === rule.root)
+  const known = rule.root === '$workspace' || rule.root === '$project' || rootInfo !== undefined
   return (
     <div className="flex flex-col gap-1.5 rounded-[length:var(--radius-control)] border border-line p-2 sm:flex-row sm:items-center">
       <div className="min-w-0 flex-1">
@@ -102,6 +103,14 @@ function FsRow({
         {!known ? (
           <p className="mt-0.5 text-13 text-bad">不在 allowed_roots 内，保存会被拒绝</p>
         ) : null}
+        {rootInfo?.readonly ? (
+          <p className="mt-0.5 text-13 text-warn">
+            部署把 {rootInfo.label || rootInfo.path} 标记为只读，保存 rw 会被拒绝
+          </p>
+        ) : null}
+        {rootInfo && !rootInfo.readonly && !rootInfo.writable ? (
+          <p className="mt-0.5 text-13 text-ink-3">当前用户对该目录没有写权限，选读写会在运行时失败</p>
+        ) : null}
       </div>
       <div className="flex items-center gap-1.5">
         <div className="flex overflow-hidden rounded-full border border-line">
@@ -110,9 +119,10 @@ function FsRow({
               key={mode}
               type="button"
               aria-pressed={rule.mode === mode}
+              disabled={mode === 'rw' && rootInfo?.readonly === true}
               className={`px-3 py-1 text-13 ${
                 rule.mode === mode ? 'bg-selected text-ink' : 'text-ink-2 hover:bg-surface-2'
-              }`}
+              } disabled:cursor-not-allowed disabled:opacity-40`}
               onClick={() => onChange({ mode })}
             >
               {mode === 'ro' ? '只读' : '读写'}
@@ -435,13 +445,19 @@ export function WorkTokenFormBody({
               </button>
             )
           })}
-          {(options?.grantable_roots ?? []).map((root) => {
-            const present = form.fs.some((rule) => rule.root === root)
+          {(options?.roots ?? []).map((root) => {
+            const present = form.fs.some((rule) => rule.root === root.path)
+            const hint = root.readonly
+              ? '部署标记为只读'
+              : root.writable
+                ? '可读写'
+                : '当前用户不可写（建议只读）'
             return (
               <button
-                key={root}
+                key={root.path}
                 type="button"
                 aria-pressed={present}
+                title={`${root.path} · ${hint}`}
                 className={`${CHIP} font-mono ${
                   present
                     ? 'border-accent bg-accent-soft text-ink'
@@ -450,12 +466,15 @@ export function WorkTokenFormBody({
                 onClick={() =>
                   onChange({
                     fs: present
-                      ? form.fs.filter((rule) => rule.root !== root)
-                      : [...form.fs, { root, mode: 'ro' as const }],
+                      ? form.fs.filter((rule) => rule.root !== root.path)
+                      : [
+                          ...form.fs,
+                          { root: root.path, mode: root.readonly ? ('ro' as const) : ('rw' as const) },
+                        ],
                   })
                 }
               >
-                {root}
+                {root.label || root.path}
               </button>
             )
           })}

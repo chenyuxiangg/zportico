@@ -62,6 +62,8 @@ import type {
   WorkTokenDetail,
   WorkTokenListResponse,
   WorkTokenOptions,
+  WorkTokenCredentialOption,
+  WorkCredentialVerifyResult,
   SessionWorkTokens,
   ProjectWorkTokens,
   SessionAccessPayload,
@@ -264,6 +266,32 @@ export const api = {
   listWorkTokens: () => request<WorkTokenListResponse>('/work-tokens'),
 
   workTokenOptions: () => request<WorkTokenOptions>('/work-tokens/options'),
+
+  listWorkCredentials: () =>
+    request<{ items: WorkTokenCredentialOption[] }>('/work-credentials'),
+
+  registerWorkCredential: (body: {
+    name: string
+    platform: 'github' | 'gitlab' | 'generic'
+    kind: 'pat' | 'ssh' | 'api_key'
+    label?: string
+  }) =>
+    request<WorkTokenCredentialOption>('/work-credentials', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  deleteWorkCredential: (name: string, deleteSecret = false) =>
+    request<void>(
+      `/work-credentials/${encodeURIComponent(name)}?delete_secret=${deleteSecret ? 'true' : 'false'}`,
+      { method: 'DELETE' },
+    ),
+
+  verifyWorkCredential: (name: string, remote?: string) =>
+    request<WorkCredentialVerifyResult>(
+      `/work-credentials/${encodeURIComponent(name)}/verify`,
+      { method: 'POST', body: JSON.stringify({ remote: remote?.trim() || null }) },
+    ),
 
   getWorkToken: (id: string) =>
     request<WorkTokenDetail>(`/work-tokens/${encodeURIComponent(id)}`),

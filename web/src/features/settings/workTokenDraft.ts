@@ -276,6 +276,18 @@ export function secretAllowed(name: string, patterns: string[]): boolean {
   })
 }
 
+/**
+ * 凭证是否可被令牌引用：界面登记过的 ∪ 部署白名单（含通配）。
+ *
+ * 与服务端 `secret_allowed()` 同义：登记过的凭证不需要运维再配前缀。
+ */
+export function credentialAllowed(name: string, options: WorkTokenOptions | null): boolean {
+  const target = name.trim()
+  if (!target || !options) return true
+  if (options.credentials.some((item) => item.name === target)) return true
+  return secretAllowed(target, options.grantable_secrets)
+}
+
 /** 工具清单（`GET /tools`）→ 分组；不认识的落在「其他」组。 */
 export function groupTools(
   toolNames: string[],
@@ -327,6 +339,13 @@ export function validateForm(
         text: `目录 ${root} 不在部署方 allowed_roots 内，保存会被拒绝`,
       })
     }
+    const declared = options?.roots?.find((item) => item.path === root)
+    if (declared?.readonly && rule.mode === 'rw') {
+      issues.push({
+        level: 'error',
+        text: `目录 ${root} 被部署方标记为只读，不能申请读写`,
+      })
+    }
   }
   const hosts = options?.allowed_repo_hosts ?? []
   for (const repo of form.repos) {
@@ -345,20 +364,16 @@ export function validateForm(
         text: `仓库 ${remote} 允许推送但没有选凭证，推送时会因缺凭据失败`,
       })
     }
-    if (
-      repo.credentialSecret.trim() &&
-      options &&
-      !secretAllowed(repo.credentialSecret, options.grantable_secrets)
-    ) {
+    if (repo.credentialSecret.trim() && options && !credentialAllowed(repo.credentialSecret, options)) {
       issues.push({
         level: 'error',
-        text: `凭证 ${repo.credentialSecret} 不在部署白名单内`,
+        text: `凭证 ${repo.credentialSecret} 未登记，也不在部署白名单内`,
       })
     }
   }
   for (const name of form.secrets) {
-    if (options && !secretAllowed(name, options.grantable_secrets)) {
-      issues.push({ level: 'error', text: `凭证 ${name} 不在部署白名单内` })
+    if (options && !credentialAllowed(name, options)) {
+      issues.push({ level: 'error', text: `凭证 ${name} 未登记，也不在部署白名单内` })
     }
   }
   if (form.networkMode === 'allowlist' && form.networkHosts.length === 0) {
