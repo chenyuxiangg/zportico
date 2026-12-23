@@ -169,6 +169,12 @@ class ScopedSecrets:
             ]
         return []
 
+    def delete(self, name: str) -> None:
+        """删除自己声明范围内的一把密钥；越界名字按未声明处理。"""
+        if not any(fnmatchcase(name, pattern) for pattern in self._allowed):
+            raise PermissionDenied(f"插件 {self._plugin_id} 未声明密钥 {name}")
+        self._store.delete(name)
+
 
 def build_secret_store(config: Any, *, logger: logging.Logger | None = None) -> SecretStore:
     if config.secrets_backend == "env":

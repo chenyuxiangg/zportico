@@ -1,9 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import { api } from '../../api/client'
-import type { WorkTokenOptions } from '../../api/types'
 import { Button } from '../../components/Button'
-import { secretAllowed } from './workTokenDraft'
 
 const INPUT =
   'h-8 w-full rounded-[length:var(--radius-control)] border border-line-strong bg-surface px-2 text-13 text-ink placeholder:text-ink-3 focus:outline-none'
@@ -42,16 +40,14 @@ const platformLabel = (id: string): string =>
  * 「添加 / 替换凭证」弹窗：按平台 + 认证方式填名字和值。
  *
  * 值只走 `PUT /settings/secrets/{name}`（写 `data/secrets.yaml`，0600），
- * 保存后立刻清空内存里的副本，绝不回显。名字不在部署白名单时给出明确提示：
- * 值仍会落盘，但引用它的令牌会被服务端拒绝，所以要提前说清楚。
+ * 保存后立刻清空内存里的副本，绝不回显；落盘后紧接着 `POST /work-credentials`
+ * 登记，使这把凭证可以被令牌直接引用（不必再让部署方配 grantable_secrets）。
  */
 export function WorkTokenCredentialDialog({
-  options,
   preset,
   onClose,
   onSaved,
 }: {
-  options: WorkTokenOptions | null
   /** 编辑已有凭证时预填名字（值永远为空，不回显）。 */
   preset?: { name: string; platform: string; kind: string }
   onClose: () => void
@@ -68,11 +64,6 @@ export function WorkTokenCredentialDialog({
   const [error, setError] = useState<string | null>(null)
 
   const kinds = KINDS[platform]
-  const allowed = useMemo(
-    () => (options ? secretAllowed(name, options.grantable_secrets) : true),
-    [name, options],
-  )
-
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose()
@@ -120,6 +111,14 @@ export function WorkTokenCredentialDialog({
       await api.putSecret(trimmedName, value.trim())
       // 立刻清掉明文，别留在组件的 state 里。
       setValue('')
+      // 登记：令牌只能引用「登记过的」或部署白名单里的凭证；登记之后
+      // 这一把就属于当前部署的用户侧凭证，无需运维再改配置。
+      await api.registerWorkCredential({
+        name: trimmedName,
+        platform,
+        kind,
+        label: `${platformLabel(platform)} ${kind === 'ssh' ? 'SSH' : kind === 'pat' ? 'PAT' : 'API Key'}`,
+      })
       onSaved(trimmedName)
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存凭证失败')
@@ -220,13 +219,11 @@ export function WorkTokenCredentialDialog({
             </span>
           </label>
 
-          {!allowed ? (
-            <p className="text-13 text-warn">
-              该名字不在部署白名单（{options?.grantable_secrets.join('、') || '（空）'}）。
-              值仍会保存，但引用它的令牌会被服务端拒绝；请让部署方用通配前缀（如
-              <span className="font-mono"> github_pat_*</span>）放行。
-            </p>
-          ) : null}
+          <p className="text-13 text-ink-3">
+            保存后会登记到本部署的凭证表，令牌可以直接引用；若部署方配置了
+            <span className="font-mono"> grantable_secrets </span>
+            白名单，仍以白名单为上限。
+          </p>
           {error ? <p className="text-13 text-bad">{error}</p> : null}
         </div>
 

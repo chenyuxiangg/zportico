@@ -170,6 +170,37 @@ export interface WorkTokenCredentialOption {
   platform: 'github' | 'gitlab' | 'generic' | string
   kind: 'pat' | 'ssh' | 'api_key' | string
   configured: boolean
+  /** 是否是界面登记过的凭证（可直接被令牌引用）。 */
+  registered: boolean
+  /** 界面里的显示名（可空）。 */
+  label: string
+  /** 上次只读探测结果；null = 还没测过。 */
+  last_verified_at: string | null
+  last_verify_ok: boolean | null
+  last_verify_detail: string
+}
+
+/** 目录选择器的一项：部署允许的根 + 是否可写建议。 */
+export interface TokenRootOption {
+  path: string
+  writable: boolean
+  /** 部署显式标记只读：保存 rw 会被服务端拒绝。 */
+  readonly?: boolean
+  label: string
+  source?: string
+}
+
+/** `POST /work-credentials/{name}/verify` 的只读探测结果。 */
+export interface WorkCredentialVerifyResult {
+  name?: string
+  ok: boolean
+  code: string
+  detail: string
+  user: string | null
+  can_read: boolean | null
+  can_push: boolean | null
+  remote: string | null
+  checked_at: string
 }
 
 export interface WorkTokenOptions {
@@ -182,6 +213,8 @@ export interface WorkTokenOptions {
   tools: string[]
   /** 凭证清单：名字 + 平台/类型 + 是否已填值（值永不出口）。 */
   credentials: WorkTokenCredentialOption[]
+  /** 目录选择器：路径 + 可写建议 + 显示名。 */
+  roots: TokenRootOption[]
 }
 
 export interface SessionWorkTokens {

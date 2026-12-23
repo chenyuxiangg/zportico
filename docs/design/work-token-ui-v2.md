@@ -47,7 +47,7 @@
 2. `authz.grantable_secrets` 支持通配（`github_pat_*`）：保存校验（`normalize_grants`）、运行期检查（`check_secret`）统一走 `secret_grantable()`，前端 `secretAllowed()` 用同一套语义，不会出现界面说越界而服务端放行。
 3. 凭证写入仍复用现成的 `PUT /settings/secrets/{name}`（写 `data/secrets.yaml`，0600，值不回显）。「添加凭证」弹窗按平台/认证方式生成名字前缀，保存后顺手把名字并进当前令牌的 `secrets[]`。
 
-仍未做（不影响当前界面可用）：
+以下三项在 v3 已补齐（见 `docs/design/work-token-credentials-v3.md`），保留原文记录当时的边界：
 
 1. `POST /api/v1/settings/credentials/{name}/verify`：只读探测（GitHub `GET /user` + 目标仓库 `GET /repos/{owner}/{repo}`），回 `{ok, can_read, can_push, checked_at}`。界面留了位置但还没有「测试」按钮。
 2. `options.roots: [{path, writable, label}]`：目录选择器现在只有 `grantable_roots: string[]` 的字符串列表，没有「可写 / 只读」的部署建议，读写档位由用户在令牌里选。

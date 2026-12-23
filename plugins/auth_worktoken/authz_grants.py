@@ -140,6 +140,21 @@ def _check_absolute_roots(fs: list[FsGrant], allowed_roots: list[Path]) -> None:
             raise GrantError(f"目录 {item.root} 不在部署方 allowed_roots 内")
 
 
+def _check_readonly_roots(fs: list[FsGrant], readonly_roots: list[Path]) -> None:
+    """部署显式标记为只读的目录，令牌不得申请写权限。
+
+    这一条只对部署方声明的目录生效；`$workspace` / `$project` 的读写由令牌自定。
+    """
+    if not readonly_roots:
+        return
+    for item in fs:
+        if item.mode != "rw" or item.root in (_WS_ROOT, _PROJECT_ROOT):
+            continue
+        root = Path(item.root).expanduser().resolve()
+        if _under(root, readonly_roots):
+            raise GrantError(f"目录 {item.root} 被部署方标记为只读，不能申请读写")
+
+
 def secret_grantable(name: str, patterns: list[str]) -> bool:
     """`name` 是否落在部署方给的可授权凭证范围内。
 
@@ -149,12 +164,23 @@ def secret_grantable(name: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
 
 
+def secret_allowed(name: str, patterns: list[str], registered: set[str] | None = None) -> bool:
+    """凭证是否可被令牌引用：界面登记过的凭证 ∪ 部署白名单（含通配）。
+
+    `registered` 是 `work_credentials` 表里登记过、值已写入 secrets.yaml 的名字；
+    部署白名单仍然生效，作为可选上限（老配置与运维托管凭证走这条）。
+    """
+    return name in (registered or set()) or secret_grantable(name, patterns)
+
+
 def normalize_grants(
     raw: Any,
     *,
     allowed_roots: list[Path],
     grantable_secrets: list[str],
     allowed_repo_hosts: list[str],
+    registered_secrets: set[str] | None = None,
+    readonly_roots: list[Path] | None = None,
 ) -> Grants:
     """严格校验并规范化一份授权文档；任何越界都抛 `GrantError`。"""
     if raw is None:
@@ -178,6 +204,7 @@ def normalize_grants(
         item.include = _dedupe(item.include)
         item.exclude = _dedupe(item.exclude)
     _check_absolute_roots(grants.fs, allowed_roots)
+    _check_readonly_roots(grants.fs, readonly_roots or [])
 
     for repo in grants.repos:
         repo.remote = normalize_remote(repo.remote)
@@ -188,10 +215,13 @@ def normalize_grants(
         host = repo.remote.split("/", 1)[0]
         if not any(fnmatch.fnmatchcase(host, pattern) for pattern in allowed_repo_hosts):
             raise GrantError(f"仓库 host 不在允许范围：{host}")
-        if repo.credential_secret and not secret_grantable(
-            repo.credential_secret, grantable_secrets
+        if repo.credential_secret and not secret_allowed(
+            repo.credential_secret, grantable_secrets, registered_secrets
         ):
-            raise GrantError(f"凭证 {repo.credential_secret} 不在 grantable_secrets 白名单")
+            raise GrantError(
+                f"凭证 {repo.credential_secret} 未登记，也不在部署白名单内；"
+                "先在「添加凭证」里登记，或让部署方配置 grantable_secrets"
+            )
 
     grants.network.hosts = _dedupe([h.lower() for h in grants.network.hosts])
     for host in grants.network.hosts:
@@ -200,8 +230,11 @@ def normalize_grants(
 
     grants.secrets = _dedupe(grants.secrets)
     for name in grants.secrets:
-        if not secret_grantable(name, grantable_secrets):
-            raise GrantError(f"密钥 {name} 不在 grantable_secrets 白名单")
+        if not secret_allowed(name, grantable_secrets, registered_secrets):
+            raise GrantError(
+                f"密钥 {name} 未登记，也不在部署白名单内；"
+                "先在「添加凭证」里登记，或让部署方配置 grantable_secrets"
+            )
 
     grants.skills = _dedupe(grants.skills)
     return grants
@@ -389,6 +422,7 @@ __all__ = [
     "parse_stored_grants",
     "path_match",
     "resolve_root",
+    "secret_allowed",
     "secret_grantable",
     "token_allows_host",
     "token_allows_repo",

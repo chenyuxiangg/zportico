@@ -105,6 +105,20 @@ def test_scoped_secrets_distinguish_missing_value_from_undeclared_name(tmp_path)
     assert not isinstance(exc.value, SecretNotConfigured)
 
 
+def test_scoped_secrets_delete_stays_inside_declaration(tmp_path):
+    """凭证删除：只允许删自己声明范围内的名字，越界与读一样拒绝。"""
+    store = FileSecretStore(tmp_path / "secrets.yaml")
+    store.set("A", "1")
+    store.set("B", "2")
+    scoped = ScopedSecrets(store, {"A"}, plugin_id="p")
+    with pytest.raises(PermissionDenied):
+        scoped.delete("B")
+    assert store.get("B") == "2"
+    scoped.delete("A")
+    assert store.get("A") is None
+    assert store.names() == ["B"]
+
+
 def test_scoped_fs_limits_to_declared_roots(tmp_path):
     fs = ScopedFS(data_dir=tmp_path, read=[Path("allowed")], write=[Path("allowed")], plugin_id="p")
     fs.write_text("allowed/a.txt", "x")

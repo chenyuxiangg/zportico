@@ -140,6 +140,77 @@ class WorkTokenStore:
             cur = self._conn.execute("DELETE FROM work_tokens WHERE id = ?", (token_id,))
         return cur.rowcount > 0
 
+    # ---------- 凭证登记 ----------
+
+    def list_credentials(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM work_credentials ORDER BY name"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_credential(self, name: str) -> dict[str, Any] | None:
+        return _row(
+            self._conn.execute(
+                "SELECT * FROM work_credentials WHERE name = ?", (name,)
+            ).fetchone()
+        )
+
+    def upsert_credential(
+        self,
+        *,
+        name: str,
+        platform: str,
+        kind: str,
+        label: str = "",
+        created_by: str = "local",
+    ) -> dict[str, Any]:
+        now = utcnow_iso()
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO work_credentials"
+                " (name, platform, kind, label, created_by, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(name) DO UPDATE SET platform = excluded.platform,"
+                "  kind = excluded.kind, label = excluded.label, updated_at = excluded.updated_at",
+                (name, platform, kind, label, created_by, now, now),
+            )
+        return self.get_credential(name)  # type: ignore[return-value]
+
+    def delete_credential(self, name: str) -> bool:
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM work_credentials WHERE name = ?", (name,)
+            )
+        return cur.rowcount > 0
+
+    def record_verify(self, name: str, *, ok: bool, detail: str) -> None:
+        now = utcnow_iso()
+        with self._conn:
+            self._conn.execute(
+                "UPDATE work_credentials SET last_verified_at = ?, last_verify_ok = ?,"
+                " last_verify_detail = ?, updated_at = ? WHERE name = ?",
+                (now, 1 if ok else 0, detail[:500], now, name),
+            )
+
+    def credential_names(self) -> set[str]:
+        rows = self._conn.execute("SELECT name FROM work_credentials").fetchall()
+        return {str(row["name"]) for row in rows}
+
+    def tokens_referencing_secret(self, name: str) -> list[str]:
+        """哪些令牌引用了这把凭证（repos[].credential_secret 或 secrets[]）。"""
+        out: list[str] = []
+        for token in self.list():
+            grants = token.get("grants") or {}
+            names: set[str] = set()
+            for repo in grants.get("repos") or []:
+                if isinstance(repo, dict) and repo.get("credential_secret"):
+                    names.add(str(repo["credential_secret"]))
+            for item in grants.get("secrets") or []:
+                names.add(str(item))
+            if name in names:
+                out.append(str(token["name"]))
+        return out
+
     # ---------- 绑定 ----------
 
     def binding_ids(self, scope_type: str, scope_id: str) -> list[str]:

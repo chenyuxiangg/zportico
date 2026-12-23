@@ -25,6 +25,11 @@ const OPTIONS: WorkTokenOptions = {
       platform: 'github',
       kind: 'pat',
       configured: true,
+      registered: true,
+      label: '',
+      last_verified_at: null,
+      last_verify_ok: null,
+      last_verify_detail: '',
     },
     {
       name: 'tavily_api_key',
@@ -32,8 +37,14 @@ const OPTIONS: WorkTokenOptions = {
       platform: 'generic',
       kind: 'api_key',
       configured: false,
+      registered: false,
+      label: '',
+      last_verified_at: null,
+      last_verify_ok: null,
+      last_verify_detail: '',
     },
   ],
+  roots: [{ path: '/home/me/projects', writable: true, label: 'projects' }],
 }
 
 const render = (form: WorkTokenForm, options: WorkTokenOptions | null = OPTIONS): string =>
