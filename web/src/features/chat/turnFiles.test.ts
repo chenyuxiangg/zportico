@@ -103,4 +103,63 @@ describe('collectTurnFiles', () => {
     ]
     expect(collectTurnFiles(messages).get('t1')?.map((file) => file.path)).toEqual(['a.txt'])
   })
+
+  it('把 bash 的 changed_files / created_files 也算进本轮产出', () => {
+    const messages = [
+      call('t1', 'c1', 'bash', { command: 'python3 scripts/md.py --out docs/a.html' }),
+      output('t1', 'c1', {
+        status: 'ok',
+        meta: {
+          command: 'python3 scripts/md.py --out docs/a.html',
+          exit_code: 0,
+          changed_files: ['docs/a.html'],
+          created_files: ['scripts/md.py'],
+          deleted_files: ['old.md'],
+        },
+      }),
+    ]
+    const files = collectTurnFiles(messages).get('t1') ?? []
+    // 删除的文件不算产出：既不能预览也不能下载。
+    expect(files.map((file) => file.path)).toEqual(['docs/a.html', 'scripts/md.py'])
+    expect(files.every((file) => file.source === 'bash')).toBe(true)
+    expect(files[0]).toMatchObject({ name: 'a.html', added: null, removed: null, diff: null })
+  })
+
+  it('bash 改到敏感文件时不列出来', () => {
+    const messages = [
+      call('t1', 'c1', 'bash', { command: 'echo x > .env && npm i' }),
+      output('t1', 'c1', {
+        status: 'ok',
+        meta: {
+          changed_files: ['.env', 'certs/server.pem', 'node_modules/a/index.js'],
+          created_files: ['config.py'],
+        },
+      }),
+    ]
+    // 这些路径服务端读/下载都会拒（`is_sensitive_path`），列出来只会是坏卡片。
+    expect(collectTurnFiles(messages).get('t1')?.map((file) => file.path)).toEqual(['config.py'])
+  })
+
+  it('bash 与写工具命中同一路径时只留一条，并保留 diff', () => {
+    const messages = [
+      call('t1', 'c1', 'bash', { command: 'npm run build' }),
+      output('t1', 'c1', {
+        status: 'ok',
+        meta: { changed_files: [], created_files: ['dist/index.html'] },
+      }),
+      call('t1', 'c2', 'edit', { path: 'dist/index.html', old_string: 'a', new_string: 'b' }),
+      output('t1', 'c2', {
+        status: 'ok',
+        meta: { path: 'dist/index.html', added: 1, removed: 1, diff: '-a\n+b' },
+      }),
+    ]
+    const files = collectTurnFiles(messages).get('t1') ?? []
+    expect(files).toHaveLength(1)
+    expect(files[0]).toMatchObject({
+      path: 'dist/index.html',
+      source: 'edit',
+      added: 1,
+      diff: '-a\n+b',
+    })
+  })
 })

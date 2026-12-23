@@ -217,7 +217,8 @@ export function MessageList({
     if (message.item_type === 'function_call') return pending.has(callIdOf(message))
     return true
   })
-  // 每轮最后一条可见消息之后挂「本轮产出」卡片，路径来自成功的写工具结果。
+  // 每轮最后一条可见消息之后挂「本轮产出」卡片，路径来自成功的写工具结果
+  // 与 bash 命令的工作区变更快照（脚本生成的产物不经 write/edit）。
   const turnFiles = useMemo(() => collectTurnFiles(messages), [messages])
   const lastVisibleByTurn = new Map<string, string>()
   for (const message of visible) {

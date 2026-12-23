@@ -18,11 +18,19 @@ function downloadUrl(sessionId: string | null, path: string): string | null {
   return `/api/v1/sessions/${encodeURIComponent(sessionId)}/download?path=${encodeURIComponent(path)}`
 }
 
+/** 文件来源的短标签：present 交付、写工具改写、还是 bash 命令落盘。 */
+function fileLabel(file: TurnFile): string {
+  if (file.presented) return '交付'
+  if (file.source === 'bash') return '命令生成'
+  return '已修改'
+}
+
 /**
  * 一轮结束后的产出文件卡片（DSH turn-tail 的对应实现）。
  *
- * 数据来自成功的 write/edit/present 工具结果，最后由模型正文之后统一展示：
- * 文件可预览（HTML 走沙箱渲染、文本走预览弹层）、可看 diff、可下载。
+ * 数据来自成功的 write/edit/present 工具结果，以及 bash 结果里的工作区变更快照，
+ * 最后由模型正文之后统一展示：文件可预览（HTML 走沙箱渲染、文本走预览弹层）、
+ * 可看 diff、可下载。bash 产出的文件没有随结果带上 diff，点开时再向服务端取。
  */
 export function TurnDeliverables({ sessionId, files }: TurnDeliverablesProps) {
   const [preview, setPreview] = useState<TurnFile | null>(null)
@@ -74,7 +82,7 @@ export function TurnDeliverables({ sessionId, files }: TurnDeliverablesProps) {
                 </p>
                 <p className="truncate font-mono text-11 text-ink-3">{file.path}</p>
                 <p className="flex items-center gap-1.5 text-11 text-ink-3">
-                  <span>{file.presented ? '交付' : '已修改'}</span>
+                  <span>{fileLabel(file)}</span>
                   {file.added !== null ? <span className="text-ok">+{file.added}</span> : null}
                   {file.removed !== null ? <span className="text-bad">−{file.removed}</span> : null}
                 </p>

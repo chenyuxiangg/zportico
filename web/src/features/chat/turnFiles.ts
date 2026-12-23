@@ -1,20 +1,25 @@
 import type { Message } from '../../api/types'
 
 /**
- * 一轮里「产生过的文件」：来自成功的 write/edit 结果，以及 present 交付。
+ * 一轮里「产生过的文件」：来自成功的 write/edit 结果、present 交付，
+ * 以及 bash 结果里的工作区变更快照。
  *
- * 与 DSH 的 turn-deliverables 同路数：只认第一方写工具的结果元数据，
- * 不从模型正文里猜路径；同一轮同一路径只保留一条（write 后再 edit 合并）。
+ * 与 DSH 的 turn-deliverables 同路数：只认工具结果元数据，不从模型正文里猜路径；
+ * 同一轮同一路径只保留一条（write 后再 edit 合并）。
+ *
+ * bash 也要算：脚本生成产物（`python3 scripts/x.py --out docs/a.html`、
+ * 重定向、heredoc）根本不经 write/edit，漏掉就等于「这一轮什么都没产出」。
+ * 代价是 bash 给不出增删行数与 diff，这两项留 null，卡片点 Diff 时再向服务端取。
  */
 export interface TurnFile {
   path: string
   name: string
   added: number | null
   removed: number | null
-  /** write/edit 的工具结果里带的统一 diff；present 交付没有。 */
+  /** write/edit 的工具结果里带的统一 diff；present 与 bash 都没有。 */
   diff: string | null
   /** 最后一次产生该文件的工具。 */
-  source: 'write' | 'edit' | 'present'
+  source: 'write' | 'edit' | 'present' | 'bash'
   /** 该文件是否被 present 显式交付过。 */
   presented: boolean
 }
@@ -69,11 +74,53 @@ function resultPath(call: CallInfo, meta: Record<string, unknown>): string | nul
   return typeof argumentPath === 'string' && argumentPath.trim() ? argumentPath.trim() : null
 }
 
+/** 路径列表字段 → 去空白后的相对路径（非字符串条目一律丢掉）。 */
+function pathList(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const paths: string[] = []
+  for (const item of value) {
+    if (typeof item === 'string' && item.trim()) paths.push(item.trim())
+  }
+  return paths
+}
+
+/**
+ * 敏感路径不进产出卡片：与内核 `is_sensitive_path`（`src/portico/kernel/fs.py`）同一套规则。
+ *
+ * 快照会看到 bash 顺手写出的 `.env`、`*.pem` 之类；这类文件服务端的读取与下载都会
+ * 拒绝，列出来只会是一张点开就报错的卡片。
+ */
+const SENSITIVE_NAME = /(\.env|\.pem|\.key|\.p12|id_rsa|id_ed25519|\.kdbx)/
+
+function isSensitivePath(path: string): boolean {
+  return path
+    .split(/[\\/]/)
+    .some(
+      (part) =>
+        part === '.git' || part === 'node_modules' || part === '.ssh' || SENSITIVE_NAME.test(part),
+    )
+}
+
+/**
+ * bash 这一轮改了哪些文件：结果 meta 里的 `changed_files` / `created_files`。
+ *
+ * 后端在命令前后各拍一次工作区快照再做 diff（`plugins/tools_code`），所以这里是
+ * 「真的落盘了什么」，不是从命令行猜的。`deleted_files` 不算产出：删掉的文件既不能
+ * 预览也不能下载，混进卡片只会看着像坏链接。
+ */
+function bashPaths(meta: Record<string, unknown>): string[] {
+  const vendorMeta = vendorMetaOf(meta)
+  return [...pathList(vendorMeta.changed_files), ...pathList(vendorMeta.created_files)].filter(
+    (path) => !isSensitivePath(path),
+  )
+}
+
 /**
  * 按 turn_id 汇总每轮产生的文件，保持首次出现顺序。
  *
  * 只统计成功的函数调用结果（`vendor.status` 为 ok/completed 或缺省但带 path）；
- * 失败、被拒绝、参数透传和只读工具都不算。
+ * 失败、被拒绝、参数透传和只读工具都不算。bash 的改动按同一份 `turn:path` 去重，
+ * 所以「bash 生成、后面又被 edit 改」的文件仍然只有一条，并且带上 diff。
  */
 export function collectTurnFiles(messages: Message[]): Map<string, TurnFile[]> {
   const calls = new Map<string, CallInfo>()
@@ -90,35 +137,33 @@ export function collectTurnFiles(messages: Message[]): Map<string, TurnFile[]> {
 
   const byTurn = new Map<string, TurnFile[]>()
   const indexed = new Map<string, TurnFile>()
-  for (const message of messages) {
-    if (message.item_type !== 'function_call_output') continue
-    const meta = message.meta ?? {}
-    const callId = String(meta.call_id ?? '')
-    const call = calls.get(callId)
-    if (!call) continue
-    const vendor = vendorOf(meta)
-    const status = typeof vendor.status === 'string' ? vendor.status : ''
-    if (status && !SUCCESS_STATUSES.has(status)) continue
-    const path = resultPath(call, meta)
-    if (!path) continue
-
-    const vendorMeta = vendorMetaOf(meta)
-    const turnId = String(message.turn_id ?? call.turnId)
+  const remember = (
+    turnId: string,
+    path: string,
+    source: TurnFile['source'],
+    detail: {
+      added?: number | null
+      removed?: number | null
+      diff?: string | null
+      presented?: boolean
+    },
+  ) => {
     const key = `${turnId}:${path}`
-    const presented = isRecord(vendorMeta.present)
-    const added = typeof vendorMeta.added === 'number' ? vendorMeta.added : null
-    const removed = typeof vendorMeta.removed === 'number' ? vendorMeta.removed : null
-    const diff = typeof vendorMeta.diff === 'string' ? vendorMeta.diff : null
-    const source: TurnFile['source'] = presented ? 'present' : call.name === 'edit' ? 'edit' : 'write'
+    const presented = detail.presented === true
+    const added = typeof detail.added === 'number' ? detail.added : null
+    const removed = typeof detail.removed === 'number' ? detail.removed : null
+    const diff = typeof detail.diff === 'string' ? detail.diff : null
 
     const existing = indexed.get(key)
     if (existing) {
       existing.presented = existing.presented || presented
+      // 写工具比 bash 说得更细：presented > 写工具 > bash。
       if (presented) existing.source = 'present'
+      else if (source !== 'bash') existing.source = source
       if (added !== null) existing.added = added
       if (removed !== null) existing.removed = removed
       if (diff !== null) existing.diff = diff
-      continue
+      return
     }
 
     const file: TurnFile = {
@@ -134,6 +179,35 @@ export function collectTurnFiles(messages: Message[]): Map<string, TurnFile[]> {
     const list = byTurn.get(turnId) ?? []
     list.push(file)
     byTurn.set(turnId, list)
+  }
+
+  for (const message of messages) {
+    if (message.item_type !== 'function_call_output') continue
+    const meta = message.meta ?? {}
+    const call = calls.get(String(meta.call_id ?? ''))
+    if (!call) continue
+    const vendor = vendorOf(meta)
+    const status = typeof vendor.status === 'string' ? vendor.status : ''
+    if (status && !SUCCESS_STATUSES.has(status)) continue
+    const turnId = String(message.turn_id ?? call.turnId)
+
+    const path = resultPath(call, meta)
+    if (path) {
+      const vendorMeta = vendorMetaOf(meta)
+      const presented = isRecord(vendorMeta.present)
+      remember(turnId, path, presented ? 'present' : call.name === 'edit' ? 'edit' : 'write', {
+        added: typeof vendorMeta.added === 'number' ? vendorMeta.added : null,
+        removed: typeof vendorMeta.removed === 'number' ? vendorMeta.removed : null,
+        diff: typeof vendorMeta.diff === 'string' ? vendorMeta.diff : null,
+        presented,
+      })
+      continue
+    }
+
+    // bash 没有统一 diff 与行数：只登记路径，点开 Diff 时现取（见 TurnDeliverables）。
+    if (call.name === 'bash') {
+      for (const bashPath of bashPaths(meta)) remember(turnId, bashPath, 'bash', {})
+    }
   }
   return byTurn
 }
