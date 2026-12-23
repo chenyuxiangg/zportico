@@ -1735,13 +1735,11 @@ export function ChatPage() {
                         value={selectedModel}
                         onChange={setSelectedModel}
                       />
-                      <div className="max-[359px]:hidden shrink-0">
-                        <EffortMenu
-                          options={effortOptions}
-                          value={effectiveEffort}
-                          onChange={setReasoningEffort}
-                        />
-                      </div>
+                      <EffortMenu
+                        options={effortOptions}
+                        value={effectiveEffort}
+                        onChange={setReasoningEffort}
+                      />
                       <button
                         type="button"
                         onClick={() => void handleSetGoal()}
