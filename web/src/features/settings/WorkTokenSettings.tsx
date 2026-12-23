@@ -116,7 +116,7 @@ function badges(token: WorkTokenSummary): string[] {
  * 检查并给出预览，JSON 只作为「高级」里的只读镜像。保存前服务端仍会再校验一次
  * （这里只把能提前告知的越界变成编辑期提示）。
  */
-export function WorkTokenSettings() {
+export function WorkTokenSettings({ onDirtyChange }: { onDirtyChange?: (dirty: boolean) => void }) {
   const [items, setItems] = useState<WorkTokenSummary[]>([])
   const [options, setOptions] = useState<WorkTokenOptions | null>(null)
   const [draft, setDraft] = useState<Draft | null>(null)
@@ -124,6 +124,11 @@ export function WorkTokenSettings() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+
+  useEffect(() => {
+    // 令牌编辑器是独立草稿；打开就算未保存（关闭编辑器会丢）。
+    onDirtyChange?.(draft !== null || credentialOpen)
+  }, [draft, credentialOpen, onDirtyChange])
 
   const reload = async () => {
     const [list, opts] = await Promise.all([api.listWorkTokens(), api.workTokenOptions()])

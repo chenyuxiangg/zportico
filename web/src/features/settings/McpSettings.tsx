@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
@@ -18,6 +18,8 @@ const INPUT =
 interface Props {
   busy: boolean
   run: (action: () => Promise<string>) => void
+  /** 编辑中的 server 草稿：关闭设置页前要提醒。 */
+  onDirtyChange?: (dirty: boolean) => void
 }
 
 /**
@@ -26,7 +28,7 @@ interface Props {
  * 这里只做两件事——写注册表、拉 `tools/list`。工具清单是模型能看到的 schema，
  * 手工抄容易错，所以「拉取工具」把 server 自己声明的 schema 直接写回注册表。
  */
-export function McpSettings({ busy, run }: Props) {
+export function McpSettings({ busy, run, onDirtyChange }: Props) {
   const queryClient = useQueryClient()
   const state = useQuery({ queryKey: ['settings', 'mcp'], queryFn: api.listMcpServers })
   const [draft, setDraft] = useState<McpDraft | null>(null)
@@ -40,6 +42,10 @@ export function McpSettings({ busy, run }: Props) {
       (draft.transport === 'auto' && !draft.command.trim() && draft.url.trim() !== '')
     : false
   const [openTool, setOpenTool] = useState<string | null>(null)
+
+  useEffect(() => {
+    onDirtyChange?.(draft !== null)
+  }, [draft, onDirtyChange])
 
   const refresh = async () => {
     setDraft(null)

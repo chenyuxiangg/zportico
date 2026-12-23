@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
@@ -30,6 +30,8 @@ interface Props {
   busy: boolean
   run: (action: () => Promise<string>) => void
   describe: (result: SettingsWriteResponse) => string
+  /** 把「有未保存草稿」告诉设置页，用于离开确认。 */
+  onDirtyChange?: (dirty: boolean) => void
 }
 
 /**
@@ -38,7 +40,7 @@ interface Props {
  * 密钥走 `PUT /settings/secrets/{name}`（写 data/secrets.yaml，0600，只写不回显），
  * 配置走 `PUT /settings/web`（写 plugins.tools.web.config 并重载 tools.web）。
  */
-export function WebSearchSettings({ busy, run, describe }: Props) {
+export function WebSearchSettings({ busy, run, describe, onDirtyChange }: Props) {
   const queryClient = useQueryClient()
   const state = useQuery({ queryKey: ['settings', 'web'], queryFn: api.getWebSettings })
   const [draft, setDraft] = useState<null | {
@@ -60,6 +62,24 @@ export function WebSearchSettings({ busy, run, describe }: Props) {
       timeout: String(state.data.config.timeout_s),
     })
   }, [state.data, draft])
+
+  const dirty = useMemo(() => {
+    if (!state.data || !draft) return false
+    const saved = state.data.config
+    const normalized = (value: string) => value.trim()
+    return (
+      draft.provider !== saved.search_provider ||
+      normalized(draft.searxngUrl) !== normalized(saved.searxng_url) ||
+      normalized(draft.deepseekBaseUrl) !== normalized(saved.deepseek_base_url ?? '') ||
+      Number(draft.maxResults) !== saved.max_results ||
+      Number(draft.timeout) !== saved.timeout_s ||
+      Object.values(keys).some((value) => normalized(value).length > 0)
+    )
+  }, [state.data, draft, keys])
+
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty, onDirtyChange])
 
   const refresh = async () => {
     setDraft(null)

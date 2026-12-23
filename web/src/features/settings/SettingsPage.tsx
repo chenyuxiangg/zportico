@@ -225,6 +225,19 @@ export function SettingsPage({
   const setThemeMode = useThemeStore((state) => state.setMode)
 
   const [tab, setTab] = useState<Tab>('models')
+  /** 访问过的分区保持挂载：切走再回来时，子组件的草稿不会丢。 */
+  const [visitedTabs, setVisitedTabs] = useState<Set<Tab>>(() => new Set<Tab>(['models']))
+  /** 子组件自己的未保存草稿（Web 搜索 / MCP / 工作令牌）。 */
+  const [childDirty, setChildDirty] = useState({ search: false, mcp: false, tokens: false })
+  const changeTab = (next: Tab) => {
+    setTab(next)
+    setVisitedTabs((current) => {
+      if (current.has(next)) return current
+      const updated = new Set(current)
+      updated.add(next)
+      return updated
+    })
+  }
   const [vendors, setVendors] = useState<VendorDraft[] | null>(null)
   const [providerEditor, setProviderEditor] = useState<ProviderEditorState | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<number | null>(null)
@@ -301,6 +314,9 @@ export function SettingsPage({
     vendorsDirty: vendors !== null && vendorsDirty(vendors, savedVendors),
     agentDirty: agentDraft !== null && agentDraftDirty(agentDraft, agentQuery.data),
     providerDirty: providerEditorDirty,
+    searchDirty: childDirty.search,
+    mcpDirty: childDirty.mcp,
+    tokensDirty: childDirty.tokens,
   })
 
   // 刷新 / 关闭标签页时由浏览器弹原生确认；只有脏的时候才挂监听。
@@ -719,7 +735,7 @@ export function SettingsPage({
             <select
               aria-label="设置分区"
               value={tab}
-              onChange={(event) => setTab(event.target.value as Tab)}
+              onChange={(event) => changeTab(event.target.value as Tab)}
               className="h-8 w-full rounded-md border border-line-strong bg-surface px-2 text-13 text-ink focus:outline-none"
             >
               {TAB_GROUPS.map((group) => (
@@ -744,7 +760,7 @@ export function SettingsPage({
                   <button
                     key={item.key}
                     type="button"
-                    onClick={() => setTab(item.key)}
+                    onClick={() => changeTab(item.key)}
                     aria-current={tab === item.key ? 'page' : undefined}
                     className={`flex h-8 w-full items-center rounded-[7px] px-2.5 text-13 ${
                       tab === item.key
@@ -821,15 +837,48 @@ export function SettingsPage({
 
             {tab === 'models' && vendors ? renderProvidersPage() : null}
 
-            {tab === 'search' ? (
-              <WebSearchSettings busy={busy} run={run} describe={describe} />
+            {visitedTabs.has('search') ? (
+              <div className={tab === 'search' ? '' : 'hidden'}>
+                <WebSearchSettings
+                  busy={busy}
+                  run={run}
+                  describe={describe}
+                  onDirtyChange={(value) =>
+                    setChildDirty((current) =>
+                      current.search === value ? current : { ...current, search: value },
+                    )
+                  }
+                />
+              </div>
             ) : null}
 
-            {tab === 'tokens' ? <WorkTokenSettings /> : null}
+            {visitedTabs.has('tokens') ? (
+              <div className={tab === 'tokens' ? '' : 'hidden'}>
+                <WorkTokenSettings
+                  onDirtyChange={(value) =>
+                    setChildDirty((current) =>
+                      current.tokens === value ? current : { ...current, tokens: value },
+                    )
+                  }
+                />
+              </div>
+            ) : null}
 
             {tab === 'audit' ? <AuthzAuditSettings /> : null}
 
-            {tab === 'mcp' ? <McpSettings busy={busy} run={run} /> : null}
+            {visitedTabs.has('mcp') ? (
+              <div className={tab === 'mcp' ? '' : 'hidden'}>
+                <McpSettings
+                  busy={busy}
+                  run={run}
+                  onDirtyChange={(value) =>
+                    setChildDirty((current) =>
+                      current.mcp === value ? current : { ...current, mcp: value },
+                    )
+                  }
+                />
+              </div>
+            ) : null}
 
             {tab === 'sandbox' ? (
               <section className="flex flex-col gap-3">

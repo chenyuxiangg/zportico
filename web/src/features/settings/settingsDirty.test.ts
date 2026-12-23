@@ -189,4 +189,12 @@ describe('providerDraftDirty', () => {
       isDirty({ vendorsDirty: false, agentDirty: false, providerDirty: true }),
     ).toBe(true)
   })
+
+  it('子组件草稿（Web 搜索 / MCP / 工作令牌）也计入整体脏', () => {
+    const clean = { vendorsDirty: false, agentDirty: false, providerDirty: false }
+    expect(isDirty({ ...clean, searchDirty: true })).toBe(true)
+    expect(isDirty({ ...clean, mcpDirty: true })).toBe(true)
+    expect(isDirty({ ...clean, tokensDirty: true })).toBe(true)
+    expect(isDirty({ ...clean, searchDirty: false })).toBe(false)
+  })
 })

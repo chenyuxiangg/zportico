@@ -173,6 +173,17 @@ export function isDirty(parts: {
   vendorsDirty: boolean
   agentDirty: boolean
   providerDirty: boolean
+  /** 子组件草稿：Web 搜索 / MCP / 工作令牌。 */
+  searchDirty?: boolean
+  mcpDirty?: boolean
+  tokensDirty?: boolean
 }): boolean {
-  return parts.vendorsDirty || parts.agentDirty || parts.providerDirty
+  return (
+    parts.vendorsDirty ||
+    parts.agentDirty ||
+    parts.providerDirty ||
+    parts.searchDirty === true ||
+    parts.mcpDirty === true ||
+    parts.tokensDirty === true
+  )
 }
