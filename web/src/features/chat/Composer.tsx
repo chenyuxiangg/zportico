@@ -160,7 +160,8 @@ export function Composer({
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
           onDrop={handleDrop}
-          className={`flex flex-col rounded-[18px] border bg-surface shadow-[0_1px_2px_rgba(0,0,0,0.04),0_8px_24px_rgba(0,0,0,0.06)] transition-[border-color,box-shadow] focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/15 ${
+          data-testid="composer-card"
+          className={`ade-composer flex flex-col rounded-[18px] border bg-surface shadow-[0_1px_2px_rgba(0,0,0,0.04),0_8px_24px_rgba(0,0,0,0.06)] transition-[border-color,box-shadow] ${
             dragging ? 'border-accent ring-2 ring-accent/15' : 'border-line-strong'
           }`}
         >
