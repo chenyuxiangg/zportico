@@ -106,8 +106,12 @@ class Kernel:
             ORDER_HARNESS_SOURCE,
             ORDER_IDENTITY,
             ORDER_PERSONA,
+            ORDER_PORTICO_DEV,
             ORDER_WEB_SURFACE,
+            PORTICO_DEV_CONTEXT,
             behavior_rule_applies,
+            build_persona_block,
+            is_portico_workspace,
         )
 
         registry = self.system_prompt
@@ -117,11 +121,7 @@ class Kernel:
         registry.section(
             name="deployment:persona-prefix",
             order=ORDER_PERSONA,
-            text=lambda _ctx: (
-                "You are Portico, a code agent working in a web development environment. "
-                f"Today is {_dt.datetime.now().strftime('%Y-%m-%d')}. Help the user complete code tasks "
-                "with controlled tools, verify changes, and keep the user informed about approvals and risky actions."
-            ),
+            text=build_persona_block().text,
             source="portico.prompt",
         )
         for rule in BEHAVIOR_RULES:
@@ -138,7 +138,7 @@ class Kernel:
         registry.section(
             name="harness:source",
             order=ORDER_HARNESS_SOURCE,
-            text="Runtime paths and workspace policy are supplied in the current runtime context below.",
+            text="Runtime paths and workspace policy are supplied in this request's runtime context.",
             source="portico.prompt",
         )
         registry.section(
@@ -146,6 +146,13 @@ class Kernel:
             order=ORDER_WEB_SURFACE,
             text="The current surface is a web chat UI; use tools and report results in concise Markdown.",
             source="portico.prompt",
+        )
+        registry.section(
+            name="portico:web-dev",
+            order=ORDER_PORTICO_DEV,
+            text=PORTICO_DEV_CONTEXT,
+            source="portico.prompt",
+            when=lambda ctx: is_portico_workspace(ctx.get("workspace")),
         )
         registry.variable("workspace", lambda ctx: ctx.get("workspace"))
         registry.variable("provider", lambda ctx: ctx.get("provider"))

@@ -50,7 +50,7 @@ def test_sections_have_dsh_style_order_and_names():
     names = [block.name for block in blocks]
     assert names[0] == "harness:identity"
     assert names[1] == "deployment:persona-prefix"
-    assert "task:planning" in names
+    assert "behavior:task-tree" in names
     assert "tool:read" in names and "tool:edit" in names
     orders = [(block.order, block.name) for block in blocks]
     assert orders == sorted(orders)
@@ -89,18 +89,24 @@ def test_behavior_fragments_follow_tool_set():
     blocks = build_system_blocks(workspace=None, tools=["read"])
     names = [b.name for b in blocks]
     assert "agent:behavior" in names
+    assert "behavior:deliverables" not in names
     assert "behavior:task-tree" not in names
     assert "behavior:present" not in names
     assert "behavior:jobs" not in names
 
     blocks = build_system_blocks(
-        workspace=None, tools=["read", "todo_write", "present", "job_start", "job_output"]
+        workspace=None,
+        tools=["read", "todo_write", "present", "job_start", "job_output", "job_kill"],
     )
     names = [b.name for b in blocks]
     assert "behavior:task-tree" in names
     assert "behavior:present" in names
     assert "behavior:jobs" in names
     assert "behavior:goals" not in names
+    deliverables = next(b for b in blocks if b.name == "behavior:deliverables")
+    assert "Markdown" in deliverables.text
+    present = next(b for b in blocks if b.name == "behavior:present")
+    assert "present" in present.text
 
 
 def test_behavior_does_not_name_missing_tools():
@@ -108,12 +114,6 @@ def test_behavior_does_not_name_missing_tools():
     text = "\n".join(b.text for b in build_system_blocks(tools=tools))
     for name in ("todo_write", "present", "create_goal", "update_goal", "subagent", "workflow"):
         assert name not in text
-
-
-def test_task_planning_requires_todo_write_or_unknown_tools():
-    assert "task:planning" not in [b.name for b in build_system_blocks(tools=["read"])]
-    assert "task:planning" in [b.name for b in build_system_blocks(tools=["todo_write"])]
-    assert "task:planning" in [b.name for b in build_system_blocks(tools=None)]
 
 
 def test_runtime_context_only_lists_available_approval_tools(tmp_path: Path):
@@ -168,10 +168,38 @@ def test_no_instruction_file_adds_no_instruction_item(tmp_path: Path):
     assert all("Instructions from:" not in item.text() for item in plan.context_items)
 
 
-def test_now_is_used():
-    blocks = build_system_blocks(workspace=None, now=dt.datetime(2026, 12, 10))
-    persona = next(b for b in blocks if b.name == "deployment:persona-prefix")
-    assert "2026-12-10" in persona.text
+def test_now_is_used_in_runtime_context(tmp_path: Path):
+    plan = build_prompt_plan(
+        workspace=tmp_path, tools=["read"], now=dt.datetime(2026, 12, 10)
+    )
+    assert "2026-12-10" in plan.context_items[0].text()
+    persona = next(
+        b for b in plan.system_blocks if b.name == "deployment:persona-prefix"
+    )
+    assert "Today" not in persona.text
+
+
+def test_portico_dev_section_only_for_portico_checkout(tmp_path: Path):
+    repo = tmp_path / "repo"
+    (repo / "src" / "portico").mkdir(parents=True)
+    (repo / "src" / "portico" / "version.py").write_text('__version__ = "0.0.0"\n')
+    names = [b.name for b in build_system_blocks(workspace=repo, tools=["read"])]
+    assert "portico:web-dev" in names
+    other = tmp_path / "other"
+    other.mkdir()
+    assert "portico:web-dev" not in [
+        b.name for b in build_system_blocks(workspace=other, tools=["read"])
+    ]
+
+
+def test_runtime_context_marks_git_worktree(tmp_path: Path):
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    (worktree / ".git").write_text("gitdir: /tmp/repo/.git/worktrees/wt\n")
+    item = build_runtime_context(worktree, tools=["read"])
+    assert item is not None
+    assert "git worktree" in item.text()
+    assert "git rev-parse --show-toplevel" in item.text()
 
 
 # ---------- api.v1 装配 ----------

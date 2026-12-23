@@ -590,7 +590,12 @@ class Plugin(PluginBase):
             return None
         if not catalog:
             return None
-        text = "以下技能可用（按需用 skill 工具加载正文，不要凭空假设内容）：\n" + catalog
+        text = (
+            "以下技能可用。用户点名技能，或任务明显匹配一个/多个技能时，先用 skill 工具"
+            "加载全部相关技能的正文，再行动；目录只是摘要，不要按摘要直接行动，也不要凭空"
+            "假设内容：\n"
+            + catalog
+        )
         return req.with_system_block("skills", text, order=50, source="portico.skills")
 
     async def teardown(self) -> None:

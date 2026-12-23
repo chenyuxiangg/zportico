@@ -270,6 +270,7 @@ async def test_workspace_skill_injected_into_system_prompt(client):
     req = harness.fake_llm.requests[0]  # type: ignore[attr-defined]
     blocks = {block.name: block.text for block in req.system_blocks}
     assert "skills" in blocks
+    assert "目录只是摘要" in blocks["skills"]
     assert "demo-skill: 演示用技能" in blocks["skills"]
     assert "fake-bundled: 自带技能" in blocks["skills"]
 

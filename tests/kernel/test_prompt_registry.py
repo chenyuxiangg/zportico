@@ -102,3 +102,28 @@ def test_kernel_default_behavior_sections_respect_tool_set():
         for b in kernel.system_prompt.assemble(tools=[ToolDef(name="todo_write")]).sections
     }
     assert "behavior:task-tree" in names
+
+
+def test_kernel_dev_section_follows_workspace(tmp_path):
+    from portico.kernel.config import KernelConfig
+    from portico.kernel.kernel import Kernel
+
+    repo = tmp_path / "repo"
+    (repo / "src" / "portico").mkdir(parents=True)
+    (repo / "src" / "portico" / "version.py").write_text('__version__ = "0.0.0"\n')
+    kernel = Kernel(KernelConfig())
+    names = {
+        b.name
+        for b in kernel.system_prompt.assemble(
+            tools=[ToolDef(name="read")], context={"workspace": str(repo)}
+        ).sections
+    }
+    assert "portico:web-dev" in names
+
+    names = {
+        b.name
+        for b in kernel.system_prompt.assemble(
+            tools=[ToolDef(name="read")], context={"workspace": str(tmp_path / "other")}
+        ).sections
+    }
+    assert "portico:web-dev" not in names
