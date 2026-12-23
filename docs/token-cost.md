@@ -129,6 +129,9 @@ goal 通过 `create_goal` 创建（只允许在用户直接发起的轮次里）
 
 ## 4. 定价与币种：让界面显示 ¥
 
+> 价目表的来源、公式、缺价兜底与改价规则见 `docs/usage-cost-plan.md`（方案稿）。
+> 本节只说明**怎么配置**。
+
 `plugins.meter.sqlite.config`：
 
 ```yaml
