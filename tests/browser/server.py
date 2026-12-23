@@ -148,6 +148,43 @@ class E2EFakeLLM(FakeLLMProvider):
             )
             yield StreamEvent(type="end", finish_reason="tool_calls")
             return
+        if "longquestion" in prompt and not has_tool_result:
+            # 手机端长提问：1200+ 字符、300 字符无空格串、多行、两个 80+ 字符选项。
+            # 用来验证抽屉不把输入框顶出视口、问题可折叠、长选项可换行。
+            long_token = "https://example.com/" + "z" * 300
+            body = (
+                "请确认这条长提问在手机窄屏下的排版与交互，并选择一个方案。\n"
+                + (
+                    "这是一段用于验证长提问折叠与抽屉内部滚动行为的说明文字，"
+                    "需要确认它不会把输入框和回答按钮顶出视口。"
+                )
+                * 18
+                + "\n\n无空格长串（300 字符）："
+                + long_token
+                + "\n\n"
+                + "第二段继续补充上下文，确认展开与收起之后仍然可以正常回答。" * 12
+                + "\n请选择下面的方案，或直接输入你的答复。"
+            )
+            yield StreamEvent(
+                type="tool_call.done",
+                call_id=_call_id("longquestion"),
+                name="ask_user",
+                arguments={
+                    "question": body,
+                    "options": [
+                        "方案一：优先保证抽屉不遮挡输入框与回答按钮，问题默认折叠成四行，"
+                        "展开后在抽屉内部滚动，长选项按可用宽度折行。"
+                        "如果内容仍然过长，用户应能在抽屉内滚动查看完整问题与所有选项。",
+                        "方案二：保持问题全文可见但限制抽屉最大高度，同时让输入行保持可点，"
+                        "选项按钮不能被最长的那个撑宽。"
+                        "窄屏下允许选项分多行显示，但不能截断到看不清完整含义，"
+                        "同时保留足够的点击高度与间距。",
+                    ],
+                },
+                raw={"requires_approval": False},
+            )
+            yield StreamEvent(type="end", finish_reason="tool_calls")
+            return
         if "approval" in prompt and not has_tool_result:
             yield StreamEvent(
                 type="tool_call.done",
