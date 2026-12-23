@@ -7,12 +7,15 @@ import { Modal } from '../../components/Modal'
 import { WorkTokenCredentialDialog } from './WorkTokenCredentialDialog'
 import { WorkTokenFormBody } from './WorkTokenForm'
 import {
+  defaultToolsAllow,
   emptyForm,
   formToGrants,
   fromLocalInput,
   grantsToForm,
   hasBlockingIssue,
+  isUntouchedDefault,
   summarizeForm,
+  syncDefaultTools,
   toLocalInput,
   validateForm,
   type WorkTokenForm,
@@ -82,9 +85,22 @@ type Draft = {
   id: string | null
   form: WorkTokenForm
   version: number | null
+  /**
+   * 新建草稿打开时的默认工具集合；只用于判断用户是否动过勾选。
+   * 编辑已有令牌时没有默认值，留空数组。
+   */
+  openingTools: string[]
 }
 
-const blankDraft = (): Draft => ({ id: null, form: emptyForm(), version: null })
+const blankDraft = (options: WorkTokenOptions | null): Draft => {
+  const toolsAllow = defaultToolsAllow(options)
+  return {
+    id: null,
+    form: { ...emptyForm(), toolsAllow },
+    version: null,
+    openingTools: toolsAllow,
+  }
+}
 
 function draftFrom(token: WorkTokenDetail): Draft {
   return {
@@ -97,6 +113,7 @@ function draftFrom(token: WorkTokenDetail): Draft {
       expiresAt: toLocalInput(token.expires_at),
     },
     version: token.version,
+    openingTools: [],
   }
 }
 
@@ -152,10 +169,30 @@ export function WorkTokenSettings({ onDirtyChange }: { onDirtyChange?: (dirty: b
     }
   }, [])
 
+  useEffect(() => {
+    if (!options) return
+    // options 可能比草稿晚到：新建草稿此时还是兜底工具集，需要切到服务端
+    // 工具表。只有用户没动过勾选时才切；手动改过（含点模板）一律保留。
+    // 编辑已有令牌（id 非空）绝不补默认，旧 grants 原样保留。
+    setDraft((prev) => {
+      if (!prev || prev.id !== null) return prev
+      const nextDefault = defaultToolsAllow(options)
+      const nextTools = syncDefaultTools(prev.form.toolsAllow, prev.openingTools, nextDefault)
+      const toolsChanged = !isUntouchedDefault(prev.form.toolsAllow, nextTools)
+      const defaultChanged = !isUntouchedDefault(prev.openingTools, nextDefault)
+      if (!toolsChanged && !defaultChanged) return prev
+      return {
+        ...prev,
+        form: toolsChanged ? { ...prev.form, toolsAllow: nextTools } : prev.form,
+        openingTools: nextDefault,
+      }
+    })
+  }, [options])
+
   const openNew = () => {
     setError(null)
     setNotice(null)
-    setDraft(blankDraft())
+    setDraft(blankDraft(options))
   }
 
   const openEdit = async (id: string) => {
