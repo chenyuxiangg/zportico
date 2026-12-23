@@ -396,6 +396,7 @@ def main(argv: list[str] | None = None) -> None:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>{TITLE} · ZPortico</title>
 <style>{STYLE}
   /* ===== 本文档新增：三级标题编号 / 标签段 / 语言标记 ===== */
