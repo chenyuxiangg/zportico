@@ -17,6 +17,11 @@ interface ToolCallCardProps {
   pendingQuestion?: PendingQuestion | null
   /** 正在提交决定，按钮置灰。 */
   deciding?: boolean
+  /**
+   * 手机端由底部待处理抽屉接管按钮：消息流里的卡片只保留详情，
+   * 避免同一决定出现两套按钮（也避免两个同名 accessible name 撞车）。
+   */
+  hideActions?: boolean
 }
 
 /** 一条待回答的问题：渲染成「问题 + 候选项 + 自由输入」。 */
@@ -86,6 +91,7 @@ export function ToolCallCard({
   onAnswer,
   pendingQuestion,
   deciding,
+  hideActions = false,
 }: ToolCallCardProps) {
   const [open, setOpen] = useState(false)
   const [diffOpen, setDiffOpen] = useState(false)
@@ -132,29 +138,29 @@ export function ToolCallCard({
         className="ade-tool-line w-full text-left hover:bg-surface-2"
       >
         <span
-          className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[5px] bg-accent-soft text-[10px] text-accent"
+          className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[5px] bg-accent-soft text-11 text-accent"
           aria-hidden="true"
         >
           {tool.name === 'bash' ? '$_' : tool.name === 'write' || tool.name === 'edit' ? '✎' : '▤'}
         </span>
         <span className="shrink-0 font-medium text-ink">{tool.name || '工具调用'}</span>
-        {summary ? <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-3">{summary}</span> : <span className="flex-1" />}
+        {summary ? <span className="min-w-0 flex-1 truncate font-mono text-12 text-ink-3">{summary}</span> : <span className="flex-1" />}
         {added !== null ? (
-          <span className="tnum shrink-0 text-[11px] text-ok">+{added}</span>
+          <span className="tnum shrink-0 text-12 text-ok">+{added}</span>
         ) : null}
         {removed !== null ? (
-          <span className="tnum shrink-0 text-[11px] text-bad">−{removed}</span>
+          <span className="tnum shrink-0 text-12 text-bad">−{removed}</span>
         ) : null}
         {exitCode !== null ? (
-          <span className={`tnum shrink-0 text-[11px] ${exitCode === 0 ? 'text-ok' : 'text-bad'}`}>
+          <span className={`tnum shrink-0 text-12 ${exitCode === 0 ? 'text-ok' : 'text-bad'}`}>
             exit {exitCode}
           </span>
         ) : null}
         {durationMs !== null ? (
-          <span className="tnum shrink-0 text-[11px] text-ink-3">{(durationMs / 1000).toFixed(1)}s</span>
+          <span className="tnum shrink-0 text-12 text-ink-3">{(durationMs / 1000).toFixed(1)}s</span>
         ) : null}
         <span
-          className={`shrink-0 text-[11px] ${statusTone(tool)}`}
+          className={`shrink-0 text-12 ${statusTone(tool)}`}
           title={tool.error?.code ?? undefined}
         >
           {statusText(tool)}
@@ -164,18 +170,18 @@ export function ToolCallCard({
 
       {present?.path ? (
         <div className="flex items-start gap-2 border-t border-line bg-surface-2 px-3 py-2">
-          <span className="mt-0.5 shrink-0 rounded-[5px] bg-accent-soft px-1.5 py-0.5 text-[10px] text-accent">
+          <span className="mt-0.5 shrink-0 rounded-[5px] bg-accent-soft px-1.5 py-0.5 text-11 text-accent">
             交付
           </span>
           <div className="min-w-0 flex-1">
             <p className="truncate text-13 font-medium text-ink">{present.title || present.path}</p>
-            <p className="truncate font-mono text-[11px] text-ink-3">{present.path}</p>
-            {present.description ? <p className="text-[11.5px] text-ink-2">{present.description}</p> : null}
+            <p className="truncate font-mono text-12 text-ink-3">{present.path}</p>
+            {present.description ? <p className="text-12 text-ink-2">{present.description}</p> : null}
           </div>
           {sessionId ? (
             <a
               href={`/api/v1/sessions/${encodeURIComponent(sessionId)}/download?path=${encodeURIComponent(present.path)}`}
-              className="shrink-0 rounded-[6px] border border-line-strong px-2 py-1 text-[11.5px] text-ink-2 hover:bg-surface"
+              className="shrink-0 rounded-[6px] border border-line-strong px-2 py-1 text-12 text-ink-2 hover:bg-surface"
             >
               打开/下载
             </a>
@@ -187,16 +193,16 @@ export function ToolCallCard({
         <div className="border-t border-line">
           {tool.arguments ? (
             <div className="border-b border-line px-3 py-2">
-              <p className="mb-1 text-[11px] text-ink-3">参数</p>
+              <p className="mb-1 text-12 text-ink-3">参数</p>
               <pre className="ade-diff text-ink-2">{prettyArguments(tool.arguments)}</pre>
             </div>
           ) : null}
           {diff ? (
             <div className="border-b border-line px-3 py-2">
               <div className="mb-1 flex items-center gap-2">
-                <p className="text-[11px] text-ink-3">改动</p>
+                <p className="text-12 text-ink-3">改动</p>
                 {filePath ? (
-                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-3">
+                  <span className="min-w-0 flex-1 truncate font-mono text-12 text-ink-3">
                     {filePath}
                   </span>
                 ) : (
@@ -205,7 +211,7 @@ export function ToolCallCard({
                 <button
                   type="button"
                   onClick={() => setDiffOpen(true)}
-                  className="shrink-0 rounded-[6px] border border-line-strong px-2 py-0.5 text-[11px] text-ink-2 hover:bg-surface-2"
+                  className="shrink-0 rounded-[6px] border border-line-strong px-2 py-0.5 text-12 text-ink-2 hover:bg-surface-2"
                 >
                   Diff 视图
                 </button>
@@ -235,14 +241,14 @@ export function ToolCallCard({
           ) : null}
           {outputText ? (
             <div className="px-3 py-2">
-              <p className="mb-1 text-[11px] text-ink-3">输出</p>
+              <p className="mb-1 text-12 text-ink-3">输出</p>
               <pre className="ade-diff max-h-72 overflow-auto text-ink-2">{outputText}</pre>
             </div>
           ) : null}
         </div>
       ) : null}
 
-      {asking ? (
+      {asking && !hideActions ? (
         <div className="border-t border-line bg-surface-2 px-3 py-2.5">
           <p className="mb-1 flex min-w-0 items-center gap-1.5 text-13 font-medium text-ink">
             <span className="shrink-0 text-warn" aria-hidden="true">
@@ -250,7 +256,7 @@ export function ToolCallCard({
             </span>
             <span className="min-w-0 truncate">等你回答</span>
           </p>
-          <p className="mb-2 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-ink">
+          <p className="mb-2 whitespace-pre-wrap break-words text-13 leading-relaxed text-ink">
             {question?.question || '（模型想问你一件事）'}
           </p>
           {options.length > 0 ? (
@@ -290,7 +296,7 @@ export function ToolCallCard({
         </div>
       ) : null}
 
-      {awaiting ? (
+      {awaiting && !hideActions ? (
         <div className="border-t border-line bg-surface-2 px-3 py-2.5">
           <p className="mb-1 flex min-w-0 items-center gap-1.5 text-13 font-medium text-ink">
             <span className="shrink-0 text-warn" aria-hidden="true">
@@ -299,7 +305,7 @@ export function ToolCallCard({
             <span className="min-w-0 truncate">待确认 · {tool.name}</span>
           </p>
           {summary ? (
-            <pre className="mb-2 whitespace-pre-wrap break-all rounded-[7px] border border-line bg-surface px-2 py-1.5 font-mono text-[11.5px] text-ink-2">
+            <pre className="mb-2 whitespace-pre-wrap break-all rounded-[7px] border border-line bg-surface px-2 py-1.5 font-mono text-12 text-ink-2">
               {tool.name === 'bash' ? summary : `修改 ${summary}`}
             </pre>
           ) : null}

@@ -93,12 +93,12 @@ export function TurnRail({ turns, activeTurnId, onJumpTurn }: TurnRailProps) {
         >
           <div className="flex items-baseline justify-between gap-2">
             <span className="tnum text-13 font-medium text-ink">第 {hovered.index} 轮</span>
-            <span className="tnum text-[11px] text-ink-3">{formatTime(hovered.createdAt)}</span>
+            <span className="tnum text-12 text-ink-3">{formatTime(hovered.createdAt)}</span>
           </div>
           <p className="mt-0.5 line-clamp-2 text-13 leading-relaxed text-ink-2">
             {hovered.firstUserText || '（无文本）'}
           </p>
-          <p className="mt-0.5 text-[11px] text-ink-3">
+          <p className="mt-0.5 text-12 text-ink-3">
             {hovered.live ? '正在生成' : turnStatusLabel(hovered.status)}
           </p>
         </div>

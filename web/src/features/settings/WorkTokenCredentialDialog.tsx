@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 
 import { api } from '../../api/client'
 import { Button } from '../../components/Button'
+import { Modal } from '../../components/Modal'
 
 const INPUT =
   'h-8 w-full rounded-[length:var(--radius-control)] border border-line-strong bg-surface px-2 text-13 text-ink placeholder:text-ink-3 focus:outline-none'
@@ -64,13 +65,6 @@ export function WorkTokenCredentialDialog({
   const [error, setError] = useState<string | null>(null)
 
   const kinds = KINDS[platform]
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
 
   const pickPlatform = (next: CredentialPlatform) => {
     setPlatform(next)
@@ -128,120 +122,120 @@ export function WorkTokenCredentialDialog({
   }
 
   return (
-    <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/30 p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-label="添加凭证"
+    <Modal
+      ariaLabel="添加凭证"
+      onClose={onClose}
+      busy={busy}
+      closeOnBackdrop={false}
+      overlayClassName="fixed inset-0 z-[60] flex items-center justify-center bg-black/30 p-4"
+      className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface shadow-[var(--shadow-pop)]"
     >
-      <div className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface shadow-[var(--shadow-pop)]">
-        <div className="flex items-center justify-between border-b border-line px-4 py-3">
-          <h3 className="text-15 font-semibold text-ink">
-            {preset ? '替换凭证值' : '添加凭证'}
-          </h3>
-          <button type="button" className="text-13 text-ink-3 hover:text-ink" onClick={onClose}>
-            关闭
-          </button>
-        </div>
-
-        <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
-          <div className="flex flex-col gap-1.5">
-            <span className="text-13 text-ink-2">平台</span>
-            <div className="flex flex-wrap gap-1.5">
-              {PLATFORMS.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  aria-pressed={platform === item.id}
-                  className={`rounded-full border px-3 py-1 text-13 ${
-                    platform === item.id
-                      ? 'border-accent bg-accent-soft text-ink'
-                      : 'border-line text-ink-2 hover:bg-surface-2'
-                  }`}
-                  onClick={() => pickPlatform(item.id)}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-            <p className="text-13 text-ink-3">
-              {PLATFORMS.find((item) => item.id === platform)?.hint}
-            </p>
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <span className="text-13 text-ink-2">认证方式</span>
-            <div className="grid gap-2 sm:grid-cols-2">
-              {kinds.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  aria-pressed={kind === item.id}
-                  className={`flex flex-col items-start gap-0.5 rounded-[length:var(--radius-control)] border px-3 py-2 text-left ${
-                    kind === item.id
-                      ? 'border-accent bg-accent-soft'
-                      : 'border-line hover:bg-surface-2'
-                  }`}
-                  onClick={() => pickKind(item.id)}
-                >
-                  <span className="text-13 font-medium text-ink">{item.label}</span>
-                  <span className="text-13 text-ink-3">{item.note}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <label className="flex flex-col gap-1 text-13 text-ink-2">
-            凭证名
-            <input
-              className={`${INPUT} font-mono`}
-              value={name}
-              spellCheck={false}
-              onChange={(event) => setName(event.target.value)}
-            />
-            <span className="text-13 text-ink-3">
-              令牌里只保存这个名字，值不会进 grants。
-            </span>
-          </label>
-
-          <label className="flex flex-col gap-1 text-13 text-ink-2">
-            {kind === 'ssh' ? 'SSH 私钥内容' : '密钥值'}
-            <textarea
-              className="min-h-[96px] w-full rounded-[length:var(--radius-control)] border border-line-strong bg-surface px-2 py-1.5 font-mono text-13 text-ink placeholder:text-ink-3 focus:outline-none"
-              spellCheck={false}
-              autoComplete="off"
-              placeholder={kind === 'ssh' ? '-----BEGIN OPENSSH PRIVATE KEY-----' : '粘贴密钥'}
-              value={value}
-              onChange={(event) => setValue(event.target.value)}
-            />
-            <span className="text-13 text-ink-3">
-              写入 data/secrets.yaml（0600）；保存后不再回显，换值请重新粘贴。
-            </span>
-          </label>
-
-          <p className="text-13 text-ink-3">
-            保存后会登记到本部署的凭证表，令牌可以直接引用；若部署方配置了
-            <span className="font-mono"> grantable_secrets </span>
-            白名单，仍以白名单为上限。
-          </p>
-          {error ? <p className="text-13 text-bad">{error}</p> : null}
-        </div>
-
-        <div className="flex items-center justify-end gap-2 border-t border-line px-4 py-3">
-          <Button type="button" variant="ghost" onClick={onClose}>
-            取消
-          </Button>
-          <Button
-            type="button"
-            variant="primary"
-            disabled={busy || !name.trim() || !value.trim()}
-            onClick={() => void save()}
-          >
-            {busy ? '保存中…' : preset ? '替换并引用' : '保存并引用'}
-          </Button>
-        </div>
+      <div className="flex items-center justify-between border-b border-line px-4 py-3">
+        <h3 className="text-15 font-semibold text-ink">
+          {preset ? '替换凭证值' : '添加凭证'}
+        </h3>
+        <button type="button" className="text-13 text-ink-3 hover:text-ink" onClick={onClose}>
+          关闭
+        </button>
       </div>
-    </div>
+
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
+        <div className="flex flex-col gap-1.5">
+          <span className="text-13 text-ink-2">平台</span>
+          <div className="flex flex-wrap gap-1.5">
+            {PLATFORMS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                aria-pressed={platform === item.id}
+                className={`rounded-full border px-3 py-1 text-13 ${
+                  platform === item.id
+                    ? 'border-accent bg-accent-soft text-ink'
+                    : 'border-line text-ink-2 hover:bg-surface-2'
+                }`}
+                onClick={() => pickPlatform(item.id)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+          <p className="text-13 text-ink-3">
+            {PLATFORMS.find((item) => item.id === platform)?.hint}
+          </p>
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <span className="text-13 text-ink-2">认证方式</span>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {kinds.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                aria-pressed={kind === item.id}
+                className={`flex flex-col items-start gap-0.5 rounded-[length:var(--radius-control)] border px-3 py-2 text-left ${
+                  kind === item.id
+                    ? 'border-accent bg-accent-soft'
+                    : 'border-line hover:bg-surface-2'
+                }`}
+                onClick={() => pickKind(item.id)}
+              >
+                <span className="text-13 font-medium text-ink">{item.label}</span>
+                <span className="text-13 text-ink-3">{item.note}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <label className="flex flex-col gap-1 text-13 text-ink-2">
+          凭证名
+          <input
+            className={`${INPUT} font-mono`}
+            value={name}
+            spellCheck={false}
+            onChange={(event) => setName(event.target.value)}
+          />
+          <span className="text-13 text-ink-3">
+            令牌里只保存这个名字，值不会进 grants。
+          </span>
+        </label>
+
+        <label className="flex flex-col gap-1 text-13 text-ink-2">
+          {kind === 'ssh' ? 'SSH 私钥内容' : '密钥值'}
+          <textarea
+            className="min-h-[96px] w-full rounded-[length:var(--radius-control)] border border-line-strong bg-surface px-2 py-1.5 font-mono text-13 text-ink placeholder:text-ink-3 focus:outline-none"
+            spellCheck={false}
+            autoComplete="off"
+            placeholder={kind === 'ssh' ? '-----BEGIN OPENSSH PRIVATE KEY-----' : '粘贴密钥'}
+            value={value}
+            onChange={(event) => setValue(event.target.value)}
+          />
+          <span className="text-13 text-ink-3">
+            写入 data/secrets.yaml（0600）；保存后不再回显，换值请重新粘贴。
+          </span>
+        </label>
+
+        <p className="text-13 text-ink-3">
+          保存后会登记到本部署的凭证表，令牌可以直接引用；若部署方配置了
+          <span className="font-mono"> grantable_secrets </span>
+          白名单，仍以白名单为上限。
+        </p>
+        {error ? <p className="text-13 text-bad">{error}</p> : null}
+      </div>
+
+      <div className="flex items-center justify-end gap-2 border-t border-line px-4 py-3">
+        <Button type="button" variant="ghost" onClick={onClose}>
+          取消
+        </Button>
+        <Button
+          type="button"
+          variant="primary"
+          disabled={busy || !name.trim() || !value.trim()}
+          onClick={() => void save()}
+        >
+          {busy ? '保存中…' : preset ? '替换并引用' : '保存并引用'}
+        </Button>
+      </div>
+    </Modal>
   )
 }
 

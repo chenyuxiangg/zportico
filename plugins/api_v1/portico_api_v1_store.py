@@ -33,6 +33,10 @@ ROLES = ("system", "user", "assistant", "tool")
 #: 轨迹页按类型过滤看不到它们；同步通道照常按 stream_seq 推给客户端。
 STATE_TURN = "state"
 
+#: 会改变派生历史的状态事件：除了同步流，还必须写进 `session_log_events`。
+#: 目前只有回溯一轮（`turn.rewound`）——它把旧轮从模型历史里剔除。
+_DERIVATION_STATE_EVENTS = frozenset({"turn.rewound"})
+
 LOGGER = logging.getLogger("portico.api_v1.store")
 
 
@@ -57,6 +61,16 @@ def decode_cursor(cursor: str) -> tuple[str, str]:
         return str(data["t"]), str(data["i"])
     except (ValueError, KeyError, TypeError, binascii.Error, UnicodeDecodeError) as exc:
         raise InvalidRequest(f"游标非法：{cursor}") from exc
+
+
+def _like_contains(text: str) -> str:
+    """把用户输入包成 SQL LIKE 的「包含」模式，并转义通配符。
+
+    搜索框里的 `%` / `_` 是普通字符，不是通配符：不转义的话搜 `%` 会命中
+    全部会话，搜 `_` 会命中任意单字符。
+    """
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 
 def _session_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -281,18 +295,34 @@ class SessionStore:
         return _session_dict(row) if row is not None else None
 
     def list_sessions(
-        self, *, cursor: str | None = None, limit: int = 20
+        self, *, cursor: str | None = None, limit: int = 20, q: str | None = None
     ) -> tuple[list[dict[str, Any]], str | None]:
-        """按创建时间倒序返回会话（最新在前），游标分页。"""
+        """按创建时间倒序返回会话（最新在前），游标分页。
+
+        给了 `q` 时只返回命中的会话：标题包含，或该会话任意一条消息的
+        正文（`content_json`）包含。去空白后为空视为不传。
+        """
+        query = (q or "").strip()
         sql = (
             "SELECT s.*, (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)"
             " AS message_count FROM sessions s"
         )
         params: list[Any] = []
+        conditions: list[str] = []
         if cursor:
             created_at, ident = decode_cursor(cursor)
-            sql += " WHERE (s.created_at < ? OR (s.created_at = ? AND s.id < ?))"
+            conditions.append("(s.created_at < ? OR (s.created_at = ? AND s.id < ?))")
             params += [created_at, created_at, ident]
+        if query:
+            pattern = _like_contains(query)
+            conditions.append(
+                "(s.title LIKE ? ESCAPE '\\' OR EXISTS ("
+                " SELECT 1 FROM messages m WHERE m.session_id = s.id"
+                " AND m.content_json LIKE ? ESCAPE '\\'))"
+            )
+            params += [pattern, pattern]
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
         sql += " ORDER BY s.created_at DESC, s.id DESC LIMIT ?"
         params.append(limit + 1)
         rows = self._conn.execute(sql, params).fetchall()
@@ -973,10 +1003,23 @@ class SessionStore:
 
         这类事件不属于某轮生成，落在合成轮次 `STATE_TURN`；同步通道一视同仁地
         按 stream_seq 推给客户端，轨迹页因为按类型过滤看不到它们。
+
+        少数状态事件会**改变派生历史**（目前只有 `turn.rewound`：回溯一轮后
+        旧轮消息必须从模型历史里消失）。这类事件除了进同步流，还要写进
+        `session_log_events`（派生的唯一真源），否则重建投影时看不到回溯。
         """
-        return self.append_event(
+        event = self.append_event(
             session_id=session_id, turn_id=STATE_TURN, seq=None, type=type, payload=payload
         )
+        if type in _DERIVATION_STATE_EVENTS:
+            with self.log.lease(session_id, owner=self.log.current_owner):
+                self.log.append(
+                    session_id=session_id,
+                    turn_id=STATE_TURN,
+                    type=type,
+                    payload=payload,
+                )
+        return event
 
     def latest_stream_seq(self, session_id: str) -> int:
         row = self._conn.execute(
@@ -1049,6 +1092,20 @@ class SessionStore:
             (session_id,),
         ).fetchone()
         return row["id"] if row is not None else None
+
+    def turn_was_rewound(self, session_id: str, turn_id: str) -> bool:
+        """这一轮是否已经被 `turn.rewound` 作废过（网络重试的幂等判据）。
+
+        回溯请求成功后网络断了、客户端原样重放同一请求时，`turn_id` 已经不是
+        最后一轮，但日志里留着它的回溯事件；这时应该 no-op 而不是 409。
+        """
+        for event in self.log.events(session_id):
+            if event.get("type") != "turn.rewound":
+                continue
+            payload = event.get("payload")
+            if isinstance(payload, dict) and payload.get("turn_id") == turn_id:
+                return True
+        return False
 
     def history_items(
         self, session_id: str, *, after_seq: int | None = None

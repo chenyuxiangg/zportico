@@ -13,7 +13,11 @@ type ListPage = (
 
 /** 单页 200，后端一次最多返回 200；循环翻页直到没有 next_cursor。 */
 const PAGE_SIZE = 200
-const MAX_PAGES = 200
+/** 50 页 = 1 万条事件；再多就不是「看轨迹」而是拖垮浏览器了。 */
+const MAX_PAGES = 50
+
+/** 达到这个条数说明轨迹被上限截断，界面要明确告知。 */
+export const TRAJECTORY_MAX_EVENTS = PAGE_SIZE * MAX_PAGES
 
 /** 只拉轨迹账本需要的事件，避免把 token 级 SSE 全量读进浏览器。 */
 export const TRAJECTORY_EVENT_TYPES = [

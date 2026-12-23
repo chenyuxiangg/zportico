@@ -238,11 +238,11 @@ export function TurnNav({
         <span className="min-w-0 flex-1 truncate">
           {turn.firstUserText || (turn.live ? '正在生成…' : '（无文本）')}
         </span>
-        <span className={`shrink-0 text-[11px] ${statusTone(turn.status)}`}>
+        <span className={`shrink-0 text-12 ${statusTone(turn.status)}`}>
           {turn.live ? '生成中' : turnStatusLabel(turn.status)}
         </span>
         <span
-          className="tnum w-14 shrink-0 truncate text-right text-[11px] text-ink-3"
+          className="tnum w-14 shrink-0 truncate text-right text-12 text-ink-3"
           title={turn.createdAt}
         >
           {formatTime(turn.createdAt)}
@@ -306,7 +306,7 @@ export function TurnNav({
       </div>
 
       {truncated ? (
-        <p className="shrink-0 border-t border-line bg-surface-2 px-3 py-2 text-[11px] text-ink-3">
+        <p className="shrink-0 border-t border-line bg-surface-2 px-3 py-2 text-12 text-ink-3">
           只列出最近加载的轮次，更早的轮次还没取回。
         </p>
       ) : null}

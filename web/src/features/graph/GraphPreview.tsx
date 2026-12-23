@@ -45,7 +45,7 @@ const TYPE_COLOR: Record<string, string> = {
 export function GraphPreview({ text }: { text: string }) {
   const parsed = useMemo(() => parseGraph(text), [text])
   if (!parsed) {
-    return <div className="border-t border-line bg-surface p-3 text-[11.5px] text-ink-3">JSON 无效，无法预览</div>
+    return <div className="border-t border-line bg-surface p-3 text-12 text-ink-3">JSON 无效，无法预览</div>
   }
   const index = new Map(parsed.nodes.map((node, i) => [node.id, i]))
   const width = Math.max(parsed.nodes.length * (NODE_W + GAP_X) + GAP_X, 320)

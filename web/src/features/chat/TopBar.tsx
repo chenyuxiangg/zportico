@@ -25,6 +25,10 @@ interface TopBarProps {
   onOpenPanel?: () => void
   /** 轮次导航（只在对话视图显示；由 ChatPage 组装，避免把轮次状态塞进顶栏）。 */
   turnNav?: ReactNode
+  /** 跨会话待办入口（PendingCenter）。 */
+  pendingCenter?: ReactNode
+  /** 没有工作区时不显示文件栏开关（否则点了也只看到空面板）。 */
+  panelAvailable?: boolean
 }
 
 const VIEWS: { key: MainView; label: string }[] = [
@@ -79,10 +83,12 @@ export function TopBar({
   mobile = false,
   onOpenPanel,
   turnNav,
+  pendingCenter,
+  panelAvailable = true,
 }: TopBarProps) {
   const branchChip = branch ? (
     <span
-      className="max-w-[42%] shrink-0 truncate rounded-md border border-[color-mix(in_srgb,var(--ade-accent)_22%,transparent)] bg-accent-soft px-1.5 py-0.5 font-mono text-[11px] text-accent"
+      className="max-w-[42%] shrink-0 truncate rounded-md border border-[color-mix(in_srgb,var(--ade-accent)_22%,transparent)] bg-accent-soft px-1.5 py-0.5 font-mono text-12 text-accent"
       title={`worktree 分支 ${branch}`}
     >
       {branch}
@@ -97,33 +103,34 @@ export function TopBar({
           onClick={onToggleSidebar}
           aria-label={sidebarOpen ? '收起会话列表' : '展开会话列表'}
           aria-expanded={sidebarOpen}
-          className="rounded p-1.5 text-ink-3 hover:bg-surface-2 hover:text-ink"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[8px] text-ink-3 hover:bg-surface-2 hover:text-ink md:h-9 md:w-9"
         >
           <MenuIcon />
         </button>
         <h1 className="min-w-0 flex-1 truncate text-15 font-semibold text-ink">{title}</h1>
         {mobile ? null : branchChip}
         {worktreeStatus === 'degraded' ? (
-          <span className="shrink-0 text-[11px] text-warn" title="worktree 创建失败，已降级为目录工作区">
+          <span className="shrink-0 text-12 text-warn" title="worktree 创建失败，已降级为目录工作区">
             目录工作区
           </span>
         ) : null}
         <div className="ml-auto flex shrink-0 items-center gap-2">
           {turnNav}
+          {pendingCenter}
           {mobile ? null : <Tabs view={view} onViewChange={onViewChange} />}
-          {mobile ? (
+          {mobile && panelAvailable ? (
             onOpenPanel ? (
               <button
                 type="button"
                 onClick={onOpenPanel}
                 aria-label="打开文件与 Worktree"
                 title="文件与 Worktree"
-                className="flex h-9 w-9 items-center justify-center rounded-[8px] text-ink-3 hover:bg-surface-2 hover:text-ink"
+                className="flex h-11 w-11 items-center justify-center rounded-[8px] text-ink-3 hover:bg-surface-2 hover:text-ink"
               >
                 <PanelRightOpen className="h-[20px] w-[20px]" strokeWidth={1.5} aria-hidden="true" />
               </button>
             ) : null
-          ) : (
+          ) : !mobile && panelAvailable ? (
             <button
               type="button"
               onClick={onTogglePanel}
@@ -138,14 +145,14 @@ export function TopBar({
                 <PanelRightOpen className="h-[20px] w-[20px]" strokeWidth={1.5} aria-hidden="true" />
               )}
             </button>
-          )}
+          ) : null}
           {onOpenAuthz ? (
             <button
               type="button"
               onClick={onOpenAuthz}
               aria-label="会话授权"
               title="会话授权（工作令牌）"
-              className="flex h-9 w-9 items-center justify-center rounded-[8px] text-ink-3 hover:bg-surface-2 hover:text-ink"
+              className="flex h-11 w-11 items-center justify-center rounded-[8px] text-ink-3 hover:bg-surface-2 hover:text-ink md:h-9 md:w-9"
             >
               <ShieldCheck className="h-[20px] w-[20px]" strokeWidth={1.5} aria-hidden="true" />
             </button>
@@ -155,7 +162,7 @@ export function TopBar({
             onClick={onOpenSettings}
             aria-label="设置"
             title="设置"
-            className="flex h-9 w-9 items-center justify-center rounded-[8px] text-ink-3 hover:bg-surface-2 hover:text-ink"
+            className="flex h-11 w-11 items-center justify-center rounded-[8px] text-ink-3 hover:bg-surface-2 hover:text-ink md:h-9 md:w-9"
           >
             <Settings className="h-[20px] w-[20px]" strokeWidth={1.6} aria-hidden="true" />
           </button>

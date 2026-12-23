@@ -3,14 +3,17 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ApprovalDecision, HumanInput, Message, ToolApproval } from '../../api/types'
 import { formatTime } from '../../lib/format'
 import { Markdown } from '../../components/Markdown'
+import { EmptyState } from './EmptyState'
 import { ErrorBar } from './ErrorBar'
 import { MessageBubble } from './MessageBubble'
 import { isRenderable } from './messageFailure'
 import { ReasoningBlock } from './ReasoningBlock'
 import { ToolCallCard, type PendingQuestion } from './ToolCallCard'
 import { TurnDeliverables } from './TurnDeliverables'
+import { TurnToolSummary } from './TurnToolSummary'
 import { collectTurnFiles } from './turnFiles'
 import { callIdOf, pairToolResults } from './toolItems'
+import { collectToolRuns, type ToolRun } from './toolRuns'
 import { UsageBadge } from './UsageBadge'
 import type { StreamState } from './streamReducer'
 import { useApprovalReveal } from './useApprovalReveal'
@@ -25,7 +28,7 @@ interface MessageListProps {
   pendingUser: string | null
   /** 正在生成的那条助手消息。 */
   stream: StreamState
-  onRetry?: () => void
+  onRetry?: (turnId?: string) => void
   /** 对挂起的工具调用做决定。 */
   onDecideTool?: (callId: string, decision: ApprovalDecision) => void
   /** 正在提交决定。 */
@@ -57,6 +60,20 @@ interface MessageListProps {
   /** 正在取更早的一页。 */
   loadingEarlier?: boolean
   onLoadEarlier?: () => void
+  /** 空状态引导：把示例填进输入框。 */
+  onPickSuggestion?: (text: string) => void
+  onCreateProject?: () => void
+  onOpenSettings?: () => void
+  /** 当前是否至少有一个可用模型。 */
+  modelReady?: boolean
+  /** 最后一轮的 id：只有它允许重新生成 / 编辑重发。 */
+  lastTurnId?: string | null
+  /** 正在生成：隐藏改写动作。 */
+  streaming?: boolean
+  onRegenerate?: (turnId: string) => void
+  onEdit?: (turnId: string, text: string) => void
+  /** 手机端：待处理按钮由底部抽屉接管。 */
+  mobile?: boolean
 }
 
 const TOOL_ACTIVITY: Record<string, string> = {
@@ -122,6 +139,15 @@ export function MessageList({
   hasEarlier = false,
   loadingEarlier = false,
   onLoadEarlier,
+  onPickSuggestion,
+  onCreateProject,
+  onOpenSettings,
+  modelReady = true,
+  lastTurnId = null,
+  streaming = false,
+  onRegenerate,
+  onEdit,
+  mobile = false,
 }: MessageListProps) {
   const startedAtRef = useRef<number | null>(null)
   const [elapsed, setElapsed] = useState(0)
@@ -181,6 +207,7 @@ export function MessageList({
   const empty = messages.length === 0 && !pendingUser && stream.status === 'idle'
   // 调用与结果在库里是两条记录：结果并进调用卡片，单独的结果条目不再重复渲染
   const { outputs, merged } = pairToolResults(messages)
+  const toolRunsByTurn = useMemo(() => collectToolRuns(messages), [messages])
   // 工具调用默认不展示；只有等待确认的调用保留卡片（否则无法批准）。
   // 产出文件改由本轮最后一轮消息后的 TurnDeliverables 统一展示。
   const pending = pendingCallIds ?? new Set<string>()
@@ -245,16 +272,19 @@ export function MessageList({
               earlierRestoreRef.current = { height: scrollRef.current.scrollHeight }
               onLoadEarlier?.()
             }}
-            className="h-7 rounded-[7px] border border-line-strong px-3 text-[11.5px] text-ink-2 hover:bg-surface-2 disabled:opacity-50"
+            className="h-7 rounded-[7px] border border-line-strong px-3 text-12 text-ink-2 hover:bg-surface-2 disabled:opacity-50"
           >
             {loadingEarlier ? '加载中…' : '加载更早的消息'}
           </button>
         </div>
       ) : null}
       {empty ? (
-        <div className="mx-auto mt-16 max-w-md text-center">
-          <p className="text-15 font-medium text-ink">开始一段对话</p>
-        </div>
+        <EmptyState
+          onPickSuggestion={onPickSuggestion ?? (() => {})}
+          onCreateProject={onCreateProject ?? (() => {})}
+          onOpenSettings={onOpenSettings ?? (() => {})}
+          modelReady={modelReady}
+        />
       ) : null}
 
       {visible.map((message, index) => {
@@ -269,7 +299,7 @@ export function MessageList({
             data-turn-id={showTurnLabel ? message.turn_id : undefined}
           >
             {showTurnLabel ? (
-              <div className="flex items-center gap-2 text-[11px] text-ink-3">
+              <div className="flex items-center gap-2 text-12 text-ink-3">
                 <span className="h-px flex-1 bg-line" />
                 <span className="tnum">
                   第 {turnById.get(message.turn_id ?? '')?.index ?? turnNumber(visible, message.turn_id)} 轮 ·{' '}
@@ -290,14 +320,30 @@ export function MessageList({
               onAnswerQuestion={onAnswerQuestion}
               pendingQuestion={questionByCallId.get(callIdOf(message)) ?? null}
               decidingTool={decidingTool}
+              isLastTurn={Boolean(lastTurnId && message.turn_id === lastTurnId)}
+              streaming={streaming}
+              onRegenerate={onRegenerate}
+              onEdit={onEdit}
+              hidePendingActions={mobile}
             />
-            {message.turn_id &&
-            lastVisibleByTurn.get(message.turn_id) === message.id &&
-            (turnFiles.get(message.turn_id)?.length ?? 0) > 0 ? (
-              <TurnDeliverables
-                sessionId={sessionId}
-                files={turnFiles.get(message.turn_id) ?? []}
-              />
+            {message.turn_id && lastVisibleByTurn.get(message.turn_id) === message.id ? (
+              (turnFiles.get(message.turn_id)?.length ?? 0) > 0 ||
+              (toolRunsByTurn.get(message.turn_id)?.length ?? 0) > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  {(turnFiles.get(message.turn_id)?.length ?? 0) > 0 ? (
+                    <TurnDeliverables
+                      sessionId={sessionId}
+                      files={turnFiles.get(message.turn_id) ?? []}
+                    />
+                  ) : null}
+                  <TurnToolSummary
+                    runs={(toolRunsByTurn.get(message.turn_id) ?? []).filter(
+                      (run) => !pending.has(run.callId),
+                    )}
+                    sessionId={sessionId}
+                  />
+                </div>
+              ) : null
             ) : null}
           </div>
         )
@@ -320,6 +366,7 @@ export function MessageList({
           onAnswer={onAnswerQuestion}
           pendingQuestion={questionByCallId.get(approval.call_id) ?? null}
           deciding={decidingTool}
+          hideActions={mobile}
         />
       ))}
 
@@ -349,6 +396,7 @@ export function MessageList({
               options: item.options ?? [],
             }}
             deciding={decidingTool}
+            hideActions={mobile}
           />
         ))}
 
@@ -361,7 +409,7 @@ export function MessageList({
       ) : null}
 
       {stream.status !== 'idle' ? (
-        <div className="flex flex-col gap-1" aria-live="polite" aria-busy={stream.status === 'streaming'}>
+        <div className="flex flex-col gap-1" aria-busy={stream.status === 'streaming'}>
           {stream.reasoning ? <ReasoningBlock content={stream.reasoning} /> : null}
 
           {stream.tools
@@ -375,6 +423,7 @@ export function MessageList({
                 onAnswer={onAnswerQuestion}
                 pendingQuestion={questionByCallId.get(tool.call_id) ?? null}
                 deciding={decidingTool}
+                hideActions={mobile}
               />
             ))}
 
@@ -384,11 +433,34 @@ export function MessageList({
             </div>
           ) : null}
 
+          <TurnToolSummary
+            runs={stream.tools
+              .filter((tool) => !pending.has(tool.call_id))
+              .map<ToolRun>((tool) => ({
+                callId: tool.call_id,
+                name: tool.name,
+                arguments: tool.arguments,
+                output:
+                  tool.output === undefined
+                    ? undefined
+                    : typeof tool.output === 'string'
+                      ? tool.output
+                      : JSON.stringify(tool.output),
+                status: tool.status,
+                meta: tool.meta,
+                error: tool.error,
+              }))}
+            live={stream.status === 'streaming'}
+            sessionId={sessionId}
+            onDecide={onDecideTool}
+            deciding={decidingTool}
+          />
+
           {stream.status === 'streaming' ? (
             <div className="flex items-center gap-2 text-13 text-ink-3" aria-live="polite" aria-busy="true">
               <span className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-line-strong border-t-accent" />
               <span>{activity}</span>
-              <span className="tnum text-[11px] text-ink-3">{formatElapsed(elapsed)}</span>
+              <span className="tnum text-12 text-ink-3">{formatElapsed(elapsed)}</span>
             </div>
           ) : null}
 
@@ -397,7 +469,7 @@ export function MessageList({
               {stream.citations.map((citation, index) => (
                 <li
                   key={`${citation.doc_id}-${index}`}
-                  className="rounded-[7px] bg-surface-2 px-2 py-1 text-[11px] text-ink-2"
+                  className="rounded-[7px] bg-surface-2 px-2 py-1 text-12 text-ink-2"
                 >
                   {citation.heading ? `${citation.title} · ${citation.heading}` : citation.title}
                 </li>
@@ -410,7 +482,7 @@ export function MessageList({
               code={stream.error.code}
               message={stream.error.message}
               retryable={stream.error.retryable}
-              onRetry={onRetry}
+              onRetry={() => onRetry?.(stream.generationId ?? undefined)}
             />
           ) : null}
 

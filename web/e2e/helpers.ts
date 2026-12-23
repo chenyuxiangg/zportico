@@ -33,3 +33,23 @@ export async function send(page: Page, text: string): Promise<void> {
   await composer.fill(text)
   await composer.press('Enter')
 }
+
+/**
+ * 等这一轮真的收尾（服务端 running=false）。
+ *
+ * 连续发消息的用例不能只看「E2E_OK 可见」：上一轮的回复还在屏幕上时，
+ * 下一条会进收件箱排队，循环结束时队列可能还没排空（历史与用量都会少几轮）。
+ */
+export async function waitIdle(page: Page, sessionId: string): Promise<void> {
+  await expect
+    .poll(
+      async () => {
+        const response = await page.request.get(`/api/v1/sessions/${sessionId}/status`)
+        if (!response.ok()) return 'http-error'
+        const status = (await response.json()) as { running?: boolean }
+        return status.running === true ? 'running' : 'idle'
+      },
+      { timeout: 20_000 },
+    )
+    .toBe('idle')
+}

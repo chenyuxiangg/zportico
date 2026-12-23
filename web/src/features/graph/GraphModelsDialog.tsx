@@ -139,11 +139,11 @@ export function GraphModelsDialog({ open, onClose }: GraphModelsDialogProps) {
                 }`}
               >
                 {model.name || model.id}
-                <span className="ml-1 text-[10px] text-ink-3">{model.node_count} 节点</span>
+                <span className="ml-1 text-11 text-ink-3">{model.node_count} 节点</span>
               </button>
             ))}
             {models.length === 0 ? (
-              <p className="px-1 text-[11px] text-ink-3">暂无图模型（可新建或配置 agent.graph_paths）</p>
+              <p className="px-1 text-12 text-ink-3">暂无图模型（可新建或配置 agent.graph_paths）</p>
             ) : null}
           </div>
         </aside>
@@ -172,7 +172,7 @@ export function GraphModelsDialog({ open, onClose }: GraphModelsDialogProps) {
           {error ? (
             <div className="border-b border-line bg-surface-2 px-3 py-1.5 text-12 text-bad">{error}</div>
           ) : null}
-          <div className="flex items-center gap-1 border-b border-line px-2 py-1 text-[11.5px]">
+          <div className="flex items-center gap-1 border-b border-line px-2 py-1 text-12">
             <button
               type="button"
               onClick={() => {
@@ -204,7 +204,7 @@ export function GraphModelsDialog({ open, onClose }: GraphModelsDialogProps) {
                 onChange={(event) => setText(event.target.value)}
                 placeholder='粘贴图模型 JSON（{"id": "...", "nodes": [...], "edges": [...]}）'
                 spellCheck={false}
-                className="min-h-0 flex-1 resize-none bg-surface p-3 font-mono text-[12px] text-ink outline-none"
+                className="min-h-0 flex-1 resize-none bg-surface p-3 font-mono text-12 text-ink outline-none"
               />
               <GraphPreview text={text} />
             </>
