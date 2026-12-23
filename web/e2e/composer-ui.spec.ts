@@ -91,6 +91,61 @@ test('输入区（320px）：审批下拉与 composer 都在视口内，无横�
     .toBeLessThanOrEqual(320)
 })
 
+test('输入区（手机）：思考强度、审批与发送保持同一行，不换行', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 560 })
+  await login(page)
+  await newChat(page, `composer-row-${Date.now().toString(36)}`)
+
+  // 选一个带思考强度的型号：真实手机上这一项最关键，它会把工具条挤到第二行。
+  await page.getByRole('button', { name: '选择模型' }).click()
+  await page
+    .getByRole('listbox', { name: '选择模型' })
+    .getByRole('option')
+    .filter({ hasText: 'MiniMax-M4' })
+    .first()
+    .click()
+  await expect(page.getByRole('button', { name: '思考强度' })).toBeVisible()
+
+  const measure = () =>
+    page.evaluate(() => {
+      const center = (element: Element) => {
+        const rect = element.getBoundingClientRect()
+        return (rect.top + rect.bottom) / 2
+      }
+      const pick = (selector: string) => {
+        const element = document.querySelector(selector)
+        return element ? center(element) : null
+      }
+      const toolbar = document.querySelector('[data-testid="composer-toolbar"]')
+      return {
+        model: pick('button[aria-label="选择模型"]'),
+        effort: pick('button[aria-label="思考强度"]'),
+        approval: pick('select[aria-label="工具审批模式"]'),
+        send: pick('button[aria-label="发送"]'),
+        toolbarHeight: toolbar?.getBoundingClientRect().height ?? 0,
+      }
+    })
+
+  const assertSameRow = (centers: Array<number | null>) => {
+    const values = centers.filter((value): value is number => value !== null)
+    expect(values.length).toBeGreaterThanOrEqual(3)
+    expect(Math.max(...values) - Math.min(...values)).toBeLessThanOrEqual(3)
+  }
+
+  // 375：型号、思考强度、审批、发送必须同一条水平线（旧布局会把审批+发送折到下一行）。
+  const wide = await measure()
+  assertSameRow([wide.model, wide.effort, wide.approval, wide.send])
+  expect(wide.toolbarHeight).toBeLessThanOrEqual(60)
+
+  // 320：思考强度收起，剩下的控件仍是一行，且不横向溢出。
+  await page.setViewportSize({ width: 320, height: 568 })
+  await expect(page.getByRole('button', { name: '思考强度' })).toHaveCount(0)
+  const narrow = await measure()
+  assertSameRow([narrow.model, narrow.approval, narrow.send])
+  expect(narrow.toolbarHeight).toBeLessThanOrEqual(60)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320)
+})
+
 test('输入区：聚焦是柔和光晕，没有高饱和硬描边', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await login(page)
