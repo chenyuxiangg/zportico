@@ -48,8 +48,8 @@ interface ComposerProps {
 /** 审批模式文案：手机端去掉「审批」前缀，避免工具条顶出可视区。 */
 const APPROVAL_LABEL: Record<'manual' | 'auto' | 'partition' | 'always', { full: string; short: string }> = {
   manual: { full: '审批 逐次', short: '逐次' },
-  auto: { full: '审批 全放行', short: '全放行' },
-  partition: { full: '审批 白名单', short: '白名单' },
+  auto: { full: '审批 全放行', short: '放行' },
+  partition: { full: '审批 白名单', short: '名单' },
   always: { full: '审批 全问', short: '全问' },
 }
 
@@ -323,7 +323,7 @@ export function Composer({
                   }
                   aria-label="工具审批模式"
                   title={`工具审批模式（当前：${APPROVAL_LABEL[approvalMode].full}；manual 逐次问 / auto 全放行——所有工具都不问，含 bash / job_start / git_commit / ship / partition 白名单 / always 全问）`}
-                  className="h-10 min-w-0 max-w-[8.5rem] shrink-0 truncate rounded-full border border-line bg-surface-2 px-2 text-12 text-ink-2 hover:bg-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-accent md:h-8"
+                  className="h-10 min-w-0 max-w-[8.5rem] shrink-0 truncate rounded-full border border-line bg-surface-2 px-2 text-12 text-ink-2 hover:bg-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-accent max-[359px]:px-1.5 md:h-8"
                 >
                   {(Object.keys(APPROVAL_LABEL) as (keyof typeof APPROVAL_LABEL)[]).map((mode) => (
                     <option key={mode} value={mode}>

@@ -214,12 +214,12 @@ export function ModelMenu({ catalog, value, onChange }: ModelMenuProps) {
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label="选择模型"
-        className="flex h-10 w-full min-w-0 items-center gap-1.5 rounded-full border border-transparent px-2 text-13 text-ink-2 transition-colors hover:bg-surface-2 hover:text-ink md:h-8 md:px-2.5"
+        className="flex h-10 w-full min-w-0 items-center gap-1.5 rounded-full border border-transparent px-2 text-13 text-ink-2 transition-colors hover:bg-surface-2 hover:text-ink max-[359px]:px-1 md:h-8 md:px-2.5"
         title={label}
       >
         <span className="min-w-0 truncate">{label}</span>
         <ChevronIcon
-          className={`h-3.5 w-3.5 shrink-0 text-ink-3 transition-transform duration-150 ${
+          className={`h-3.5 w-3.5 shrink-0 text-ink-3 transition-transform duration-150 max-[359px]:hidden ${
             open ? 'rotate-180' : ''
           }`}
         />

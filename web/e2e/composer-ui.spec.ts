@@ -136,12 +136,16 @@ test('输入区（手机）：思考强度、审批与发送保持同一行，�
   const wide = await measure()
   assertSameRow([wide.model, wide.effort, wide.approval, wide.send])
   expect(wide.toolbarHeight).toBeLessThanOrEqual(60)
+  const effortText = await page
+    .getByRole('button', { name: '思考强度' })
+    .evaluate((element) => (element as HTMLElement).innerText)
+  expect(effortText.trim()).toBe('')
 
-  // 320：思考强度收起，剩下的控件仍是一行，且不横向溢出。
+  // 320：思考强度改成纯图标但仍保留，所有控件仍是一行且不横向溢出。
   await page.setViewportSize({ width: 320, height: 568 })
-  await expect(page.getByRole('button', { name: '思考强度' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '思考强度' })).toBeVisible()
   const narrow = await measure()
-  assertSameRow([narrow.model, narrow.approval, narrow.send])
+  assertSameRow([narrow.model, narrow.effort, narrow.approval, narrow.send])
   expect(narrow.toolbarHeight).toBeLessThanOrEqual(60)
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320)
 })
