@@ -322,7 +322,7 @@ export function Composer({
                     )
                   }
                   aria-label="工具审批模式"
-                  title={`工具审批模式（${APPROVAL_LABEL[approvalMode].full}；manual 逐次 / auto 全放行 / partition 白名单 / always 全问）`}
+                  title={`工具审批模式（当前：${APPROVAL_LABEL[approvalMode].full}；manual 逐次问 / auto 全放行——所有工具都不问，含 bash / job_start / git_commit / ship / partition 白名单 / always 全问）`}
                   className="h-10 min-w-0 max-w-[8.5rem] shrink-0 truncate rounded-full border border-line bg-surface-2 px-2 text-12 text-ink-2 hover:bg-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-accent md:h-8"
                 >
                   {(Object.keys(APPROVAL_LABEL) as (keyof typeof APPROVAL_LABEL)[]).map((mode) => (

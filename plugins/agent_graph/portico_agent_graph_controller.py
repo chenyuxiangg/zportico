@@ -21,7 +21,11 @@ from portico.kernel.graph import (
     NodeStatus,
     NodeType,
 )
-from portico.kernel.prompt import build_prompt_plan, build_runtime_context_block
+from portico.kernel.prompt import (
+    build_prompt_plan,
+    build_runtime_context_block,
+    resolve_approval_mode,
+)
 from portico.kernel.tooling import (
     SKILLS_CAPABILITY,
     TOOL_RUNTIME_CAPABILITY,
@@ -657,6 +661,7 @@ class GraphController:
         plan = build_prompt_plan(
             workspace=workspace,
             tools=[tool.name for tool in node_tools] or None,
+            approval_mode=resolve_approval_mode(self._runtime, session_id),
         )
         registry = getattr(self._runtime, "system_prompt", None)
         if registry is not None:

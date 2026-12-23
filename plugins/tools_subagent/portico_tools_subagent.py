@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
 
-from portico.kernel.prompt import build_prompt_plan
+from portico.kernel.prompt import build_prompt_plan, resolve_approval_mode
 from portico.kernel.tooling import ToolResult, ToolSpec
 from portico.kernel.types import (
     CanonicalRequest,
@@ -93,7 +93,13 @@ class SubagentProvider:
             for name in selected
             if (spec := available.get(name)) is not None
         ]
-        plan = build_prompt_plan(workspace=workspace, tools=[tool.name for tool in tool_defs])
+        plan = build_prompt_plan(
+            workspace=workspace,
+            tools=[tool.name for tool in tool_defs],
+            approval_mode=resolve_approval_mode(
+                self._runtime, str(ctx.get("session_id") or "")
+            ),
+        )
         items = [
             *plan.context_items,
             Item(type="message", role="user", content=[ContentPart(type="text", text=prompt)]),
