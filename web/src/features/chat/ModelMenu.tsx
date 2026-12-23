@@ -210,7 +210,7 @@ export function ModelMenu({ catalog, value, onChange }: ModelMenuProps) {
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label="选择模型"
-        className="flex h-8 max-w-[7rem] items-center gap-1.5 rounded-[var(--radius-control)] border border-line-strong bg-surface px-2 text-13 text-ink-2 hover:bg-surface-2 md:max-w-[220px] md:px-2.5"
+        className="flex h-10 max-w-[7rem] items-center gap-1.5 rounded-full border border-transparent px-2 text-13 text-ink-2 transition-colors hover:bg-surface-2 hover:text-ink md:h-8 md:max-w-[220px] md:px-2.5"
         title={label}
       >
         <span className="truncate">{label}</span>

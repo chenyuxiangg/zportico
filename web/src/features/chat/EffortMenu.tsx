@@ -90,7 +90,7 @@ export function EffortMenu({ options, value, onChange }: EffortMenuProps) {
         aria-expanded={open}
         aria-label="思考强度"
         title={`思考强度：${label}`}
-        className="flex h-8 shrink-0 items-center gap-1 rounded-[var(--radius-control)] border border-line-strong bg-surface px-2 text-13 text-ink-2 hover:bg-surface-2"
+        className="flex h-10 shrink-0 items-center gap-1 rounded-full border border-transparent px-2 text-13 text-ink-2 transition-colors hover:bg-surface-2 hover:text-ink md:h-8"
       >
         <span className="truncate">{label}</span>
         <ChevronIcon

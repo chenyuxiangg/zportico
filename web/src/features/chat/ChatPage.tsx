@@ -1742,7 +1742,7 @@ export function ChatPage() {
                         onClick={() => void handleSetGoal()}
                         disabled={isStreaming}
                         title="把当前输入设为目标，允许自动续行"
-                        className="hidden shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-11 text-ink-3 hover:bg-surface disabled:opacity-40 sm:inline-flex"
+                        className="hidden h-8 shrink-0 items-center rounded-full px-2 text-11 text-ink-3 transition-colors hover:bg-surface-2 hover:text-ink disabled:opacity-40 sm:inline-flex"
                       >
                         目标
                       </button>
