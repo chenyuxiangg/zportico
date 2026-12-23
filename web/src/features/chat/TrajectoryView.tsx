@@ -5,7 +5,11 @@ import type { SessionEvent } from '../../api/types'
 import { subscribeSession } from '../../api/sessionStream'
 import { ChevronIcon } from '../../components/icons'
 import { formatTokens } from '../../lib/format'
-import { fetchTrajectoryEvents, TRAJECTORY_EVENT_TYPES } from './trajectoryEvents'
+import {
+  fetchTrajectoryEvents,
+  TRAJECTORY_EVENT_TYPES,
+  TRAJECTORY_MAX_EVENTS,
+} from './trajectoryEvents'
 
 interface TrajectoryViewProps {
   sessionId: string | null
@@ -240,6 +244,7 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
       items: await fetchTrajectoryEvents(sessionId ?? ''),
     }),
     enabled: Boolean(sessionId),
+    staleTime: 30_000,
     retry: false,
   })
   const [events, setEvents] = useState<SessionEvent[]>([])
@@ -363,7 +368,7 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
       data-testid="trajectory-scroll"
       className="mx-auto flex w-full max-w-3xl min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain px-5 py-4 pb-[max(16px,env(safe-area-inset-bottom))] [&>*]:shrink-0"
     >
-      <div className="flex items-center justify-end gap-1.5 text-[10.5px] text-ink-3">
+      <div className="flex items-center justify-end gap-1.5 text-11 text-ink-3">
         <span
           className={`h-1.5 w-1.5 rounded-full ${live ? 'bg-ok' : 'bg-ink-3/40'}`}
         />
@@ -375,9 +380,16 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
         <Stat label="平均首字节" value={formatDuration(summary.ttft)} />
       </div>
 
+      {events.length >= TRAJECTORY_MAX_EVENTS ? (
+        <p className="rounded-[var(--radius-control)] border border-warn/30 bg-warn-soft px-3 py-2 text-12 text-warn">
+          这段会话的轨迹超过 {TRAJECTORY_MAX_EVENTS} 条事件，当前只加载了前{' '}
+          {TRAJECTORY_MAX_EVENTS} 条；更晚的轮次请用顶栏轮次导航跳转。
+        </p>
+      ) : null}
+
       {turns.map((turn) => (
         <section key={turn.turnId} className="flex flex-col">
-          <div className="flex items-center gap-2 py-1 text-[11px] text-ink-3">
+          <div className="flex items-center gap-2 py-1 text-12 text-ink-3">
             <span className="h-px flex-1 bg-line" />
             <span className="tnum">
               Turn {turn.index} · {formatDuration(turn.durationMs)} ·{' '}
@@ -402,7 +414,7 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
                       aria-expanded={open}
                       className="flex min-h-9 w-full items-center gap-2 px-3 py-1.5 text-left text-13 hover:bg-surface-2"
                     >
-                      <span className="tnum w-14 shrink-0 text-[11px] text-ink-3">
+                      <span className="tnum w-14 shrink-0 text-12 text-ink-3">
                         {row.kind === 'step' ? `step ${row.round}` : 'tool'}
                       </span>
                       {row.kind === 'step' ? (
@@ -414,7 +426,7 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
                               'LLM 请求'
                             )}
                           </span>
-                          <span className="tnum shrink-0 text-[11px] text-ink-3">
+                          <span className="tnum shrink-0 text-12 text-ink-3">
                             {row.running ? (
                               '等待模型返回'
                             ) : (
@@ -429,29 +441,29 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
                       ) : (
                         <>
                           <span className="shrink-0 font-medium text-ink">{row.name}</span>
-                          <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-3">
+                          <span className="min-w-0 flex-1 truncate font-mono text-12 text-ink-3">
                             {row.path ?? primaryArg(row.arguments)}
                           </span>
                           {row.added !== null ? (
-                            <span className="tnum shrink-0 text-[11px] text-ok">+{row.added}</span>
+                            <span className="tnum shrink-0 text-12 text-ok">+{row.added}</span>
                           ) : null}
                           {row.removed !== null ? (
-                            <span className="tnum shrink-0 text-[11px] text-bad">−{row.removed}</span>
+                            <span className="tnum shrink-0 text-12 text-bad">−{row.removed}</span>
                           ) : null}
                           {row.exitCode !== null ? (
                             <span
-                              className={`tnum shrink-0 text-[11px] ${
+                              className={`tnum shrink-0 text-12 ${
                                 row.exitCode === 0 ? 'text-ok' : 'text-bad'
                               }`}
                             >
                               exit {row.exitCode}
                             </span>
                           ) : null}
-                          <span className="tnum shrink-0 text-[11px] text-ink-3">
+                          <span className="tnum shrink-0 text-12 text-ink-3">
                             {formatDuration(row.durationMs)}
                           </span>
                           <span
-                            className={`shrink-0 text-[11px] ${
+                            className={`shrink-0 text-12 ${
                               row.status === 'ok' ? 'text-ok' : row.status === 'pending' ? 'text-warn' : 'text-bad'
                             }`}
                           >
@@ -467,7 +479,7 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
                     </button>
                     {open ? (
                       <div className="border-t border-line bg-surface-2 px-3 py-2">
-                        <p className="mb-1 text-[11px] text-ink-3">记录检查器</p>
+                        <p className="mb-1 text-12 text-ink-3">记录检查器</p>
                         <pre className="ade-diff max-h-64 overflow-auto text-ink-2">
                           {JSON.stringify(row.payload, null, 2)}
                         </pre>
@@ -478,7 +490,7 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
               })
             )}
           </div>
-          <p className="tnum px-1 py-1 text-right text-[11px] text-ink-3">
+          <p className="tnum px-1 py-1 text-right text-12 text-ink-3">
             本轮 {formatTokens(turn.input)} in · {formatTokens(turn.output)} out
             {turn.rounds ? ` · ${turn.rounds} 步` : ''}
           </p>
@@ -491,7 +503,7 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-[var(--radius-card)] border border-line bg-surface px-3 py-2">
-      <div className="text-[11px] text-ink-3">{label}</div>
+      <div className="text-12 text-ink-3">{label}</div>
       <div className="tnum text-15 font-semibold text-ink">{value}</div>
     </div>
   )

@@ -12,7 +12,7 @@ export function UsageBadge({ usage }: UsageBadgeProps) {
   const output = formatTokens(usage.output_tokens)
   const cost = formatCost(usage.cost_usd, usage.cost_currency)
   return (
-    <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-3">
+    <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-12 text-ink-3">
       <span>输入 {input}</span>
       <span>输出 {output}</span>
       {usage.reasoning_tokens ? <span>推理 {formatTokens(usage.reasoning_tokens)}</span> : null}

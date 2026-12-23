@@ -162,17 +162,17 @@ export function Composer({
                 ) : (
                   <ChevronDown className="h-3.5 w-3.5 shrink-0 text-ink-3" strokeWidth={1.6} aria-hidden="true" />
                 )}
-                <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-2" title={summary.title}>
+                <span className="min-w-0 flex-1 truncate text-12 text-ink-2" title={summary.title}>
                   {summary.title}
                 </span>
-                <span className="shrink-0 text-[11px] text-ink-3 tnum">{summary.detail}</span>
+                <span className="shrink-0 text-12 text-ink-3 tnum">{summary.detail}</span>
               </button>
               <button
                 type="button"
                 onClick={onClearAttachments}
                 aria-label={`清空 ${attachments.length} 个附件`}
                 title="清空附件"
-                className="flex min-h-9 shrink-0 items-center rounded-[var(--radius-control)] px-2 text-[11px] text-ink-3 hover:bg-surface-2 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent md:min-h-7"
+                className="flex min-h-9 shrink-0 items-center rounded-[var(--radius-control)] px-2 text-12 text-ink-3 hover:bg-surface-2 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent md:min-h-7"
               >
                 清空
               </button>
@@ -206,7 +206,7 @@ export function Composer({
                       aria-hidden="true"
                     />
                   )}
-                  <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-2" title={item.file.name}>
+                  <span className="min-w-0 flex-1 truncate text-12 text-ink-2" title={item.file.name}>
                     {item.file.name}
                     <span className="text-ink-3"> · {formatBytes(item.file.size)}</span>
                   </span>
@@ -243,7 +243,7 @@ export function Composer({
             }}
             className="max-h-48 w-full resize-none border-0 bg-transparent px-3 pt-2.5 text-[16px] leading-relaxed text-ink placeholder:text-ink-3 focus:outline-none disabled:text-ink-3 md:text-14"
           />
-          <div className="flex items-center gap-1.5 px-2 pb-2 pt-1 md:gap-2 md:px-2.5">
+          <div className="flex flex-wrap items-center gap-1.5 px-2 pb-2 pt-1 md:gap-2 md:px-2.5">
             {canAttach ? (
               <button
                 type="button"
@@ -251,7 +251,7 @@ export function Composer({
                 disabled={disabled}
                 aria-label="添加附件"
                 title="添加附件（也可以拖进来或粘贴图片）"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[var(--radius-control)] text-ink-3 hover:bg-surface-2 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50 md:h-8 md:w-8"
+                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-[var(--radius-control)] text-ink-3 hover:bg-surface-2 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-50 md:h-8 md:w-8"
               >
                 <Paperclip className="h-[17px] w-[17px]" strokeWidth={1.6} aria-hidden="true" />
               </button>
@@ -259,7 +259,7 @@ export function Composer({
             {modelControl}
             {contextRatio !== null && contextRatio !== undefined ? (
               <span
-                className="ml-auto hidden items-center gap-1.5 text-[11px] text-ink-3 md:flex"
+                className="ml-auto hidden items-center gap-1.5 text-12 text-ink-3 md:flex"
                 title={`上下文 ${Math.round(contextRatio * 100)}%`}
               >
                 <span
@@ -288,7 +288,7 @@ export function Composer({
                 }
                 aria-label="工具审批模式"
                 title={`工具审批模式（${APPROVAL_LABEL[approvalMode].full}；manual 逐次 / auto 全放行 / partition 白名单 / always 全问）`}
-                className="h-9 min-w-0 max-w-[8.5rem] shrink truncate rounded-[var(--radius-control)] border border-line-strong bg-surface px-1.5 text-[11px] text-ink-2 focus:outline-none md:h-8"
+                className="h-11 min-w-0 max-w-[8.5rem] shrink truncate rounded-[var(--radius-control)] border border-line-strong bg-surface px-1.5 text-12 text-ink-2 focus:outline-none md:h-8"
               >
                 {(Object.keys(APPROVAL_LABEL) as (keyof typeof APPROVAL_LABEL)[]).map((mode) => (
                   <option key={mode} value={mode}>
@@ -307,7 +307,7 @@ export function Composer({
                 <span className="hidden md:inline">停止</span>
               </button>
             ) : uploading > 0 ? (
-              <span role="status" className="shrink-0 px-1 text-[11px] text-ink-3">
+              <span role="status" className="shrink-0 px-1 text-12 text-ink-3">
                 上传中 {uploading}
               </span>
             ) : null}

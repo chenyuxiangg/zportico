@@ -15,6 +15,7 @@ import type {
   ProjectSyncResponse,
   ProjectsResponse,
   ProjectInstructions,
+  PendingResponse,
   ProjectSandboxOverrides,
   ProjectSandboxPolicy,
   ApiErrorBody,
@@ -28,6 +29,8 @@ import type {
   Page,
   PluginInfo,
   Session,
+  SessionPulseResponse,
+  SessionStatusResponse,
   SkillInstallResponse,
   SkillListResponse,
   McpDiscoverResponse,
@@ -154,8 +157,10 @@ export const api = {
 
   models: () => request<ModelsResponse>('/models'),
 
-  listSessions: (opts: { cursor?: string; limit?: number } = {}) =>
-    request<Page<Session>>(`/sessions${query({ cursor: opts.cursor, limit: opts.limit })}`),
+  listSessions: (opts: { cursor?: string; limit?: number; q?: string } = {}) =>
+    request<Page<Session>>(
+      `/sessions${query({ cursor: opts.cursor, limit: opts.limit, q: opts.q })}`,
+    ),
 
   createSession: (body: {
     title?: string
@@ -462,31 +467,17 @@ export const api = {
 
   /** 会话运行状态：服务端是否仍在生成（刷新/换标签页后仍然准确）。 */
   getSessionStatus: (sessionId: string) =>
-    request<{
-      session_id: string
-      running: boolean
-      request_id: string | null
-      /** 正在跑的这一轮的 generation_id；恢复时按轮重放。 */
-      running_generation_id?: string | null
-      /** 无人附着（页面挂起/断网）但仍继续生成。 */
-      detached?: boolean
-      /** 这一轮在同步流里的起点；重放从它前一条开始。 */
-      running_turn_start_seq?: number | null
-      /** 实时进度：轮次/工具数/写文件数/停滞计数（不落库，仅 running 时）。 */
-      progress?: {
-        round?: number
-        tool_calls?: number
-        written_files?: number
-        created_files?: number
-        stall_rounds?: number
-        elapsed_ms?: number
-        input_tokens?: number
-        output_tokens?: number
-      } | null
-      message_count?: number
-      last_turn_id?: string | null
-      latest_stream_seq?: number
-    }>(`/sessions/${encodeURIComponent(sessionId)}/status`),
+    request<SessionStatusResponse>(`/sessions/${encodeURIComponent(sessionId)}/status`),
+
+  /**
+   * 一次拿全会话轮询状态：status + inbox + 审批 + 提问 + goal + todos。
+   * 前端只保留这一条会话级轮询（外加跨会话的 /pending）。
+   */
+  sessionPulse: (sessionId: string) =>
+    request<SessionPulseResponse>(`/sessions/${encodeURIComponent(sessionId)}/pulse`),
+
+  /** 跨会话待处理项（审批 + 提问），带会话标题。 */
+  pending: () => request<PendingResponse>('/pending'),
 
   /** 会话的 worktree 状态：分支、脏标记、领先提交与变更文件。 */
   getWorktree: (id: string) =>

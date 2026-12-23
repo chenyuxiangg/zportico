@@ -130,7 +130,7 @@ export function EffortMenu({ options, value, onChange }: EffortMenuProps) {
                   >
                     <span className="min-w-0 flex-1 truncate">{option.label}</span>
                     {option.hint ? (
-                      <span className="shrink-0 text-[10.5px] text-ink-3">{option.hint}</span>
+                      <span className="shrink-0 text-11 text-ink-3">{option.hint}</span>
                     ) : null}
                     {selected ? <Check className="h-3.5 w-3.5 shrink-0 text-accent" /> : null}
                   </button>

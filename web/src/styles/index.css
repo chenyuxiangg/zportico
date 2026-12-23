@@ -14,9 +14,12 @@
   /* 中性 ramp：文字 */
   --ade-ink: #1a1b1e;
   --ade-ink-2: #5b6168;
-  --ade-ink-3: #71767f;
+  /* ink-3 需在 #f5f6f7 / #ffffff / #fafbfc / accent-soft 上都 ≥4.5:1（WCAG AA 正文）。
+     #686d75：最差 accent-soft 4.72，bg 4.81，surface 5.21。 */
+  --ade-ink-3: #686d75;
   /* 唯一强调色 */
-  --ade-accent: #4176e6;
+  /* accent 同时用作文字（链接/强调）与白字底色：取 #3866d0，四个浅色底最差 4.78。 */
+  --ade-accent: #3866d0;
   --ade-accent-soft: #eef4ff;
   --ade-accent-strong: #2c5fd0;
   --ade-selected: #e7eefa;
@@ -36,8 +39,10 @@
   --ade-line-strong: #2a2f37;
   --ade-ink: #e8eaed;
   --ade-ink-2: #a9b0b8;
-  --ade-ink-3: #7b828b;
-  --ade-accent: #7aaaFF;
+  /* 深色下 ink-3 原来在 surface-2 / accent-soft 上不足 4.5（4.26 / 4.03）。 */
+  --ade-ink-3: #8a919a;
+  /* #7aaaff 在深色面上已有 6.72–8.12，本次只统一大小写，不动色值。 */
+  --ade-accent: #7aaaff;
   --ade-accent-soft: #16233d;
   --ade-accent-strong: #9cc0ff;
   --ade-selected: #1c2b46;
@@ -66,7 +71,11 @@
   --color-warn: var(--ade-warn);
   --color-bad: var(--ade-bad);
 
-  /* 字号 4 档（行高 1.5–1.6） */
+  /* 字号：正文 4 档（行高 1.5–1.6）；11/12 供内联字号逐步收敛（审计第 9 项） */
+  --text-11: 0.6875rem; /* 11px 辅助 */
+  --text-11--line-height: 1.5;
+  --text-12: 0.75rem; /* 12px 辅助 */
+  --text-12--line-height: 1.5;
   --text-13: 0.8125rem; /* 13px 辅助 */
   --text-13--line-height: 1.55;
   --text-14: 0.875rem; /* 14px 正文 */
@@ -117,14 +126,22 @@ body {
   outline-offset: 2px;
 }
 
-/* 输入控件聚焦不换边框/不加外轮廓：只保留文本光标 */
-input:focus,
+/* 输入控件的键盘焦点也必须可见：与按钮/链接同一个 accent 环。
+   组件里大量 `focus:outline-none`（Tailwind 工具类，:focus 上特异性 0,2,0）会盖掉
+   普通规则，所以这里只在 :focus-visible 上加 !important。
+   注意文本类控件按规范在鼠标点击时也算 :focus-visible（浏览器认为输入位置需要提示），
+   复选框/按钮则只在键盘聚焦时出现外圈。 */
 input:focus-visible,
-textarea:focus,
 textarea:focus-visible,
-select:focus,
 select:focus-visible {
-  outline: none;
+  outline: 2px solid var(--ade-accent) !important;
+  outline-offset: 2px !important;
+}
+
+/* 聚焦不换边框、不加投影：焦点只由上面的 outline 表达 */
+input:focus,
+textarea:focus,
+select:focus {
   border-color: var(--ade-line-strong);
   box-shadow: none;
 }

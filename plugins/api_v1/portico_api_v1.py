@@ -1143,6 +1143,10 @@ class ChatRequest(BaseModel):
     resume: bool = False
     generation_id: str | None = None
     last_event_id: int | None = None
+    #: 重新生成 / 编辑重发：先作废这一轮（必须是最后一轮），再按 items 写新消息。
+    rewind_turn_id: str | None = None
+    #: 回溯原因，只用于审计事件 `turn.rewound` 的 payload。
+    rewind_reason: Literal["regenerate", "edit"] = "regenerate"
     #: 恢复挂起的工具调用：call_id → approve / deny / always。
     #: 非空时本请求跳过首轮模型调用，直接处理历史末尾没拿到结果的调用。
     tool_decisions: dict[str, str] = Field(default_factory=dict)
@@ -1305,6 +1309,41 @@ class TodoOut(BaseModel):
 
 class TodosOut(BaseModel):
     items: list[TodoOut] = Field(default_factory=list)
+
+
+class GoalStateOut(BaseModel):
+    """goal 的当前状态（/goal 与 /pulse 同形）。"""
+
+    goal: dict[str, Any] | None = None
+    armed: bool = False
+
+
+class SessionPulseOut(BaseModel):
+    """一次轮询拿齐前端需要的会话状态（减少请求数）。"""
+
+    #: 与 `GET /sessions/{id}/status` 完全同形。
+    status: dict[str, Any]
+    approvals: list[ApprovalOut] = Field(default_factory=list)
+    questions: list[HumanInputOut] = Field(default_factory=list)
+    goal: GoalStateOut = Field(default_factory=GoalStateOut)
+    todos: list[TodoOut] = Field(default_factory=list)
+    inbox: list[InboxItemOut] = Field(default_factory=list)
+
+
+class PendingApprovalOut(ApprovalOut):
+    #: 会话标题：跨会话提示里要能看出「是哪条会话在等」。
+    session_title: str = ""
+
+
+class PendingHumanInputOut(HumanInputOut):
+    session_title: str = ""
+
+
+class PendingOut(BaseModel):
+    """跨会话待处理项（审批与提问），只含仍存在的会话。"""
+
+    approvals: list[PendingApprovalOut] = Field(default_factory=list)
+    questions: list[PendingHumanInputOut] = Field(default_factory=list)
 
 
 class VendorsUpdate(BaseModel):
@@ -3403,8 +3442,12 @@ class Plugin(PluginBase):
             request: Request,
             cursor: str | None = Query(default=None, description="游标"),
             limit: int = Query(default=cfg.default_session_limit, ge=1, le=cfg.max_page_size),
+            q: str | None = Query(
+                default=None, description="搜索会话标题或消息正文（去空白后为空视为不传）"
+            ),
         ) -> SessionListOut:
-            items, next_cursor = self.store.list_sessions(cursor=cursor, limit=limit)
+            del request
+            items, next_cursor = self.store.list_sessions(cursor=cursor, limit=limit, q=q)
             return SessionListOut(items=items, next_cursor=next_cursor)
 
         @router.post(
@@ -4394,35 +4437,18 @@ class Plugin(PluginBase):
         async def session_status(session_id: str) -> dict[str, Any]:
             if self.store.get_session(session_id) is None:
                 raise NotFound(f"未知会话：{session_id}")
-            running = self._running.get(session_id)
-            task = (running or {}).get("task")
-            active = running is not None and task is not None and not task.done()
-            if not active:
-                self._running.pop(session_id, None)
-            run = (running or {}).get("run") if active else None
-            generation_id = run.generation_id if run is not None else None
-            # 消息计数与最后一轮 id：后台跑的轮次可能在两次轮询之间就结束，
-            # 前端靠这两个值判断「有新内容」，避免界面停在旧消息上。
-            count, last_turn = self.store.message_stats(session_id)
-            return {
-                "session_id": session_id,
-                "running": active,
-                "request_id": (running or {}).get("request_id") if active else None,
-                "running_generation_id": generation_id,
-                # 无人附着（页面挂起/断网）：生成仍在跑，前端恢复时按轮重放。
-                "detached": bool(run.detached) if run is not None else False,
-                # 这一轮在同步流里的起点：恢复时从它前一条开始订阅，整轮重放。
-                "running_turn_start_seq": (
-                    self.store.turn_start_stream_seq(session_id, generation_id)
-                    if generation_id
-                    else None
-                ),
-                "progress": dict(run.progress) if run is not None else None,
-                "message_count": count,
-                "last_turn_id": last_turn,
-                # 同步通道的起点：首次订阅用它跳过历史（历史由消息接口补齐）
-                "latest_stream_seq": self.store.latest_stream_seq(session_id),
-            }
+            return self._status_snapshot(session_id)
+
+        @router.get(
+            "/sessions/{session_id}/pulse",
+            response_model=SessionPulseOut,
+            summary="会话轮询快照（状态 + 待审批/待回答 + goal/todos + 收件箱）",
+            responses=ERROR_RESPONSES,
+        )
+        async def session_pulse(session_id: str) -> SessionPulseOut:
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            return self._pulse_snapshot(session_id)
 
         @router.post(
             "/chat/resume-claim",
@@ -4811,6 +4837,47 @@ class Plugin(PluginBase):
             return HumanInputListOut(items=[_human_input_out(a) for a in records])
 
         @router.get(
+            "/pending",
+            response_model=PendingOut,
+            summary="跨会话待处理项（待审批 + 待回答，带会话标题）",
+            responses=ERROR_RESPONSES,
+        )
+        async def list_pending(request: Request) -> PendingOut:
+            """一次拿齐所有会话的待处理项，只保留仍存在的会话。"""
+            del request
+            runtime = self._ctx.capabilities.get(TOOL_RUNTIME_CAPABILITY)
+            if runtime is None:
+                return PendingOut()
+
+            def _session_title(session_id: str) -> str | None:
+                session = self.store.get_session(session_id)
+                if session is None:
+                    return None
+                return str(session.get("title") or "")
+
+            approvals: list[PendingApprovalOut] = []
+            for record in runtime.list_all_approvals(status="pending"):
+                title = _session_title(record.session_id)
+                if title is None:
+                    continue
+                approvals.append(
+                    PendingApprovalOut(
+                        **_approval_out(record).model_dump(), session_title=title
+                    )
+                )
+            questions: list[PendingHumanInputOut] = []
+            for record in runtime.list_all_human_inputs(status="pending"):
+                title = _session_title(record.session_id)
+                if title is None:
+                    continue
+                questions.append(
+                    PendingHumanInputOut(
+                        **_human_input_out(record).model_dump(), session_title=title
+                    )
+                )
+            return PendingOut(approvals=approvals, questions=questions)
+
+        @router.get(
             "/sessions/{session_id}/human-inputs",
             response_model=HumanInputListOut,
             summary="待用户回答的问题",
@@ -5018,6 +5085,114 @@ class Plugin(PluginBase):
         entry = self._running.get(session_id)
         task = (entry or {}).get("task")
         return bool(entry and task is not None and not task.done())
+
+    def _rewind_turn(self, *, session_id: str, turn_id: str, reason: str) -> None:
+        """回溯到 `turn_id` 之前：作废这一轮并让派生历史立刻生效。
+
+        只允许回溯**最后一轮**（按 messages 的 seq），且必须没有正在跑的生成、
+        没有挂起的审批/提问：否则用户是在跟一个还会继续写历史的轮次抢方向盘。
+        旧事件留在日志里供审计，派生时按 `turn.rewound` 跳过。
+        """
+        if self._session_busy(session_id):
+            raise Conflict("会话正在生成，结束或停止后再试")
+        runtime = self._ctx.capabilities.get(TOOL_RUNTIME_CAPABILITY)
+        if runtime is not None:
+            pending_approvals = runtime.list_approvals(session_id=session_id, status="pending")
+            pending_questions = runtime.list_human_inputs(session_id=session_id, status="pending")
+            if pending_approvals or pending_questions:
+                raise Conflict("会话还有待处理的审批或提问，先处理完再回溯重试")
+        _, last_turn = self.store.message_stats(session_id)
+        if last_turn != turn_id:
+            # 网络重试原样重放同一次回溯：第一次已经把这一轮作废了，no-op。
+            if self.store.turn_was_rewound(session_id, turn_id):
+                return
+            raise Conflict(
+                f"只能回溯最后一轮（当前最后一轮：{last_turn or '无'}）"
+            )
+        self.store.append_state_event(
+            session_id=session_id,
+            type="turn.rewound",
+            payload={"turn_id": turn_id, "reason": reason},
+        )
+        # 立刻重建：后续的 _prepare_turn 读的是 messages，旧轮必须已经消失。
+        self.store.rebuild_messages(session_id)
+
+    def _status_snapshot(self, session_id: str) -> dict[str, Any]:
+        """会话运行状态（`/status` 与 `/pulse.status` 共用同一份形状）。"""
+        running = self._running.get(session_id)
+        task = (running or {}).get("task")
+        active = running is not None and task is not None and not task.done()
+        if not active:
+            self._running.pop(session_id, None)
+        run = (running or {}).get("run") if active else None
+        generation_id = run.generation_id if run is not None else None
+        # 消息计数与最后一轮 id：后台跑的轮次可能在两次轮询之间就结束，
+        # 前端靠这两个值判断「有新内容」，避免界面停在旧消息上。
+        count, last_turn = self.store.message_stats(session_id)
+        return {
+            "session_id": session_id,
+            "running": active,
+            "request_id": (running or {}).get("request_id") if active else None,
+            "running_generation_id": generation_id,
+            # 无人附着（页面挂起/断网）：生成仍在跑，前端恢复时按轮重放。
+            "detached": bool(run.detached) if run is not None else False,
+            # 这一轮在同步流里的起点：恢复时从它前一条开始订阅，整轮重放。
+            "running_turn_start_seq": (
+                self.store.turn_start_stream_seq(session_id, generation_id)
+                if generation_id
+                else None
+            ),
+            "progress": dict(run.progress) if run is not None else None,
+            "message_count": count,
+            "last_turn_id": last_turn,
+            # 同步通道的起点：首次订阅用它跳过历史（历史由消息接口补齐）
+            "latest_stream_seq": self.store.latest_stream_seq(session_id),
+        }
+
+    def _pulse_snapshot(self, session_id: str) -> SessionPulseOut:
+        """一次拿齐前端轮询要的状态；缺哪个插件就退化成该段的空值。"""
+        runtime = self._ctx.capabilities.get(TOOL_RUNTIME_CAPABILITY)
+        if runtime is not None:
+            approvals = [
+                _approval_out(record)
+                for record in runtime.list_approvals(session_id=session_id, status="pending")
+            ]
+            questions = [
+                _human_input_out(record)
+                for record in runtime.list_human_inputs(session_id=session_id, status="pending")
+            ]
+        else:
+            approvals = []
+            questions = []
+
+        state = self._ctx.capabilities.get("agent_state")
+        if state is not None:
+            goal = state.get_goal(session_id)
+            goal_state = GoalStateOut(
+                goal=goal.model_dump() if goal is not None else None,
+                armed=bool(state.is_armed(session_id)),
+            )
+            todos = [TodoOut(**todo.model_dump()) for todo in state.list_todos(session_id)]
+        else:
+            goal_state = GoalStateOut()
+            todos = []
+
+        try:
+            inbox = [InboxItemOut(**item) for item in self.inbox.list(session_id)]
+        except InboxProjectionError as exc:
+            # 与 /inbox 一致：历史不自洽就响亮失败，不假装队列是空的。
+            raise GatewayError(
+                f"收件箱历史损坏：{exc}", code="inbox_history_broken", status=500
+            ) from exc
+
+        return SessionPulseOut(
+            status=self._status_snapshot(session_id),
+            approvals=approvals,
+            questions=questions,
+            goal=goal_state,
+            todos=todos,
+            inbox=inbox,
+        )
 
     async def _run_inbox_turn(self, session_id: str, claim: InboxClaimBatch) -> None:
         """后台跑一轮（收件箱派发）：与 HTTP 入口共用 _prepare_turn 与事件落库。
@@ -5700,6 +5875,11 @@ class Plugin(PluginBase):
             _require_local_origin(request)
 
         session_id = (body.session_id or "").strip()
+        rewind_turn_id = (body.rewind_turn_id or "").strip() or None
+        if rewind_turn_id and not session_id:
+            # 回溯必须有明确的会话：没有 session_id 时下面会新建一个空会话，
+            # 这里的「最后一轮」根本不存在，应当直接拒绝而不是默默建会话。
+            raise InvalidRequest("rewind_turn_id 需要同时给出 session_id")
         if session_id:
             session = self.store.get_session(session_id)
             if session is None:
@@ -5713,6 +5893,15 @@ class Plugin(PluginBase):
 
         if body.resume:
             return self._resume(request, encoder, generation_id, body, request_id)
+
+        if rewind_turn_id:
+            if body.tool_decisions:
+                raise InvalidRequest("回溯重发的请求不能再带 tool_decisions")
+            self._rewind_turn(
+                session_id=session_id,
+                turn_id=rewind_turn_id,
+                reason=body.rewind_reason,
+            )
 
         resuming = bool(body.tool_decisions)
         if resuming and body.items:

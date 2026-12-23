@@ -255,7 +255,7 @@ export function ModelMenu({ catalog, value, onChange }: ModelMenuProps) {
             ) : null}
             {filtered.map((group) => (
               <div key={group.key}>
-                <div className="sticky top-0 z-10 bg-surface/95 px-3 py-1 text-[10.5px] font-medium uppercase tracking-wide text-ink-3 backdrop-blur">
+                <div className="sticky top-0 z-10 bg-surface/95 px-3 py-1 text-11 font-medium uppercase tracking-wide text-ink-3 backdrop-blur">
                   {group.title}
                 </div>
                 {group.rows.map((row) => {
@@ -277,9 +277,9 @@ export function ModelMenu({ catalog, value, onChange }: ModelMenuProps) {
                     >
                       <span className="min-w-0 flex-1 truncate">{row.label}</span>
                       {row.hint ? (
-                        <span className="tnum shrink-0 text-[10.5px] text-ink-3">{row.hint}</span>
+                        <span className="tnum shrink-0 text-11 text-ink-3">{row.hint}</span>
                       ) : null}
-                      {row.free ? <span className="shrink-0 text-[10px] text-ok">免费</span> : null}
+                      {row.free ? <span className="shrink-0 text-11 text-ok">免费</span> : null}
                       {selected ? <Check className="h-3.5 w-3.5 shrink-0 text-accent" /> : null}
                     </button>
                   )

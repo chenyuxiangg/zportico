@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 
-import { login, send } from './helpers'
+import { login, send, waitIdle } from './helpers'
 
 /**
  * 只读账本页（用量 / 轨迹）必须真的能纵向滚。
@@ -47,6 +47,7 @@ async function openSession(page: import('@playwright/test').Page): Promise<void>
   for (let i = 1; i <= TURNS; i += 1) {
     await send(page, `message ${i}`)
     await expect(page.getByText('E2E_OK').last()).toBeVisible()
+    await waitIdle(page, session.id)
   }
 }
 

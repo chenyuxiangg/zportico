@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'react'
-import { FileText, KeyRound, Pencil, RefreshCw, Settings, ShieldCheck } from 'lucide-react'
+import { Settings } from 'lucide-react'
 
 import type { GraphModelSummary, Project, Session } from '../../api/types'
-import { ChevronIcon, PlusIcon, TrashIcon } from '../../components/icons'
+import { ChevronIcon, PlusIcon } from '../../components/icons'
 import { formatTime } from '../../lib/format'
 import { APP_VERSION } from '../../lib/version'
+import { ProjectMenu } from './ProjectMenu'
+import { SessionMenu } from './SessionMenu'
 import { hasWorktree } from './worktreeState'
 
 interface SessionSidebarProps {
@@ -30,6 +32,13 @@ interface SessionSidebarProps {
   graphModelId?: string
   onGraphModelChange?: (id: string) => void
   onOpenGraphModels?: () => void
+  /** 搜索关键词（由 ChatPage 持有：q 直接传给服务端，能搜消息内容）。 */
+  query?: string
+  onQueryChange?: (value: string) => void
+  /** 还有更早的会话可以加载。 */
+  hasMore?: boolean
+  loadingMore?: boolean
+  onLoadMore?: () => void
 }
 
 function SessionRow({
@@ -99,39 +108,26 @@ function SessionRow({
           </span>
           {isWorktree ? (
             <span
-              className="shrink-0 rounded bg-accent-soft px-1 py-px text-[10px] text-accent"
+              className="shrink-0 rounded bg-accent-soft px-1 py-px text-11 text-accent"
               aria-label={`分支 ${session.branch}`}
             >
               ⑂
             </span>
           ) : null}
-          <span className="tnum shrink-0 text-[10.5px] text-ink-3">
+          <span className="tnum shrink-0 text-11 text-ink-3">
             {formatTime(session.updated_at)}
           </span>
         </button>
         )}
         {editing ? null : (
-          <>
-        <button
-          type="button"
-          onClick={() => {
-            setDraft(session.title || '')
-            setEditing(true)
-          }}
-          aria-label={`重命名会话：${session.title || '未命名会话'}`}
-          className="shrink-0 rounded p-1 text-ink-3 opacity-100 transition-opacity duration-150 hover:text-ink focus-visible:opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100"
-        >
-          <Pencil className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => onDelete(session.id)}
-          aria-label={`删除会话：${session.title || '未命名会话'}`}
-          className="shrink-0 rounded p-1 text-ink-3 opacity-100 transition-opacity duration-150 hover:text-bad focus-visible:opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100"
-        >
-          <TrashIcon className="h-3.5 w-3.5" />
-        </button>
-          </>
+          <SessionMenu
+            title={session.title || '未命名会话'}
+            onRename={() => {
+              setDraft(session.title || '')
+              setEditing(true)
+            }}
+            onDelete={() => onDelete(session.id)}
+          />
         )}
       </div>
     </li>
@@ -164,8 +160,12 @@ export function SessionSidebar({
   graphModelId = '',
   onGraphModelChange,
   onOpenGraphModels,
+  query = '',
+  onQueryChange,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
 }: SessionSidebarProps) {
-  const [query, setQuery] = useState('')
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const [syncingProject, setSyncingProject] = useState<string | null>(null)
   const syncProject = async (projectId: string) => {
@@ -178,13 +178,11 @@ export function SessionSidebar({
     }
   }
   const keyword = query.trim().toLowerCase()
-  const matches = (session: Session) =>
-    !keyword || (session.title || '未命名会话').toLowerCase().includes(keyword)
+  // 会话已经在服务端按 q 过滤（标题 + 消息内容）；这里只按项目名过滤项目行。
 
   const plain = useMemo(
-    () => sessions.filter((session) => !session.project_id && matches(session)),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [sessions, keyword],
+    () => sessions.filter((session) => !session.project_id),
+    [sessions],
   )
   const byProject = useMemo(() => {
     const map: Record<string, Session[]> = {}
@@ -201,9 +199,7 @@ export function SessionSidebar({
       projects
         .map((project) => {
           const nameMatches = !keyword || project.name.toLowerCase().includes(keyword)
-          const items = (byProject[project.id] ?? []).filter(
-            (session) => nameMatches || matches(session),
-          )
+          const items = byProject[project.id] ?? []
           return { project, items, nameMatches }
         })
         .filter((entry) => !keyword || entry.nameMatches || entry.items.length > 0),
@@ -224,13 +220,13 @@ export function SessionSidebar({
     >
       <div className="flex items-center gap-2.5 px-3.5 pb-2.5 pt-3.5">
         <span
-          className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-accent font-brand text-[12px] font-semibold text-white"
+          className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-accent font-brand text-12 font-semibold text-white"
           aria-hidden="true"
         >
           Z
         </span>
         <span className="font-brand text-15 font-semibold tracking-tight text-ink">ZPortico</span>
-        <span className="ml-auto text-[10.5px] text-ink-3">v{APP_VERSION}</span>
+        <span className="ml-auto text-11 text-ink-3">v{APP_VERSION}</span>
       </div>
 
       <div className="flex gap-1.5 px-3 pb-2.5">
@@ -255,7 +251,7 @@ export function SessionSidebar({
 
       {graphModels.length > 0 && onGraphModelChange ? (
         <div className="px-3 pb-2">
-          <label className="mb-1 block text-[10.5px] text-ink-3" htmlFor="graph-model-select">
+          <label className="mb-1 block text-11 text-ink-3" htmlFor="graph-model-select">
             新会话图模型
           </label>
           <select
@@ -279,8 +275,8 @@ export function SessionSidebar({
         <input
           type="search"
           value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder="搜索会话或项目…"
+          onChange={(event) => onQueryChange?.(event.target.value)}
+          placeholder="搜索会话、项目或消息…"
           aria-label="搜索会话或项目"
           className="h-7 w-full rounded-[7px] border border-line-strong bg-surface px-2.5 text-13 text-ink placeholder:text-ink-3 focus:outline-none"
         />
@@ -296,7 +292,7 @@ export function SessionSidebar({
 
         {visibleProjects.length > 0 ? (
           <div className="mb-2">
-            <p className="px-2 pb-1 pt-1 text-[10.5px] font-medium uppercase tracking-wide text-ink-3">
+            <p className="px-2 pb-1 pt-1 text-11 font-medium uppercase tracking-wide text-ink-3">
               项目
             </p>
             {visibleProjects.map(({ project, items }) => {
@@ -316,58 +312,19 @@ export function SessionSidebar({
                         }`}
                       />
                       <span className="truncate text-13 font-medium text-ink">{project.name}</span>
-                      <span className="tnum shrink-0 text-[10.5px] text-ink-3">
+                      <span className="tnum shrink-0 text-11 text-ink-3">
                         {project.session_count}
                       </span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => onEditProjectAgents(project)}
-                      aria-label={`编辑项目 ${project.name} 的 Agent 配置`}
-                      title="项目 Agent 配置（AGENTS.md，保存后下一轮生效）"
-                      className="shrink-0 rounded p-1 text-ink-3 hover:text-ink"
-                    >
-                      <FileText className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onEditProjectSandbox(project)}
-                      aria-label={`设置项目 ${project.name} 的沙箱权限`}
-                      title="项目沙箱权限（只能比全局更严，保存后下一轮工具调用生效）"
-                      className="shrink-0 rounded p-1 text-ink-3 hover:text-ink"
-                    >
-                      <ShieldCheck className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onEditProjectTokens(project)}
-                      aria-label={`设置项目 ${project.name} 的工作令牌`}
-                      title="项目工作令牌（项目下会话实时继承）"
-                      className="shrink-0 rounded p-1 text-ink-3 hover:text-ink"
-                    >
-                      <KeyRound className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void syncProject(project.id)}
-                      disabled={syncingProject !== null}
-                      aria-label={`同步项目 ${project.name} 的代码`}
-                      title="从远端同步项目代码（服务端执行；已有会话 worktree 不变）"
-                      className="shrink-0 rounded p-1 text-ink-3 hover:text-ink disabled:opacity-40"
-                    >
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${syncingProject === project.id ? 'animate-spin' : ''}`}
-                      />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onCreateInProject(project.id)}
-                      aria-label={`在项目 ${project.name} 中新建对话`}
-                      title="在项目中新建对话"
-                      className="shrink-0 rounded p-1 text-ink-3 hover:text-ink"
-                    >
-                      <PlusIcon className="h-3.5 w-3.5" />
-                    </button>
+                    <ProjectMenu
+                      project={project}
+                      onEditAgents={() => onEditProjectAgents(project)}
+                      onEditSandbox={() => onEditProjectSandbox(project)}
+                      onEditTokens={() => onEditProjectTokens(project)}
+                      onSync={() => void syncProject(project.id)}
+                      syncing={syncingProject !== null}
+                      onCreateInProject={() => onCreateInProject(project.id)}
+                    />
                   </div>
                   {open ? (
                     <ul className="mt-0.5 space-y-0.5 border-l border-line pl-1.5">
@@ -384,7 +341,7 @@ export function SessionSidebar({
                           />
                         ))
                       ) : (
-                        <li className="px-2 py-1 text-[11px] text-ink-3">暂无对话</li>
+                        <li className="px-2 py-1 text-12 text-ink-3">暂无对话</li>
                       )}
                     </ul>
                   ) : null}
@@ -397,7 +354,7 @@ export function SessionSidebar({
         {plain.length > 0 || visibleProjects.length === 0 ? (
           <div>
             {visibleProjects.length > 0 ? (
-              <p className="px-2 pb-1 pt-1 text-[10.5px] font-medium uppercase tracking-wide text-ink-3">
+              <p className="px-2 pb-1 pt-1 text-11 font-medium uppercase tracking-wide text-ink-3">
                 对话
               </p>
             ) : null}
@@ -414,6 +371,16 @@ export function SessionSidebar({
               ))}
             </ul>
           </div>
+        ) : null}
+        {hasMore ? (
+          <button
+            type="button"
+            disabled={loadingMore}
+            onClick={() => onLoadMore?.()}
+            className="mt-1 flex h-8 w-full items-center justify-center rounded-[7px] text-12 text-ink-3 hover:bg-surface hover:text-ink disabled:opacity-50"
+          >
+            {loadingMore ? '正在加载…' : '加载更多会话'}
+          </button>
         ) : null}
       </nav>
 
@@ -433,13 +400,13 @@ export function SessionSidebar({
             onClick={onOpenGraphModels}
             aria-label="图模型"
             title="图模型"
-            className="flex h-9 items-center justify-center rounded-[8px] px-2 text-[11.5px] text-ink-2 hover:bg-surface hover:text-ink"
+            className="flex h-9 items-center justify-center rounded-[8px] px-2 text-12 text-ink-2 hover:bg-surface hover:text-ink"
           >
             图模型
           </button>
         ) : null}
         <span
-          className="ml-auto max-w-[110px] truncate text-[11px] text-ink-3"
+          className="ml-auto max-w-[110px] truncate text-12 text-ink-3"
           title={workspaceLabel ?? ''}
         >
           {workspaceLabel ?? '未选择工作区'}

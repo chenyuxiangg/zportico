@@ -83,15 +83,15 @@ export function GraphEditor({ value, onChange }: GraphEditorProps) {
   if (!doc) {
     if (value.trim() === '') {
       return (
-        <div className="flex flex-1 items-center justify-center p-6 text-center text-[12px] text-ink-3">
+        <div className="flex flex-1 items-center justify-center p-6 text-center text-12 text-ink-3">
           从左侧选择一个图模型，或点「+ 新建」创建。
         </div>
       )
     }
     return (
       <div className="flex-1 overflow-auto p-3">
-        <p className="text-[12px] text-bad">JSON 无效，无法可视化；请先切到 JSON 修正。</p>
-        <pre className="mt-2 whitespace-pre-wrap text-[11px] text-ink-3">{value}</pre>
+        <p className="text-12 text-bad">JSON 无效，无法可视化；请先切到 JSON 修正。</p>
+        <pre className="mt-2 whitespace-pre-wrap text-12 text-ink-3">{value}</pre>
       </div>
     )
   }
@@ -221,7 +221,7 @@ export function GraphEditor({ value, onChange }: GraphEditorProps) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center gap-2 border-b border-line px-2 py-1.5 text-[11.5px]">
+      <div className="flex items-center gap-2 border-b border-line px-2 py-1.5 text-12">
         <button
           type="button"
           onClick={addNode}
@@ -310,10 +310,10 @@ export function GraphEditor({ value, onChange }: GraphEditorProps) {
                   isSelected ? 'ring-2 ring-accent' : ''
                 } ${connectFrom === id ? 'outline outline-2 outline-warn' : ''}`}
               >
-                <div className="truncate text-[11.5px] font-semibold text-ink">
+                <div className="truncate text-12 font-semibold text-ink">
                   {id}
                 </div>
-                <div className="truncate text-[9.5px] text-ink-3">
+                <div className="truncate text-11 text-ink-3">
                   {type}
                   {node.name ? ` · ${node.name}` : ''}
                 </div>
@@ -323,7 +323,7 @@ export function GraphEditor({ value, onChange }: GraphEditorProps) {
         </div>
       </div>
       {edges.length > 0 ? (
-        <div className="flex flex-wrap gap-1 border-t border-line px-2 py-1 text-[10.5px] text-ink-3">
+        <div className="flex flex-wrap gap-1 border-t border-line px-2 py-1 text-11 text-ink-3">
           {edges.map((edge, index) => {
             const { from, to } = edgeEndpoints(edge)
             return (
@@ -341,13 +341,13 @@ export function GraphEditor({ value, onChange }: GraphEditorProps) {
         </div>
       ) : null}
       {selectedNode ? (
-        <div className="grid grid-cols-2 gap-2 border-t border-line bg-surface-2 px-2 py-2 text-[11.5px]">
+        <div className="grid grid-cols-2 gap-2 border-t border-line bg-surface-2 px-2 py-2 text-12">
           <label className="flex flex-col gap-0.5">
-            <span className="text-[10.5px] text-ink-3">类型</span>
+            <span className="text-11 text-ink-3">类型</span>
             <select
               value={String(selectedNode.type ?? 'step')}
               onChange={(event) => patchNode(String(selectedNode.id ?? ''), { type: event.target.value })}
-              className="rounded border border-line bg-surface px-1.5 py-1 text-[11.5px]"
+              className="rounded border border-line bg-surface px-1.5 py-1 text-12"
             >
               {NODE_TYPES.map((type) => (
                 <option key={type} value={type}>
@@ -357,20 +357,20 @@ export function GraphEditor({ value, onChange }: GraphEditorProps) {
             </select>
           </label>
           <label className="flex flex-col gap-0.5">
-            <span className="text-[10.5px] text-ink-3">名称</span>
+            <span className="text-11 text-ink-3">名称</span>
             <input
               value={String(selectedNode.name ?? '')}
               onChange={(event) => patchNode(String(selectedNode.id ?? ''), { name: event.target.value })}
-              className="rounded border border-line bg-surface px-1.5 py-1 text-[11.5px]"
+              className="rounded border border-line bg-surface px-1.5 py-1 text-12"
             />
           </label>
           <label className="col-span-2 flex flex-col gap-0.5">
-            <span className="text-[10.5px] text-ink-3">步骤 step</span>
+            <span className="text-11 text-ink-3">步骤 step</span>
             <textarea
               value={String(selectedNode.step ?? '')}
               onChange={(event) => patchNode(String(selectedNode.id ?? ''), { step: event.target.value })}
               rows={3}
-              className="resize-none rounded border border-line bg-surface px-1.5 py-1 text-[11.5px]"
+              className="resize-none rounded border border-line bg-surface px-1.5 py-1 text-12"
             />
           </label>
         </div>

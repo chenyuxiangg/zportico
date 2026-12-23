@@ -2,6 +2,20 @@ import { expect, test } from '@playwright/test'
 
 import { login } from './helpers'
 
+/** 桌面用分区按钮，窄屏用「设置分区」下拉（两者不同时存在）。 */
+async function selectSettingsTab(
+  page: import('@playwright/test').Page,
+  key: string,
+  label: string,
+) {
+  const select = page.getByRole('combobox', { name: '设置分区' })
+  if (await select.isVisible().catch(() => false)) {
+    await select.selectOption(key)
+  } else {
+    await page.getByRole('button', { name: label, exact: true }).click()
+  }
+}
+
 /** 设置页滚动容器的可滚距离、视口内可见区域与内容底部是否可达。 */
 async function measureSettingsScroll(page: import('@playwright/test').Page) {
   return page.evaluate(() => {
@@ -42,8 +56,11 @@ for (const viewport of [
     await page.getByRole('complementary').getByRole('button', { name: '设置', exact: true }).click()
 
     // 内容最长的两个 tab：沙箱与 agent、Web 搜索
-    for (const tab of ['沙箱与 agent', 'Web 搜索']) {
-      await page.getByRole('button', { name: tab, exact: true }).click()
+    for (const tab of [
+      { key: 'sandbox', label: '沙箱与 agent' },
+      { key: 'search', label: 'Web 搜索' },
+    ]) {
+      await selectSettingsTab(page, tab.key, tab.label)
       const metrics = await measureSettingsScroll(page)
       expect(metrics).not.toBeNull()
       if (!metrics) return
@@ -64,7 +81,7 @@ test('iPhone 视口：设置页竖向滚动条不横向溢出', async ({ page })
   await page.setViewportSize({ width: 320, height: 568 })
   await login(page)
   await page.getByRole('complementary').getByRole('button', { name: '设置', exact: true }).click()
-  await page.getByRole('button', { name: '沙箱与 agent', exact: true }).click()
+  await selectSettingsTab(page, 'sandbox', '沙箱与 agent')
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   )
