@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { api } from '../../api/client'
 import type { WorkTokenDetail, WorkTokenOptions, WorkTokenSummary } from '../../api/types'
 import { Button } from '../../components/Button'
+import { Modal } from '../../components/Modal'
 import { WorkTokenCredentialDialog } from './WorkTokenCredentialDialog'
 import { WorkTokenFormBody } from './WorkTokenForm'
 import {
@@ -145,18 +146,6 @@ export function WorkTokenSettings() {
       cancelled = true
     }
   }, [])
-
-  useEffect(() => {
-    if (!draft && !credentialOpen) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      // 弹窗叠弹窗时先关最上层，别一次退掉整个编辑器。
-      if (credentialOpen) setCredentialOpen(false)
-      else setDraft(null)
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [draft, credentialOpen])
 
   const openNew = () => {
     setError(null)
@@ -378,117 +367,117 @@ export function WorkTokenSettings() {
       </div>
 
       {draft ? (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="编辑工作令牌"
+        <Modal
+          ariaLabel="编辑工作令牌"
+          onClose={() => setDraft(null)}
+          busy={busy}
+          closeOnBackdrop={false}
+          overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4"
+          className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface shadow-[var(--shadow-pop)]"
         >
-          <div className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface shadow-[var(--shadow-pop)]">
-            <div className="flex items-center justify-between border-b border-line px-4 py-3">
-              <h3 className="text-15 font-semibold text-ink">
-                {draft.id ? '编辑工作令牌' : '新建工作令牌'}
-              </h3>
-              <div className="flex items-center gap-2">
-                <span className="text-13 text-ink-3">模板</span>
-                {TEMPLATES.map((template) => (
-                  <button
-                    key={template.name}
-                    type="button"
-                    title={template.hint}
-                    className="rounded-full border border-line px-2.5 py-1 text-13 text-ink-2 hover:bg-surface-2"
-                    onClick={() => patchForm(template.patch)}
-                  >
-                    {template.name}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* 手机：整块一起滚（两列会挤成两个小滚动区）；桌面：各列独立滚。 */}
-            <div className="grid min-h-0 flex-1 gap-0 overflow-y-auto md:grid-cols-[1.6fr_1fr] md:overflow-hidden">
-              <div className="min-w-0 border-line p-4 md:min-h-0 md:overflow-y-auto md:border-r">
-                <WorkTokenFormBody
-                  form={draft.form}
-                  options={options}
-                  onChange={patchForm}
-                  onRequestCredential={() => setCredentialOpen(true)}
-                />
-              </div>
-
-              <aside className="flex flex-col gap-3 border-t border-line bg-surface-2 p-4 md:min-h-0 md:overflow-y-auto md:border-t-0">
-                <div className="flex flex-col gap-1">
-                  <span className="text-15 font-semibold text-ink">生效预览</span>
-                  {preview ? (
-                    <p className="text-13 text-ink-2">
-                      工具 {preview.tools} · 目录 {preview.fs} · 仓库 {preview.repos} · 网络{' '}
-                      {preview.network} · 凭证 {preview.secrets} · 技能 {preview.skills}
-                    </p>
-                  ) : null}
-                </div>
-
-                {issues.length === 0 ? (
-                  <p className="text-13 text-ok">✓ 通过部署上限检查</p>
-                ) : (
-                  <ul className="flex flex-col gap-1.5">
-                    {issues.map((issue) => (
-                      <li
-                        key={issue.text}
-                        className={`text-13 ${issue.level === 'error' ? 'text-bad' : 'text-warn'}`}
-                      >
-                        {issue.level === 'error' ? '✕' : '!'} {issue.text}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-
-                <div className="rounded-[length:var(--radius-control)] border border-line bg-surface px-3 py-2 text-13 leading-5 text-ink-3">
-                  <p>
-                    目录：{draft.form.fs.map((rule) => `${rule.root}(${rule.mode})`).join('、') || '（无）'}
-                  </p>
-                  <p>
-                    仓库：
-                    {draft.form.repos
-                      .filter((repo) => repo.remote.trim())
-                      .map(
-                        (repo) =>
-                          `${repo.remote}[${repo.actions.join('/')}]${
-                            repo.credentialSecret ? ` ← ${repo.credentialSecret}` : ' ← 无凭证'
-                          }`,
-                      )
-                      .join('、') || '（无）'}
-                  </p>
-                  <p className="mt-1">
-                    启用开关当前是
-                    <span className={draft.form.enabled ? 'text-ok' : 'text-ink-2'}>
-                      {draft.form.enabled ? '开' : '关'}
-                    </span>
-                    ；保存后仍在列表里可随时停用。
-                  </p>
-                </div>
-              </aside>
-            </div>
-
-            <div className="flex items-center justify-between gap-2 border-t border-line px-4 py-3">
-              <span className="text-13 text-ink-3">
-                服务端保存时会按部署上限再校验一次；凭证值不进令牌。
-              </span>
-              <div className="flex items-center gap-2">
-                <Button type="button" variant="ghost" onClick={() => setDraft(null)}>
-                  取消
-                </Button>
-                <Button
+          <div className="flex items-center justify-between border-b border-line px-4 py-3">
+            <h3 className="text-15 font-semibold text-ink">
+              {draft.id ? '编辑工作令牌' : '新建工作令牌'}
+            </h3>
+            <div className="flex items-center gap-2">
+              <span className="text-13 text-ink-3">模板</span>
+              {TEMPLATES.map((template) => (
+                <button
+                  key={template.name}
                   type="button"
-                  variant="primary"
-                  disabled={busy || blocked}
-                  onClick={() => void save()}
+                  title={template.hint}
+                  className="rounded-full border border-line px-2.5 py-1 text-13 text-ink-2 hover:bg-surface-2"
+                  onClick={() => patchForm(template.patch)}
                 >
-                  {busy ? '保存中…' : '保存'}
-                </Button>
-              </div>
+                  {template.name}
+                </button>
+              ))}
             </div>
           </div>
-        </div>
+
+          {/* 手机：整块一起滚（两列会挤成两个小滚动区）；桌面：各列独立滚。 */}
+          <div className="grid min-h-0 flex-1 gap-0 overflow-y-auto md:grid-cols-[1.6fr_1fr] md:overflow-hidden">
+            <div className="min-w-0 border-line p-4 md:min-h-0 md:overflow-y-auto md:border-r">
+              <WorkTokenFormBody
+                form={draft.form}
+                options={options}
+                onChange={patchForm}
+                onRequestCredential={() => setCredentialOpen(true)}
+              />
+            </div>
+
+            <aside className="flex flex-col gap-3 border-t border-line bg-surface-2 p-4 md:min-h-0 md:overflow-y-auto md:border-t-0">
+              <div className="flex flex-col gap-1">
+                <span className="text-15 font-semibold text-ink">生效预览</span>
+                {preview ? (
+                  <p className="text-13 text-ink-2">
+                    工具 {preview.tools} · 目录 {preview.fs} · 仓库 {preview.repos} · 网络{' '}
+                    {preview.network} · 凭证 {preview.secrets} · 技能 {preview.skills}
+                  </p>
+                ) : null}
+              </div>
+
+              {issues.length === 0 ? (
+                <p className="text-13 text-ok">✓ 通过部署上限检查</p>
+              ) : (
+                <ul className="flex flex-col gap-1.5">
+                  {issues.map((issue) => (
+                    <li
+                      key={issue.text}
+                      className={`text-13 ${issue.level === 'error' ? 'text-bad' : 'text-warn'}`}
+                    >
+                      {issue.level === 'error' ? '✕' : '!'} {issue.text}
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <div className="rounded-[length:var(--radius-control)] border border-line bg-surface px-3 py-2 text-13 leading-5 text-ink-3">
+                <p>
+                  目录：{draft.form.fs.map((rule) => `${rule.root}(${rule.mode})`).join('、') || '（无）'}
+                </p>
+                <p>
+                  仓库：
+                  {draft.form.repos
+                    .filter((repo) => repo.remote.trim())
+                    .map(
+                      (repo) =>
+                        `${repo.remote}[${repo.actions.join('/')}]${
+                          repo.credentialSecret ? ` ← ${repo.credentialSecret}` : ' ← 无凭证'
+                        }`,
+                    )
+                    .join('、') || '（无）'}
+                </p>
+                <p className="mt-1">
+                  启用开关当前是
+                  <span className={draft.form.enabled ? 'text-ok' : 'text-ink-2'}>
+                    {draft.form.enabled ? '开' : '关'}
+                  </span>
+                  ；保存后仍在列表里可随时停用。
+                </p>
+              </div>
+            </aside>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 border-t border-line px-4 py-3">
+            <span className="text-13 text-ink-3">
+              服务端保存时会按部署上限再校验一次；凭证值不进令牌。
+            </span>
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="ghost" onClick={() => setDraft(null)}>
+                取消
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                disabled={busy || blocked}
+                onClick={() => void save()}
+              >
+                {busy ? '保存中…' : '保存'}
+              </Button>
+            </div>
+          </div>
+        </Modal>
       ) : null}
 
       {credentialOpen ? (

@@ -428,6 +428,59 @@ export interface TodosResponse {
   items: TodoItem[]
 }
 
+/** 会话运行状态（`GET /sessions/{id}/status`）。 */
+export interface SessionStatusResponse {
+  session_id: string
+  running: boolean
+  request_id: string | null
+  /** 正在跑的这一轮的 generation_id；恢复时按轮重放。 */
+  running_generation_id?: string | null
+  /** 无人附着（页面挂起/断网）但仍继续生成。 */
+  detached?: boolean
+  /** 这一轮在同步流里的起点；重放从它前一条开始。 */
+  running_turn_start_seq?: number | null
+  /** 实时进度：轮次/工具数/写文件数/停滞计数（不落库，仅 running 时）。 */
+  progress?: {
+    round?: number
+    tool_calls?: number
+    written_files?: number
+    created_files?: number
+    stall_rounds?: number
+    elapsed_ms?: number
+    input_tokens?: number
+    output_tokens?: number
+  } | null
+  message_count?: number
+  last_turn_id?: string | null
+  latest_stream_seq?: number
+}
+
+/**
+ * 一次轮询拿全当前会话状态（`GET /sessions/{id}/pulse`）。
+ *
+ * 以前前端开 6 条独立轮询（status / inbox / approvals / questions / goal /
+ * todos），空闲时每分钟上百个请求。这里合并成一条，字段与各自端点同形。
+ */
+export interface SessionPulseResponse {
+  status: SessionStatusResponse
+  approvals: ToolApproval[]
+  questions: HumanInput[]
+  goal: GoalResponse
+  todos: TodoItem[]
+  inbox: InboxItem[]
+}
+
+/** 跨会话待处理项（`GET /pending`）：带会话标题，方便直接跳转。 */
+export interface PendingItem<T> {
+  item: T
+  session_title: string
+}
+
+export interface PendingResponse {
+  approvals: Array<ToolApproval & { session_title: string }>
+  questions: Array<HumanInput & { session_title: string }>
+}
+
 /** 游标分页的一页。 */
 export interface Page<T> {
   items: T[]
@@ -917,6 +970,13 @@ export interface ChatStreamRequest {
   tool_decisions?: Record<string, ToolDecisionValue>
   /** 请求级配置与凭证；带上它网关会要求同源。 */
   overrides?: RequestOverrides
+  /**
+   * 重新生成 / 编辑重发：先把这最后一轮回溯掉（旧轮从消息与历史里消失），
+   * 再用本次 items 写入新的用户消息。只能指向最后一轮，且会话必须空闲。
+   */
+  rewind_turn_id?: string
+  /** 回溯原因（审计用）：重新生成 / 编辑重发。 */
+  rewind_reason?: 'regenerate' | 'edit'
 }
 
 // ---------------------------------------------------------------------------

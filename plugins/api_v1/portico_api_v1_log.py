@@ -29,7 +29,8 @@ LOGGER = logging.getLogger("portico.api_v1.session_log")
 
 #: 派生器版本。`derive_messages()` 的输出形状一改就要 +1，打开会话时会全量重建。
 #: 1：初版（user/message、assistant/message、tool/call、tool/result 四类）。
-DERIVE_VERSION = "1"
+#: 2：回溯（`turn.rewound`）——被回溯轮次的历史事件不再进模型历史。
+DERIVE_VERSION = "2"
 
 
 def project_model_selection(
@@ -112,6 +113,8 @@ CORE_EVENT_TYPES = frozenset(
         "question/decided",
         "model/selection",
         "context/compacted",
+        # 回溯一轮（重新生成 / 编辑重发）：payload.turn_id 指向被作废的轮次。
+        "turn.rewound",
     }
 )
 
@@ -450,11 +453,17 @@ def derive_messages(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _derive(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    # 先扫一遍拿到被回溯的轮次：派生是「以事件为准」的，回溯事件出现之前
+    # 写的旧轮事件仍然留在日志里（审计要保留），但不能再进模型历史。
+    rewound_turns = _rewound_turn_ids(events)
     messages: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     for event in events:
         etype = event.get("type")
         if etype not in HISTORY_EVENT_TYPES:
+            continue
+        if event.get("turn_id") in rewound_turns:
+            # 被回溯轮次的 user / assistant / tool 事件全部跳过。
             continue
         try:
             messages.append(_event_to_message(event))
@@ -467,6 +476,25 @@ def _derive(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[di
             )
             skipped.append({"event_id": event.get("id"), "reason": str(exc)})
     return messages, skipped
+
+
+def _rewound_turn_ids(events: list[dict[str, Any]]) -> set[str]:
+    """日志里所有 `turn.rewound` 指向的轮次 id。
+
+    这类事件本身落在合成轮次 `state` 上，被回溯的轮次写在 payload 里；
+    载荷缺 `turn_id` 的回溯事件直接忽略（派生只跳行，不因坏数据失败）。
+    """
+    rewound: set[str] = set()
+    for event in events:
+        if event.get("type") != "turn.rewound":
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        turn_id = payload.get("turn_id")
+        if isinstance(turn_id, str) and turn_id:
+            rewound.add(turn_id)
+    return rewound
 
 
 def _event_to_message(event: dict[str, Any]) -> dict[str, Any]:

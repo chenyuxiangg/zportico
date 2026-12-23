@@ -51,7 +51,7 @@ export function TurnDeliverables({ sessionId, files }: TurnDeliverablesProps) {
       aria-label="本轮产出文件"
       className="flex flex-col gap-2"
     >
-      <p className="text-[11px] text-ink-3">本轮产出 · {files.length} 个文件</p>
+      <p className="text-12 text-ink-3">本轮产出 · {files.length} 个文件</p>
       <div className="grid gap-2 sm:grid-cols-2">
         {files.map((file) => {
           const html = isHtmlPath(file.path)
@@ -64,16 +64,16 @@ export function TurnDeliverables({ sessionId, files }: TurnDeliverablesProps) {
             >
               <span
                 aria-hidden="true"
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] border border-line bg-surface-2 font-mono text-[10px] tracking-tight text-accent"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[8px] border border-line bg-surface-2 font-mono text-11 tracking-tight text-accent"
               >
                 {fileBadge(file.path)}
               </span>
               <div className="min-w-0 flex-1">
-                <p className="truncate text-[12.5px] font-medium text-ink" title={file.path}>
+                <p className="truncate text-13 font-medium text-ink" title={file.path}>
                   {file.name}
                 </p>
-                <p className="truncate font-mono text-[10.5px] text-ink-3">{file.path}</p>
-                <p className="flex items-center gap-1.5 text-[10px] text-ink-3">
+                <p className="truncate font-mono text-11 text-ink-3">{file.path}</p>
+                <p className="flex items-center gap-1.5 text-11 text-ink-3">
                   <span>{file.presented ? '交付' : '已修改'}</span>
                   {file.added !== null ? <span className="text-ok">+{file.added}</span> : null}
                   {file.removed !== null ? <span className="text-bad">−{file.removed}</span> : null}
@@ -84,7 +84,7 @@ export function TurnDeliverables({ sessionId, files }: TurnDeliverablesProps) {
                   type="button"
                   onClick={() => setPreview(file)}
                   aria-label={`${html ? '渲染' : '预览'} ${file.path}`}
-                  className="rounded-[6px] border border-line-strong px-1.5 py-1 text-[10.5px] text-ink-2 hover:bg-surface-2"
+                  className="rounded-[6px] border border-line-strong px-1.5 py-1 text-11 text-ink-2 hover:bg-surface-2"
                 >
                   {html ? '渲染' : '预览'}
                 </button>
@@ -92,7 +92,7 @@ export function TurnDeliverables({ sessionId, files }: TurnDeliverablesProps) {
                   type="button"
                   onClick={() => setDiffFile(file)}
                   aria-label={`查看 ${file.path} 的 diff`}
-                  className="rounded-[6px] border border-line-strong px-1.5 py-1 text-[10.5px] text-ink-2 hover:bg-surface-2"
+                  className="rounded-[6px] border border-line-strong px-1.5 py-1 text-11 text-ink-2 hover:bg-surface-2"
                 >
                   Diff
                 </button>
@@ -100,7 +100,7 @@ export function TurnDeliverables({ sessionId, files }: TurnDeliverablesProps) {
                   <a
                     href={href}
                     aria-label={`下载 ${file.path}`}
-                    className="rounded-[6px] px-1.5 py-1 text-[10.5px] text-ink-3 hover:bg-surface-2 hover:text-ink"
+                    className="rounded-[6px] px-1.5 py-1 text-11 text-ink-3 hover:bg-surface-2 hover:text-ink"
                   >
                     下载
                   </a>

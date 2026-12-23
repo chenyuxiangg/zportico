@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 
 import { api } from '../../api/client'
 import type { Project, WorkspacesResponse } from '../../api/types'
 import { Button } from '../../components/Button'
+import { Modal } from '../../components/Modal'
 
 interface ProjectDialogProps {
   workspaces: WorkspacesResponse | undefined
@@ -18,14 +19,6 @@ export function ProjectDialog({ workspaces, onClose, onCreated }: ProjectDialogP
   const [repoUrl, setRepoUrl] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
 
   const options = (workspaces?.items ?? []).flatMap((root) => [
     root.path,
@@ -57,20 +50,17 @@ export function ProjectDialog({ workspaces, onClose, onCreated }: ProjectDialogP
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center px-4">
-      <button
-        type="button"
-        aria-label="关闭"
-        onClick={onClose}
-        className="absolute inset-0 bg-black/30"
-      />
-      <form
-        onSubmit={submit}
-        className="relative w-full max-w-[460px] rounded-[var(--radius-card)] border border-line bg-surface p-5 shadow-pop"
-      >
+    <Modal
+      ariaLabel="新建项目"
+      onClose={onClose}
+      busy={busy}
+      overlayClassName="fixed inset-0 z-50 flex items-center justify-center px-4"
+      className="relative w-full max-w-[460px] rounded-[var(--radius-card)] border border-line bg-surface p-5 shadow-pop"
+    >
+      <form onSubmit={submit}>
         <h2 className="text-15 font-semibold text-ink">新建项目</h2>
         <div className="mt-4 flex flex-col gap-3">
-          <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+          <label className="flex flex-col gap-1 text-12 text-ink-3">
             名称
             <input
               autoFocus
@@ -80,7 +70,7 @@ export function ProjectDialog({ workspaces, onClose, onCreated }: ProjectDialogP
               className="h-9 rounded-md border border-line-strong bg-surface px-2.5 text-13 text-ink focus:outline-none"
             />
           </label>
-          <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+          <label className="flex flex-col gap-1 text-12 text-ink-3">
             工作区
             <input
               list="project-workspaces"
@@ -95,7 +85,7 @@ export function ProjectDialog({ workspaces, onClose, onCreated }: ProjectDialogP
               ))}
             </datalist>
           </label>
-          <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+          <label className="flex flex-col gap-1 text-12 text-ink-3">
             代码仓
             <input
               value={repoUrl}
@@ -106,7 +96,7 @@ export function ProjectDialog({ workspaces, onClose, onCreated }: ProjectDialogP
           </label>
         </div>
         {error ? (
-          <p role="alert" className="mt-3 text-[11.5px] text-bad">
+          <p role="alert" className="mt-3 text-12 text-bad">
             {error}
           </p>
         ) : null}
@@ -119,6 +109,6 @@ export function ProjectDialog({ workspaces, onClose, onCreated }: ProjectDialogP
           </Button>
         </div>
       </form>
-    </div>
+    </Modal>
   )
 }

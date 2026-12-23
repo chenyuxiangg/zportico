@@ -77,18 +77,18 @@ export function WebSearchSettings({ busy, run, describe }: Props) {
 
   return (
     <section className="flex flex-col gap-4">
-      <div className="rounded-[var(--radius-card)] border border-line bg-surface px-3 py-2 text-[12px] text-ink-2">
+      <div className="rounded-[var(--radius-card)] border border-line bg-surface px-3 py-2 text-12 text-ink-2">
         当前生效：<span className="font-medium text-ink">{effective}</span>
         {providerHint ? <span className="text-ink-3"> · {providerHint}</span> : null}
         {effective === 'duckduckgo' ? (
-          <p className="mt-1 text-[11px] text-warn">
+          <p className="mt-1 text-12 text-warn">
             没有可用密钥时会退回 DuckDuckGo；国内机房通常不可达，建议配置下面任一密钥。
           </p>
         ) : null}
       </div>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+        <label className="flex flex-col gap-1 text-12 text-ink-3">
           搜索后端
           <select
             value={draft.provider}
@@ -102,7 +102,7 @@ export function WebSearchSettings({ busy, run, describe }: Props) {
             ))}
           </select>
         </label>
-        <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+        <label className="flex flex-col gap-1 text-12 text-ink-3">
           SearXNG 地址（选 searxng 或自动时用）
           <input
             value={draft.searxngUrl}
@@ -111,7 +111,7 @@ export function WebSearchSettings({ busy, run, describe }: Props) {
             className={`${INPUT} font-mono`}
           />
         </label>
-        <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+        <label className="flex flex-col gap-1 text-12 text-ink-3">
           DeepSeek Search 基址（留空用官方 /v1/tools）
           <input
             value={draft.deepseekBaseUrl}
@@ -120,7 +120,7 @@ export function WebSearchSettings({ busy, run, describe }: Props) {
             className={`${INPUT} font-mono`}
           />
         </label>
-        <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+        <label className="flex flex-col gap-1 text-12 text-ink-3">
           每次返回结果数（1–20）
           <input
             value={draft.maxResults}
@@ -129,7 +129,7 @@ export function WebSearchSettings({ busy, run, describe }: Props) {
             className={INPUT}
           />
         </label>
-        <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+        <label className="flex flex-col gap-1 text-12 text-ink-3">
           请求超时（秒，1–120）
           <input
             value={draft.timeout}
@@ -148,7 +148,7 @@ export function WebSearchSettings({ busy, run, describe }: Props) {
           >
             <div className="min-w-0">
               <p className="text-13 text-ink">{item.label}</p>
-              <p className="truncate font-mono text-[11px] text-ink-3">
+              <p className="truncate font-mono text-12 text-ink-3">
                 {item.secret} · {state.data.key_configured[item.provider] ? '已配置' : '未配置'}
               </p>
             </div>
@@ -200,7 +200,7 @@ export function WebSearchSettings({ busy, run, describe }: Props) {
         >
           保存并重载 tools.web
         </Button>
-        <span className="text-[11px] text-ink-3">保存后下一次搜索立即生效，不需要重启网关。</span>
+        <span className="text-12 text-ink-3">保存后下一次搜索立即生效，不需要重启网关。</span>
       </div>
     </section>
   )

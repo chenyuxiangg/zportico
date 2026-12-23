@@ -27,6 +27,13 @@ export interface SendOptions {
   model?: string | null
   /** 采样参数（如思考强度档位）；不给就不带。 */
   params?: Record<string, unknown>
+  /**
+   * 重新生成 / 编辑重发：先回溯这一轮，再写入本次用户消息。
+   * 只指向最后一轮；网关会拒绝生成中的会话或非最后一轮。
+   */
+  rewindTurnId?: string | null
+  /** 回溯原因（审计用）。 */
+  rewindReason?: 'regenerate' | 'edit'
 }
 
 export interface UseChatStreamOptions {
@@ -214,7 +221,15 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
   )
 
   const send = useCallback(
-    async ({ text, attachments, sessionId, model, params }: SendOptions) => {
+    async ({
+      text,
+      attachments,
+      sessionId,
+      model,
+      params,
+      rewindTurnId,
+      rewindReason = 'regenerate',
+    }: SendOptions) => {
       // 附件引用排在内联正文之后：`type: text` 只有一段时网关仍按纯文本处理。
       const content: ChatRequestContent[] = [
         ...(text ? [{ type: 'text' as const, text }] : []),
@@ -224,6 +239,8 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
         ...(sessionId ? { session_id: sessionId } : {}),
         ...(model ? { model } : {}),
         ...(params && Object.keys(params).length > 0 ? { params } : {}),
+        ...(rewindTurnId ? { rewind_turn_id: rewindTurnId } : {}),
+        ...(rewindTurnId ? { rewind_reason: rewindReason } : {}),
         items: [{ type: 'message', role: 'user', content }],
       }
       await run(request, !sessionId)

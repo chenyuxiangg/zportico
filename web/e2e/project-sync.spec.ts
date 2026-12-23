@@ -16,9 +16,8 @@ test('创建项目并同步主仓', async ({ page }) => {
   })
   expect(created.ok()).toBeTruthy()
   await page.reload()
-  const sync = page.getByRole('button', { name: `同步项目 ${name} 的代码` })
-  await expect(sync).toBeVisible()
-  await sync.click()
+  await page.getByRole('button', { name: `项目 ${name} 的操作` }).click()
+  await page.getByRole('menuitem', { name: '同步项目代码' }).click()
   const notice = page.getByRole('status').filter({ hasText: '项目已同步到' })
   await expect(notice).toBeVisible()
   await expect(notice).toContainText('新建会话使用新基线')
@@ -43,7 +42,8 @@ test('项目 Agent 配置：在项目名旁编辑 AGENTS.md 并立即保存', as
   const project = (await created.json()) as { id: string }
   await page.reload()
 
-  await page.getByRole('button', { name: `编辑项目 ${name} 的 Agent 配置` }).click()
+  await page.getByRole('button', { name: `项目 ${name} 的操作` }).click()
+  await page.getByRole('menuitem', { name: 'Agent 配置（AGENTS.md）' }).click()
   const dialog = page.getByRole('dialog', { name: `${name} 的 Agent 配置` })
   await expect(dialog).toBeVisible()
   const editor = dialog.getByRole('textbox')

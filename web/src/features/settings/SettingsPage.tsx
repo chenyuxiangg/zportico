@@ -2,13 +2,14 @@
  * 设置页（v3，参考 DSH 的 Models 页层次）：
  *
  *   设置
- *   ├─ 模型            ← 服务商列表 + 单张编辑器卡片；路由别名单独一页
- *   ├─ Web 搜索        ← 搜索后端、SearXNG 地址、Tavily/Serper/Brave 密钥
- *   ├─ 沙箱与 agent
- *   ├─ 技能            ← 启停 + 上传安装（.zip / SKILL.md）
- *   ├─ MCP             ← mcp_servers.json：stdio server 与工具发现
- *   ├─ 外观
+ *   ├─ 模型与检索：模型（服务商列表 + 编辑器卡片）/ Web 搜索
+ *   ├─ 能力与集成：技能（启停 + 上传安装）/ MCP（mcp_servers.json）
+ *   ├─ 安全与授权：沙箱与 agent / 工作令牌 / 授权审计
+ *   ├─ 偏好：外观
  *   └─ 高级（原文预览 + 密钥兜底管理）
+ *
+ * 窄屏（<768px）不再横向滚动 tab，改成一个原生 select（分组用 optgroup）。
+ * 离开设置页前比较快照：有未保存修改时确认，浏览器关闭/刷新走 beforeunload。
  *
  * 服务商卡片以 API key 为主字段（只写不回显），模型列表与「自定义设置」折叠在卡内；
  * 同一时间只打开一张编辑器卡片。所有写入仍走网关的唯一写入器。
@@ -19,6 +20,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
 import type { SettingsRaw, SettingsWriteResponse, VendorSetting } from '../../api/types'
+import { MOBILE_QUERY, useMediaQuery } from '../../lib/useMediaQuery'
 import { useThemeStore } from '../../lib/theme'
 import { Button } from '../../components/Button'
 import { ChevronIcon } from '../../components/icons'
@@ -27,20 +29,48 @@ import { WebSearchSettings } from './WebSearchSettings'
 import { WorkTokenSettings } from './WorkTokenSettings'
 import { AuthzAuditSettings } from './AuthzAuditSettings'
 import { draftsFromSnapshot, emptyVendorDraft, vendorsPayload, type VendorDraft } from './settingsDraft'
+import {
+  agentDraftDirty,
+  isDirty,
+  providerDraftDirty,
+  vendorsDirty,
+  type AgentDraft,
+} from './settingsDirty'
 
 type Tab = 'models' | 'search' | 'sandbox' | 'tokens' | 'audit' | 'skills' | 'mcp' | 'appearance' | 'advanced'
 
-const TABS: { key: Tab; label: string }[] = [
-  { key: 'models', label: '模型' },
-  { key: 'search', label: 'Web 搜索' },
-  { key: 'sandbox', label: '沙箱与 agent' },
-  { key: 'tokens', label: '工作令牌' },
-  { key: 'audit', label: '授权审计' },
-  { key: 'skills', label: '技能' },
-  { key: 'mcp', label: 'MCP' },
-  { key: 'appearance', label: '外观' },
-  { key: 'advanced', label: '高级' },
+/**
+ * 导航分组：tab key 与内容不变，只把 9 个平铺项收进 5 组。
+ * 桌面端渲染「分组标题 + 组内 tab」，窄屏改成一个原生 select。
+ */
+const TAB_GROUPS: { label: string; tabs: { key: Tab; label: string }[] }[] = [
+  {
+    label: '模型与检索',
+    tabs: [
+      { key: 'models', label: '模型' },
+      { key: 'search', label: 'Web 搜索' },
+    ],
+  },
+  {
+    label: '能力与集成',
+    tabs: [
+      { key: 'skills', label: '技能' },
+      { key: 'mcp', label: 'MCP' },
+    ],
+  },
+  {
+    label: '安全与授权',
+    tabs: [
+      { key: 'sandbox', label: '沙箱与 agent' },
+      { key: 'tokens', label: '工作令牌' },
+      { key: 'audit', label: '授权审计' },
+    ],
+  },
+  { label: '偏好', tabs: [{ key: 'appearance', label: '外观' }] },
+  { label: '高级', tabs: [{ key: 'advanced', label: '高级' }] },
 ]
+
+const TABS = TAB_GROUPS.flatMap((group) => group.tabs)
 
 const INPUT =
   'w-full rounded-md border border-line-strong bg-surface px-2 py-1 text-13 text-ink placeholder:text-ink-3 focus:outline-none'
@@ -72,7 +102,7 @@ function Field({
   readOnly,
 }: FieldProps) {
   return (
-    <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+    <label className="flex flex-col gap-1 text-12 text-ink-3">
       {label}
       <input
         className={INPUT}
@@ -134,7 +164,7 @@ function SectionHeader({ title, hint, children }: SectionHeaderProps) {
     <div className="flex flex-wrap items-center gap-2 border-b border-line pb-2">
       <h2 className="text-15 font-semibold text-ink">{title}</h2>
       {hint ? (
-        <span className="truncate text-[11px] text-ink-3" title={hint}>
+        <span className="truncate text-12 text-ink-3" title={hint}>
           {hint}
         </span>
       ) : null}
@@ -166,7 +196,7 @@ function ListRow({
       <button type="button" onClick={onClick} className="flex min-w-0 flex-1 items-center gap-2 text-left">
         <span className="min-w-0 flex-1 truncate text-13 text-ink">{title}</span>
         {meta ? (
-          <span className="hidden min-w-0 max-w-[46%] truncate text-[11px] text-ink-3 sm:block">{meta}</span>
+          <span className="hidden min-w-0 max-w-[46%] truncate text-12 text-ink-3 sm:block">{meta}</span>
         ) : null}
         {badges}
       </button>
@@ -208,33 +238,16 @@ export function SettingsPage({
   const [skillOverwrite, setSkillOverwrite] = useState(false)
   const [secretName, setSecretName] = useState('')
   const [secretValue, setSecretValue] = useState('')
-  const [agentDraft, setAgentDraft] = useState<null | {
-    rootsText: string
-    defaultWorkspace: string
-    worktreesRoot: string
-    gitMirror: string
-    maxTurnTokens: string
-    maxTurnCost: string
-    detachedTurnTokens: string
-    detachedTurnCost: string
-    stallReminderRounds: string
-    stallStopRounds: string
-    allowBash: boolean
-    bashSandbox: 'auto' | 'bwrap' | 'none'
-    sandboxNetwork: boolean
-    skillsText: string
-    graphPathsText: string
-    approvalMode: 'manual' | 'auto' | 'partition' | 'always'
-    autoResume: 'off' | 'ask' | 'resume'
-    autoResumeUnsettled: 'off' | 'ask' | 'resume'
-    autoResumeSettleMs: string
-    autoResumeConcurrency: string
-    autoResumeSelectionLimit: string
-    autoApproveText: string
-    allowProjectRelax: boolean
-  }>(null)
+  const [agentDraft, setAgentDraft] = useState<AgentDraft | null>(null)
 
   const snapshot = settingsQuery.data
+  const isMobile = useMediaQuery(MOBILE_QUERY)
+
+  /** 服务商快照草稿：脏检测的比较基准（不随后续轮询覆盖本地编辑）。 */
+  const savedVendors = useMemo(
+    () => (settingsQuery.data ? draftsFromSnapshot(settingsQuery.data).vendors : []),
+    [settingsQuery.data],
+  )
 
   // 快照第一次到达时把草稿填上；之后以用户编辑为准，不被轮询覆盖
   useEffect(() => {
@@ -271,6 +284,41 @@ export function SettingsPage({
       allowProjectRelax: agent.allow_project_relax ?? false,
     })
   }, [agentQuery.data, agentDraft])
+
+  // ---------- 未保存保护 ----------
+
+  /** 打开中的服务商编辑器：新增、与快照不一致、改过密钥，都算未保存。 */
+  const providerEditorDirty =
+    providerEditor !== null &&
+    providerDraftDirty(
+      // 模型行存在 extraRows 里（允许空行），保存时才拼回 extra_models
+      { ...providerEditor.draft, extra_models: providerEditor.extraRows.join(', ') },
+      providerEditor.index === null ? null : savedVendors[providerEditor.index] ?? null,
+      providerEditor.secretValue.trim().length > 0 || providerEditor.removeSecret,
+    )
+
+  const dirty = isDirty({
+    vendorsDirty: vendors !== null && vendorsDirty(vendors, savedVendors),
+    agentDirty: agentDraft !== null && agentDraftDirty(agentDraft, agentQuery.data),
+    providerDirty: providerEditorDirty,
+  })
+
+  // 刷新 / 关闭标签页时由浏览器弹原生确认；只有脏的时候才挂监听。
+  useEffect(() => {
+    if (!dirty) return
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [dirty])
+
+  /** 「返回对话」：有未保存修改先确认，取消则留在设置页。 */
+  const requestClose = () => {
+    if (dirty && !window.confirm('有未保存的修改，确定离开设置？')) return
+    onClose()
+  }
 
   const refresh = async () => {
     await Promise.all([
@@ -429,7 +477,7 @@ export function SettingsPage({
           <h3 className="text-15 font-semibold text-ink">
             {index === null ? '添加模型服务商' : `编辑 ${draft.name || draft.provider}`}
           </h3>
-          <span className="text-[11px] text-ink-3">
+          <span className="text-12 text-ink-3">
             {index === null ? '保存后自动探测模型目录' : draft.provider}
           </span>
           <div className="ml-auto flex items-center gap-2">
@@ -443,7 +491,7 @@ export function SettingsPage({
         </div>
 
         {/* API key 是主字段（DSH 的层次）：键入即替换，留空保留现有 */}
-        <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+        <label className="flex flex-col gap-1 text-12 text-ink-3">
           API Key
           <input
             className={MONO_INPUT}
@@ -460,7 +508,7 @@ export function SettingsPage({
             }
           />
           {saved ? (
-            <label className="flex items-center gap-2 text-[11px] text-ink-3">
+            <label className="flex items-center gap-2 text-12 text-ink-3">
               <input
                 type="checkbox"
                 checked={providerEditor.removeSecret}
@@ -477,12 +525,12 @@ export function SettingsPage({
         <div className="flex flex-col gap-2">
           <div className="flex items-center gap-2">
             <span className="text-13 font-medium text-ink">模型</span>
-            <span className="text-[11px] text-ink-3">
+            <span className="text-12 text-ink-3">
             {discovered.length + extraRows.length}
           </span>
             <button
               type="button"
-              className="ml-auto text-[11px] text-accent hover:underline"
+              className="ml-auto text-12 text-accent hover:underline"
               onClick={() =>
                 setProviderEditor({ ...providerEditor, extraRows: [...extraRows, ''] })
               }
@@ -616,7 +664,7 @@ export function SettingsPage({
               }
               badges={
                 saved ? null : (
-                  <span className="shrink-0 rounded bg-accent-soft px-1 py-px text-[10px] text-accent">
+                  <span className="shrink-0 rounded bg-accent-soft px-1 py-px text-11 text-accent">
                     未保存
                   </span>
                 )
@@ -647,45 +695,70 @@ export function SettingsPage({
           )
         })}
       </div>
-      <p className="text-[11px] text-ink-3">
+      <p className="text-12 text-ink-3">
       </p>
     </section>
   )
 
   return (
     <div className="flex h-full min-h-0 flex-col md:flex-row">
-      {/* 导航：桌面在左侧，手机在顶部横排 */}
+      {/* 导航：桌面在左侧按组展开；窄屏（<768px）换成一个原生 select，不做横向滚动 */}
       <aside className="flex w-full shrink-0 flex-col border-b border-line bg-surface-2 md:w-[200px] md:border-b-0 md:border-r">
         <div className="flex items-center gap-2 px-4 pb-1 pt-3 md:pb-2 md:pt-4">
           <span className="text-15 font-semibold text-ink">设置</span>
           <button
             type="button"
-            onClick={onClose}
-            className="ml-auto text-[11px] text-accent hover:underline"
+            onClick={requestClose}
+            className="ml-auto text-12 text-accent hover:underline"
           >
             返回对话
           </button>
         </div>
-        <nav
-          className="flex flex-row gap-1 overflow-x-auto px-2 pb-2 md:flex-col md:gap-0.5 md:overflow-visible md:pb-0"
-          aria-label="设置分区"
-        >
-          {TABS.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => setTab(item.key)}
-              aria-current={tab === item.key ? 'page' : undefined}
-              className={`flex h-8 shrink-0 items-center rounded-[7px] px-2.5 text-13 md:w-full ${
-                tab === item.key
-                  ? 'bg-selected font-medium text-accent-strong'
-                  : 'text-ink-2 hover:bg-surface'
-              }`}
+        {isMobile ? (
+          <div className="px-4 pb-3">
+            <select
+              aria-label="设置分区"
+              value={tab}
+              onChange={(event) => setTab(event.target.value as Tab)}
+              className="h-8 w-full rounded-md border border-line-strong bg-surface px-2 text-13 text-ink focus:outline-none"
             >
-              {item.label}
-            </button>
-          ))}
-        </nav>
+              {TAB_GROUPS.map((group) => (
+                <optgroup key={group.label} label={group.label}>
+                  {group.tabs.map((item) => (
+                    <option key={item.key} value={item.key}>
+                      {item.label}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+          </div>
+        ) : (
+          <nav className="flex flex-col gap-3 px-2 pb-3" aria-label="设置分区">
+            {TAB_GROUPS.map((group) => (
+              <div key={group.label} className="flex flex-col gap-0.5">
+                <span className="px-2.5 pb-0.5 text-11 font-medium text-ink-3">
+                  {group.label}
+                </span>
+                {group.tabs.map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => setTab(item.key)}
+                    aria-current={tab === item.key ? 'page' : undefined}
+                    className={`flex h-8 w-full items-center rounded-[7px] px-2.5 text-13 ${
+                      tab === item.key
+                        ? 'bg-selected font-medium text-accent-strong'
+                        : 'text-ink-2 hover:bg-surface'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            ))}
+          </nav>
+        )}
       </aside>
 
       {/* 右内容：min-h-0 必须给——否则 min-height:auto 让这一列被内容撑高，
@@ -696,18 +769,46 @@ export function SettingsPage({
           <h1 className="text-15 font-semibold text-ink">
             {TABS.find((item) => item.key === tab)?.label}
           </h1>
-          {busy ? <span className="text-[11px] text-ink-3">保存中…</span> : null}
-          {notice ? (
-            <span role="status" className="min-w-0 truncate text-[11px] text-ok" title={notice}>
-              ✓ {notice}
-            </span>
-          ) : null}
-          {error ? (
-            <span role="alert" className="min-w-0 truncate text-[11px] text-bad" title={error}>
-              {error}
-            </span>
-          ) : null}
+          {busy ? <span className="text-12 text-ink-3">保存中…</span> : null}
         </div>
+
+        {/* 状态行：完整显示错误 / 提示，不截断；可手动关闭，窄屏同样可见 */}
+        {notice || error ? (
+          <div className="flex shrink-0 flex-col gap-1 border-b border-line bg-surface-2 px-5 py-2 text-12">
+            {notice ? (
+              <div role="status" className="flex items-start gap-2">
+                <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-ok">
+                  ✓ {notice}
+                </span>
+                <button
+                  type="button"
+                  aria-label="关闭提示"
+                  title="关闭提示"
+                  onClick={() => setNotice(null)}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-3 hover:bg-surface hover:text-ink"
+                >
+                  ✕
+                </button>
+              </div>
+            ) : null}
+            {error ? (
+              <div role="alert" className="flex items-start gap-2">
+                <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-bad">
+                  {error}
+                </span>
+                <button
+                  type="button"
+                  aria-label="关闭错误提示"
+                  title="关闭错误提示"
+                  onClick={() => setError(null)}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-3 hover:bg-surface hover:text-ink"
+                >
+                  ✕
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {/* data-settings-scroll：E2E 的稳定锚点（与 data-chat-scroll 同一约定） */}
         <div className="min-h-0 flex-1 overflow-y-auto" data-settings-scroll>
@@ -835,7 +936,7 @@ export function SettingsPage({
                 ) : agentDraft && agentQuery.data ? (
                   <div className="flex flex-col gap-3 rounded-[var(--radius-card)] border border-line bg-surface p-3">
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                      <label className="flex flex-col gap-1 text-12 text-ink-3">
                         允许的目录
                         <textarea
                           rows={3}
@@ -942,7 +1043,7 @@ export function SettingsPage({
                         />
                         沙箱允许出网
                       </label>
-                      <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                      <label className="flex flex-col gap-1 text-12 text-ink-3">
                         Linux 沙箱
                         <select
                           value={agentDraft.bashSandbox}
@@ -960,7 +1061,7 @@ export function SettingsPage({
                         </select>
                       </label>
                     </div>
-                    <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                    <label className="flex flex-col gap-1 text-12 text-ink-3">
                       额外技能目录
                       <textarea
                         rows={2}
@@ -969,7 +1070,7 @@ export function SettingsPage({
                         className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:outline-none"
                       />
                     </label>
-                    <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                    <label className="flex flex-col gap-1 text-12 text-ink-3">
                       图模型资产路径（目录或 glob，一行一个）
                       <textarea
                         rows={2}
@@ -982,7 +1083,7 @@ export function SettingsPage({
                       />
                     </label>
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                      <label className="flex flex-col gap-1 text-12 text-ink-3">
                         工具审批模式
                         <select
                           value={agentDraft.approvalMode}
@@ -1018,7 +1119,7 @@ export function SettingsPage({
                         />
                         允许项目放宽沙箱边界
                       </label>
-                      <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                      <label className="flex flex-col gap-1 text-12 text-ink-3">
                         重启续跑
                         <select
                           value={agentDraft.autoResume}
@@ -1035,7 +1136,7 @@ export function SettingsPage({
                           <option value="off">off（只对账）</option>
                         </select>
                       </label>
-                      <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                      <label className="flex flex-col gap-1 text-12 text-ink-3">
                         崩溃循环策略（上一进程未 settle）
                         <select
                           value={agentDraft.autoResumeUnsettled}
@@ -1082,7 +1183,7 @@ export function SettingsPage({
                           setAgentDraft({ ...agentDraft, autoResumeSelectionLimit: value })
                         }
                       />
-                      <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+                      <label className="flex flex-col gap-1 text-12 text-ink-3">
                         partition 白名单（工具名，支持 mcp__* 通配）
                         <textarea
                           rows={3}
@@ -1127,7 +1228,7 @@ export function SettingsPage({
                           if (file) uploadSkill(file)
                         }}
                       />
-                      <label className="flex items-center gap-1.5 text-[11px] text-ink-3">
+                      <label className="flex items-center gap-1.5 text-12 text-ink-3">
                         <input
                           type="checkbox"
                           checked={skillOverwrite}
@@ -1208,7 +1309,7 @@ export function SettingsPage({
                     </p>
                   ) : null}
                 </div>
-                <p className="text-[11px] text-ink-3">
+                <p className="text-12 text-ink-3">
                   上传的技能装到{' '}
                   <span className="font-mono">{skillsQuery.data?.upload_dir || '~/.ade/skills'}</span>
                   ：.zip 里可以是 <span className="font-mono">&lt;name&gt;/SKILL.md</span>
@@ -1255,7 +1356,7 @@ export function SettingsPage({
                   </div>
                   {rawError ? <p className="text-13 text-bad">读取原文失败：{rawError}</p> : null}
                   {rawOpen && raw ? (
-                    <pre className="max-h-[24rem] overflow-auto rounded-[var(--radius-card)] border border-line bg-[#16181d] p-3 text-[11.5px] leading-relaxed text-[#e6e8ec]">
+                    <pre className="max-h-[24rem] overflow-auto rounded-[var(--radius-card)] border border-line bg-[#16181d] p-3 text-12 leading-relaxed text-[#e6e8ec]">
                       {raw.exists ? raw.text : '（这个文件还不存在）'}
                     </pre>
                   ) : null}

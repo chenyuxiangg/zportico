@@ -28,17 +28,16 @@ test('iPhone 视口：审批按钮完整落在可视区内，横向不溢出', a
 
   const allow = page.getByRole('button', { name: '允许一次' })
   await expect(allow).toBeVisible()
-  // 出现即被滚进可视区（不等用户手动上滑）
+  await expect(page.getByTestId('mobile-pending-dock')).toBeVisible()
+  // 抽屉贴在输入条上方，出现即在可视区（不等用户手动上滑）
   await assertInsideViewport(page, '#composer')
   const box = await allow.boundingBox()
   expect(box).not.toBeNull()
   if (box) {
-    const scroller = await page.locator('[data-chat-scroll]').boundingBox()
-    expect(scroller).not.toBeNull()
-    if (scroller) {
-      expect(box.y).toBeGreaterThanOrEqual(scroller.y - 1)
-      expect(box.y + box.height).toBeLessThanOrEqual(scroller.y + scroller.height + 1)
-    }
+    expect(box.x).toBeGreaterThanOrEqual(-1)
+    expect(box.x + box.width).toBeLessThanOrEqual(375 + 1)
+    expect(box.y).toBeGreaterThanOrEqual(-1)
+    expect(box.y + box.height).toBeLessThanOrEqual(560 + 1)
   }
 
   // 审批模式选择器不能被挤出视口（320px 下曾右溢 21px）

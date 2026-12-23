@@ -7,6 +7,7 @@ import type { Session } from '../../api/types'
 import { formatBytes, formatTokens } from '../../lib/format'
 import { fileBadge, isHtmlPath } from '../../lib/fileKinds'
 import { baseName, groupByDirectory } from '../../lib/fileTree'
+import { useDocumentVisible } from '../../lib/useDocumentVisible'
 import { DiffView } from './DiffView'
 import { FileViewer } from './FileViewer'
 import { HtmlPreview } from './HtmlPreview'
@@ -206,7 +207,7 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
                   )}
                   <span className="truncate">{entry.name}</span>
                   {entry.size !== null ? (
-                    <span className="tnum ml-auto shrink-0 text-[11px] text-ink-3">
+                    <span className="tnum ml-auto shrink-0 text-12 text-ink-3">
                       {formatBytes(entry.size)}
                     </span>
                   ) : null}
@@ -225,7 +226,7 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
           <div className="flex items-center gap-2 rounded-[var(--radius-card)] border border-line bg-surface px-2.5 py-2 shadow-card">
             <span
               aria-hidden="true"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-line bg-surface-2 font-mono text-[10px] tracking-tight text-accent"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-control)] border border-line bg-surface-2 font-mono text-11 tracking-tight text-accent"
             >
               {fileBadge(selected)}
             </span>
@@ -233,7 +234,7 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
               <p className="truncate text-13 font-medium text-ink" title={selected}>
                 {baseName(selected)}
               </p>
-              <p className="tnum truncate text-[11px] text-ink-3">
+              <p className="tnum truncate text-12 text-ink-3">
                 {fileQuery.data ? formatBytes(fileQuery.data.size) : '…'}
               </p>
             </div>
@@ -245,7 +246,7 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
                   else setViewerPath(selected)
                 }}
                 aria-label={`预览 ${selected}`}
-                className="rounded-[6px] border border-line-strong px-2 py-1 text-[11.5px] text-ink-2 hover:bg-surface-2"
+                className="rounded-[6px] border border-line-strong px-2 py-1 text-12 text-ink-2 hover:bg-surface-2"
               >
                 {isHtmlPath(selected) ? '预览 HTML' : '打开'}
               </button>
@@ -253,7 +254,7 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
                 type="button"
                 onClick={() => setDiffPath(selected)}
                 aria-label={`查看 ${selected} 的 diff`}
-                className="rounded-[6px] border border-line-strong px-2 py-1 text-[11.5px] text-ink-2 hover:bg-surface-2"
+                className="rounded-[6px] border border-line-strong px-2 py-1 text-12 text-ink-2 hover:bg-surface-2"
               >
                 Diff
               </button>
@@ -295,11 +296,12 @@ function FilesTab({ sessionId }: { sessionId: string | null }) {
 /** Worktree tab：分支、基线、按目录分层且可滚动的变更文件与单个文件的 diff。 */
 function WorktreeTab({ session }: { session: Session }) {
   const [diffPath, setDiffPath] = useState<string | null>(null)
+  const visible = useDocumentVisible()
   const statusQuery = useQuery({
     queryKey: ['worktree', session.id],
     queryFn: () => api.getWorktree(session.id),
     enabled: hasWorktree(session),
-    refetchInterval: 3000,
+    refetchInterval: visible ? 3000 : false,
     retry: false,
   })
   const status = statusQuery.data
@@ -325,7 +327,7 @@ function WorktreeTab({ session }: { session: Session }) {
           <span className="text-ink-3"> · 基于 {status?.base_ref ?? session.base_ref ?? 'HEAD'}</span>
         </p>
         {status ? (
-          <p className="tnum mt-0.5 text-[11px] text-ink-3">
+          <p className="tnum mt-0.5 text-12 text-ink-3">
             {status.commits_ahead} 个提交 · {files.length} 个文件变更
             {status.dirty ? ' · 工作区有未提交改动' : ''}
           </p>
@@ -339,13 +341,13 @@ function WorktreeTab({ session }: { session: Session }) {
               <div className="sticky top-0 z-10 flex items-center gap-1.5 border-b border-line bg-surface-2 px-2.5 py-1">
                 <Folder className="h-3 w-3 shrink-0 text-ink-3" strokeWidth={1.5} aria-hidden="true" />
                 <span
-                  className="truncate font-mono text-[11px] text-ink-3"
+                  className="truncate font-mono text-12 text-ink-3"
                   title={group.dir || '根目录'}
                   style={{ paddingLeft: Math.max(0, group.depth - 1) * 8 }}
                 >
                   {group.dir || '根目录'}
                 </span>
-                <span className="tnum ml-auto shrink-0 text-[10.5px] text-ink-3">
+                <span className="tnum ml-auto shrink-0 text-11 text-ink-3">
                   {group.files.length}
                 </span>
               </div>
@@ -359,11 +361,11 @@ function WorktreeTab({ session }: { session: Session }) {
                   className="flex w-full items-center gap-2 border-b border-line px-2.5 py-1.5 text-left last:border-b-0 hover:bg-surface-2"
                   style={{ paddingLeft: 10 + Math.max(0, group.depth) * 8 }}
                 >
-                  <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-2">
+                  <span className="min-w-0 flex-1 truncate font-mono text-12 text-ink-2">
                     {baseName(file.path)}
                   </span>
-                  <span className="tnum shrink-0 text-[11px] text-ok">+{file.added}</span>
-                  <span className="tnum shrink-0 text-[11px] text-bad">−{file.removed}</span>
+                  <span className="tnum shrink-0 text-12 text-ok">+{file.added}</span>
+                  <span className="tnum shrink-0 text-12 text-bad">−{file.removed}</span>
                 </button>
               ))}
             </section>
@@ -376,7 +378,7 @@ function WorktreeTab({ session }: { session: Session }) {
       )}
 
       {files.length > 0 ? (
-        <div className="flex shrink-0 items-center gap-2 px-0.5 text-[11px] text-ink-3">
+        <div className="flex shrink-0 items-center gap-2 px-0.5 text-12 text-ink-3">
           <span>合计 {files.length} 个文件</span>
           <span className="tnum ml-auto text-ok">+{formatTokens(total.added)}</span>
           <span className="tnum text-bad">−{formatTokens(total.removed)}</span>
@@ -384,7 +386,7 @@ function WorktreeTab({ session }: { session: Session }) {
       ) : null}
 
       {merged ? (
-        <p className="shrink-0 text-[11px] leading-relaxed text-ink-3">
+        <p className="shrink-0 text-12 leading-relaxed text-ink-3">
           {files.length > 0
             ? `已合并到 ${target}；工作区还有 ${files.length} 个未提交改动。`
             : `已合并到 ${target}。`}

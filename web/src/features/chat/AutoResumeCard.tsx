@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { api } from '../../api/client'
 import type { AutoResumeItem } from '../../api/types'
 import { Button } from '../../components/Button'
+import { useDocumentVisible } from '../../lib/useDocumentVisible'
 
 const STATUS_LABEL: Record<AutoResumeItem['status'], string> = {
   'awaiting-decision': '待确认',
@@ -16,10 +17,11 @@ const STATUS_LABEL: Record<AutoResumeItem['status'], string> = {
 
 /** 服务重启后的恢复卡：列出被中断的会话，继续或忽略。 */
 export function AutoResumeCard() {
+  const visible = useDocumentVisible()
   const query = useQuery({
     queryKey: ['auto-resume'],
     queryFn: api.getAutoResume,
-    refetchInterval: 4_000,
+    refetchInterval: visible ? 4_000 : false,
     retry: false,
   })
   const [selected, setSelected] = useState<string[]>([])
@@ -70,7 +72,7 @@ export function AutoResumeCard() {
       <div className="flex items-start gap-2">
         <div className="min-w-0 flex-1">
           <div className="text-13 font-medium text-ink">服务重启后有会话被中断</div>
-          <div className="mt-0.5 text-[11px] text-ink-3">
+          <div className="mt-0.5 text-12 text-ink-3">
             {data.previous_run?.started_at
               ? `本次启动 ${data.previous_run.started_at.replace('T', ' ').slice(0, 19)}`
               : '等待处理'}
@@ -107,7 +109,7 @@ export function AutoResumeCard() {
               )}
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-12 text-ink">{item.title || item.session_id}</span>
-                <span className="block text-[11px] text-ink-3">
+                <span className="block text-12 text-ink-3">
                   {STATUS_LABEL[item.status] ?? item.status}
                   {item.error ? ` · ${item.error}` : ''}
                 </span>
@@ -117,9 +119,9 @@ export function AutoResumeCard() {
         })}
       </div>
 
-      {error ? <div className="mt-1 text-[11px] text-bad">{error}</div> : null}
+      {error ? <div className="mt-1 text-12 text-bad">{error}</div> : null}
       {data.total > data.items.length ? (
-        <div className="mt-1 text-[11px] text-ink-3">
+        <div className="mt-1 text-12 text-ink-3">
           还有 {data.total - data.items.length} 个未显示，可用「继续全部 / 全部不继续」。
         </div>
       ) : null}

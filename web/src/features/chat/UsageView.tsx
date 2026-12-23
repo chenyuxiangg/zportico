@@ -110,7 +110,7 @@ export function UsageView({ sessionId, model }: UsageViewProps) {
           <ContextRing ratio={contextInfo.display / 100} />
           <div className="min-w-0">
             <p className="tnum text-13 text-ink">最近一轮上下文 {contextInfo.display}%</p>
-            <p className="tnum text-[11px] text-ink-3">
+            <p className="tnum text-12 text-ink-3">
               {formatTokens(lastContext ?? 0)} / {formatTokens(contextWindow ?? 0)} tokens
             </p>
           </div>
@@ -118,7 +118,7 @@ export function UsageView({ sessionId, model }: UsageViewProps) {
       ) : null}
 
       <div className="overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface">
-        <div className="flex items-center gap-2 border-b border-line bg-surface-2 px-3 py-1.5 text-[11px] text-ink-3">
+        <div className="flex items-center gap-2 border-b border-line bg-surface-2 px-3 py-1.5 text-12 text-ink-3">
           <span>每 turn</span>
           <span className="ml-auto">用量</span>
         </div>
@@ -128,18 +128,18 @@ export function UsageView({ sessionId, model }: UsageViewProps) {
             className="flex items-center gap-2 border-b border-line px-3 py-1.5 text-13 last:border-b-0"
           >
             <span className="shrink-0 text-ink-2">Turn {index + 1}</span>
-            <span className="tnum min-w-0 flex-1 truncate text-right text-[11.5px] text-ink-3">
+            <span className="tnum min-w-0 flex-1 truncate text-right text-12 text-ink-3">
               {item.steps} step · {formatTokens(item.input_tokens)} in ·{' '}
               {formatTokens(item.output_tokens)} out
             </span>
-            <span className="tnum w-16 shrink-0 text-right text-[11.5px] text-ink-2">
+            <span className="tnum w-16 shrink-0 text-right text-12 text-ink-2">
               {formatCost(item.cost_usd, totals?.currency)}
             </span>
           </div>
         ))}
       </div>
 
-      <p className="tnum text-center text-[11px] text-ink-3">
+      <p className="tnum text-center text-12 text-ink-3">
         会话总计 · {formatCost(totals?.cost_usd, totals?.currency)} · {totals?.turns ?? 0} 轮
       </p>
     </div>
@@ -164,7 +164,7 @@ function ContextRing({ ratio }: { ratio: number }) {
 function StatCell({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded-[var(--radius-card)] border border-line bg-surface px-3 py-2">
-      <div className="text-[11px] text-ink-3">{label}</div>
+      <div className="text-12 text-ink-3">{label}</div>
       <div className="tnum text-17 font-semibold text-ink">{value}</div>
     </div>
   )

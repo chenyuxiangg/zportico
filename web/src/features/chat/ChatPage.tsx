@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api } from '../../api/client'
 import type {
@@ -9,6 +9,7 @@ import type {
   GraphSnapshot,
   Message,
   Project,
+  Session,
 } from '../../api/types'
 import { draftKey, useUiStore } from '../../lib/uiStore'
 import { useMediaQuery, MOBILE_QUERY } from '../../lib/useMediaQuery'
@@ -38,6 +39,7 @@ import { GraphPanel } from './GraphPanel'
 import { TrajectoryView } from './TrajectoryView'
 import { MessageList } from './MessageList'
 import { mergeEarlierMessages } from './messagePaging'
+import { MobilePendingDock } from './MobilePendingDock'
 import { ModelMenu } from './ModelMenu'
 import { EffortMenu } from './EffortMenu'
 import {
@@ -47,6 +49,7 @@ import {
 } from './modelEfforts'
 import { messageText } from './MessageBubble'
 import { NoticeBar } from './NoticeBar'
+import { PendingCenter } from './PendingCenter'
 import { useTransientNotice } from './useTransientNotice'
 import { RightPanel } from './RightPanel'
 import { ResizeHandle } from './ResizeHandle'
@@ -56,17 +59,19 @@ import { ProjectTokensDialog } from './ProjectTokensDialog'
 import { ProjectDialog } from './ProjectDialog'
 import { SessionAuthzDialog } from './SessionAuthzDialog'
 import { SessionSidebar } from './SessionSidebar'
+import { SessionStatusStrip } from './SessionStatusStrip'
 import { TopBar, type MainView } from './TopBar'
 import { TurnNav } from './TurnNav'
 import { TurnRail } from './TurnRail'
+import { UndoToast } from './UndoToast'
 import { buildTurnIndex, type TurnEntry } from './turnIndex'
 import { readScrollAnchor, useScrollAnchorStore } from './scrollAnchorStore'
 import type { TurnJumpRequest } from './useTurnNav'
 import { UsageView } from './UsageView'
 import { streamRetention } from './bubbleLedger'
-import { inboxSummary, inboxViews } from './inboxSemantics'
-import { deriveSessionStatus, statusHint } from './sessionStatus'
+import { deriveSessionStatus } from './sessionStatus'
 import { useChatStream } from './useChatStream'
+import { usePendingCenter, useSessionPulse } from './useSessionPulse'
 import { PENDING_KEY, streamKey } from './streamStore'
 import { saveCursor, useSessionSync } from './useSessionSync'
 import { SettingsPage } from '../settings/SettingsPage'
@@ -77,7 +82,7 @@ import { GraphModelsDialog } from '../graph/GraphModelsDialog'
  * 设置是独立整页（顶栏齿轮或侧栏页脚进入）。
  */
 /** 一页消息条数：默认取最新一页，更早的用「加载更早」向前翻。 */
-const MESSAGE_PAGE_SIZE = 200
+const MESSAGE_PAGE_SIZE = 80
 
 export function ChatPage() {
   const queryClient = useQueryClient()
@@ -93,6 +98,7 @@ export function ChatPage() {
   /** 桌面端右栏（文件/Worktree）的展开状态；手机端走抽屉，不受它影响。 */
   const panelOpen = useUiStore((state) => state.panelOpen)
   const togglePanel = useUiStore((state) => state.togglePanel)
+  const setPanelOpen = useUiStore((state) => state.setPanelOpen)
   const storedSidebarWidth = useUiStore((state) => state.sidebarWidth)
   const storedPanelWidth = useUiStore((state) => state.panelWidth)
   const setSidebarWidth = useUiStore((state) => state.setSidebarWidth)
@@ -112,7 +118,6 @@ export function ChatPage() {
   // 从后台回来时强制重订阅同步流（从这一轮开头重放）。
   const [syncResyncKey, setSyncResyncKey] = useState(0)
   const localStreamingRef = useRef(false)
-  const [syncNotice, setSyncNotice] = useTransientNotice()
   // 生成期间用户发的消息进服务端收件箱（落库、刷新不丢），由网关自己派出。
   // 按会话记：A 正在生成时切到 B，B 里不能冒出 A 刚发的那句话。
   const [pendingUsers, setPendingUsers] = useState<Record<string, string>>({})
@@ -138,10 +143,20 @@ export function ChatPage() {
   )
   const [decidingTool, setDecidingTool] = useState(false)
   const isMobile = useMediaQuery(MOBILE_QUERY)
+  /** 平板/窄桌面：右栏会挤压正文，先自动收起，用户仍可手动展开。 */
+  const isNarrow = useMediaQuery('(max-width: 1023px)')
   /** 手机端右栏抽屉的开关（桌面端右栏用 uiStore 的 panelOpen）。 */
   const [panelDrawerOpen, setPanelDrawerOpen] = useState(false)
   const [graphModelId, setGraphModelId] = useState('')
   const [graphModelsOpen, setGraphModelsOpen] = useState(false)
+  /** 会话搜索：q 直接交给服务端（标题 + 消息内容都能搜）。 */
+  const [sessionSearch, setSessionSearch] = useState('')
+  /** 正在延迟删除的会话：6 秒内可撤销。 */
+  const [pendingDelete, setPendingDelete] = useState<{ id: string; title: string } | null>(null)
+  const pendingDeleteRef = useRef<{ id: string; title: string } | null>(null)
+  const deleteTimerRef = useRef<number | null>(null)
+  /** 编辑并重发：记录要替换的那一轮。 */
+  const [editingTurn, setEditingTurn] = useState<{ sessionId: string; turnId: string } | null>(null)
 
   // 手机上会话列表是抽屉：进入窄屏时先收起（桌面偏好可能把它持久化成 true）
   useEffect(() => {
@@ -149,48 +164,40 @@ export function ChatPage() {
     else setPanelDrawerOpen(false)
   }, [isMobile, setSidebarOpen])
 
-  const sessionsQuery = useQuery({
-    queryKey: ['sessions'],
-    queryFn: () => api.listSessions({ limit: 100 }),
-  })
-  const graphQuery = useQuery({
-    queryKey: ['session-graph', activeSessionId],
-    queryFn: () => api.getSessionGraph(activeSessionId ?? ''),
-    enabled: Boolean(activeSessionId),
-    retry: false,
+  // 768–1023px 仍保留左栏，但右栏会把正文挤到 340px：默认收起，需要时再开。
+  useEffect(() => {
+    if (isNarrow) setPanelOpen(false)
+  }, [isNarrow, setPanelOpen])
+
+  const sessionsQuery = useInfiniteQuery({
+    queryKey: ['sessions', sessionSearch],
+    queryFn: ({ pageParam }) =>
+      api.listSessions({
+        limit: 30,
+        cursor: pageParam,
+        q: sessionSearch.trim() || undefined,
+      }),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    // 搜索时保留上一页内容，输入过程中列表不闪空。
+    placeholderData: (previous) => previous,
   })
   const projectsQuery = useQuery({
     queryKey: ['projects'],
     queryFn: api.listProjects,
   })
-  const inboxQuery = useQuery({
-    queryKey: ['inbox', activeSessionId],
-    queryFn: () => api.listInbox(activeSessionId ?? ''),
-    enabled: Boolean(activeSessionId),
-    refetchInterval: 4000,
-    retry: false,
-  })
-  const sessionStatusQuery = useQuery({
-    queryKey: ['session-status', activeSessionId],
-    queryFn: () => api.getSessionStatus(activeSessionId ?? ''),
-    enabled: Boolean(activeSessionId),
-    refetchInterval: 2000,
-    retry: false,
-  })
-  const goalQuery = useQuery({
-    queryKey: ['goal', activeSessionId],
-    queryFn: () => api.getGoal(activeSessionId ?? ''),
-    enabled: Boolean(activeSessionId),
-    refetchInterval: 5_000,
-    retry: false,
-  })
-  const todoQuery = useQuery({
-    queryKey: ['todos', activeSessionId],
-    queryFn: () => api.getTodos(activeSessionId ?? ''),
-    enabled: Boolean(activeSessionId),
-    refetchInterval: 3_000,
-    retry: false,
-  })
+  // 会话级状态合并成一条 pulse（status/inbox/审批/提问/goal/todos），
+  // 页面在后台时自动停掉轮询。
+  const pulseQuery = useSessionPulse(activeSessionId)
+  const pulse = pulseQuery.data
+  const serverStatus = pulse?.status
+  const inboxItems = pulse?.inbox ?? []
+  const pendingApprovals = pulse?.approvals ?? []
+  const pendingQuestions = pulse?.questions ?? []
+  const goal = pulse?.goal
+  const todos = pulse?.todos ?? []
+  // 跨会话待办（顶栏待办中心 + 标题角标）。
+  const pendingQuery = usePendingCenter()
   const workspacesQuery = useQuery({
     queryKey: ['workspaces'],
     queryFn: api.workspaces,
@@ -219,7 +226,7 @@ export function ChatPage() {
   const healthQuery = useQuery({
     queryKey: ['health'],
     queryFn: api.health,
-    refetchInterval: 30_000,
+    refetchInterval: document.visibilityState === 'visible' ? 30_000 : false,
     retry: false,
   })
 
@@ -248,33 +255,6 @@ export function ChatPage() {
   const [earlierMessages, setEarlierMessages] = useState<Message[]>([])
   const [earlierCursor, setEarlierCursor] = useState<string | null>(null)
   const [loadingEarlier, setLoadingEarlier] = useState(false)
-  // 还在等确认的工具调用：刷新页面后历史里的卡片也要能批准，所以单独轮询。
-  const approvalsQuery = useQuery({
-    queryKey: ['tool-approvals', activeSessionId],
-    queryFn: () => api.listToolApprovals(activeSessionId ?? '', 'pending'),
-    enabled: Boolean(activeSessionId),
-    refetchInterval: 5_000,
-    retry: false,
-  })
-  // 待回答的提问：刷新页面后历史里的卡片也要能答，所以单独轮询。
-  const questionsQuery = useQuery({
-    queryKey: ['human-inputs', activeSessionId],
-    queryFn: () => api.listHumanInputs(activeSessionId ?? '', 'pending'),
-    enabled: Boolean(activeSessionId),
-    refetchInterval: 5_000,
-    retry: false,
-  })
-  // 覆盖面板里要列出已有的密钥名；与设置页共用同一个查询键。
-  const allApprovalsQuery = useQuery({
-    queryKey: ['all-tool-approvals'],
-    queryFn: () => api.listAllToolApprovals('pending'),
-    refetchInterval: 5_000,
-    retry: false,
-  })
-  const allPending = (allApprovalsQuery.data?.items ?? []).filter((item) =>
-    (sessionsQuery.data?.items ?? []).some((session) => session.id === item.session_id),
-  )
-
   const {
     streamFor,
     createdSessionId,
@@ -294,12 +274,10 @@ export function ChatPage() {
       for (const queryKey of [
         ['messages'],
         ['sessions'],
-        ['tool-approvals'],
-        ['all-tool-approvals'],
-        ['human-inputs'],
+        ['pulse'],
+        ['pending'],
+        ['turns'],
         ['worktree'],
-        ['goal'],
-        ['inbox'],
         ['trajectory'],
         ['usage-turns'],
         ['files'],
@@ -360,8 +338,8 @@ export function ChatPage() {
     // 切到 B 时 A 的帧（哪怕是切换瞬间在途的那几帧）也只会写进 A 的桶。
     dispatchEvent,
     localRequestId,
-    latestStreamSeq: sessionStatusQuery.data?.latest_stream_seq,
-    remoteRunning: sessionStatusQuery.data?.running ?? false,
+    latestStreamSeq: serverStatus?.latest_stream_seq,
+    remoteRunning: serverStatus?.running ?? false,
     resyncKey: syncResyncKey,
     // 从后台回来时，这一轮是自己的，但必须靠同步流整轮重放，不能按 request_id 跳过。
     ignoreLocalRequestId: syncResyncKey > 0,
@@ -376,13 +354,12 @@ export function ChatPage() {
     enabled:
       Boolean(activeSessionId) &&
       !localStreaming &&
-      sessionStatusQuery.data?.latest_stream_seq !== undefined,
+      serverStatus?.latest_stream_seq !== undefined,
     onRefresh: () => {
       void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
       void queryClient.invalidateQueries({ queryKey: ['sessions'] })
-      void queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] })
-      void queryClient.invalidateQueries({ queryKey: ['goal', activeSessionId] })
-      void queryClient.invalidateQueries({ queryKey: ['session-status', activeSessionId] })
+      void queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] })
+      void queryClient.invalidateQueries({ queryKey: ['pending'] })
     },
   })
 
@@ -395,7 +372,7 @@ export function ChatPage() {
         try {
           const status = await api.getSessionStatus(activeSessionId)
           if (localStreamingRef.current) return
-          queryClient.setQueryData(['session-status', activeSessionId], status)
+          void queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] })
           // 只清这个会话的半成品：回前台按同步流整轮重放，别的会话不受影响。
           reset(activeSessionId)
           if (status.running) {
@@ -437,10 +414,25 @@ export function ChatPage() {
     queryClient.setQueryData(['session-graph', activeSessionId], latestGraph)
   }, [activeSessionId, latestGraph, queryClient])
 
-  const sessions = sessionsQuery.data?.items ?? []
+  const sessions = useMemo(() => {
+    const seen = new Set<string>()
+    const items: Session[] = []
+    for (const page of sessionsQuery.data?.pages ?? []) {
+      for (const session of page.items) {
+        if (seen.has(session.id)) continue
+        seen.add(session.id)
+        items.push(session)
+      }
+    }
+    return items
+  }, [sessionsQuery.data])
+  /** 延迟删除中的会话先在列表里隐藏，撤销后自然回来。 */
+  const visibleSessions = useMemo(
+    () => (pendingDelete ? sessions.filter((session) => session.id !== pendingDelete.id) : sessions),
+    [pendingDelete, sessions],
+  )
   const projects = projectsQuery.data?.items ?? []
   const latestMessages = messagesQuery.data?.items ?? []
-  const inboxItems = activeSessionId ? (inboxQuery.data?.items ?? []) : []
   const messages = useMemo(
     () => mergeEarlierMessages(earlierMessages, latestMessages),
     [earlierMessages, latestMessages],
@@ -453,24 +445,23 @@ export function ChatPage() {
   const pendingCallIds = useMemo(
     () =>
       new Set([
-        ...(approvalsQuery.data?.items ?? []).map((item) => item.call_id),
+        ...pendingApprovals.map((item) => item.call_id),
         // 提问也在等人：这两个集合一起决定「哪些工具调用要保留卡片」。
-        ...(questionsQuery.data?.items ?? []).map((item) => item.call_id),
+        ...pendingQuestions.map((item) => item.call_id),
       ]),
-    [approvalsQuery.data, questionsQuery.data],
+    [pendingApprovals, pendingQuestions],
   )
   // 状态四字段（规格 §2.9）：把「在跑」「等人确认」「完成未读」「失败未读」拆开。
   // 单靠 isStreaming 会把「审批挂起、在等你点按钮」显示成「正在生成」。
   const sessionStatus = useMemo(
     () =>
       deriveSessionStatus({
-        running: isStreaming,
-        pendingApprovals: approvalsQuery.data?.items ?? [],
-        pendingQuestions: questionsQuery.data?.items ?? [],
+        running: isStreaming || Boolean(serverStatus?.running),
+        pendingApprovals,
+        pendingQuestions,
       }),
-    [isStreaming, approvalsQuery.data, questionsQuery.data],
+    [isStreaming, pendingApprovals, pendingQuestions, serverStatus?.running],
   )
-  const hint = statusHint(sessionStatus)
 
   // 切会话/刷新最新一页时丢掉已加载的更早页（游标属于上一页数据）
   useEffect(() => {
@@ -753,10 +744,11 @@ export function ChatPage() {
         ...(graphModelId ? { graph_model_id: graphModelId } : {}),
       })
       setActiveSessionId(session.id)
+      await queryClient.invalidateQueries({ queryKey: ['sessions'] })
     } catch (err) {
       setRestError(err instanceof Error ? err.message : '新建会话失败')
     }
-  }, [selectedModel, graphModelId, setActiveSessionId])
+  }, [selectedModel, graphModelId, setActiveSessionId, queryClient])
 
   const handleCreateInProject = useCallback(
     async (projectId: string) => {
@@ -818,10 +810,10 @@ export function ChatPage() {
   const handleSyncProject = useCallback(
     async (projectId: string) => {
       setRestError(null)
-      setSyncNotice(null)
+      setNotice(null)
       try {
         const result = await api.syncProject(projectId)
-        setSyncNotice(
+        setNotice(
           `项目已同步到 ${result.head.slice(0, 7)}；已有会话的 worktree 不变，新建会话使用新基线。`,
         )
         await queryClient.invalidateQueries({ queryKey: ['projects'] })
@@ -833,7 +825,8 @@ export function ChatPage() {
     [queryClient],
   )
 
-  const handleDelete = useCallback(
+  /** 真正落库删除；调用前界面已经把这一行藏起来了（可撤销窗口结束）。 */
+  const commitDelete = useCallback(
     async (id: string) => {
       setRestError(null)
       try {
@@ -843,7 +836,10 @@ export function ChatPage() {
           // 有未合并提交时网关返回 409：确认后才带 confirm 再删一次
           const message = err instanceof Error ? err.message : ''
           if (!message.includes('未合并')) throw err
-          if (!window.confirm(`${message}\n\n仍然删除这个会话？`)) return
+          if (!window.confirm(`${message}\n\n仍然删除这个会话？`)) {
+            await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+            return
+          }
           await api.deleteSession(id, { confirm: true })
         }
         // 会话没了，它那一桶流状态与待发气泡也一起丢掉（别的会话不动）
@@ -853,11 +849,60 @@ export function ChatPage() {
         await queryClient.invalidateQueries({ queryKey: ['sessions'] })
         // 项目卡片上的会话计数来自 projects 查询；删除会话后必须一起刷新
         await queryClient.invalidateQueries({ queryKey: ['projects'] })
+        await queryClient.invalidateQueries({ queryKey: ['pending'] })
       } catch (err) {
         setRestError(err instanceof Error ? err.message : '删除会话失败')
       }
     },
     [activeSessionId, setActiveSessionId, clearPendingUser, queryClient, reset],
+  )
+  const commitDeleteRef = useRef(commitDelete)
+  useEffect(() => {
+    commitDeleteRef.current = commitDelete
+  }, [commitDelete])
+
+  /** 删除先藏 6 秒：期间可以撤销，超时才真正落库。 */
+  const handleDelete = useCallback(
+    (id: string) => {
+      const title =
+        sessions.find((session) => session.id === id)?.title || '未命名会话'
+      const previous = pendingDeleteRef.current
+      if (deleteTimerRef.current !== null) {
+        window.clearTimeout(deleteTimerRef.current)
+        deleteTimerRef.current = null
+      }
+      if (previous && previous.id !== id) {
+        // 连续删除两条：前一条立即落库，避免撤销窗口互相覆盖。
+        setPendingDelete(null)
+        pendingDeleteRef.current = null
+        void commitDeleteRef.current(previous.id)
+      }
+      pendingDeleteRef.current = { id, title }
+      setPendingDelete({ id, title })
+      deleteTimerRef.current = window.setTimeout(() => {
+        deleteTimerRef.current = null
+        pendingDeleteRef.current = null
+        setPendingDelete(null)
+        void commitDeleteRef.current(id)
+      }, 6_000)
+    },
+    [sessions],
+  )
+
+  const undoDelete = useCallback(() => {
+    if (deleteTimerRef.current !== null) {
+      window.clearTimeout(deleteTimerRef.current)
+      deleteTimerRef.current = null
+    }
+    pendingDeleteRef.current = null
+    setPendingDelete(null)
+  }, [])
+
+  useEffect(
+    () => () => {
+      if (deleteTimerRef.current !== null) window.clearTimeout(deleteTimerRef.current)
+    },
+    [],
   )
 
   // 续行由服务端在 turn.end 之后以新的 goal round user turn 推进（对齐 DSH）；
@@ -868,7 +913,7 @@ export function ChatPage() {
     void (async () => {
       try {
         const result = await api.goalAction(activeSessionId, 'resume')
-        await queryClient.invalidateQueries({ queryKey: ['goal', activeSessionId] })
+        await queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] })
         if (!result.goal) {
           setNotice('当前会话没有 goal')
           return
@@ -897,17 +942,17 @@ export function ChatPage() {
 
   const handleToggleGoal = useCallback(async () => {
     if (!activeSessionId) return
-    const armed = goalQuery.data?.armed ?? false
+    const armed = goal?.armed ?? false
     try {
       await api.goalAction(activeSessionId, armed ? 'pause' : 'resume')
       // 续行开关只影响「本轮结束后是否自动续」，跟当前是否在生成无关，
       // 所以这里不再因为 isStreaming 直接 return（以前会静默无反应）。
       setNotice(armed ? '已暂停续行' : '已恢复续行')
-      await queryClient.invalidateQueries({ queryKey: ['goal', activeSessionId] })
+      await queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] })
     } catch (err) {
       setRestError(err instanceof Error ? err.message : '切换 goal 续行失败')
     }
-  }, [activeSessionId, goalQuery.data?.armed, queryClient])
+  }, [activeSessionId, goal?.armed, queryClient])
 
   // 单文件上限：先用默认值挡一次，服务端的 413 才是最终依据（配置可能被改过）。
   const maxAttachmentBytes = DEFAULT_MAX_BYTES
@@ -1030,7 +1075,7 @@ export function ChatPage() {
       }
       try {
         const result = await api.goalAction(activeSessionId, 'create', { objective })
-        await queryClient.invalidateQueries({ queryKey: ['goal', activeSessionId] })
+        await queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] })
         setNotice(`已创建目标：第 0/${result.goal?.max_rounds ?? '?'} 轮`)
       } catch (err) {
         setRestError(err instanceof Error ? err.message : '创建目标失败')
@@ -1038,6 +1083,11 @@ export function ChatPage() {
       return
     }
     setDraft(activeSessionId, '')
+    // 编辑并重发：把这次发送变成「回溯最后一轮 + 写入新用户消息」。
+    const rewindTurnId =
+      editingTurn && editingTurn.sessionId === activeSessionId ? editingTurn.turnId : undefined
+    const rewindReason = rewindTurnId ? 'edit' : undefined
+    setEditingTurn(null)
     // 只有附件时给气泡一个可读的占位文案，历史回来后被真实消息替换。
     setPendingUser(
       text ||
@@ -1068,18 +1118,26 @@ export function ChatPage() {
       }
       setAttachments([])
     }
-    await send({
+    const sending = send({
       text,
       attachments: parts,
       sessionId,
       model: selectedModel,
       params: requestParams,
+      rewindTurnId,
+      rewindReason,
     })
+    if (rewindTurnId) {
+      void queryClient.invalidateQueries({ queryKey: ['messages', sessionId] })
+      void queryClient.invalidateQueries({ queryKey: ['turns', sessionId] })
+    }
+    await sending
   }, [
     draft,
     attachments,
     isStreaming,
     activeSessionId,
+    editingTurn,
     selectedModel,
     requestParams,
     setDraft,
@@ -1096,48 +1154,14 @@ export function ChatPage() {
   // 变化来触发刷新（不依赖前端是否真的看到过 running=true）。
   const servedSnapshotRef = useRef<string | null>(null)
   useEffect(() => {
-    const status = sessionStatusQuery.data
-    if (!activeSessionId || !status) return
-    const snapshot = `${status.message_count ?? 0}:${status.last_turn_id ?? ''}`
+    if (!activeSessionId || !serverStatus) return
+    const snapshot = `${serverStatus.message_count ?? 0}:${serverStatus.last_turn_id ?? ''}`
     const previous = servedSnapshotRef.current
     servedSnapshotRef.current = snapshot
     if (previous === null || previous === snapshot) return
     void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
     void queryClient.invalidateQueries({ queryKey: ['sessions'] })
-    void queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] })
-  }, [activeSessionId, sessionStatusQuery.data, queryClient])
-
-  // 队列非空或服务端在跑时，把轮询频率提高到 2 秒，排队的那一轮结束后尽快刷新。
-  const inboxHadItemsRef = useRef(false)
-  useEffect(() => {
-    if (!activeSessionId) return
-    const running = sessionStatusQuery.data?.running ?? false
-    const hasInbox = inboxItems.length > 0
-    const wasActive = inboxHadItemsRef.current
-    inboxHadItemsRef.current = hasInbox
-    if (!running && !hasInbox) {
-      if (wasActive) {
-        void queryClient.invalidateQueries({ queryKey: ['messages'] })
-        void queryClient.invalidateQueries({ queryKey: ['sessions'] })
-      }
-      return
-    }
-    if (isStreaming) return
-    const tick = () => {
-      void queryClient.invalidateQueries({ queryKey: ['messages'] })
-      void queryClient.invalidateQueries({ queryKey: ['sessions'] })
-      void queryClient.invalidateQueries({ queryKey: ['inbox', activeSessionId] })
-      void queryClient.invalidateQueries({ queryKey: ['session-status', activeSessionId] })
-    }
-    const timer = window.setInterval(tick, 30_000)
-    return () => window.clearInterval(timer)
-  }, [
-    activeSessionId,
-    sessionStatusQuery.data?.running,
-    inboxItems.length,
-    isStreaming,
-    queryClient,
-  ])
+  }, [activeSessionId, serverStatus, queryClient])
 
   const handleStop = useCallback(() => {
     void stop(activeSessionId).then((discarded) => {
@@ -1147,17 +1171,80 @@ export function ChatPage() {
     })
   }, [stop, activeSessionId])
 
-  const handleRetry = useCallback(() => {
-    const text = draft.trim() || messages.slice(-1)[0]?.content?.[0]?.text || ''
-    if (!text || isStreaming) return
-    setPendingUser(text)
-    void send({
-      text,
-      sessionId: activeSessionId,
-      model: selectedModel,
-      params: requestParams,
-    })
-  }, [draft, messages, isStreaming, activeSessionId, selectedModel, requestParams, send])
+  /**
+   * 重新生成最后一轮。
+   *
+   * 关键差别：不再“把同一句话当新消息再发一遍”，而是让服务端先回溯这一轮，
+   * 再写入原用户消息。历史里不会出现两条一样的提问，失败轮也会被清掉。
+   */
+  const handleRegenerate = useCallback(
+    (turnId?: string) => {
+      if (isStreaming || sessionStatus.pendingInteraction || !activeSessionId) {
+        if (sessionStatus.pendingInteraction) setRestError('先处理挂起的审批或提问，再重新生成')
+        return
+      }
+      const target = turnId ?? turns[turns.length - 1]?.turnId
+      const lastTurnId = turns[turns.length - 1]?.turnId
+      if (!target) return
+      if (lastTurnId && target !== lastTurnId) {
+        setRestError('只能重新生成最后一轮；更早的轮次请用编辑并重发或新建分支。')
+        return
+      }
+      const userMessage = messages.find(
+        (message) => message.turn_id === target && message.role === 'user',
+      )
+      const text = userMessage ? messageText(userMessage).trim() : ''
+      if (!text) {
+        setRestError('没有找到这一轮的用户消息，无法重新生成')
+        return
+      }
+      setPendingUser(text)
+      void send({
+        text,
+        sessionId: activeSessionId,
+        model: selectedModel,
+        params: requestParams,
+        rewindTurnId: target,
+      })
+      void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
+      void queryClient.invalidateQueries({ queryKey: ['turns', activeSessionId] })
+    },
+    [
+      isStreaming,
+      sessionStatus.pendingInteraction,
+      activeSessionId,
+      turns,
+      messages,
+      send,
+      selectedModel,
+      requestParams,
+      setPendingUser,
+      queryClient,
+    ],
+  )
+
+  /** 把最后一轮的用户消息放回输入框；发送时替换旧轮。 */
+  const handleEditMessage = useCallback(
+    (turnId: string, text: string) => {
+      if (isStreaming || sessionStatus.pendingInteraction || !activeSessionId) return
+      const lastTurnId = turns[turns.length - 1]?.turnId
+      if (lastTurnId && turnId !== lastTurnId) {
+        setRestError('只能编辑最后一轮')
+        return
+      }
+      setEditingTurn({ sessionId: activeSessionId, turnId })
+      setDraft(activeSessionId, text)
+      window.setTimeout(() => document.getElementById('composer')?.focus(), 0)
+    },
+    [isStreaming, sessionStatus.pendingInteraction, activeSessionId, turns, setDraft],
+  )
+
+  /** 把挂起的审批/提问滚进视野（手机端待处理抽屉的「去处理」）。 */
+  const handleResolvePending = useCallback(() => {
+    const target = document.querySelector('[data-approval-pending]')
+    target?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    if (isMobile) setPanelDrawerOpen(false)
+  }, [isMobile])
 
   /** 回答一条提问：先落库答案，再恢复那一轮。 */
   const handleAnswerQuestion = useCallback(
@@ -1171,7 +1258,8 @@ export function ChatPage() {
           model: selectedModel,
           params: requestParams,
         })
-        await queryClient.invalidateQueries({ queryKey: ['human-inputs'] })
+        await queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] })
+        await queryClient.invalidateQueries({ queryKey: ['pending'] })
       } catch (err) {
         setRestError(err instanceof Error ? err.message : '提交回答失败')
       } finally {
@@ -1201,7 +1289,8 @@ export function ChatPage() {
           model: selectedModel,
           params: requestParams,
         })
-        await queryClient.invalidateQueries({ queryKey: ['tool-approvals'] })
+        await queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] })
+        await queryClient.invalidateQueries({ queryKey: ['pending'] })
       } catch (err) {
         setRestError(err instanceof Error ? err.message : '提交审批失败')
       } finally {
@@ -1280,11 +1369,54 @@ export function ChatPage() {
     ? projects.find((item) => item.id === activeSession.project_id)
     : undefined
   const title = activeSession?.title || activeProject?.name || 'ZPortico'
+  const pendingCount =
+    (pendingQuery.data?.approvals.length ?? 0) + (pendingQuery.data?.questions.length ?? 0)
+  // 标题栏就是最外层的“通知中心”：后台标签页也能看到还有几项在等你。
+  useEffect(() => {
+    document.title =
+      pendingCount > 0 ? `(${pendingCount}) 待确认 · ${title}` : title
+    return () => {
+      document.title = 'ZPortico'
+    }
+  }, [pendingCount, title])
+  const notifiedPendingRef = useRef(0)
+  useEffect(() => {
+    if (pendingCount === 0) {
+      notifiedPendingRef.current = 0
+      return
+    }
+    if (pendingCount <= notifiedPendingRef.current) return
+    notifiedPendingRef.current = pendingCount
+    if (document.visibilityState === 'visible') return
+    if (
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      Notification.permission === 'granted'
+    ) {
+      const notice = new Notification('ZPortico：有事项在等你', {
+        body: `${pendingCount} 个审批/提问等待处理`,
+        tag: 'portico-pending',
+      })
+      notice.onclick = () => window.focus()
+    }
+  }, [pendingCount])
   const healthHint = healthQuery.isError
     ? '网关未就绪'
     : healthQuery.data?.status === 'ok'
       ? ''
       : '网关状态未知'
+  // 目录里至少有一个厂商配了密钥且能列型号，才算“有模型可用”。
+  const modelReady =
+    Object.keys(modelsQuery.data?.aliases ?? {}).length > 0 ||
+    (catalogQuery.data?.vendors ?? []).some(
+      (vendor) => vendor.available && vendor.models.length > 0,
+    )
+  const runtimeHint =
+    catalogQuery.isSuccess && !modelReady
+      ? '还没有可用模型：到设置里填一个厂商的 API key'
+      : healthHint
+  // 没有工作区/仓库的普通对话不显示文件栏（否则默认展开就是一片红字）。
+  const panelAvailable = Boolean(activeSession?.workspace || activeSession?.repo)
 
   // 视口变窄时按「正文至少 CENTER_MIN」重新收窄，拖拽范围也用同一套约束。
   // 收起的那一侧按 0 占位，这样剩下那栏能拖到自己的最大值。
@@ -1314,7 +1446,7 @@ export function ChatPage() {
           />
           <div className="ade-drawer ade-safe-top absolute inset-y-0 left-0 w-[86%] max-w-[320px] shadow-pop [&>aside]:w-full [&>aside]:border-r-0">
             <SessionSidebar
-              sessions={sessions}
+              sessions={visibleSessions}
               activeId={activeSessionId}
               loading={sessionsQuery.isLoading}
               onSelect={(id) => {
@@ -1358,6 +1490,11 @@ export function ChatPage() {
               graphModelId={graphModelId}
               onGraphModelChange={setGraphModelId}
               onOpenGraphModels={() => setGraphModelsOpen(true)}
+              query={sessionSearch}
+              onQueryChange={setSessionSearch}
+              hasMore={sessionsQuery.hasNextPage}
+              loadingMore={sessionsQuery.isFetchingNextPage}
+              onLoadMore={() => void sessionsQuery.fetchNextPage()}
             />
           </div>
         </div>
@@ -1365,7 +1502,7 @@ export function ChatPage() {
         <>
           <SessionSidebar
             width={sidebarWidth}
-            sessions={sessions}
+            sessions={visibleSessions}
             activeId={activeSessionId}
             loading={sessionsQuery.isLoading}
             projects={projects}
@@ -1385,6 +1522,11 @@ export function ChatPage() {
             graphModelId={graphModelId}
             onGraphModelChange={setGraphModelId}
             onOpenGraphModels={() => setGraphModelsOpen(true)}
+            query={sessionSearch}
+            onQueryChange={setSessionSearch}
+            hasMore={sessionsQuery.hasNextPage}
+            loadingMore={sessionsQuery.isFetchingNextPage}
+            onLoadMore={() => void sessionsQuery.fetchNextPage()}
           />
           <ResizeHandle
             label="会话栏"
@@ -1420,6 +1562,16 @@ export function ChatPage() {
               onOpenAuthz={() => setAuthzOpen(true)}
               mobile={isMobile}
               onOpenPanel={() => setPanelDrawerOpen(true)}
+              panelAvailable={panelAvailable}
+              pendingCenter={
+                <PendingCenter
+                  pending={pendingQuery.data}
+                  onOpenSession={(id) => {
+                    setSettingsOpen(false)
+                    setActiveSessionId(id)
+                  }}
+                />
+              }
               turnNav={
                 view === 'chat' && turns.length > 0 ? (
                   <TurnNav
@@ -1445,169 +1597,38 @@ export function ChatPage() {
               // key=id：同一句提示再次触发也会重新渐显（文案相同但 id 不同）
               <NoticeBar key={notice.id} text={notice.text} onDismiss={() => setNotice(null)} />
             ) : null}
-            {hint ? (
-              <p
-                role="status"
-                className={`border-b border-line px-4 py-1 text-[11px] ${
-                  sessionStatus.pendingInteraction ? 'bg-warn-soft text-warn' : 'bg-surface-2 text-ink-3'
-                }`}
-              >
-                {hint}
-              </p>
-            ) : null}
-            {inboxItems.length > 0 ? (
-              <div
-                role="status"
-                className="flex flex-col gap-1 border-b border-line bg-surface-2 px-4 py-1.5 text-12 text-ink-2"
-              >
-                <span className="text-[11px] text-ink-3">
-                  {inboxSummary(inboxItems, isStreaming)}
-                </span>
-                {inboxViews(inboxItems, isStreaming).map(({ item, label, degraded }) => (
-                  <div key={item.id} className="flex items-center gap-2">
-                    <span
-                      className={`shrink-0 text-[11px] ${degraded ? 'text-warn' : 'text-ink-3'}`}
-                      title={degraded ? '提交时是插话，但那一轮已经结束，改为等下一轮' : label}
-                    >
-                      {label}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate" title={item.text}>
-                      {item.text}
-                    </span>
-                    {item.state === 'claimed' ? (
-                      // 已被某一轮领走、尚未落定：服务端会拒绝删除/改插话（409）。
-                      <span className="shrink-0 text-[11px] text-ink-3">派发中</span>
-                    ) : (
-                      <>
-                        {item.target === 'next_turn' ? (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void api
-                                .steerInbox(item.session_id, item.id)
-                                .then(() =>
-                                  queryClient.invalidateQueries({
-                                    queryKey: ['inbox', activeSessionId],
-                                  }),
-                                )
-                                .catch((err: unknown) =>
-                                  setRestError(err instanceof Error ? err.message : '插话失败'),
-                                )
-                            }
-                            className="shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[11px] text-ink-3 hover:bg-surface"
-                          >
-                            改为插话
-                          </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void api
-                              .deleteInbox(item.session_id, item.id)
-                              .then(() =>
-                                queryClient.invalidateQueries({
-                                  queryKey: ['inbox', activeSessionId],
-                                }),
-                              )
-                              .catch((err: unknown) =>
-                                setRestError(err instanceof Error ? err.message : '移除失败'),
-                              )
-                          }
-                          className="shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[11px] text-ink-3 hover:bg-surface"
-                        >
-                          移除
-                        </button>
-                      </>
-                    )}
-                  </div>
-                ))}
-              </div>
-            ) : null}
-            {sessionStatusQuery.data?.running &&
-            (sessionStatusQuery.data.progress?.round ?? 0) > 0 ? (
-              <div
-                role="status"
-                className={`border-b border-line px-4 py-1 text-[11px] ${
-                  (sessionStatusQuery.data.progress?.stall_rounds ?? 0) > 0
-                    ? 'bg-warn-soft text-warn'
-                    : 'bg-surface-2 text-ink-3'
-                }`}
-              >
-                第 {sessionStatusQuery.data.progress?.round} 回合 · 工具{' '}
-                {sessionStatusQuery.data.progress?.tool_calls ?? 0} 次 · 已改{' '}
-                {sessionStatusQuery.data.progress?.written_files ?? 0} 个文件
-                {(sessionStatusQuery.data.progress?.stall_rounds ?? 0) > 0
-                  ? ` · 连续无进展 ${sessionStatusQuery.data.progress?.stall_rounds} 回合`
-                  : ''}
-              </div>
-            ) : null}
-            {sessionStatusQuery.data?.running && !isStreaming ? (
-              <div
-                role="status"
-                className="flex items-center gap-2 border-b border-line bg-surface-2 px-4 py-1.5 text-12 text-ink-2"
-              >
-                <span className="min-w-0 flex-1 truncate">
-                  {sessionStatusQuery.data.detached
-                    ? '后台仍在生成这一轮（页面已离线，生成没有被中断）；回前台会自动同步'
-                    : '服务端仍在生成这一轮（可能来自其他标签页，或在刷新前就已开始）'}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void handleStop()}
-                  className="shrink-0 rounded-[6px] border border-line-strong px-2 py-0.5 text-[11px] text-ink-2 hover:bg-surface"
-                >
-                  停止
-                </button>
-              </div>
-            ) : null}
-            {goalQuery.data?.goal?.phase === 'active' ? (
-              <div role="status" className="flex items-center gap-2 border-b border-line bg-surface-2 px-4 py-1.5 text-11.5 text-ink-3">
-                <span className="min-w-0 flex-1 truncate">
-                  Goal：{goalQuery.data.goal.objective} · 第 {goalQuery.data.goal.rounds_started}/
-                  {goalQuery.data.goal.max_rounds} 轮 · 续行 {goalQuery.data.armed ? '开' : '关'}
-                  {goalQuery.data.goal.blocked_reason ? ` · ${goalQuery.data.goal.blocked_reason}` : ''}
-                </span>
-                {graphQuery.data ? <span className="shrink-0 text-[10.5px]">图模式由 graph 驱动</span> : null}
-                {!graphQuery.data ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleGoal()}
-                    className="shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[10.5px] text-ink-3 hover:bg-surface"
-                  >
-                    {goalQuery.data.armed ? '暂停续行' : '恢复续行'}
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  onClick={handleContinueGoal}
-                  disabled={isStreaming || goalQuery.data.goal.rounds_started >= goalQuery.data.goal.max_rounds}
-                  className="shrink-0 rounded-[6px] border border-line-strong px-2 py-0.5 text-[11px] text-ink-2 hover:bg-surface disabled:opacity-40"
-                >
-                  继续目标
-                </button>
-              </div>
-            ) : null}
-            {allPending.length > 0 ? (
-              <button
-                type="button"
-                role="status"
-                onClick={() => setActiveSessionId(allPending[0].session_id)}
-                className="hidden w-full items-center gap-2 border-b border-line bg-warn-soft px-4 py-1.5 text-left text-13 text-warn hover:brightness-[0.98] sm:flex"
-              >
-                有 {allPending.length} 个工具调用等待确认
-                <span className="ml-auto text-[11px] underline">打开挂起会话</span>
-              </button>
-            ) : null}
-            {syncNotice ? (
-              <NoticeBar
-                key={syncNotice.id}
-                text={syncNotice.text}
-                onDismiss={() => setSyncNotice(null)}
-              />
-            ) : null}
-            {healthHint ? (
-              <p className="border-b border-line bg-surface px-4 py-1 text-[11px] text-warn">{healthHint}</p>
-            ) : null}
+            <SessionStatusStrip
+              status={sessionStatus}
+              server={serverStatus}
+              goal={goal}
+              inbox={inboxItems}
+              isStreaming={isStreaming}
+              healthHint={runtimeHint}
+              onStop={() => void handleStop()}
+              onToggleGoal={() => void handleToggleGoal()}
+              onContinueGoal={handleContinueGoal}
+              onResolvePending={handleResolvePending}
+              onSteerInbox={(item) =>
+                void api
+                  .steerInbox(item.session_id, item.id)
+                  .then(() =>
+                    queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] }),
+                  )
+                  .catch((err: unknown) =>
+                    setRestError(err instanceof Error ? err.message : '插话失败'),
+                  )
+              }
+              onRemoveInbox={(item) =>
+                void api
+                  .deleteInbox(item.session_id, item.id)
+                  .then(() =>
+                    queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] }),
+                  )
+                  .catch((err: unknown) =>
+                    setRestError(err instanceof Error ? err.message : '移除失败'),
+                  )
+              }
+            />
 
             <GraphPanel sessionId={activeSessionId} />
 
@@ -1621,13 +1642,13 @@ export function ChatPage() {
                 onLoadEarlier={() => void handleLoadEarlier()}
                 pendingUser={pendingUser}
                 stream={state}
-                onRetry={handleRetry}
+                onRetry={handleRegenerate}
                 onDecideTool={handleDecideTool}
                 onAnswerQuestion={handleAnswerQuestion}
                 decidingTool={decidingTool}
                 pendingCallIds={pendingCallIds}
-                pendingApprovals={approvalsQuery.data?.items ?? []}
-                pendingQuestions={questionsQuery.data?.items ?? []}
+                pendingApprovals={pendingApprovals}
+                pendingQuestions={pendingQuestions}
                 turns={turns}
                 activeTurnId={activeTurnId}
                 onActiveTurnChange={setActiveTurnId}
@@ -1636,6 +1657,15 @@ export function ChatPage() {
                 onReadingAnchor={handleReadingAnchor}
                 onFollowChange={handleFollowChange}
                 restoreAnchor={restoreAnchor}
+                lastTurnId={turns[turns.length - 1]?.turnId ?? null}
+                streaming={isStreaming || sessionStatus.pendingInteraction}
+                onRegenerate={handleRegenerate}
+                onEdit={handleEditMessage}
+                onPickSuggestion={(text) => setDraft(activeSessionId, text)}
+                onCreateProject={() => setProjectDialogOpen(true)}
+                onOpenSettings={() => setSettingsOpen(true)}
+                modelReady={modelReady}
+                mobile={isMobile}
               />
               {/* 轮次刻度轨与「回到最新」浮在消息区右侧，不参与列表内部的排布 */}
               {!isMobile ? (
@@ -1663,7 +1693,32 @@ export function ChatPage() {
                 接着聊」，可这些视图并不显示这一轮的回复。 */}
             {view === 'chat' ? (
               <div className="ade-safe-bottom">
-                <TaskTreePanel items={todoQuery.data?.items ?? []} />
+                <TaskTreePanel items={todos} />
+                {editingTurn?.sessionId === activeSessionId ? (
+                  <div className="flex items-center gap-2 border-t border-line bg-accent-soft px-4 py-1.5 text-12 text-accent-strong">
+                    <span className="min-w-0 flex-1 truncate">
+                      正在编辑第{' '}
+                      {turns.find((turn) => turn.turnId === editingTurn.turnId)?.index ?? '?'} 轮，
+                      发送后会替换这一轮
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setEditingTurn(null)}
+                      className="shrink-0 rounded px-1.5 py-0.5 hover:bg-surface"
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : null}
+                {isMobile ? (
+                  <MobilePendingDock
+                    approvals={pendingApprovals}
+                    questions={pendingQuestions}
+                    deciding={decidingTool}
+                    onDecide={handleDecideTool}
+                    onAnswer={handleAnswerQuestion}
+                  />
+                ) : null}
                 <Composer
                   value={draft}
                   onChange={(value) => setDraft(activeSessionId, value)}
@@ -1687,7 +1742,7 @@ export function ChatPage() {
                         onClick={() => void handleSetGoal()}
                         disabled={isStreaming}
                         title="把当前输入设为目标，允许自动续行"
-                        className="hidden shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-[10.5px] text-ink-3 hover:bg-surface disabled:opacity-40 sm:inline-flex"
+                        className="hidden shrink-0 rounded-[6px] border border-line px-2 py-0.5 text-11 text-ink-3 hover:bg-surface disabled:opacity-40 sm:inline-flex"
                       >
                         目标
                       </button>
@@ -1702,6 +1757,7 @@ export function ChatPage() {
                   onRemoveAttachment={handleRemoveAttachment}
                   onClearAttachments={handleClearAttachments}
                   uploading={uploading}
+                  disabled={catalogQuery.isSuccess && !modelReady && !selectedModel}
                 />
               </div>
             ) : null}
@@ -1746,7 +1802,15 @@ export function ChatPage() {
 
       <GraphModelsDialog open={graphModelsOpen} onClose={() => setGraphModelsOpen(false)} />
 
-      {!settingsOpen && !isMobile && panelOpen ? (
+      {pendingDelete ? (
+        <UndoToast
+          text={`会话「${pendingDelete.title}」已删除`}
+          onUndo={undoDelete}
+          onDismiss={undoDelete}
+        />
+      ) : null}
+
+      {!settingsOpen && !isMobile && panelOpen && panelAvailable ? (
         <>
           <ResizeHandle
             label="文件栏"
@@ -1763,7 +1827,7 @@ export function ChatPage() {
           <RightPanel width={panelWidth} session={activeSession} />
         </>
       ) : null}
-      {!settingsOpen && isMobile && panelDrawerOpen ? (
+      {!settingsOpen && isMobile && panelDrawerOpen && panelAvailable ? (
         <div className="fixed inset-0 z-40">
           <button
             type="button"

@@ -64,7 +64,7 @@ function MessageAttachments({
           target="_blank"
           rel="noreferrer"
           title={ref.filename}
-          className="inline-flex max-w-[16rem] items-center gap-1.5 rounded-[var(--radius-control)] border border-line bg-surface-2 px-2 py-1 text-[11.5px] text-ink-2 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          className="inline-flex max-w-[16rem] items-center gap-1.5 rounded-[var(--radius-control)] border border-line bg-surface-2 px-2 py-1 text-12 text-ink-2 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
         >
           <span className="min-w-0 truncate">{ref.filename}</span>
         </a>
@@ -75,7 +75,7 @@ function MessageAttachments({
 
 interface MessageBubbleProps {
   message: Message
-  onRetry?: () => void
+  onRetry?: (turnId?: string) => void
   /** 这条调用对应的结果条目（库里是另一条记录，界面上并成一张卡片）。 */
   outputItem?: Message
   /** 还在等确认的 call_id：历史里的工具卡片据此显示审批按钮（刷新后也管用）。 */
@@ -87,6 +87,16 @@ interface MessageBubbleProps {
   pendingQuestion?: PendingQuestion | null
   decidingTool?: boolean
   sessionId?: string | null
+  /** 这一条属于当前会话的最后一轮（只有最后一轮可以重新生成 / 编辑重发）。 */
+  isLastTurn?: boolean
+  /** 正在生成时不允许再改这一轮。 */
+  streaming?: boolean
+  /** 重新生成这一轮（服务端会先回溯掉旧轮）。 */
+  onRegenerate?: (turnId: string) => void
+  /** 把这一轮的用户消息放进输入框，发送时替换旧轮。 */
+  onEdit?: (turnId: string, text: string) => void
+  /** 手机端：审批/提问按钮由底部抽屉接管，卡片里不重复渲染。 */
+  hidePendingActions?: boolean
 }
 
 /** 历史消息：用户消息右对齐，助手消息左对齐并渲染推理、工具与计量。 */
@@ -100,6 +110,11 @@ export function MessageBubble({
   pendingQuestion,
   decidingTool,
   sessionId,
+  isLastTurn = false,
+  streaming = false,
+  onRegenerate,
+  onEdit,
+  hidePendingActions = false,
 }: MessageBubbleProps) {
   if (message.role === 'user') {
     const text = messageText(message)
@@ -108,7 +123,7 @@ export function MessageBubble({
       const round = /Round:\s*(\d+)\/(\d+)/.exec(text)
       return (
         <div className="flex justify-center py-0.5">
-          <span className="rounded-full border border-line bg-surface-2 px-2.5 py-0.5 text-[10.5px] text-ink-3">
+          <span className="rounded-full border border-line bg-surface-2 px-2.5 py-0.5 text-11 text-ink-3">
             目标续行{round ? ` · 第 ${round[1]}/${round[2]} 轮` : ''}
           </span>
         </div>
@@ -121,6 +136,17 @@ export function MessageBubble({
         {text ? (
           <div className="ade-wrap-text max-w-[80%] rounded-[14px] rounded-br-[4px] bg-accent px-3.5 py-2 text-14 leading-relaxed text-white">
             {text}
+          </div>
+        ) : null}
+        {isLastTurn && onEdit && text && !streaming ? (
+          <div className="flex items-center gap-2 pr-1 text-12 text-ink-3">
+            <button
+              type="button"
+              onClick={() => onEdit(message.turn_id ?? '', text)}
+              className="rounded px-1 py-0.5 hover:bg-surface-2 hover:text-ink"
+            >
+              编辑并重发
+            </button>
           </div>
         ) : null}
       </div>
@@ -160,6 +186,7 @@ export function MessageBubble({
           onAnswer={onAnswerQuestion}
           pendingQuestion={pendingQuestion}
           deciding={decidingTool}
+          hideActions={hidePendingActions}
         />
       </div>
     )
@@ -214,12 +241,29 @@ export function MessageBubble({
         <ErrorBar
           code={failure?.code ?? 'message_error'}
           message={failure?.message ?? '这条消息没有完成。'}
-          retryable={failure?.retryable ?? true}
-          onRetry={onRetry}
+          retryable={(failure?.retryable ?? true) && isLastTurn}
+          onRetry={isLastTurn ? () => onRetry?.(message.turn_id ?? undefined) : undefined}
         />
       ) : null}
 
       <UsageBadge usage={message.usage} />
+
+      {isLastTurn &&
+      onRegenerate &&
+      message.turn_id &&
+      !streaming &&
+      (!isFailedMessage(message) || message.status === 'cancelled') ? (
+        <div className="flex items-center gap-2 text-12 text-ink-3">
+          <button
+            type="button"
+            onClick={() => onRegenerate(message.turn_id ?? '')}
+            className="rounded px-1 py-0.5 hover:bg-surface-2 hover:text-ink"
+            title="删掉这一轮的回答，用同一个问题重新生成"
+          >
+            重新生成
+          </button>
+        </div>
+      ) : null}
     </div>
   )
 }

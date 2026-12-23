@@ -31,12 +31,12 @@ export function LoginPage({ onSuccess }: { onSuccess: (status: AuthStatus) => vo
         className="w-full max-w-[360px] rounded-[var(--radius-card)] border border-line bg-surface p-6 shadow-card"
       >
         <div className="mb-6 flex items-center gap-2">
-          <span className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-accent font-brand text-[12px] font-semibold text-white">
+          <span className="flex h-7 w-7 items-center justify-center rounded-[7px] bg-accent font-brand text-12 font-semibold text-white">
             Z
           </span>
           <span className="font-brand text-15 font-semibold tracking-tight text-ink">ZPortico</span>
         </div>
-        <label className="flex flex-col gap-1 text-[11px] text-ink-3">
+        <label className="flex flex-col gap-1 text-12 text-ink-3">
           密码
           <input
             type="password"
@@ -48,7 +48,7 @@ export function LoginPage({ onSuccess }: { onSuccess: (status: AuthStatus) => vo
           />
         </label>
         {error ? (
-          <p role="alert" className="mt-2 text-[11.5px] text-bad">
+          <p role="alert" className="mt-2 text-12 text-bad">
             {error}
           </p>
         ) : null}
