@@ -256,25 +256,25 @@ export function ToolCallCard({
             </span>
             <span className="min-w-0 truncate">等你回答</span>
           </p>
-          <p className="mb-2 whitespace-pre-wrap break-words text-13 leading-relaxed text-ink">
+          <p className="mb-2 min-w-0 whitespace-pre-wrap break-words text-13 leading-relaxed text-ink [overflow-wrap:anywhere]">
             {question?.question || '（模型想问你一件事）'}
           </p>
           {options.length > 0 ? (
-            <div className="mb-2 flex flex-wrap items-center gap-2">
+            <div className="mb-2 flex min-w-0 flex-wrap items-center gap-2">
               {options.map((option) => (
                 <button
                   key={option}
                   type="button"
                   disabled={deciding}
                   onClick={() => onAnswer?.(question?.input_id ?? '', tool.call_id, option)}
-                  className="h-7 rounded-[var(--radius-control)] border border-line-strong bg-surface px-3 text-13 text-ink-2 hover:bg-surface-2 disabled:opacity-60"
+                  className="min-h-7 max-w-full whitespace-normal break-words rounded-[var(--radius-control)] border border-line-strong bg-surface px-3 py-1 text-left text-13 text-ink-2 [overflow-wrap:anywhere] hover:bg-surface-2 disabled:opacity-60"
                 >
                   {option}
                 </button>
               ))}
             </div>
           ) : null}
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 items-center gap-2">
             <input
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
@@ -288,7 +288,7 @@ export function ToolCallCard({
               type="button"
               disabled={deciding || !draft.trim()}
               onClick={() => onAnswer?.(question?.input_id ?? '', tool.call_id, draft.trim())}
-              className="h-7 rounded-[var(--radius-control)] bg-[#16181d] px-3 text-13 font-medium text-white hover:bg-[#26292e] disabled:opacity-60"
+              className="h-7 shrink-0 rounded-[var(--radius-control)] bg-[#16181d] px-3 text-13 font-medium text-white hover:bg-[#26292e] disabled:opacity-60"
             >
               回答
             </button>

@@ -1632,8 +1632,10 @@ export function ChatPage() {
 
             <GraphPanel sessionId={activeSessionId} />
 
+            {/* 抽屉/输入条占满剩余高度时，消息区可能被压成 0；必须裁掉它的
+                溢出，否则消息列表会盖在抽屉上，把「展开」等按钮的点击吃掉。 */}
             {view === 'chat' ? (
-              <div className="@container relative flex min-h-0 min-w-0 flex-1 flex-col">
+              <div className="@container relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
               <MessageList
                 sessionId={activeSessionId}
                 messages={messages}
