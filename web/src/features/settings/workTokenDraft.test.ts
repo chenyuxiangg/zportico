@@ -2,18 +2,23 @@ import { describe, expect, it } from 'vitest'
 
 import type { WorkTokenOptions } from '../../api/types'
 import {
+  ALWAYS_ALLOWED_TOOLS,
+  FALLBACK_TOOL_GROUPS,
+  defaultToolsAllow,
   emptyForm,
   credentialAllowed,
   formToGrants,
   grantsToForm,
   groupTools,
   fromLocalInput,
+  isUntouchedDefault,
   normalizeRemote,
   remoteHost,
   hasBlockingIssue,
   secretAllowed,
   splitTokens,
   summarizeForm,
+  syncDefaultTools,
   toLocalInput,
   validateForm,
   type WorkTokenForm,
@@ -126,9 +131,90 @@ describe('grantsToForm', () => {
     expect(out.fs).toEqual([])
     expect(out.repos).toEqual([])
     expect(out.extra).toEqual({})
-    // 新令牌才有「只读三件套 + $workspace」的预填。
-    expect(emptyForm().toolsAllow).toEqual(['read', 'glob', 'grep'])
+    // 新令牌工具默认全开（ask_user 常开、不写进 allow）。
+    expect(emptyForm().toolsAllow).toEqual(defaultToolsAllow(null))
+    expect(emptyForm().toolsAllow).toContain('read')
+    expect(emptyForm().toolsAllow).toContain('bash')
+    expect(emptyForm().toolsAllow).not.toContain('ask_user')
+    // 新令牌才有 $workspace 的预填。
     expect(emptyForm().fs).toEqual([{ root: '$workspace', mode: 'ro' }])
+  })
+})
+
+describe('defaultToolsAllow', () => {
+  it('没有 options 时用兜底分组并集，排除常开工具且去重', () => {
+    const tools = defaultToolsAllow(null)
+    expect(tools).toEqual([
+      'read',
+      'write',
+      'edit',
+      'glob',
+      'grep',
+      'bash',
+      'job_start',
+      'job_list',
+      'job_output',
+      'job_kill',
+      'git_commit',
+      'git_sync',
+      'git_push',
+      'web_search',
+      'web_fetch',
+    ])
+    expect(new Set(tools).size).toBe(tools.length)
+    for (const always of ALWAYS_ALLOWED_TOOLS) expect(tools).not.toContain(always)
+    expect(tools).toContain('bash')
+  })
+
+  it('options 给了工具表就以它为准，未知工具也算，常开工具排除', () => {
+    const tools = defaultToolsAllow({
+      ...OPTIONS,
+      tools: ['read', 'mcp__gh__pr', 'read', 'ask_user', 'bash'],
+    })
+    expect(tools).toEqual(['read', 'mcp__gh__pr', 'bash'])
+  })
+
+  it('options.tools 为空时退回兜底并集', () => {
+    expect(defaultToolsAllow({ ...OPTIONS, tools: [] })).toEqual(defaultToolsAllow(null))
+    expect(defaultToolsAllow({ ...OPTIONS, tools: [] })).toEqual(
+      FALLBACK_TOOL_GROUPS.flatMap((group) => group.tools),
+    )
+  })
+})
+
+describe('旧令牌的 grants 不被默认值放大', () => {
+  it('空 allow 仍是空，已保存的列表也不补全', () => {
+    expect(grantsToForm({ version: 1, tools: { allow: [] } }).toolsAllow).toEqual([])
+    expect(grantsToForm({ version: 1, tools: { allow: ['read'] } }).toolsAllow).toEqual(['read'])
+    expect(grantsToForm(null).toolsAllow).toEqual([])
+  })
+})
+
+describe('isUntouchedDefault / syncDefaultTools', () => {
+  it('集合相同即视为未动过，顺序与重复不影响', () => {
+    expect(isUntouchedDefault(['a', 'b'], ['b', 'a'])).toBe(true)
+    expect(isUntouchedDefault(['a', 'b'], ['a', 'b', 'b'])).toBe(true)
+    expect(isUntouchedDefault(['a'], ['a', 'b'])).toBe(false)
+    expect(isUntouchedDefault(['a', 'c'], ['a', 'b'])).toBe(false)
+    expect(isUntouchedDefault([], [])).toBe(true)
+  })
+
+  it('未动过时整体切到新默认（补进新工具、去掉部署没有的）', () => {
+    expect(syncDefaultTools(['read', 'glob'], ['read', 'glob'], ['read', 'glob', 'bash'])).toEqual([
+      'read',
+      'glob',
+      'bash',
+    ])
+    expect(syncDefaultTools(['read', 'bash'], ['read', 'bash'], ['read'])).toEqual(['read'])
+  })
+
+  it('手动改过就原样保留，不被 options 覆盖', () => {
+    const manual = ['read']
+    expect(syncDefaultTools(manual, ['read', 'glob', 'bash'], ['read', 'glob', 'bash'])).toBe(
+      manual,
+    )
+    // 全部取消（空列表）也算改过，options 晚到不能把它重新打开。
+    expect(syncDefaultTools([], ['read', 'glob', 'bash'], ['read', 'glob', 'bash'])).toEqual([])
   })
 })
 
