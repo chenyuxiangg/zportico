@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict
 
-from portico.kernel.prompt import build_prompt_plan
+from portico.kernel.prompt import build_prompt_plan, resolve_approval_mode
 from portico.kernel.sandbox import secret_mask_paths
 from portico.kernel.tooling import ToolResult, ToolSpec
 from portico.kernel.types import (
@@ -137,7 +137,11 @@ class WorkflowProvider:
     async def _child(self, prompt: str, *, workspace: str | None, session_id: str) -> str:
         tool_defs = self._tool_defs(session_id)
         child_id = f"wf_{uuid4().hex[:10]}"
-        plan = build_prompt_plan(workspace=workspace, tools=[t.name for t in tool_defs])
+        plan = build_prompt_plan(
+            workspace=workspace,
+            tools=[t.name for t in tool_defs],
+            approval_mode=resolve_approval_mode(self._runtime, session_id),
+        )
         req = CanonicalRequest(
             id=child_id,
             trace_id=child_id,

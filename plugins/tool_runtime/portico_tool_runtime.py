@@ -578,23 +578,30 @@ class ToolRuntime:
         mode, auto_approve = self._approval_policy(session_id)
         if self._store.has_grant(session_id, spec.name):
             return False
+        # 用户拍板（2026-12-23）：「全放行」就是全放行。
+        # 早前这里让工作令牌的高风险工具（bash / job_start）**先于**模式判定强制挂起，
+        # 结果是界面上选了「全放行」仍被逐个问——用户把这个当成 bug 报上来了。
+        # 现在 auto/never 直接放行，不再问访问控制服务：`requires_approval` 是部署方
+        # 加的**额外摩擦**，不该反过来推翻用户显式选的模式。
+        # 安全性不受影响：访问控制是「准不准用」（check_tool 拒绝即 PERMISSION_DENIED），
+        # 审批只是「要不要问人」，两者不是一回事。
+        if mode in ("auto", "never"):
+            return False
+        if mode == "partition":
+            # 部分放行：白名单是用户显式给的放行清单（支持 `mcp__*` 通配），
+            # 它比访问控制的额外摩擦更权威——写进白名单的 bash 就不该再问。
+            return not any(fnmatch.fnmatch(spec.name, pattern) for pattern in auto_approve)
         access = self._access()
         if access is not None:
             try:
                 if access.requires_approval(session_id, spec.name):
-                    # 用户拍板：bash/job_start 即使 approval_mode=auto 也必须问；
-                    # 只有显式「本会话始终允许」的 has_grant 分支能跳过。
+                    # manual / always 下，部署方点名的高风险工具一律问。
                     return True
             except Exception as exc:  # noqa: BLE001 - 授权服务坏了就按需要审批处理
                 LOGGER.warning("读取工具审批策略失败（%s/%s）：%s", session_id, spec.name, exc)
                 return True
-        if mode in ("auto", "never"):
-            return False
         if mode == "always":
             return True
-        if mode == "partition":
-            # 部分放行：白名单内不问（支持 `mcp__*` 通配），其余一律问。
-            return not any(fnmatch.fnmatch(spec.name, pattern) for pattern in auto_approve)
         # manual / per_tool：按工具自己的 requires_approval。
         return bool(spec.requires_approval or requested)
 

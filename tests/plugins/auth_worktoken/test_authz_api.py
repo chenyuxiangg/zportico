@@ -170,6 +170,13 @@ async def test_tool_gate_denies_and_audits(client):
 
 
 async def test_bash_requires_approval_even_when_mode_auto(client):
+    """全放行就是全放行：绑定工作令牌后 bash 也不再强制挂起。
+
+    旧行为是「bash/job_start 即使 approval_mode=auto 也必须问」，用户报过
+    「点了全放行还是弹审批」；2026-12-23 改成 —— auto/never 直接放行，
+    `high_risk_tools` 只在 manual / always 下加摩擦。
+    授权本身不受影响：没授权时 `check_tool` 仍然 PERMISSION_DENIED。
+    """
     http, harness = client
     token = await _token(
         http,
@@ -185,10 +192,72 @@ async def test_bash_requires_approval_even_when_mode_auto(client):
     runtime = harness.kernel.capabilities.require("tool_runtime")
     spec = ToolSpec(name="bash", requires_approval=False)
 
-    # agent 段是 auto：普通工具不问，但 bash 必须强制挂起。
-    assert runtime._needs_approval(spec, session["id"], False) is True  # noqa: SLF001
+    # agent 段是 auto：bash 也直接执行，不再挂起。
+    assert runtime._needs_approval(spec, session["id"], False) is False  # noqa: SLF001
+    # 显式授权写的 grant 依然生效（只是这里已经不需要它来跳过审批了）。
     runtime.grant(session["id"], "bash")
     assert runtime._needs_approval(spec, session["id"], False) is False  # noqa: SLF001
+
+
+async def test_bash_still_asks_under_manual_with_work_token(client, monkeypatch):
+    """反过来钉住另一半：manual 下绑了令牌的会话里 bash 仍然要问。
+
+    访问控制服务只在 manual / always 下护航，别把「全放行改了」
+    误读成「高风险工具从此没人管」。
+    """
+    http, harness = client
+    token = await _token(
+        http,
+        name="允许 bash",
+        grants={
+            "tools": {"allow": ["bash"], "deny": []},
+            "fs": [{"root": "$workspace", "mode": "rw"}],
+            "repos": [],
+            "network": {"mode": "none"},
+        },
+    )
+    session = (await http.post("/api/v1/sessions", json={"work_token_ids": [token["id"]]})).json()
+    runtime = harness.kernel.capabilities.require("tool_runtime")
+    spec = ToolSpec(name="bash", requires_approval=False)
+
+    harness.kernel.config.agent = harness.kernel.config.agent.model_copy(
+        update={"approval_mode": "manual"}
+    )
+    assert runtime._needs_approval(spec, session["id"], False) is True  # noqa: SLF001
+    # 「本会话始终允许」是唯一跳过它的方式。
+    runtime.grant(session["id"], "bash")
+    assert runtime._needs_approval(spec, session["id"], False) is False  # noqa: SLF001
+
+
+async def test_bash_in_partition_allowlist_is_not_asked(client):
+    """partition 的白名单和 auto 一样，不该被高风险标记悄悄推翻。
+
+    用户显式把 bash 写进 `auto_approve`，就是「这些别问」；在高风险标记之后
+    再强制挂起等于把用户的选择吞掉 —— 与「全放行还是会弹」是同一个 bug。
+    白名单外的工具仍然要问。
+    """
+    http, harness = client
+    token = await _token(
+        http,
+        name="允许 bash",
+        grants={
+            "tools": {"allow": ["bash"], "deny": []},
+            "fs": [{"root": "$workspace", "mode": "rw"}],
+            "repos": [],
+            "network": {"mode": "none"},
+        },
+    )
+    session = (await http.post("/api/v1/sessions", json={"work_token_ids": [token["id"]]})).json()
+    runtime = harness.kernel.capabilities.require("tool_runtime")
+    spec = ToolSpec(name="bash", requires_approval=False)
+    other = ToolSpec(name="job_start", requires_approval=False)
+
+    harness.kernel.config.agent = harness.kernel.config.agent.model_copy(
+        update={"approval_mode": "partition", "auto_approve": ["bash"]}
+    )
+    assert runtime._needs_approval(spec, session["id"], False) is False  # noqa: SLF001
+    # 没进白名单的高风险工具照样问。
+    assert runtime._needs_approval(other, session["id"], False) is True  # noqa: SLF001
 
 
 async def test_path_guard_and_repo_credential(client):
