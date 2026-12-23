@@ -301,6 +301,9 @@ async def test_agent_settings_are_readable_and_read_only(client):
     assert data["sandbox_network"] is True
     assert data["worktrees_root"] == ".worktrees"
     assert data["max_turn_input_tokens"] == 0
+    # 停滞看门狗已移除：接口不再暴露这两个阈值。
+    assert "stall_reminder_rounds" not in data
+    assert "stall_stop_rounds" not in data
 
 
 async def test_put_agent_writes_and_applies(client, tmp_path: Path):

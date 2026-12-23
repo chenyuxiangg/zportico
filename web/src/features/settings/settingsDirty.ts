@@ -27,8 +27,6 @@ export interface AgentDraft {
   maxTurnCost: string
   detachedTurnTokens: string
   detachedTurnCost: string
-  stallReminderRounds: string
-  stallStopRounds: string
   allowBash: boolean
   bashSandbox: 'auto' | 'bwrap' | 'none'
   sandboxNetwork: boolean
@@ -150,8 +148,6 @@ export function agentDraftDirty(
     !sameNumber(draft.maxTurnCost, saved.max_turn_cost, 0) ||
     !sameNumber(draft.detachedTurnTokens, saved.detached_max_turn_input_tokens, 0) ||
     !sameNumber(draft.detachedTurnCost, saved.detached_max_turn_cost, 0) ||
-    !sameNumber(draft.stallReminderRounds, saved.stall_reminder_rounds, 12) ||
-    !sameNumber(draft.stallStopRounds, saved.stall_stop_rounds, 24) ||
     !sameBool(draft.allowBash, saved.allow_bash_sandbox) ||
     draft.bashSandbox !== (saved.bash_sandbox ?? 'auto') ||
     !sameBool(draft.sandboxNetwork, saved.sandbox_network, true) ||

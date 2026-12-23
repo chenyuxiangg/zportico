@@ -309,15 +309,6 @@ class SettingsWriter:
         if detached_cost < 0:
             raise SettingsError("detached_max_turn_cost 必须是 0（不额外限制）或正数")
 
-        stall_reminder = int(cleaned.get("stall_reminder_rounds") if cleaned.get("stall_reminder_rounds") is not None else 12)
-        if stall_reminder < 0:
-            raise SettingsError("stall_reminder_rounds 必须是 0（关闭）或正整数")
-        stall_stop = int(cleaned.get("stall_stop_rounds") if cleaned.get("stall_stop_rounds") is not None else 24)
-        if stall_stop < 0:
-            raise SettingsError("stall_stop_rounds 必须是 0（只提醒不停止）或正整数")
-        if stall_reminder > 0 and stall_stop > 0 and stall_stop <= stall_reminder:
-            raise SettingsError("stall_stop_rounds 必须大于 stall_reminder_rounds（否则没有提醒窗口）")
-
         auto_age = int(cleaned.get("auto_resume_max_age_s") if cleaned.get("auto_resume_max_age_s") is not None else 86400)
         if auto_age < 0:
             raise SettingsError("auto_resume_max_age_s 必须是 0（不按时间过滤）或正整数")

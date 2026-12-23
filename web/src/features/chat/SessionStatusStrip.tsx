@@ -48,12 +48,11 @@ export function SessionStatusStrip({
   const remoteRunning = Boolean(server?.running) && !isStreaming
   const goalActive = goal?.goal?.phase === 'active'
   const queued = inbox.length
-  const stall = progress?.stall_rounds ?? 0
   const hasAny = pending || server?.running || goalActive || queued > 0 || Boolean(healthHint)
 
   if (!hasAny) return null
 
-  const tone = pending || stall > 0 || healthHint ? 'warn' : 'muted'
+  const tone = pending || healthHint ? 'warn' : 'muted'
   const label = pending
     ? status.pendingQuestion
       ? '等你回答一个问题'
@@ -85,7 +84,7 @@ export function SessionStatusStrip({
       <div className="flex min-h-8 items-center gap-2 px-3 py-1">
         <span
           className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-            pending ? 'bg-warn' : stall > 0 ? 'bg-warn' : server?.running ? 'bg-accent' : 'bg-ink-3/50'
+            pending ? 'bg-warn' : server?.running ? 'bg-accent' : 'bg-ink-3/50'
           }`}
           aria-hidden="true"
         />
@@ -100,9 +99,6 @@ export function SessionStatusStrip({
             <span className="shrink-0 rounded bg-surface px-1.5 text-11 text-ink-2">
               排队 {queued}
             </span>
-          ) : null}
-          {stall > 0 ? (
-            <span className="shrink-0 text-11">连续无进展 {stall} 回合</span>
           ) : null}
           {detailsAvailable ? (
             <ChevronDown

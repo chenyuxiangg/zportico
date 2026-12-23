@@ -10,7 +10,6 @@ import contextlib
 import inspect
 import itertools
 import json
-import re
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -253,18 +252,10 @@ class _Turn:
     repeat_count: int = 0
     #: 最后一轮真正发给模型的请求（压缩之后）。
     bound: CanonicalRequest | None = None
-    #: 连续多少个工具回合没有任何「进度」（写文件/推进 todo/新建文件）。
-    stall_rounds: int = 0
-    #: 这一轮是否已经注入过停滞提醒。
-    stall_reminded: bool = False
-    #: 本 turn 成功写过的文件（停滞报告用）。
+    #: 本 turn 成功写过的文件（收尾提醒与进度展示用）。
     written_files: set[str] = field(default_factory=set)
     #: 本 turn 成功新建的文件数。
     created_files: int = 0
-    #: 上一次 todo 的指纹；只有真正变化才算推进。
-    last_todo: str | None = None
-    #: 是否因停滞看门狗收尾。
-    stalled: bool = False
     #: 本 turn 累计工具调用数（进度展示用）。
     tool_calls: int = 0
     #: 上一轮厂商回报的输入 token（真实 prompt 大小，给下一轮压缩校准用）。
@@ -287,14 +278,10 @@ class _ToolPhase:
     outputs: list[Item] = field(default_factory=list)
     #: 这一轮网关完全不接管（存在没注册的工具）：调用只转发给客户端。
     passthrough: bool = False
-    #: 这一轮是否有「进度」：成功写文件、推进 todo、新建文件或写命令。
-    progress: bool = False
     #: 这一轮成功写过的文件（相对路径）。
     touched_files: set[str] = field(default_factory=set)
     #: 新建文件数。
     created_files: int = 0
-    #: todo_write 结果的指纹；与上一轮不同才算推进。
-    todo_fingerprint: str | None = None
 
 
 #: DSH 风格的重复工具调用提醒阈值（仅提醒，不阻断）。
@@ -303,29 +290,6 @@ _REPEAT_REMINDER_THRESHOLDS = (3, 5, 8)
 
 def _tool_call_key(call: ToolCall) -> str:
     return json.dumps([call.name, call.arguments], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-
-
-_WRITE_SHELL_RE = re.compile(
-    r"(?:^|[\s;&|])(?:tee|touch|mkdir|rm|mv|cp|sed\s+-i|git\s+apply|patch|truncate|dd)\b"
-)
-
-
-def _looks_like_write_command(command: str) -> bool:
-    """粗判一条 bash 命令是否会改文件。
-
-    只用于停滞判断，宁可多算「有进度」也不误杀：模型用 bash 写文件时
-    不应被当成只读空转。
-    """
-    text = command.strip()
-    if not text:
-        return False
-    if _WRITE_SHELL_RE.search(text):
-        return True
-    for match in re.finditer(r"(?<![0-9&])>{1,2}\s*([^\s;|&]+)", text):
-        target = match.group(1)
-        if target not in ("/dev/null", "&1", "&2"):
-            return True
-    return False
 
 
 #: 「悬空计划」的句尾：模型写完「接下来/现在…」的预告就停了，工具调用没发出来。
@@ -973,77 +937,31 @@ class ChatPipeline:
                     {"conversation_id": req.conversation_id, "request_id": req.id},
                 )
 
-    # ---------- 停滞看门狗 ----------
+    # ---------- 工具进度（只用于展示与收尾提醒） ----------
 
-    def _mark_tool_progress(self, phase: _ToolPhase, outcome: Any, call: ToolCall) -> None:
-        """把一次成功的工具结果折算成「有进度」。"""
+    def _collect_tool_files(self, phase: _ToolPhase, outcome: Any, call: ToolCall) -> None:
+        """记下这一次成功的工具调用写了哪些文件（相对路径）。"""
         meta = outcome.meta or {}
         if outcome.name in ("write", "edit"):
-            phase.progress = True
             path = str(meta.get("path") or (call.arguments or {}).get("path") or "")
             if path:
                 phase.touched_files.add(path)
             if outcome.name == "write" and meta.get("created"):
                 phase.created_files += 1
-        elif outcome.name == "git_commit":
-            phase.progress = True
         elif outcome.name == "bash":
             changed = [str(path) for path in (meta.get("changed_files") or [])]
             created = [str(path) for path in (meta.get("created_files") or [])]
             deleted = [str(path) for path in (meta.get("deleted_files") or [])]
             if changed or created or deleted:
                 # 命令前后工作区快照的 diff：heredoc/脚本写文件也逃不掉。
-                phase.progress = True
                 phase.created_files += len(created)
                 phase.touched_files.update(changed)
                 phase.touched_files.update(created)
-            elif _looks_like_write_command(str((call.arguments or {}).get("command") or "")):
-                phase.progress = True
-        elif outcome.name == "todo_write":
-            todos = meta.get("todos")
-            if isinstance(todos, list):
-                phase.todo_fingerprint = json.dumps(
-                    [
-                        {
-                            "id": todo.get("id"),
-                            "content": todo.get("content"),
-                            "status": todo.get("status"),
-                        }
-                        for todo in todos
-                        if isinstance(todo, dict)
-                    ],
-                    sort_keys=True,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
 
-    def _note_round_progress(self, turn: _Turn, phase: _ToolPhase) -> bool:
-        """统计一次工具回合是否有推进；连续无推进就累计 stall_rounds。"""
-        progress = phase.progress
-        if phase.todo_fingerprint is not None:
-            # 只有 todo 真正变化才算推进：原样重写一遍不改变状态。
-            if phase.todo_fingerprint != turn.last_todo:
-                progress = True
-            turn.last_todo = phase.todo_fingerprint
-        if progress:
-            turn.written_files.update(phase.touched_files)
-            turn.created_files += phase.created_files
-            turn.stall_rounds = 0
-            turn.stall_reminded = False
-            return True
-        turn.stall_rounds += 1
-        return False
-
-    def _stall_limits(self) -> tuple[int, int] | None:
-        """(提醒回合, 停止回合)；提醒回合 <= 0 表示关闭看门狗。"""
-        agent = getattr(self._k.config, "agent", None)
-        remind = int(getattr(agent, "stall_reminder_rounds", 12) or 0)
-        stop = int(getattr(agent, "stall_stop_rounds", 24) or 0)
-        if remind <= 0:
-            return None
-        if stop > 0 and stop <= remind:
-            stop = remind * 2
-        return remind, stop
+    def _merge_round_files(self, turn: _Turn, phase: _ToolPhase) -> None:
+        """把一轮工具调用写过的文件并进本 turn 的进度。"""
+        turn.written_files.update(phase.touched_files)
+        turn.created_files += phase.created_files
 
     def _dangling_limits(self) -> int:
         """本轮最多为「只回计划」催几次；0 = 关闭。"""
@@ -1143,102 +1061,6 @@ class ChatPipeline:
                 )
             ],
         )
-
-    def _stall_reminder(self, turn: _Turn) -> Item | None:
-        """到提醒阈值时给下一轮模型注入一条系统消息（不落用户消息）。"""
-        limits = self._stall_limits()
-        if limits is None or turn.stall_reminded or turn.stall_rounds < limits[0]:
-            return None
-        remind, stop = limits
-        turn.stall_reminded = True
-        if stop > 0:
-            tail = (
-                f"再连续 {stop - remind} 个回合没有进展，我会按 finish_reason=stalled "
-                "停下来并输出进度报告。"
-            )
-        else:
-            tail = "请尽快进入修改；如果确实被事实卡住，直接说明缺口并向用户提问。"
-        return Item(
-            type="message",
-            role="system",
-            content=[
-                ContentPart(
-                    type="text",
-                    text=(
-                        f"[停滞提醒] 你已经连续 {turn.stall_rounds} 个回合没有写文件、"
-                        "没有推进 todo、也没有新建文件。这通常是「只读不写」的空转。"
-                        "现在请立刻选择：①直接 edit/write 当前最需要改的文件；"
-                        "②如果被一个具体事实卡住，用一句话说明缺口并向用户提问；"
-                        "③如果任务已完成，直接给出结论。" + tail
-                    ),
-                )
-            ],
-        )
-
-    def _stall_report(
-        self, turn: _Turn, req: CanonicalRequest, started: float
-    ) -> tuple[str, dict[str, Any]] | None:
-        """连续无进展达到停止阈值：生成进度报告，按 stalled 收尾。"""
-        limits = self._stall_limits()
-        if limits is None or limits[1] <= 0 or turn.stall_rounds < limits[1]:
-            return None
-        rounds = max(1, turn.rounds)
-        elapsed_s = max(0, int(time.monotonic() - started))
-        files = sorted(turn.written_files)
-        steps = self._budget_steps(turn)
-        todos = ""
-        state = self._k.capabilities.get("agent_state")
-        session_id = req.conversation_id or ""
-        if state is not None and session_id:
-            with contextlib.suppress(Exception):
-                todos = state.render_todos(session_id) or ""
-
-        lines = [
-            f"## 连续 {turn.stall_rounds} 个回合没有产生写操作，先停在这里",
-            "",
-            "不是失败：停滞看门狗发现这一轮一直在读、没有改任何文件，主动停下，"
-            "避免继续烧 token。",
-            "",
-            f"**这一轮**：{rounds} 个回合 / {elapsed_s // 60} 分 {elapsed_s % 60} 秒；"
-            f"输入 {turn.usage.input_tokens:,} token、输出 {turn.usage.output_tokens:,} token；"
-            f"写过的文件 {len(files)} 个、新建 {turn.created_files} 个。",
-        ]
-        if files:
-            lines.append("")
-            lines.append("**改过的文件**：")
-            lines.extend(f"- `{path}`" for path in files)
-        else:
-            lines.append("")
-            lines.append("**没有修改任何文件。**")
-        if steps:
-            lines.append("")
-            lines.append(f"**最后几步**：{' → '.join(steps)}")
-        if todos:
-            lines.append("")
-            lines.append("**待办**：")
-            lines.append(todos)
-        lines.extend(
-            [
-                "",
-                "怎么继续（回复其中一条即可）：",
-                "1. `继续` —— 重新计停滞轮次，从当前进度接着做（建议同时告诉我先改哪个文件）",
-                "2. `只做 <文件>` —— 指定一个文件让我直接改",
-                "3. `先收尾` —— 只整理当前发现、测试结果和遗留项，不再动代码",
-            ]
-        )
-        report = "\n".join(lines)
-        return report, {
-            "request_id": req.id,
-            "conversation_id": req.conversation_id,
-            "rounds": rounds,
-            "elapsed_ms": elapsed_s * 1000,
-            "stall_rounds": turn.stall_rounds,
-            "usage": turn.usage.model_dump(),
-            "files": files,
-            "created_files": turn.created_files,
-            "steps": steps,
-            "report": report,
-        }
 
     # ---------- 工具运行时 ----------
 
@@ -1435,7 +1257,7 @@ class ChatPipeline:
             item = tool_result_item(outcome)
             phase.outputs.append(item)
             if outcome.status == "ok":
-                self._mark_tool_progress(phase, outcome, call)
+                self._collect_tool_files(phase, outcome, call)
             await self._k.events.publish(
                 "tool.completed",
                 {
@@ -1746,9 +1568,7 @@ class ChatPipeline:
                 return
             if not phase.outputs:
                 return
-            # 停滞看门狗：只有写文件/推进 todo/新建文件才算「有进度」；
-            # 一直只读就提醒，再一直只读就按 stalled 收尾并给出进度报告。
-            progressed = self._note_round_progress(turn, phase)
+            self._merge_round_files(turn, phase)
             await self._k.events.publish(
                 "turn.progress",
                 {
@@ -1758,40 +1578,11 @@ class ChatPipeline:
                     "tool_calls": turn.tool_calls,
                     "written_files": len(turn.written_files),
                     "created_files": turn.created_files,
-                    "stall_rounds": turn.stall_rounds,
                     "elapsed_ms": int((time.monotonic() - started) * 1000),
                     "input_tokens": turn.usage.input_tokens,
                     "output_tokens": turn.usage.output_tokens,
                 },
             )
-            if not progressed:
-                stopped = self._stall_report(turn, req, started)
-                if stopped is not None:
-                    report, payload = stopped
-                    await self._k.events.publish("stall.paused", payload)
-                    turn.items.append(
-                        Item(
-                            type="message",
-                            role="assistant",
-                            content=[ContentPart(type="text", text=report)],
-                        )
-                    )
-                    state.finish_reason = "stalled"
-                    turn.stalled = True
-                    yield StreamEvent(
-                        type="text.delta",
-                        index=0,
-                        text=report,
-                        seq=next(seq),
-                        request_id=req.id,
-                    )
-                    yield StreamEvent(
-                        type="end",
-                        seq=next(seq),
-                        request_id=req.id,
-                        finish_reason="stalled",
-                    )
-                    return
             # 下一轮模型要看到「助手这轮的正文与工具调用 + 工具结果」，用新请求承载，
             # 不就地改已经交给厂商的那个对象。重复调用只在下一请求里提醒，不落用户消息。
             bound = _append_items(bound, [*round_items, *phase.outputs])
@@ -1814,9 +1605,6 @@ class ChatPipeline:
                         for note in reminders
                     ],
                 )
-            stall_reminder = self._stall_reminder(turn)
-            if stall_reminder is not None:
-                bound = _append_items(bound, [stall_reminder])
             turn.bound = bound
 
     # ---------- 流式 ----------
