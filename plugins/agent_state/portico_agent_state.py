@@ -10,6 +10,8 @@ goal 的语义对齐 DSH 的 `dsh-goal` + `dsh-goal-round-driver`：
   以**新的 user turn** 排入下一轮；每轮注入的是 `user` 角色的
   `<goal_round>` 指令块（对齐 DSH 的 idle/new-turn driver），不是隐藏的
   system 提醒；
+- `max_rounds=0` 表示不设固定轮次上限：续行由停滞看门狗（`stall_stop_rounds`）、
+  单轮 token/费用预算和用户停止兜底；显式正数才是可选硬上限；
 - 模型自己报 blocker 需要同一理由连续若干轮（`blocked_after_rounds`，默认 3），
   否则会被机械拒绝，避免一遇到困难就 blocked。
 """
@@ -31,8 +33,8 @@ PLUGIN_ID = "agent.state"
 TodoStatus = Literal["pending", "in_progress", "completed"]
 GoalPhase = Literal["active", "paused", "complete", "blocked"]
 
-#: DSH `dsh-goal` 的默认轮次上限。
-DEFAULT_MAX_GOAL_ROUNDS = 256
+#: 默认不设固定轮次上限：0 = 不限，由停滞看门狗 / 单轮预算 / 用户停止兜底。
+DEFAULT_MAX_GOAL_ROUNDS = 0
 #: DSH `dsh-tool-goal` 的 blocker 连续轮数默认值。
 DEFAULT_BLOCKED_AFTER_ROUNDS = 3
 
@@ -57,6 +59,7 @@ class Goal(BaseModel):
     objective: str
     phase: GoalPhase = "active"
     rounds_started: int = 0
+    #: 0 = 不设固定轮次上限；正数为可选硬上限（create/edit 时显式指定）。
     max_rounds: int = DEFAULT_MAX_GOAL_ROUNDS
     revision: int = 1
     blocked_reason: str | None = None
@@ -69,7 +72,7 @@ class Goal(BaseModel):
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
     db_name: str = "agent_state.db"
-    #: 未显式指定上限时 create_goal 用的轮次上限（对齐 DSH 的 defaultMaxGoalRounds）。
+    #: 未显式指定上限时 create_goal 用的轮次上限；0 = 不设固定上限（默认）。
     default_max_goal_rounds: int = DEFAULT_MAX_GOAL_ROUNDS
     #: 模型自行报 blocked 前，同一理由至少要连续出现的轮数。
     blocked_after_rounds: int = DEFAULT_BLOCKED_AFTER_ROUNDS
@@ -126,7 +129,8 @@ class AgentStateStore:
             objective=row["objective"],
             phase=row["phase"],
             rounds_started=int(row["rounds_started"]),
-            max_rounds=int(row["max_rounds"] or DEFAULT_MAX_GOAL_ROUNDS),
+            # 0 / NULL 都表示不设固定轮次上限；旧库里的 256/40 原样保留为可选硬上限。
+            max_rounds=int(row["max_rounds"] or 0),
             revision=int(row["revision"] or 1),
             blocked_reason=row["blocked_reason"],
             blocked_code=row["blocked_code"] if "blocked_code" in columns else None,
@@ -177,10 +181,15 @@ class AgentStateStore:
 
 def render_goal_round(goal: Goal, round_no: int) -> str:
     """模型看到的一轮续行指令：对齐 DSH `dsh-goal-round-driver/src/prompt.ts`。"""
+    round_line = (
+        f"{round_no}/{goal.max_rounds}"
+        if goal.max_rounds > 0
+        else f"{round_no} (no fixed limit)"
+    )
     return (
         "<goal_round>\n"
         f"Objective: {json.dumps(goal.objective, ensure_ascii=False)}\n"
-        f"Round: {round_no}/{goal.max_rounds}\n\n"
+        f"Round: {round_line}\n\n"
         "Continue working toward the objective in this same session. Treat the current workspace, "
         "tool results, and durable session state as authoritative; inspect them instead of assuming "
         "earlier narration is still current. If the work is still one large item, first split it "
@@ -204,7 +213,8 @@ class AgentState:
         blocked_after_rounds: int = DEFAULT_BLOCKED_AFTER_ROUNDS,
     ) -> None:
         self._store = store
-        self._default_max_rounds = max(1, int(default_max_rounds))
+        # 0 是合法值：不设固定轮次上限。
+        self._default_max_rounds = max(0, int(default_max_rounds))
         self._blocked_after_rounds = max(1, int(blocked_after_rounds))
         #: 续行权限是进程本地的：插件重载/进程重启后这里为空（全部 disarmed）。
         self._armed: set[str] = set()
@@ -286,6 +296,7 @@ class AgentState:
             "phase": goal.phase,
             "rounds_started": goal.rounds_started,
             "max_rounds": goal.max_rounds,
+            "max_rounds_label": "unlimited" if goal.max_rounds <= 0 else str(goal.max_rounds),
             "blocked_code": goal.blocked_code,
             "blocked_reason": goal.blocked_reason,
             "continuation": "armed" if armed else "disarmed",
@@ -302,7 +313,8 @@ class AgentState:
             f"- revision: {goal.revision}",
             f"- objective: {goal.objective}",
             f"- phase: {goal.phase}",
-            f"- rounds: {goal.rounds_started}/{goal.max_rounds}",
+            f"- rounds: {goal.rounds_started}/"
+            f"{goal.max_rounds if goal.max_rounds > 0 else 'unlimited'}",
             f"- continuation: {'armed' if armed else 'disarmed'}",
         ]
         if goal.blocked_code or goal.blocked_reason:
@@ -324,12 +336,18 @@ class AgentState:
                 f"已有未完成的 goal（phase={existing.phase}）；先 edit/pause/block/clear 它，"
                 "或等它 complete 之后再创建"
             )
+        if max_rounds is None:
+            rounds = self._default_max_rounds
+        else:
+            rounds = int(max_rounds)
+            if rounds < 0:
+                raise ValueError("max_goal_rounds 不能为负数；0 表示不设固定轮次上限")
         goal = Goal(
             id=uuid4().hex,
             objective=objective,
             phase="active",
             rounds_started=0,
-            max_rounds=int(max_rounds) if max_rounds else self._default_max_rounds,
+            max_rounds=rounds,
             revision=1,
         )
         self._save(session_id, goal)
@@ -361,13 +379,18 @@ class AgentState:
         if action == "edit":
             self._require_human(human, action)
             objective = (objective or "").strip()
-            rounds = int(max_rounds) if max_rounds else 0
-            if not objective and rounds <= 0:
+            # 区分「没传」（None，不修改）与「显式传 0」（取消上限）。
+            rounds: int | None = None
+            if max_rounds is not None:
+                rounds = int(max_rounds)
+                if rounds < 0:
+                    raise ValueError("max_goal_rounds 不能为负数；0 表示取消固定轮次上限")
+            if not objective and rounds is None:
                 raise ValueError("edit 至少需要一个有效替换值（objective 或 max_goal_rounds）")
             changes: dict[str, Any] = {}
             if objective:
                 changes["objective"] = objective
-            if rounds > 0:
+            if rounds is not None:
                 changes["max_rounds"] = rounds
         elif action == "pause":
             self._require_human(human, action)
@@ -378,7 +401,7 @@ class AgentState:
                 raise ValueError("paused goal 只能由用户通过 /goal resume 恢复")
             if goal.phase not in ("active", "blocked"):
                 raise ValueError(f"goal 处于 {goal.phase}，不能 resume")
-            if goal.rounds_started >= goal.max_rounds:
+            if goal.max_rounds > 0 and goal.rounds_started >= goal.max_rounds:
                 raise ValueError("轮次额度已用完，resume 也没有容量")
             changes = {"phase": "active", "blocked_reason": None, "blocked_code": None}
         elif action == "complete":
@@ -460,7 +483,7 @@ class AgentState:
             raise ValueError("当前会话没有 goal")
         if goal.phase == "complete":
             raise ValueError("goal 已完成，不能 resume")
-        if goal.rounds_started >= goal.max_rounds:
+        if goal.max_rounds > 0 and goal.rounds_started >= goal.max_rounds:
             raise ValueError("轮次额度已用完")
         updated = goal.model_copy(
             update={
@@ -484,7 +507,7 @@ class AgentState:
         goal = self.get_goal(session_id)
         if goal is None or goal.phase != "active":
             return None
-        if goal.rounds_started >= goal.max_rounds:
+        if goal.max_rounds > 0 and goal.rounds_started >= goal.max_rounds:
             return None
         self._armed.add(session_id)
         return goal
@@ -521,7 +544,7 @@ class AgentState:
             return None
         if goal.phase != "active" or session_id not in self._armed:
             return None
-        if goal.rounds_started >= goal.max_rounds:
+        if goal.max_rounds > 0 and goal.rounds_started >= goal.max_rounds:
             message = f"Goal reached its configured limit of {goal.max_rounds} rounds."
             self._save(
                 session_id,
@@ -645,7 +668,14 @@ class AgentStateProvider:
                     "type": "object",
                     "properties": {
                         "objective": {"type": "string"},
-                        "max_goal_rounds": {"type": "integer", "minimum": 1},
+                        "max_goal_rounds": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": (
+                                "0 或省略 = 不设固定轮次上限，由停滞检测/预算/用户停止兜底；"
+                                "正数为可选硬上限。"
+                            ),
+                        },
                     },
                     "required": ["objective"],
                     "additionalProperties": False,
@@ -679,7 +709,13 @@ class AgentStateProvider:
                             "enum": ["edit", "pause", "resume", "complete", "blocked"],
                         },
                         "objective": {"type": "string"},
-                        "max_goal_rounds": {"type": "integer", "minimum": 1},
+                        "max_goal_rounds": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": (
+                                "传 0 取消固定轮次上限；省略则不修改；正数为可选硬上限。"
+                            ),
+                        },
                         "blocked_reason": {"type": "string"},
                     },
                     "required": ["goal_id", "revision", "action"],

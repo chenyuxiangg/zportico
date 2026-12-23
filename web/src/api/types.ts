@@ -435,6 +435,10 @@ export interface Goal {
   objective: string
   phase: 'active' | 'paused' | 'complete' | 'blocked'
   rounds_started: number
+  /**
+   * 0 = 不设固定轮次上限（由停滞看门狗 / 单轮预算 / 用户停止兜底）；
+   * 正数为可选硬上限。
+   */
   max_rounds: number
   blocked_code?: string | null
   blocked_reason: string | null

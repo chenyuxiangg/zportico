@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from portico.kernel.harness import PluginHarness
 from portico.kernel.tooling import ToolCall
 
@@ -360,5 +362,154 @@ async def test_model_blocker_needs_consecutive_rounds(tmp_path: Path):
         goal = state.get_goal("s1")
         assert goal is not None and goal.phase == "blocked"
         assert goal.blocked_code == "model-reported"
+    finally:
+        await harness.stop()
+
+
+async def test_goal_defaults_to_no_fixed_round_limit(tmp_path: Path):
+    harness = await _boot(tmp_path)
+    try:
+        state = harness.kernel.capabilities.require("agent_state")
+        goal = state.create_goal("s1", objective="长期任务")
+        assert goal.max_rounds == 0
+
+        payload = state.goal_view("s1")["goal"]
+        assert payload["max_rounds"] == 0
+        assert payload["max_rounds_label"] == "unlimited"
+        assert "- rounds: 0/unlimited" in state.render_goal("s1")
+    finally:
+        await harness.stop()
+
+
+async def test_unlimited_goal_continues_past_old_round_limits(tmp_path: Path):
+    harness = await _boot(tmp_path)
+    try:
+        state = harness.kernel.capabilities.require("agent_state")
+        goal = state.create_goal("s1", objective="长期任务", max_rounds=0)
+        assert goal.max_rounds == 0
+        # 直接把轮次推到远超旧默认值（40/256），验证 0 不受固定上限约束。
+        state._store.save_goal(
+            "s1",
+            goal.model_copy(
+                update={"rounds_started": 10_000, "revision": goal.revision + 1}
+            ),
+        )
+        state._armed.discard("s1")
+        rearmed = state.rearm_active("s1")
+        assert rearmed is not None and rearmed.rounds_started == 10_000
+
+        decision = state.next_goal_round("s1", finish_reason="stop")
+        assert decision is not None
+        assert decision["action"] == "continue"
+        assert decision["round"] == 10_001
+        assert decision["max_rounds"] == 0
+        assert "Round: 10001 (no fixed limit)" in decision["prompt"]
+
+        current = state.get_goal("s1")
+        assert current is not None
+        assert current.phase == "active"
+        assert current.blocked_code is None
+        assert state.is_armed("s1") is True
+    finally:
+        await harness.stop()
+
+
+async def test_unlimited_goal_resume_ignores_round_quota(tmp_path: Path):
+    harness = await _boot(tmp_path)
+    try:
+        state = harness.kernel.capabilities.require("agent_state")
+        goal = state.create_goal("s1", objective="x", max_rounds=0)
+        state._store.save_goal(
+            "s1",
+            goal.model_copy(
+                update={
+                    "phase": "blocked",
+                    "blocked_code": "round-limit",
+                    "blocked_reason": "旧上限",
+                    "rounds_started": 9_999,
+                    "revision": goal.revision + 1,
+                }
+            ),
+        )
+        resumed = state.resume_for_human("s1")
+        assert resumed.phase == "active"
+        assert state.is_armed("s1") is True
+
+        # 工具里的 resume 也要放行（human 轮次），不能被 0 当成“额度用完”。
+        other = state.create_goal("s2", objective="y", max_rounds=0)
+        state._store.save_goal(
+            "s2",
+            other.model_copy(
+                update={
+                    "phase": "blocked",
+                    "blocked_code": "round-limit",
+                    "blocked_reason": "旧上限",
+                    "rounds_started": 9_999,
+                    "revision": other.revision + 1,
+                }
+            ),
+        )
+        updated = state.update_goal(
+            "s2", goal_id=other.id, revision=2, action="resume", human=True
+        )
+        assert updated.phase == "active"
+        assert state.is_armed("s2") is True
+    finally:
+        await harness.stop()
+
+
+async def test_update_goal_edit_distinguishes_omitted_and_zero_max_rounds(tmp_path: Path):
+    harness = await _boot(tmp_path)
+    try:
+        state = harness.kernel.capabilities.require("agent_state")
+        goal = state.create_goal("s1", objective="x", max_rounds=5)
+
+        # 不传 max_goal_rounds：只改 objective，上限保持 5。
+        edited = state.update_goal(
+            "s1",
+            goal_id=goal.id,
+            revision=goal.revision,
+            action="edit",
+            objective="新目标",
+            human=True,
+        )
+        assert edited.max_rounds == 5
+        assert edited.objective == "新目标"
+
+        # 显式传 0：取消固定上限。
+        uncapped = state.update_goal(
+            "s1",
+            goal_id=goal.id,
+            revision=edited.revision,
+            action="edit",
+            max_rounds=0,
+            human=True,
+        )
+        assert uncapped.max_rounds == 0
+        assert uncapped.objective == "新目标"
+
+        # 负数拒绝，且不落库。
+        with pytest.raises(ValueError, match="负数"):
+            state.update_goal(
+                "s1",
+                goal_id=goal.id,
+                revision=uncapped.revision,
+                action="edit",
+                max_rounds=-1,
+                human=True,
+            )
+        current = state.get_goal("s1")
+        assert current is not None and current.max_rounds == 0
+    finally:
+        await harness.stop()
+
+
+async def test_create_goal_rejects_negative_max_rounds(tmp_path: Path):
+    harness = await _boot(tmp_path)
+    try:
+        state = harness.kernel.capabilities.require("agent_state")
+        with pytest.raises(ValueError, match="负数"):
+            state.create_goal("s1", objective="x", max_rounds=-3)
+        assert state.get_goal("s1") is None
     finally:
         await harness.stop()

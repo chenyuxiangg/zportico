@@ -291,6 +291,14 @@
 - 移除上一版“轮次达到上限”的用户可见提示；显式设置正数上限时，只保留隐藏的 tool result。
 - 取消工具循环对 `tool.runtime.max_rounds` 的回退，避免默认变成 4 轮。
 
+### Goal 轮次上限（2026-12-23）
+
+- goal 的 `max_goal_rounds` 默认改为 **0 = 不设固定轮次上限**；显式正数仍是可选硬上限。
+- 自动 goal 的 `agent.auto_goal_max_rounds` 默认也改为 0（不再 `or 40`），自动 goal 不会
+  因为默认值跑满就被硬停。
+- 长任务的兜底改为既有机制：停滞看门狗（`stall_stop_rounds`）、单轮 token/费用预算、
+  用户停止；`dangling_auto_continue_rounds`（默认 4）仍只用于“可疑收尾”的有限续行。
+
 ### 执行活动状态（2026-12-12 晚）
 
 - 工具开始执行时后端发 `tool.start` SSE 事件；前端在生成期间显示紧凑活动行：

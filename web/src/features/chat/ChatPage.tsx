@@ -34,6 +34,7 @@ import {
 } from './attachments'
 import { AutoResumeCard } from './AutoResumeCard'
 import { Composer } from './Composer'
+import { goalCreateNotice, goalResumeNotice } from './goalRound'
 import { TaskTreePanel } from './TaskTreePanel'
 import { GraphPanel } from './GraphPanel'
 import { TrajectoryView } from './TrajectoryView'
@@ -918,7 +919,7 @@ export function ChatPage() {
           setNotice('当前会话没有 goal')
           return
         }
-        setNotice(`续行已开启：第 ${result.goal.rounds_started + 1}/${result.goal.max_rounds} 轮`)
+        setNotice(goalResumeNotice(result.goal.rounds_started, result.goal.max_rounds))
       } catch (err) {
         setRestError(err instanceof Error ? err.message : '恢复 goal 失败')
         return
@@ -1017,7 +1018,7 @@ export function ChatPage() {
         draft.trim() || activeSession?.title?.trim() || '完成当前任务'
       const result = await api.goalAction(sessionId, 'create', { objective })
       await queryClient.invalidateQueries({ queryKey: ['goal', sessionId] })
-      setNotice(`已创建目标：第 0/${result.goal?.max_rounds ?? '?'} 轮`)
+      setNotice(goalCreateNotice(result.goal?.max_rounds))
     } catch (err) {
       setRestError(err instanceof Error ? err.message : '创建目标失败')
     }
@@ -1076,7 +1077,7 @@ export function ChatPage() {
       try {
         const result = await api.goalAction(activeSessionId, 'create', { objective })
         await queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] })
-        setNotice(`已创建目标：第 0/${result.goal?.max_rounds ?? '?'} 轮`)
+        setNotice(goalCreateNotice(result.goal?.max_rounds))
       } catch (err) {
         setRestError(err instanceof Error ? err.message : '创建目标失败')
       }
