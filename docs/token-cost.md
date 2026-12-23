@@ -115,7 +115,8 @@ agent:
 
 - 会话里有一个 `phase=active` 且**已授权**（armed）的 goal 时，模型 stop 后管线会追加
   一条 `user` 角色的 `<goal_round>` 指令（目标 + Round n/max），继续同一 turn；
-- 轮次上限来自 goal 的 `max_goal_rounds`（默认 256），用满后写 `round-limit` blocker；
+- goal 的 `max_goal_rounds` 默认 0 = 不设固定轮次上限；显式正数是可选硬上限，
+  用满后写 `round-limit` blocker；
 - 上游因输出长度截断（`finish_reason=length`）会停用续行，不硬续；
 - 模型自己报 blocked 需要同一理由连续 `blocked_after_rounds`（默认 3）轮，否则被拒绝；
 - 续行权限是**进程本地**的：插件重载/进程重启后全部 disarmed，必须由人重新

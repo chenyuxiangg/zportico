@@ -4218,8 +4218,8 @@ class Plugin(PluginBase):
                 objective = (body.objective or "").strip()
                 if not objective:
                     raise InvalidRequest("创建 goal 需要非空的 objective")
-                if body.max_goal_rounds is not None and body.max_goal_rounds <= 0:
-                    raise InvalidRequest("max_goal_rounds 必须是正整数")
+                if body.max_goal_rounds is not None and body.max_goal_rounds < 0:
+                    raise InvalidRequest("max_goal_rounds 不能为负数（0 = 不设固定轮次上限）")
                 try:
                     goal = state.create_goal(
                         session_id,
@@ -5377,7 +5377,8 @@ class Plugin(PluginBase):
         objective = objective.strip()[:4000]
         if not objective:
             return
-        max_rounds = max(1, int(getattr(agent, "auto_goal_max_rounds", 40) or 40))
+        # 0 合法：不设固定轮次上限，交给停滞看门狗 / 单轮预算 / 用户停止兜底。
+        max_rounds = max(0, int(getattr(agent, "auto_goal_max_rounds", 0) or 0))
         try:
             created = state.create_goal(
                 session_id,

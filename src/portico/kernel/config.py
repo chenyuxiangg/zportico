@@ -140,8 +140,9 @@ class AgentConfig(BaseModel):
     auto_goal: bool = True
     #: 自动建 goal 的门槛：todo 里至少有多少个 pending/in_progress。
     auto_goal_min_pending_todos: int = 2
-    #: 自动建 goal 时的默认轮次上限。
-    auto_goal_max_rounds: int = 40
+    #: 自动建 goal 时的默认轮次上限；0 = 不设固定上限（默认），由停滞看门狗、
+    #: 单轮预算和用户停止兜底。显式正数仍是可选硬上限。
+    auto_goal_max_rounds: int = 0
     #: 进程重启后对中断轮的处理：off（只对账）/ ask（默认，等用户继续）/
     #: resume（自动排一条续跑消息，等价 DSH 的 session-auto-resume）。
     auto_resume: Literal["off", "ask", "resume"] = "ask"
