@@ -84,7 +84,12 @@ from portico.kernel.fs import SENSITIVE_DIR_NAMES, WorkspaceFS, is_sensitive_pat
 from portico.kernel.graph import GRAPH_ENGINE_CAPABILITY
 from portico.kernel.model_caps import capability_from_caps, effort_error
 from portico.kernel.plugins import affected_plugin_ids
-from portico.kernel.prompt import INSTRUCTION_MAX_BYTES, ORDER_RUNTIME_CONTEXT, build_prompt_plan
+from portico.kernel.prompt import (
+    INSTRUCTION_MAX_BYTES,
+    ORDER_RUNTIME_CONTEXT,
+    build_prompt_plan,
+    resolve_approval_mode,
+)
 from portico.kernel.sandbox_policy import (
     EXTRA_ROOT_FIELDS,
     PROJECT_POLICY_FIELDS,
@@ -4043,6 +4048,7 @@ class Plugin(PluginBase):
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
                 tools=None,
                 instruction_root=self._instruction_root(session),
+                approval_mode=resolve_approval_mode(self._ctx.runtime, session_id),
             )
             meta: dict[str, Any] = {}
             if session.get("workspace"):
@@ -5715,6 +5721,7 @@ class Plugin(PluginBase):
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
                 tools=tool_names or None,
                 instruction_root=self._instruction_root(session),
+                approval_mode=resolve_approval_mode(self._ctx.runtime, session_id),
             )
             registry = getattr(self._ctx.runtime, "system_prompt", None)
             if registry is not None:

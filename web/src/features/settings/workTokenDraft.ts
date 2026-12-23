@@ -428,7 +428,9 @@ export function validateForm(
   if (risky.length > 0) {
     issues.push({
       level: 'warn',
-      text: `含高风险工具 ${risky.join('、')}：每次调用仍要在对话里逐个审批`,
+      // 审批模式是 auto / never 时这些工具也不会弹确认（「全放行」就是全放行），
+      // 所以这里只说「能做什么」，不能承诺「照样会逐个审批」。
+      text: `含高风险工具 ${risky.join('、')}：审批模式为「逐次」时每次调用都要在对话里确认，选「全放行」则不弹`,
     })
   }
   return issues

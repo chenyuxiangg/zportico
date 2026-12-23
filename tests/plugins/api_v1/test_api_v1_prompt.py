@@ -16,6 +16,7 @@ from portico.kernel.prompt import (
     build_prompt_plan,
     build_system_blocks,
     load_instruction_text,
+    resolve_approval_mode,
 )
 from portico.kernel.types import StreamEvent, Usage
 
@@ -97,6 +98,62 @@ def test_instruction_is_system_reminder_user_message(tmp_path: Path):
 def test_no_instruction_file_adds_no_instruction_item(tmp_path: Path):
     plan = build_prompt_plan(workspace=tmp_path)
     assert all("Instructions from:" not in item.text() for item in plan.context_items)
+
+
+def test_runtime_context_approval_lines_follow_the_mode(tmp_path: Path):
+    """运行摘要里的审批说明必须跟着模式走，不能写死成「一律要确认」。
+
+    这是一条会被用户看见的回归：`approval_mode=auto` 时提示词仍写
+    「write/edit/bash 需要用户确认」，模型就会一直等确认、或反复问用户
+    「要我继续吗」——而界面上根本没有确认卡。
+    """
+    auto = build_prompt_plan(workspace=tmp_path, approval_mode="auto")
+    auto_text = auto.context_items[0].text()
+    assert "auto" in auto_text
+    assert "需要用户逐个确认" not in auto_text
+    assert "every bash call needs approval" not in auto_text
+
+    manual = build_prompt_plan(workspace=tmp_path, approval_mode="manual")
+    manual_text = manual.context_items[0].text()
+    assert "需要用户逐个确认" in manual_text
+
+    always = build_prompt_plan(workspace=tmp_path, approval_mode="always")
+    assert "任何工具调用都要用户逐个确认" in always.context_items[0].text()
+
+    partition = build_prompt_plan(workspace=tmp_path, approval_mode="partition")
+    assert "放行白名单" in partition.context_items[0].text()
+
+
+def test_runtime_context_without_mode_makes_no_promise(tmp_path: Path):
+    """拿不到模式时只陈述事实：既不说「要确认」也不说「不用确认」。"""
+    text = build_prompt_plan(workspace=tmp_path).context_items[0].text()
+    assert "需要用户逐个确认" not in text
+    assert "不再逐条弹人工确认" not in text
+    assert "审批模式决定" in text
+
+
+def test_resolve_approval_mode_prefers_project_override():
+    """项目覆盖比全局严：提示词要跟着最终生效的那一个。"""
+
+    class _Caps:
+        def get(self, name):
+            assert name == "project_policy"
+
+            class _Svc:
+                def session_approval_policy(self, session_id):
+                    return {"approval_mode": "manual"} if session_id == "sess_x" else {}
+
+            return _Svc()
+
+    class _Runtime:
+        class config:  # noqa: N801 - 模仿内核 config 的形状
+            class agent:  # noqa: N801 - 同上
+                approval_mode = "auto"
+
+        capabilities = _Caps()
+
+    assert resolve_approval_mode(_Runtime(), "sess_x") == "manual"
+    assert resolve_approval_mode(_Runtime(), "sess_y") == "auto"
 
 
 def test_now_is_used():

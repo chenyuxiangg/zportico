@@ -16,6 +16,7 @@ import datetime as _dt
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from .types import ContentPart, Item, SystemBlock
 
@@ -282,23 +283,98 @@ def build_instruction_context(
     )
 
 
+def approval_context_lines(approval_mode: str | None) -> tuple[str, str]:
+    """运行摘要里的审批两行；随实际模式变化，不能写死成「一律要确认」。
+
+    早前这里无条件写「write/edit/bash/... 需要用户确认」「每次 bash 都要审批」，
+    而 `agent.approval_mode=auto` 时根本不会弹——模型据此以为要等确认，用户看到的
+    却是直接执行。判据：提示词必须和 `tool_runtime._needs_approval` 的结论一致。
+    """
+    mode = (approval_mode or "").strip()
+    if mode in ("auto", "never"):
+        sandbox = (
+            f"- 当前审批模式 `{mode}`：工具调用不再逐条弹人工确认，直接执行。"
+            "（bash 仍在 OS 沙箱里跑，网络出网看 sandbox_network。）\n"
+        )
+        approval = (
+            f"- 当前审批模式 `{mode}`：所有工具（含 write / edit / bash / git_commit / "
+            "git_sync / git_push / ship）都不再等用户点确认。\n"
+            "- 仍然要主动把改动讲清楚并跑测试；不确认不等于可以乱来。\n"
+        )
+    elif mode in ("manual", "per_tool"):
+        sandbox = (
+            "- bash 在 OS 沙箱里跑；网络出网看 sandbox_network，"
+            f"审批模式 `{mode}` 下每个 bash 调用都要用户确认。\n"
+        )
+        approval = (
+            "- write, edit, bash, git_commit, git_sync, git_push, ship 需要用户逐个确认。\n"
+        )
+    elif mode == "always":
+        sandbox = "- bash 在 OS 沙箱里跑；网络出网看 sandbox_network。\n"
+        approval = "- 当前审批模式 `always`：任何工具调用都要用户逐个确认。\n"
+    elif mode == "partition":
+        sandbox = "- bash 在 OS 沙箱里跑；网络出网看 sandbox_network。\n"
+        approval = (
+            "- 当前审批模式 `partition`：只有放行白名单里的工具不问，其余都要确认。\n"
+        )
+    else:  # 不知道模式时只陈述事实，不替用户下结论
+        sandbox = "- bash 在 OS 沙箱里跑；网络出网看 sandbox_network。\n"
+        approval = (
+            "- 哪些工具要用户确认由当前审批模式决定（设置页与输入框里可见），"
+            "不要把「不需要确认」当成默认前提。\n"
+        )
+    return sandbox, approval
+
+
+def resolve_approval_mode(runtime: Any, session_id: str = "") -> str | None:
+    """会话当前生效的审批模式：项目覆盖 > agent 段。
+
+    取值顺序与 `tool_runtime._approval_policy` 一致——提示词里说的「要不要确认」
+    必须是同一份结论，否则模型会等一个永远不会来的确认（或反之）。
+    拿不到 / 解析失败都返回 None，由 `approval_context_lines` 用中性措辞。
+    """
+    config = getattr(runtime, "config", None)
+    agent_cfg = getattr(config, "agent", None)
+    current = getattr(agent_cfg, "approval_mode", None)
+    mode = str(current) if current else None
+    if not session_id:
+        return mode
+    caps = getattr(runtime, "capabilities", None)
+    if caps is None:
+        return mode
+    try:
+        service = caps.get("project_policy")
+    except Exception:  # noqa: BLE001 - 能力表读不到就当没有项目覆盖
+        return mode
+    if service is None:
+        return mode
+    try:
+        policy = service.session_approval_policy(session_id) or {}
+    except Exception:  # noqa: BLE001 - 覆盖解析失败按全局走，不能让整轮报错
+        return mode
+    override = policy.get("approval_mode")
+    return str(override) if override else mode
+
+
 def build_runtime_context(
     workspace: str | Path | None,
     tools: list[str] | None = None,
+    approval_mode: str | None = None,
 ) -> Item | None:
     """运行目录/沙箱/审批/工具快照，作为 user 消息，而不是 system block。"""
     if not workspace:
         return None
     root = str(Path(workspace).expanduser().resolve())
+    del tools
+    sandbox_line, approval_line = approval_context_lines(approval_mode)
     text = (
         "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n"
         f"## Working directory\n- {root}\n\n"
         "## Sandbox policy\n"
         "- File reads/writes are rooted at the working directory; paths outside it are rejected.\n"
-        "- bash runs in the OS sandbox; network egress follows agent.sandbox_network "
-        "(default on) and every bash call needs approval.\n\n"
+        f"{sandbox_line}\n"
         "## Approval policy\n"
-        "- write, edit, bash, git_commit, git_sync, git_push, and ship require explicit user approval.\n"
+        f"{approval_line}"
         "- ask_user is different: it asks the user what they want (options or free text) "
         "and the answer comes back as the tool result. Use it when the task needs the "
         "user's choice; do not use it to ask whether you may act."
@@ -313,9 +389,10 @@ def build_runtime_context(
 def build_runtime_context_block(
     workspace: str | Path | None,
     tools: list[str] | None = None,
+    approval_mode: str | None = None,
 ) -> SystemBlock | None:
     """DSH 式运行事实放 system 段；不把工作区信息作为 user 消息。"""
-    item = build_runtime_context(workspace, tools)
+    item = build_runtime_context(workspace, tools, approval_mode)
     if item is None:
         return None
     return _section("runtime:context", ORDER_RUNTIME_CONTEXT, item.text())
@@ -327,10 +404,11 @@ def build_prompt_plan(
     tools: list[str] | None = None,
     now: _dt.datetime | None = None,
     instruction_root: str | Path | None = None,
+    approval_mode: str | None = None,
 ) -> PromptPlan:
     """组装 system sections + user context items。"""
     plan = PromptPlan(system_blocks=build_system_blocks(workspace=workspace, tools=tools, now=now))
-    runtime = build_runtime_context(workspace, tools)
+    runtime = build_runtime_context(workspace, tools, approval_mode)
     if runtime is not None:
         plan.context_items.append(runtime)
         plan.context_records.append(
@@ -365,5 +443,7 @@ __all__ = [
     "build_runtime_context_block",
     "build_system_blocks",
     "build_tool_blocks",
+    "approval_context_lines",
+    "resolve_approval_mode",
     "load_instruction_text",
 ]
