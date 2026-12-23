@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { ChevronDown } from 'lucide-react'
 
 import type { GoalResponse, InboxItem, SessionStatusResponse } from '../../api/types'
+import { goalRoundLabel, goalRoundsExhausted } from './goalRound'
 import { inboxSummary, inboxViews } from './inboxSemantics'
 import type { SessionStatus } from './sessionStatus'
 
@@ -66,7 +67,7 @@ export function SessionStatusStrip({
             ? '正在生成'
             : '服务端仍在生成这一轮'
         : goalActive
-          ? `目标续行中 · 第 ${goal?.goal?.rounds_started ?? 0}/${goal?.goal?.max_rounds ?? '?'} 轮`
+          ? `目标续行中 · ${goalRoundLabel(goal?.goal?.rounds_started, goal?.goal?.max_rounds)}`
           : ''
   const detailsAvailable =
     Boolean(goal?.goal) ||
@@ -147,7 +148,8 @@ export function SessionStatusStrip({
                 type="button"
                 onClick={onContinueGoal}
                 disabled={
-                  isStreaming || goal.goal.rounds_started >= goal.goal.max_rounds
+                  isStreaming ||
+                  goalRoundsExhausted(goal.goal.rounds_started, goal.goal.max_rounds)
                 }
                 className="shrink-0 rounded border border-line-strong bg-surface px-2 py-0.5 text-12 text-ink-2 hover:bg-surface-2 disabled:opacity-40"
               >

@@ -146,6 +146,21 @@ select:focus {
   box-shadow: none;
 }
 
+/* 聊天输入区是一个整卡容器：聚焦时不再给 textarea 叠 2px 硬 outline，
+   也不把整圈边框换成高饱和 accent。只混一点 accent 到结构边框上，再铺一层
+   accent-soft 柔光；鼠标点进去和键盘 Tab 进来都不会出现硬边。 */
+.ade-composer:focus-within {
+  border-color: color-mix(in srgb, var(--ade-accent) 18%, var(--ade-line-strong));
+  box-shadow:
+    0 0 0 3px var(--ade-accent-soft),
+    0 1px 2px rgb(16 24 40 / 0.04),
+    0 8px 24px rgb(16 24 40 / 0.06);
+}
+
+.ade-composer textarea:focus-visible {
+  outline: none !important;
+}
+
 /* 滚动条：细、低对比 */
 * {
   scrollbar-width: thin;

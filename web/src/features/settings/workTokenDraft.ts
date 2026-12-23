@@ -100,7 +100,9 @@ export function emptyForm(): WorkTokenForm {
     description: '',
     enabled: false,
     expiresAt: '',
-    toolsAllow: ['read', 'glob', 'grep'],
+    // 新建令牌默认全开（ask_user 常开，不写进 allow）；旧令牌读回时由
+    // `grantsToForm` 原样还原，不会经过这里，所以空 allow 不会被补全。
+    toolsAllow: defaultToolsAllow(null),
     toolsDeny: [],
     fs: [{ root: '$workspace', mode: 'ro' }],
     repos: [],
@@ -174,6 +176,47 @@ const dedupe = (values: string[]): string[] => {
     if (text && !out.includes(text)) out.push(text)
   }
   return out
+}
+
+/**
+ * 新建令牌的默认工具集合：默认全开。
+ *
+ * - 优先用服务端工具表（某次部署可能关掉了 `bash` / `write`）；
+ * - 工具表还没到时退回内置分组的并集，别让新草稿出现空勾选；
+ * - 排除 `ALWAYS_ALLOWED_TOOLS`（`ask_user` 常开，不需要也不该写进 allow）。
+ */
+export function defaultToolsAllow(options: WorkTokenOptions | null): string[] {
+  const source =
+    options?.tools && options.tools.length > 0
+      ? options.tools
+      : FALLBACK_TOOL_GROUPS.flatMap((group) => group.tools)
+  return dedupe(source).filter((tool) => !ALWAYS_ALLOWED_TOOLS.includes(tool))
+}
+
+/** 两个工具列表是否是同一个集合（顺序、重复都不影响）。 */
+export function isUntouchedDefault(current: string[], openingDefault: string[]): boolean {
+  const left = new Set(current)
+  const right = new Set(openingDefault)
+  if (left.size !== right.size) return false
+  for (const tool of right) {
+    if (!left.has(tool)) return false
+  }
+  return true
+}
+
+/**
+ * options 异步晚到时同步新草稿的默认工具。
+ *
+ * 只有「仍然是打开时的默认集合」才切到新默认（新工具补进来、部署没有的工具
+ * 去掉）；用户手动勾选/取消过（包括点模板）就原样保留，绝不覆盖。
+ */
+export function syncDefaultTools(
+  current: string[],
+  openingDefault: string[],
+  nextDefault: string[],
+): string[] {
+  if (!isUntouchedDefault(current, openingDefault)) return current
+  return [...nextDefault]
 }
 
 /** 表单 → 后端 grants。空行一律丢掉，`network.hosts` 只在 allowlist 下写。 */

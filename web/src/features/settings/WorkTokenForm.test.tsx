@@ -9,7 +9,12 @@ import { describe, expect, it } from 'vitest'
 
 import type { WorkTokenOptions } from '../../api/types'
 import { WorkTokenFormBody } from './WorkTokenForm'
-import { emptyForm, type WorkTokenForm } from './workTokenDraft'
+import {
+  ALWAYS_ALLOWED_TOOLS,
+  defaultToolsAllow,
+  emptyForm,
+  type WorkTokenForm,
+} from './workTokenDraft'
 
 const OPTIONS: WorkTokenOptions = {
   grantable_roots: ['/home/me/projects'],
@@ -79,6 +84,29 @@ describe('WorkTokenFormBody', () => {
     expect(html).toContain('高风险')
     expect(html).toContain('ask_user')
     expect(html).toContain('始终可用')
+  })
+
+  it('工具段说明改成默认全开，并显示计数与全选/全部取消', () => {
+    const html = render({
+      ...emptyForm(),
+      toolsAllow: defaultToolsAllow(OPTIONS),
+    })
+    expect(html).toContain('默认全开')
+    expect(html).toContain('取消勾选即排除')
+    // OPTIONS 有 8 个可选工具，加上常开的 ask_user 共 9 个，默认全部启用。
+    expect(html).toContain('已启用 9 / 共 9 个')
+    expect(html).toContain('aria-label="全选工具"')
+    expect(html).toContain('aria-label="全部取消工具"')
+    expect(html).toContain('>全选</button>')
+    expect(html).toContain('>全部取消</button>')
+  })
+
+  it('ask_user 常开且不可取消', () => {
+    const html = render(emptyForm())
+    const askUser = new RegExp(
+      `<button[^>]*disabled=""[^>]*title="该工具不受令牌限制，始终可用"[^>]*>${ALWAYS_ALLOWED_TOOLS[0]}</button>`,
+    )
+    expect(html).toMatch(askUser)
   })
 
   it('网络选白名单时才出现 host 输入', () => {

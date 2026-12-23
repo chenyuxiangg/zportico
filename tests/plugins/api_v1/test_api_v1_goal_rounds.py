@@ -2,7 +2,7 @@
 
 - 有 active + armed 的 goal 时，turn.end 后由网关以新的 user turn 排入
   `<goal_round>` 指令块（对齐 DSH 的 idle/new-turn driver）；
-- 轮次额度用满 → 写 `round-limit` blocker 并停；
+- 0 轮次 = 不设固定上限；显式正数额度用满 → 写 `round-limit` blocker 并停；
 - max tokens 结束 → 停用续行（disarmed）；
 - 没有授权（paused/disarmed）→ 不续行；
 - 模型可以在 goal round 里 `update_goal(complete)` 收尾。
@@ -472,3 +472,62 @@ async def test_completed_goal_is_recreated_for_the_next_long_task(client):
     assert fresh is not None
     assert fresh.id != old.id, "旧 goal 已 complete，应当新建而不是复用"
     assert "项目级可访问目录" in fresh.objective
+
+
+async def test_goal_api_create_accepts_zero_and_rejects_negative(client):
+    http, harness = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+
+    created = await http.post(
+        f"/api/v1/sessions/{session['id']}/goal",
+        json={"action": "create", "objective": "不限轮次的长任务", "max_goal_rounds": 0},
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["goal"]["max_rounds"] == 0
+
+    negative = await http.post(
+        f"/api/v1/sessions/{session['id']}/goal",
+        json={"action": "create", "objective": "负数", "max_goal_rounds": -1},
+    )
+    assert negative.status_code == 400
+    assert "负数" in negative.text
+
+
+async def test_auto_goal_defaults_to_no_round_limit(client):
+    """默认 auto_goal_max_rounds=0：自动建出的 goal 不设固定上限，多轮后仍 active。"""
+    http, harness = client
+    llm = harness.fake_llm
+    harness.kernel.config.agent.auto_goal_max_rounds = 0
+    todos = [
+        {"id": "a", "content": "完成阶段 4", "status": "in_progress"},
+        {"id": "b", "content": "跑质量门", "status": "pending"},
+    ]
+    llm.scripts = [
+        tool_call_script("t1", "todo_write", {"todos": todos}),
+        text_script("先这样。"),
+        text_script("继续做。"),
+    ]
+
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    state = harness.kernel.capabilities.require("agent_state")
+    await _ask(http, session["id"])
+    assert state.get_goal(session["id"]) is None
+
+    # 用户再发一句：pending todo 触发自动建 goal（默认 0 = 不限）。
+    await _ask(http, session["id"])
+    await _wait_until(
+        lambda: (goal := state.get_goal(session["id"])) is not None
+        and goal.rounds_started >= 5,
+        timeout=10.0,
+    )
+
+    goal = state.get_goal(session["id"])
+    assert goal is not None
+    assert goal.max_rounds == 0
+    assert goal.phase == "active"
+    assert goal.blocked_code is None
+    assert goal.rounds_started >= 5
+
+    # 主动暂停，避免 fixture 结束时后台还在续行。
+    state.pause_for_human(session["id"])
+    assert state.get_goal(session["id"]).phase == "paused"

@@ -263,6 +263,20 @@ export function WorkTokenFormBody({
   }, [options])
   const riskyTools = useMemo(() => new Set(options?.high_risk_tools ?? []), [options])
   const credentials = options?.credentials ?? []
+  const selectableTools = useMemo(() => {
+    const out: string[] = []
+    for (const group of groups) {
+      for (const tool of group.tools) {
+        if (!ALWAYS_ALLOWED_TOOLS.includes(tool) && !out.includes(tool)) out.push(tool)
+      }
+    }
+    return out
+  }, [groups])
+  // 计数与页面上的 chip 同口径：可选工具 + 常开工具（ask_user 一直显示为已启用）。
+  const totalTools = selectableTools.length + ALWAYS_ALLOWED_TOOLS.length
+  const enabledCount =
+    selectableTools.filter((tool) => form.toolsAllow.includes(tool)).length +
+    ALWAYS_ALLOWED_TOOLS.length
 
   const toggleTool = (tool: string) => {
     const on = form.toolsAllow.includes(tool)
@@ -272,6 +286,19 @@ export function WorkTokenFormBody({
         : [...form.toolsAllow, tool],
       toolsDeny: form.toolsDeny.filter((item) => item !== tool),
     })
+  }
+
+  const selectAllTools = () => {
+    // 全选只作用于当前可点的工具；常开的 ask_user 不进 allow。
+    // 同时把被显式 deny 的同名工具放出来，否则勾了也不会生效。
+    onChange({
+      toolsAllow: [...selectableTools],
+      toolsDeny: form.toolsDeny.filter((tool) => !selectableTools.includes(tool)),
+    })
+  }
+
+  const clearAllTools = () => {
+    onChange({ toolsAllow: [] })
   }
 
   return (
@@ -384,8 +411,20 @@ export function WorkTokenFormBody({
       <section className={SECTION}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h4 className={LEGEND}>③ 允许的工具</h4>
-          <span className={HINT}>已选 {form.toolsAllow.length} 个</span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className={HINT}>{`已启用 ${enabledCount} / 共 ${totalTools} 个`}</span>
+            <Button size="sm" variant="ghost" aria-label="全选工具" onClick={selectAllTools}>
+              全选
+            </Button>
+            <Button size="sm" variant="ghost" aria-label="全部取消工具" onClick={clearAllTools}>
+              全部取消
+            </Button>
+          </div>
         </div>
+        <p className={HINT}>
+          默认全开，取消勾选即排除：新建令牌默认允许所有工具，不需要的取消勾选即可（ask_user
+          不受令牌限制，始终可用）。
+        </p>
         {groups.map((group) => (
           <ToolGroupChips
             key={group.id}
