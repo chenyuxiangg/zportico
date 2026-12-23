@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""把 docs/session-sync-plan.md 转成与 docs/turn-navigation-plan.html 同风格的单文件 HTML。
+"""把 docs/*.md 方案文档转成与 docs/turn-navigation-plan.html 同风格的单文件 HTML。
 
-只覆盖本文档实际用到的 Markdown 子集：标题、表格、代码围栏、嵌套列表、引用块、
-粗体 / 行内代码 / 链接。样式 token 直接复用 turn-navigation-plan.html，保证两份文档观感一致。
+只覆盖这类文档实际用到的 Markdown 子集：标题、表格、代码围栏、嵌套列表、引用块、
+粗体 / 行内代码 / 链接。样式 token 直接复用 turn-navigation-plan.html，保证几份文档观感一致。
+
+不带参数时沿用最早的默认值（docs/session-sync-plan.md → .html）；换文档时用
+`--src/--out/--title/--lede/--chip/--date/--status` 覆盖：
+
+    python3 scripts/md-to-html.py --src docs/usage-cost-plan.md --out docs/usage-cost-plan.html \\
+        --title "用量费用计算方案" --lede "……" --chip "方案稿" --date 2026-12-23 --status "状态：待拍板"
 """
 
 from __future__ import annotations
 
+import argparse
 import html
 import re
 from pathlib import Path
@@ -27,6 +34,9 @@ CHIPS = [
     ("", "状态：待评审，未实现"),
     ("", "参照 docs/turn-navigation-plan.md、docs/auth.md"),
 ]
+DATE = "2026-12-14"
+STATUS = "状态：待评审，未实现"
+NOTE = "文中「现状」一节的每条结论都按当前代码核对，行号为核对时的实际位置。"
 
 # 从同目录的既有文档里取 <style>，保证设计 token 与观感完全一致。
 # 参考文件被挪走时退回内置的一份最小样式，不让转换直接失败。
@@ -74,7 +84,8 @@ def inline(text: str) -> str:
     """先转义，再套行内标记：`code` → **bold** → [text](url)。"""
     out = html.escape(text, quote=False)
     out = re.sub(r"`([^`]+)`", r"<code>\1</code>", out)
-    out = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", out)
+    # 非贪婪：粗体里允许出现 `*`（如 **...`zhipuai/*`**），贪婪/排除式会漏掉这类行
+    out = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", out)
     out = re.sub(
         r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
         r'<a href="\2" target="_blank" rel="noreferrer">\1</a>',
@@ -86,7 +97,7 @@ def inline(text: str) -> str:
 def plain(text: str) -> str:
     """去掉行内标记，用于目录 / 标题属性。"""
     text = re.sub(r"`([^`]+)`", r"\1", text)
-    text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
     return re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
 
 
@@ -330,7 +341,43 @@ class Converter:
 # ---------------------------------------------------------------- 组装
 
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="把 docs/*.md 方案文档转成单文件 HTML")
+    parser.add_argument("--src", default=None, help="源 Markdown（相对仓库根或绝对路径）")
+    parser.add_argument("--out", default=None, help="输出 HTML；缺省与源同名 .html")
+    parser.add_argument("--title", default=None, help="页面标题（H1）")
+    parser.add_argument("--lede", default=None, help="页头导语")
+    parser.add_argument("--chip", action="append", default=None, help="页头标签，可重复；第一个带 accent 样式")
+    parser.add_argument("--date", default=None, help="页脚日期")
+    parser.add_argument("--status", default=None, help="页脚状态文案")
+    parser.add_argument("--note", default=None, help="页头小字注（缺省用内置文案；传空串则不显示）")
+    return parser.parse_args(argv)
+
+
+def apply_args(args: argparse.Namespace) -> None:
+    global SRC, OUT, TITLE, LEDE, CHIPS, DATE, STATUS, NOTE
+    if args.src:
+        SRC = Path(args.src) if Path(args.src).is_absolute() else ROOT / args.src
+    if args.out:
+        OUT = Path(args.out) if Path(args.out).is_absolute() else ROOT / args.out
+    else:
+        OUT = SRC.with_suffix(".html")
+    if args.title:
+        TITLE = args.title
+    if args.lede:
+        LEDE = args.lede
+    if args.chip:
+        CHIPS = [("accent" if index == 0 else "", text) for index, text in enumerate(args.chip)]
+    if args.date:
+        DATE = args.date
+    if args.status:
+        STATUS = args.status
+    if args.note is not None:
+        NOTE = args.note
+
+
+def main(argv: list[str] | None = None) -> None:
+    apply_args(parse_args(argv))
     conv = Converter(SRC.read_text(encoding="utf-8"))
     body = conv.run()
 
@@ -343,7 +390,7 @@ def main() -> None:
         f'      <span class="chip{" " + kind if kind else ""}">{html.escape(text, quote=False)}</span>'
         for kind, text in CHIPS
     )
-
+    note = f'    <p class="note">{html.escape(NOTE, quote=False)}</p>\n' if NOTE else ""
     doc = f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -385,8 +432,7 @@ def main() -> None:
     <div class="meta">
 {chips}
     </div>
-    <p class="note">文中「现状」一节的每条结论都按当前代码核对，行号为核对时的实际位置。</p>
-  </header>
+{note}  </header>
 
   <nav class="toc" aria-label="目录">
     <h2>目录</h2>
@@ -398,9 +444,9 @@ def main() -> None:
 
   <footer>
     <span>{TITLE} · v1</span>
-    <span>2026-12-14</span>
-    <span>状态：待评审，未实现</span>
-    <span>由 <code>docs/session-sync-plan.md</code> 生成，单文件自包含：无外链样式、无脚本，可离线打开 / 直接打印</span>
+    <span>{DATE}</span>
+    <span>{STATUS}</span>
+    <span>由 <code>{SRC.relative_to(ROOT)}</code> 生成，单文件自包含：无外链样式、无脚本，可离线打开 / 直接打印</span>
   </footer>
 
 </div>
