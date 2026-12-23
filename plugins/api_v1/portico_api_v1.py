@@ -244,7 +244,7 @@ class _TurnStream:
     readers: set[_TurnReader] = dc_field(default_factory=set)
     finished: bool = False
     task: asyncio.Task[None] | None = None
-    #: 最近一次 turn.progress 事件（轮次/工具数/写文件数/停滞计数）。
+    #: 最近一次 turn.progress 事件（轮次/工具数/写文件数）。
     progress: dict[str, Any] = dc_field(default_factory=dict)
 
     @property
@@ -816,8 +816,6 @@ def _failure_meta(error: Any, *, status: str = "") -> dict[str, Any]:
         # 厂商没给原因时至少说清是哪种失败，别让界面空着。
         if status == "cancelled":
             return {"error": {"code": "cancelled", "message": "这一轮被取消了。", "retryable": True}}
-        if status == "stalled":
-            return {"error": {"code": "stalled", "message": "这一轮停住了，没能生成完。", "retryable": True}}
         return {"error": {"code": "upstream_error", "message": "这一轮生成失败，没拿到结果。", "retryable": True}}
     return {
         "error": {
@@ -1568,10 +1566,6 @@ class AgentSettingsOut(BaseModel):
     detached_max_turn_input_tokens: int = 0
     #: 掉线后的费用预算；0 = 不额外限制。与全局预算取更严的那个。
     detached_max_turn_cost: float = 0.0
-    #: 连续多少个回合没有进度就提醒；0 = 关闭停滞看门狗。
-    stall_reminder_rounds: int = 12
-    #: 连续多少个回合没有进度就按 stalled 收尾；0 = 只提醒不停止。
-    stall_stop_rounds: int = 24
     #: 进程重启后的续跑策略：off / ask / resume。
     auto_resume: Literal["off", "ask", "resume"] = "ask"
     #: 只自动续跑最近这么多秒内开始的中断轮；0 = 不按时间过滤。
@@ -2904,24 +2898,13 @@ class Plugin(PluginBase):
             return
         usage = payload.get("usage")
         status = str(payload.get("status") or "completed")
-        finish_reason = str(payload.get("finish_reason") or "")
-        # 停滞看门狗主动收尾：让轮次索引/轨迹能显示「已停滞」，而不是普通完成。
-        message_status = "stalled" if finish_reason == "stalled" else status
         parent_id = pending.get("parent_id")
         written = False
         raw_items = [raw for raw in (payload.get("items") or []) if isinstance(raw, dict)]
         # 已经产生的条目本身是「已完成」的：正文、工具调用、工具结果都真的发生过，
-        # 文件也真的改了。轮次级的失败/取消/停滞另由一条标记消息承担——
+        # 文件也真的改了。轮次级的失败/取消另由一条标记消息承担——
         # 否则界面上每一条正文都会挂一个同样的错误条（一轮几百条时没法看）。
         item_status = "completed"
-        # 停滞的一轮：结尾那条报告消息就是这一轮的收尾（它带正文，说明为什么停），
-        # 状态留给它，其余条目按已完成落。
-        tail_index = -1
-        if message_status == "stalled":
-            for index in range(len(raw_items) - 1, -1, -1):
-                if str(raw_items[index].get("type") or "message") == "message":
-                    tail_index = index
-                    break
         # 「只回计划就收尾」：给最后一条有正文的助手消息打标记。这不是失败，
         # 只是告诉界面「这一轮停在半句，模型没有继续调工具」。
         suspicious_meta: dict[str, Any] = {}
@@ -2960,8 +2943,8 @@ class Plugin(PluginBase):
                         item_usage = None
                     content = list(raw.get("content") or [])
                     item_meta: dict[str, Any] = (
-                        _failure_meta(payload.get("error"), status=message_status)
-                        if not content and message_status != "completed"
+                        _failure_meta(payload.get("error"), status=status)
+                        if not content and status != "completed"
                         else {}
                     )
                     if index == suspicious_tail:
@@ -2975,7 +2958,7 @@ class Plugin(PluginBase):
                         meta=item_meta,
                         parent_id=parent_id,
                         usage=item_usage,
-                        status="stalled" if index == tail_index else item_status,
+                        status=item_status,
                         message_id=ident,
                         turn_id=pending.get("turn_id"),
                     )
@@ -2997,7 +2980,7 @@ class Plugin(PluginBase):
                         turn_id=pending.get("turn_id"),
                     )
                     written = True
-            if message_status in ("failed", "cancelled"):
+            if status in ("failed", "cancelled"):
                 # 失败/取消的一轮：已经产生的条目留在上面（那是这一轮做过的事），
                 # 这里补一条「失败标记」——正文是空的，只带原因：
                 # 界面据此告诉用户到底出了什么事（光有状态用户只看到「什么都没发生」）。
@@ -3008,12 +2991,12 @@ class Plugin(PluginBase):
                     item_type="message",
                     role="assistant",
                     content=[],
-                    meta=_failure_meta(payload.get("error"), status=message_status),
+                    meta=_failure_meta(payload.get("error"), status=status),
                     parent_id=parent_id,
                     # usage 只由第一条助手条目承担：上面已经写过就不要再带一份，
                     # 否则这一轮的 token 会被记两遍（用量页的单轮数字直接翻倍）。
                     usage=None if pending.get("assistant_written") else usage,
-                    status=message_status,
+                    status=status,
                     # 整轮一条正文都没产出时，这条标记顶替待生成气泡的位置。
                     message_id=None if pending.get("assistant_written") else pending["message_id"],
                     turn_id=pending.get("turn_id"),
@@ -3029,10 +3012,10 @@ class Plugin(PluginBase):
                     item_type="message",
                     role="assistant",
                     content=[],
-                    meta=_failure_meta(payload.get("error"), status=message_status),
+                    meta=_failure_meta(payload.get("error"), status=status),
                     parent_id=parent_id,
                     usage=usage,
-                    status=message_status,
+                    status=status,
                     message_id=pending["message_id"],
                     turn_id=pending.get("turn_id"),
                 )
@@ -4590,8 +4573,6 @@ class Plugin(PluginBase):
                 max_turn_cost=agent.max_turn_cost,
                 detached_max_turn_input_tokens=agent.detached_max_turn_input_tokens,
                 detached_max_turn_cost=agent.detached_max_turn_cost,
-                stall_reminder_rounds=agent.stall_reminder_rounds,
-                stall_stop_rounds=agent.stall_stop_rounds,
                 auto_resume=agent.auto_resume,
                 auto_resume_max_age_s=agent.auto_resume_max_age_s,
                 auto_resume_unsettled=agent.auto_resume_unsettled,
@@ -5377,7 +5358,7 @@ class Plugin(PluginBase):
         objective = objective.strip()[:4000]
         if not objective:
             return
-        # 0 合法：不设固定轮次上限，交给停滞看门狗 / 单轮预算 / 用户停止兜底。
+        # 0 合法：不设固定轮次上限，交给单轮预算 / 用户停止兜底。
         max_rounds = max(0, int(getattr(agent, "auto_goal_max_rounds", 0) or 0))
         try:
             created = state.create_goal(
@@ -5430,7 +5411,7 @@ class Plugin(PluginBase):
         """turn 结束后由网关开下一轮 goal round（对齐 DSH 的 idle/new-turn）。
 
         这里有三个硬条件：
-        - 这一轮正常 completed，且不是 stalled/budget 等止损收尾；
+        - 这一轮正常 completed，且不是 budget 等止损收尾；
         - goal 是 active + armed，且还有轮次；
         - 没有人类消息排在 next_turn（人类优先），runner 没有被停止按钮暂停。
         """
@@ -5462,7 +5443,7 @@ class Plugin(PluginBase):
         if status != "completed":
             return
         reason = (finish_reason or "").strip()
-        if reason in ("stalled", "budget", "cancelled", "error", "degenerate"):
+        if reason in ("budget", "cancelled", "error", "degenerate"):
             return
         if reason != "dangling":
             # 正常收尾：把「可疑收尾自动续行」的计数清零，下次退化重新给额度。
@@ -6392,7 +6373,6 @@ class Plugin(PluginBase):
                 "tool_calls",
                 "written_files",
                 "created_files",
-                "stall_rounds",
                 "elapsed_ms",
                 "input_tokens",
                 "output_tokens",

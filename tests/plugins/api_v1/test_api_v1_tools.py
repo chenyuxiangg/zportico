@@ -394,3 +394,31 @@ async def test_messages_are_ordered_by_session_sequence(client):
     messages = (await http.get(f"/api/v1/sessions/{session['id']}/messages")).json()["items"]
     assert [m["role"] for m in messages] == ["user", "assistant", "tool", "assistant"]
     assert messages[-1]["content"][0]["text"] == "已回显"
+
+
+async def test_read_only_rounds_do_not_hit_a_stall_watchdog(client):
+    """停滞看门狗已移除：一直只读也不会被强行收尾，只受预算/用户停止约束。"""
+    http, harness = client
+    llm: ScriptedLLM = harness.fake_llm  # type: ignore[assignment]
+    # 30 个只读回合（旧看门狗默认 24 回合就会 stalled），最后正常收尾。
+    llm.scripts = [
+        tool_call_script(f"c{index}", "echo", {"text": f"读 {index}"}) for index in range(30)
+    ]
+    llm.scripts.append(text_script("读完了"))
+
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    response = await http.post(
+        "/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS}
+    )
+    assert response.status_code == 200, response.text
+
+    frames = parse_sse(response.content)
+    assert llm.rounds == 31
+    done = events_of(frames, "done")
+    assert done[-1]["finish_reason"] == "stop"
+    report_msgs = [
+        item
+        for item in (await http.get(f"/api/v1/sessions/{session['id']}/messages")).json()["items"]
+        if item.get("status") == "stalled"
+    ]
+    assert report_msgs == []

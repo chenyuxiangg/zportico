@@ -435,10 +435,7 @@ export interface Goal {
   objective: string
   phase: 'active' | 'paused' | 'complete' | 'blocked'
   rounds_started: number
-  /**
-   * 0 = 不设固定轮次上限（由停滞看门狗 / 单轮预算 / 用户停止兜底）；
-   * 正数为可选硬上限。
-   */
+  /** 0 = 不设固定轮次上限（由单轮预算 / 用户停止兜底）；正数为可选硬上限。 */
   max_rounds: number
   blocked_code?: string | null
   blocked_reason: string | null
@@ -476,13 +473,12 @@ export interface SessionStatusResponse {
   detached?: boolean
   /** 这一轮在同步流里的起点；重放从它前一条开始。 */
   running_turn_start_seq?: number | null
-  /** 实时进度：轮次/工具数/写文件数/停滞计数（不落库，仅 running 时）。 */
+  /** 实时进度：轮次/工具数/写文件数（不落库，仅 running 时）。 */
   progress?: {
     round?: number
     tool_calls?: number
     written_files?: number
     created_files?: number
-    stall_rounds?: number
     elapsed_ms?: number
     input_tokens?: number
     output_tokens?: number
@@ -673,10 +669,6 @@ export interface AgentSettingsResponse {
   detached_max_turn_input_tokens: number
   /** 掉线后的费用预算；0 = 不额外限制。与全局预算取更严的那个。 */
   detached_max_turn_cost: number
-  /** 连续多少个回合没有进度就提醒；0 = 关闭停滞看门狗。 */
-  stall_reminder_rounds: number
-  /** 连续多少个回合没有进度就按 stalled 收尾；0 = 只提醒不停止。 */
-  stall_stop_rounds: number
   /** 模型只回计划就收尾时，本轮最多追加几次「继续，直接做」的催促；0 = 关闭。 */
   dangling_nudge_limit: number
   /** 催促用尽后仍只回计划时，用 pending todo 自动续行的 goal 轮次上限；0 = 不续。 */

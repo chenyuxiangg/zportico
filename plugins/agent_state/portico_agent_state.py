@@ -10,8 +10,8 @@ goal 的语义对齐 DSH 的 `dsh-goal` + `dsh-goal-round-driver`：
   以**新的 user turn** 排入下一轮；每轮注入的是 `user` 角色的
   `<goal_round>` 指令块（对齐 DSH 的 idle/new-turn driver），不是隐藏的
   system 提醒；
-- `max_rounds=0` 表示不设固定轮次上限：续行由停滞看门狗（`stall_stop_rounds`）、
-  单轮 token/费用预算和用户停止兜底；显式正数才是可选硬上限；
+- `max_rounds=0` 表示不设固定轮次上限：续行由单轮 token/费用预算和用户停止兜底；
+  显式正数才是可选硬上限；
 - 模型自己报 blocker 需要同一理由连续若干轮（`blocked_after_rounds`，默认 3），
   否则会被机械拒绝，避免一遇到困难就 blocked。
 """
@@ -33,7 +33,7 @@ PLUGIN_ID = "agent.state"
 TodoStatus = Literal["pending", "in_progress", "completed"]
 GoalPhase = Literal["active", "paused", "complete", "blocked"]
 
-#: 默认不设固定轮次上限：0 = 不限，由停滞看门狗 / 单轮预算 / 用户停止兜底。
+#: 默认不设固定轮次上限：0 = 不限，由单轮预算 / 用户停止兜底。
 DEFAULT_MAX_GOAL_ROUNDS = 0
 #: DSH `dsh-tool-goal` 的 blocker 连续轮数默认值。
 DEFAULT_BLOCKED_AFTER_ROUNDS = 3
@@ -672,7 +672,7 @@ class AgentStateProvider:
                             "type": "integer",
                             "minimum": 0,
                             "description": (
-                                "0 或省略 = 不设固定轮次上限，由停滞检测/预算/用户停止兜底；"
+                                "0 或省略 = 不设固定轮次上限，由单轮预算/用户停止兜底；"
                                 "正数为可选硬上限。"
                             ),
                         },

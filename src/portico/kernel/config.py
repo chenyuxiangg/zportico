@@ -86,6 +86,8 @@ _REMOVED_AGENT_FIELDS = {
     "quality_gate_timeout_s": "质量门已移除",
     "self_dev": "自开发模式已移除（发布只由 ship 工具执行）",
     "self_dev_repo": "自开发模式已移除",
+    "stall_reminder_rounds": "停滞看门狗已移除，不再限制只读回合",
+    "stall_stop_rounds": "停滞看门狗已移除，不再限制只读回合",
 }
 
 
@@ -119,12 +121,6 @@ class AgentConfig(BaseModel):
     detached_max_turn_input_tokens: int = 0
     #: 页面挂起/断网后的费用预算；0 = 不额外限制。与全局预算取更严的那个。
     detached_max_turn_cost: float = 0.0
-    #: 连续多少个回合没有「进度」（写文件/推进 todo/新建文件）就注入一次提醒；
-    #: 0 = 关闭停滞看门狗。默认 12 回合。
-    stall_reminder_rounds: int = 12
-    #: 连续多少个回合没有进度就按 finish_reason=stalled 收尾并输出进度报告；
-    #: 0 = 只提醒不停止。默认 24 回合（再给 12 回合机会）。
-    stall_stop_rounds: int = 24
     #: 模型只回一句「接下来要做…：」却没发任何工具调用就收尾时，本轮最多追加
     #: 几次「继续，直接做」的催促；0 = 关闭。线上真实退化：flash 类模型在长上下文
     #: 下会停在「：」后面直接结束本轮，用户只能自己补一句「继续」。
@@ -140,8 +136,8 @@ class AgentConfig(BaseModel):
     auto_goal: bool = True
     #: 自动建 goal 的门槛：todo 里至少有多少个 pending/in_progress。
     auto_goal_min_pending_todos: int = 2
-    #: 自动建 goal 时的默认轮次上限；0 = 不设固定上限（默认），由停滞看门狗、
-    #: 单轮预算和用户停止兜底。显式正数仍是可选硬上限。
+    #: 自动建 goal 时的默认轮次上限；0 = 不设固定上限（默认），由单轮预算和
+    #: 用户停止兜底。显式正数仍是可选硬上限。
     auto_goal_max_rounds: int = 0
     #: 进程重启后对中断轮的处理：off（只对账）/ ask（默认，等用户继续）/
     #: resume（自动排一条续跑消息，等价 DSH 的 session-auto-resume）。

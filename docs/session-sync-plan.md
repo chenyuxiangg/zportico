@@ -605,5 +605,5 @@ location /api/v1/sessions/ {
 | 启动对账：有 `turn.context` 无 `turn.end` → assistant(interrupted) + turn.end(interrupted) | ✅ | `_reconcile_interrupted` |
 | Web：hidden 主动 detach 不报错；visible 查 status，running 按轮重放、结束则刷新收尾 | ✅ | `useChatStream` / `useSessionSync` / `ChatPage` |
 
-复盘与后续（P1 停滞看门狗、步骤级事件、提示词规则、事件保留）见
+复盘与后续（步骤级事件、提示词规则、事件保留）见
 `docs/postmortem-2026-12-15-stalled-turn.md`。

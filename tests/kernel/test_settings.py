@@ -479,3 +479,18 @@ def test_agent_config_ignores_removed_gate_and_self_dev(tmp_path: Path) -> None:
     )
     for field in ("quality_gate_commands", "quality_gate_timeout_s", "self_dev", "self_dev_repo"):
         assert not hasattr(agent, field)
+
+
+def test_agent_config_ignores_removed_stall_watchdog(tmp_path: Path) -> None:
+    """停滞看门狗已整体移除：旧配置里留着阈值时不能报错，也不能再生效。"""
+    from portico.kernel.config import AgentConfig
+
+    agent = AgentConfig.model_validate(
+        {
+            "allowed_roots": [str(tmp_path)],
+            "stall_reminder_rounds": 12,
+            "stall_stop_rounds": 24,
+        }
+    )
+    for field in ("stall_reminder_rounds", "stall_stop_rounds"):
+        assert not hasattr(agent, field)

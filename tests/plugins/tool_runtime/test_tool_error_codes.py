@@ -187,7 +187,14 @@ async def test_pipeline_result_event_carries_the_structured_error(tmp_path: Path
                 ),
                 StreamEvent(type="usage", usage=Usage(input_tokens=1, output_tokens=1)),
                 StreamEvent(type="end", finish_reason="tool_calls"),
-            ]
+            ],
+            # 看门狗移除后必须自己收尾：同一脚本重复返回工具调用会无限循环。
+            [
+                StreamEvent(type="start", model="fake-model", provider="fake"),
+                StreamEvent(type="text.delta", index=0, text="工具报错了"),
+                StreamEvent(type="usage", usage=Usage(input_tokens=1, output_tokens=1)),
+                StreamEvent(type="end", finish_reason="stop"),
+            ],
         ]
 
         req = make_request(conversation_id="s1", tools=[ToolDef(name="echo")])

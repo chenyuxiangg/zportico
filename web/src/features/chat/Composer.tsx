@@ -275,7 +275,10 @@ export function Composer({
             }}
             className="block max-h-40 w-full resize-none overflow-y-auto border-0 bg-transparent px-4 pb-1 pt-3 text-[16px] leading-relaxed text-ink placeholder:text-ink-3 focus:outline-none disabled:text-ink-3 md:text-14"
           />
-          <div className="flex flex-wrap items-center gap-1.5 px-2 pb-2 pt-1 md:gap-2 md:px-3">
+          <div
+            data-testid="composer-toolbar"
+            className="flex flex-nowrap items-center gap-1 px-2 pb-2 pt-1 md:gap-2 md:px-3"
+          >
             {canAttach ? (
               <button
                 type="button"
@@ -289,8 +292,8 @@ export function Composer({
               </button>
             ) : null}
             {modelControl}
-            {/* 右侧组：ml-auto 把它推到底；换行时也保持右对齐，不会被审批下拉挤宽。 */}
-            <div className="ml-auto flex min-w-0 items-center justify-end gap-1.5 md:gap-2">
+            {/* 右侧组：ml-auto 把它推到底；整条工具条不换行，空间不够时只缩模型名。 */}
+            <div className="ml-auto flex min-w-0 shrink-0 items-center justify-end gap-1.5 md:gap-2">
               {contextRatio !== null && contextRatio !== undefined ? (
                 <span
                   className="hidden items-center gap-1.5 text-12 text-ink-3 md:flex"
@@ -320,7 +323,7 @@ export function Composer({
                   }
                   aria-label="工具审批模式"
                   title={`工具审批模式（${APPROVAL_LABEL[approvalMode].full}；manual 逐次 / auto 全放行 / partition 白名单 / always 全问）`}
-                  className="h-10 min-w-0 max-w-[8.5rem] shrink truncate rounded-full border border-line bg-surface-2 px-2 text-12 text-ink-2 hover:bg-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-accent md:h-8"
+                  className="h-10 min-w-0 max-w-[8.5rem] shrink-0 truncate rounded-full border border-line bg-surface-2 px-2 text-12 text-ink-2 hover:bg-surface focus:outline-none focus-visible:ring-2 focus-visible:ring-accent md:h-8"
                 >
                   {(Object.keys(APPROVAL_LABEL) as (keyof typeof APPROVAL_LABEL)[]).map((mode) => (
                     <option key={mode} value={mode}>

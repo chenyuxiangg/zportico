@@ -296,8 +296,8 @@
 - goal 的 `max_goal_rounds` 默认改为 **0 = 不设固定轮次上限**；显式正数仍是可选硬上限。
 - 自动 goal 的 `agent.auto_goal_max_rounds` 默认也改为 0（不再 `or 40`），自动 goal 不会
   因为默认值跑满就被硬停。
-- 长任务的兜底改为既有机制：停滞看门狗（`stall_stop_rounds`）、单轮 token/费用预算、
-  用户停止；`dangling_auto_continue_rounds`（默认 4）仍只用于“可疑收尾”的有限续行。
+- 长任务的兜底改为既有机制：单轮 token/费用预算、用户停止；
+  `dangling_auto_continue_rounds`（默认 4）仍只用于“可疑收尾”的有限续行。
 
 ### 执行活动状态（2026-12-12 晚）
 

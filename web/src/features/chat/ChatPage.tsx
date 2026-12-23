@@ -1729,17 +1729,19 @@ export function ChatPage() {
                   onStop={handleStop}
                   streaming={isStreaming}
                   modelControl={
-                    <div className="flex min-w-0 items-center gap-1.5">
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
                       <ModelMenu
                         catalog={catalogQuery.data}
                         value={selectedModel}
                         onChange={setSelectedModel}
                       />
-                      <EffortMenu
-                        options={effortOptions}
-                        value={effectiveEffort}
-                        onChange={setReasoningEffort}
-                      />
+                      <div className="max-[359px]:hidden shrink-0">
+                        <EffortMenu
+                          options={effortOptions}
+                          value={effectiveEffort}
+                          onChange={setReasoningEffort}
+                        />
+                      </div>
                       <button
                         type="button"
                         onClick={() => void handleSetGoal()}

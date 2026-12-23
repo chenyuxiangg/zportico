@@ -94,7 +94,7 @@ export function EffortMenu({ options, value, onChange }: EffortMenuProps) {
       >
         <span className="truncate">{label}</span>
         <ChevronIcon
-          className={`h-3.5 w-3.5 shrink-0 text-ink-3 transition-transform duration-150 ${
+          className={`hidden h-3.5 w-3.5 shrink-0 text-ink-3 transition-transform duration-150 md:block ${
             open ? 'rotate-180' : ''
           }`}
         />
