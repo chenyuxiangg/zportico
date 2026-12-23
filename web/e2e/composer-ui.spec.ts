@@ -91,6 +91,37 @@ test('输入区（320px）：审批下拉与 composer 都在视口内，无横�
     .toBeLessThanOrEqual(320)
 })
 
+test('输入区：聚焦是柔和光晕，没有高饱和硬描边', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await login(page)
+  await newChat(page, `composer-focus-${Date.now().toString(36)}`)
+
+  const card = page.getByTestId('composer-card')
+  const composer = page.locator('#composer')
+  await composer.focus()
+
+  // 柔光是过渡出来的，等 box-shadow 过渡结束再断言，别读中间帧。
+  await expect
+    .poll(async () => card.evaluate((element) => getComputedStyle(element).boxShadow))
+    .toContain('rgb(238, 244, 255)')
+
+  const styles = await card.evaluate((element) => {
+    const style = getComputedStyle(element)
+    return {
+      borderColor: style.borderTopColor,
+      boxShadow: style.boxShadow,
+    }
+  })
+  // 聚焦时边框不再整圈换成纯 accent；只保留 accent-soft 的柔光。
+  expect(styles.borderColor).not.toBe('rgb(56, 102, 208)')
+  expect(styles.boxShadow).toContain('rgb(238, 244, 255)')
+  // textarea 自身不再叠一层 2px 的硬 outline（全局 :focus-visible !important 被输入区覆盖）。
+  const outlineStyle = await composer.evaluate(
+    (element) => getComputedStyle(element).outlineStyle,
+  )
+  expect(outlineStyle).toBe('none')
+})
+
 test('输入区：流式生成时发送按钮换成停止按钮', async ({ page }) => {
   await login(page)
   await newChat(page, `composer-stop-${Date.now().toString(36)}`)
