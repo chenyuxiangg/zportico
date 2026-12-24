@@ -101,13 +101,17 @@ class Kernel:
         import datetime as _dt
 
         from .prompt import (
+            BEHAVIOR_RULES,
             HARNESS_IDENTITY,
-            ORDER_BEHAVIOR,
             ORDER_HARNESS_SOURCE,
             ORDER_IDENTITY,
             ORDER_PERSONA,
+            ORDER_PORTICO_DEV,
             ORDER_WEB_SURFACE,
-            build_behavior_block,
+            PORTICO_DEV_CONTEXT,
+            behavior_rule_applies,
+            build_persona_block,
+            is_portico_workspace,
         )
 
         registry = self.system_prompt
@@ -117,26 +121,29 @@ class Kernel:
         registry.section(
             name="deployment:persona-prefix",
             order=ORDER_PERSONA,
-            text=lambda _ctx: (
-                "You are Portico, a code agent working in a web development environment. "
-                f"Today is {_dt.datetime.now().strftime('%Y-%m-%d')}. Help the user complete code tasks "
-                "with controlled tools, verify changes, and keep the user informed about approvals and risky actions."
-            ),
+            text=build_persona_block().text,
             source="portico.prompt",
         )
-        registry.section(
-            name="agent:behavior",
-            order=ORDER_BEHAVIOR,
-            # 行为准则按这一轮真的给出去的工具拼句子；ctx 里没有 tools（调用方没传）
-            # 时退化成「全部保留 + 不声明 advertises」，不会误触发一致性闸门。
-            text=lambda ctx: build_behavior_block(tools=ctx.get("tools")).text,
-            advertises=lambda ctx: build_behavior_block(tools=ctx.get("tools")).advertises,
-            source="portico.prompt",
-        )
+        for rule in BEHAVIOR_RULES:
+            registry.section(
+                name=rule.name,
+                order=rule.order,
+                text=rule.text,
+                source="portico.prompt",
+                when=lambda ctx, rule=rule: behavior_rule_applies(
+                    rule,
+                    None if not ctx.get("tools_known") else ctx.get("tool_names", set()),
+                ),
+                # 工具集未知（调用方没传 ctx）时不声明宣传：没有依据的清单会让一致性
+                # 闸门把本来能跑的请求判成 ToolSetInconsistent。
+                advertises=lambda ctx, rule=rule: (
+                    list(rule.advertises) if ctx.get("tools_known") else []
+                ),
+            )
         registry.section(
             name="harness:source",
             order=ORDER_HARNESS_SOURCE,
-            text="Runtime paths and workspace policy are supplied in the current runtime context below.",
+            text="Runtime paths and workspace policy are supplied in this request's runtime context.",
             source="portico.prompt",
         )
         registry.section(
@@ -144,6 +151,13 @@ class Kernel:
             order=ORDER_WEB_SURFACE,
             text="The current surface is a web chat UI; use tools and report results in concise Markdown.",
             source="portico.prompt",
+        )
+        registry.section(
+            name="portico:web-dev",
+            order=ORDER_PORTICO_DEV,
+            text=PORTICO_DEV_CONTEXT,
+            source="portico.prompt",
+            when=lambda ctx: is_portico_workspace(ctx.get("workspace")),
         )
         registry.variable("workspace", lambda ctx: ctx.get("workspace"))
         registry.variable("provider", lambda ctx: ctx.get("provider"))

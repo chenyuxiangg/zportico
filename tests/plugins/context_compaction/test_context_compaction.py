@@ -25,7 +25,7 @@ from portico.kernel.compaction import (
 from portico.kernel.errors import UpstreamError
 from portico.kernel.harness import PluginHarness
 from portico.kernel.plugins import PluginState
-from portico.kernel.prompt import build_behavior_block
+from portico.kernel.prompt import build_behavior_blocks
 from portico.kernel.types import (
     ContentPart,
     Deployment,
@@ -1056,7 +1056,9 @@ async def test_summary_request_advertises_no_tools(tmp_path):
         items = [_msg("user", "给对话界面加轮次跳转，参考 DSH")] + [
             _msg("assistant", "中间工具输出" * 80) for _ in range(20)
         ]
-        behavior = build_behavior_block(["todo_write", "create_goal"])
+        fragments = build_behavior_blocks(
+            ["todo_write", "create_goal", "job_start", "job_output", "job_kill"]
+        )
         req = make_request(
             items=items,
             model="small",
@@ -1067,12 +1069,12 @@ async def test_summary_request_advertises_no_tools(tmp_path):
                     text="以下技能可用（按需用 skill 工具加载正文）",
                     advertises=["skill"],
                 ),
-                behavior,
+                *fragments,
                 SystemBlock(
-                    name="task:planning",
-                    order=600,
-                    text="## Task planning\n用 todo_write 拆任务树",
-                    advertises=["todo_write"],
+                    name="portico:web-dev",
+                    order=10150,
+                    text="## Developing Portico itself\n后台进程用 job_start",
+                    advertises=["job_start"],
                 ),
                 SystemBlock(name="tool:bash", order=1000, text="## bash"),
                 SystemBlock(name="runtime:context", order=9000, text="工作区：/tmp/demo"),
@@ -1090,8 +1092,10 @@ async def test_summary_request_advertises_no_tools(tmp_path):
         assert summary_req.tools == []
         names = {block.name for block in summary_req.system_blocks}
         assert "tool:bash" not in names
-        assert "task:planning" not in names
         assert "skills" not in names
+        assert "portico:web-dev" not in names
+        # 行为片段整块去掉：它们通篇都在教模型调这一轮并不存在的工具。
+        assert not any(name.startswith("behavior:") for name in names)
         # 与工具无关的块照旧保留
         assert "runtime:context" in names
         summary_behavior = next(
@@ -1099,6 +1103,7 @@ async def test_summary_request_advertises_no_tools(tmp_path):
         )
         assert "todo_write" not in summary_behavior.text
         assert "create_goal" not in summary_behavior.text
+        assert "job_start" not in summary_behavior.text
         assert summary_behavior.advertises == []
     finally:
         await harness.stop()

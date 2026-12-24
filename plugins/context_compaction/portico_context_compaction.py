@@ -235,22 +235,20 @@ class ContextCompactor:
     def _summary_blocks(blocks: list[Any]) -> list[Any]:
         """摘要轮的 system 块：这一轮不给工具，散文块也不能再宣传工具。
 
-        `tool:*` 块按名字摘掉（既有做法）；行为准则换成「无工具」版本——保留与工具
-        无关的纪律句子，但不再点名 todo_write / job_start / create_goal；任务树与
-        技能目录整块去掉，它们通篇都在教模型调一个这一轮并不存在的工具。
+        `tool:*` 块按名字摘掉（既有做法）；行为片段（`behavior:*`）整块去掉——它们
+        通篇都在教模型调这一轮并不存在的工具（todo_write / job_start / present /
+        create_goal）；技能目录与 `portico:web-dev` 同样点名了 skill / job_start。
+        只留与工具无关的 `agent:behavior` 纪律句。
         """
-        from portico.kernel.prompt import build_behavior_block
-
         out: list[Any] = []
         for block in blocks:
             if block.name.startswith("tool:"):
                 continue
-            if block.name == "agent:behavior":
-                out.append(build_behavior_block([]))
-            elif block.name in ("task:planning", "skills"):
+            if block.name.startswith("behavior:"):
                 continue
-            else:
-                out.append(block)
+            if block.name in ("skills", "portico:web-dev"):
+                continue
+            out.append(block)
         return out
 
     async def _summarize(

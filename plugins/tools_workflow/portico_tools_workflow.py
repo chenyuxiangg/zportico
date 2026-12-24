@@ -141,6 +141,8 @@ class WorkflowProvider:
             workspace=workspace,
             tools=[t.name for t in tool_defs],
             approval_mode=resolve_approval_mode(self._runtime, session_id),
+            # workflow 子请求只带只读工具，不需要审批文案。
+            approval_tools=[],
         )
         req = CanonicalRequest(
             id=child_id,

@@ -99,6 +99,8 @@ class SubagentProvider:
             approval_mode=resolve_approval_mode(
                 self._runtime, str(ctx.get("session_id") or "")
             ),
+            # 子请求的 write/edit 已由外层审批换过 grant，工具本身不再要求审批。
+            approval_tools=[],
         )
         items = [
             *plan.context_items,

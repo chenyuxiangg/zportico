@@ -5,49 +5,28 @@
 只比对 `tool:*` 块名，散文块里的宣传它看不见。
 
 判据：
-- 知道工具集时，散文里不出现没给出去的工具名，并把这块宣传了谁登记进 `advertises`；
-- 不知道工具集（`tools=None`）时保守保留全部句子，但**不声明** `advertises`
-  ——没有依据的声明会让闸门把本来能跑的请求判成错配；
-- 「没有图状态就别用 graph_*」是护栏句，与工具集无关，永远保留。
+- 知道工具集时，散文里不出现没给出去的工具名，并把每块宣传了谁登记进 `advertises`；
+- 不知道工具集（`tools=None`）时保守保留全部片段，但**不声明** `advertises`
+  ——没有依据的声明会让闸门把本来能跑的请求判成错配。
 """
 
 from __future__ import annotations
 
 from portico.kernel.prompt import (
-    build_behavior_block,
+    BEHAVIOR_RULES,
+    behavior_rule_applies,
+    build_behavior_blocks,
     build_system_blocks,
-    build_task_planning_block,
 )
 from portico.kernel.prompt_registry import SystemPromptRegistry
 from portico.kernel.types import ToolDef
 
-#: 改动前 behavior 块的正文（逐字）。全量工具时必须一字不差，防止条件化顺手丢句子。
-BEHAVIOR_BASELINE = (
-    "Work like a careful senior engineer. Inspect the relevant files before editing; "
-    "for substantive multi-step work, first split the objective into a task tree with "
-    "todo_write: group work by deliverable, create top-level tasks and checkable child "
-    "tasks with parent_id, keep one leaf in_progress at a time, and update statuses as "
-    "you go. Do not flatten a large task into one long flat list. Use job_start "
-    "for long-running commands (poll job_output instead of busy-looping), and subagent/workflow "
-    "for independent read-only research. Use the fewest tools "
-    "needed, read each result, and do not repeat an identical failing call. Ask the user "
-    "when a required fact is missing or a choice is genuinely ambiguous. Run the relevant "
-    "tests/build before claiming completion; report evidence and remaining "
-    "risk. Use present for final reports/documents the user should open. Keep replies concise, "
-    "cite exact paths, and never invent file contents. If no "
-    "graph state block is present, do not use graph_* tools. Treat context as a budget: "
-    "every tool result is re-sent to the model on every later round, so prefer targeted "
-    "reads (offset/limit, grep) over dumping whole files, and do not re-read what you "
-    "already have in context. When the user asks for an objective that needs many rounds, "
-    "create a goal with create_goal, keep its id/revision for update_goal, and mark it "
-    "complete only with verified evidence."
-)
-
-#: behavior 块会点名要求的工具（graph_* 是护栏句，不在其中）。
+#: 行为片段会点名要求的工具（graph_* 是护栏句，不在其中）。
 ADVERTISED = (
     "todo_write",
     "job_start",
     "job_output",
+    "job_kill",
     "subagent",
     "workflow",
     "present",
@@ -55,122 +34,92 @@ ADVERTISED = (
     "update_goal",
 )
 
-FULL_TOOLS = [*ADVERTISED, "read", "bash", "write", "edit", "grep", "glob"]
+FULL_TOOLS = [*ADVERTISED, "read", "bash", "write", "edit", "grep", "glob", "graph_advance"]
 
 
-def test_full_toolset_keeps_the_text_byte_identical():
-    block = build_behavior_block(FULL_TOOLS)
-    assert block.text == BEHAVIOR_BASELINE
-    assert set(block.advertises) == set(ADVERTISED)
+def _by_name(blocks):
+    return {block.name: block for block in blocks}
+
+
+def test_full_toolset_keeps_every_fragment_and_declares_what_it_names():
+    blocks = _by_name(build_behavior_blocks(FULL_TOOLS))
+    assert {rule.name for rule in BEHAVIOR_RULES} <= set(blocks)
+    declared: set[str] = set()
+    for block in blocks.values():
+        declared.update(block.advertises)
+    assert declared == set(ADVERTISED)
 
 
 def test_unknown_toolset_keeps_everything_but_declares_nothing():
-    """`tools=None`：不知道工具集，句子全留，但不声明宣传了谁（宁可少查，不误报）。"""
-    block = build_behavior_block(None)
-    assert block.text == BEHAVIOR_BASELINE
-    assert block.advertises == []
+    """`tools=None`：不知道工具集，片段全留，但不声明宣传了谁（宁可少查，不误报）。"""
+    blocks = build_behavior_blocks(None)
+    assert [block.name for block in blocks] == [rule.name for rule in BEHAVIOR_RULES]
+    assert all(block.advertises == [] for block in blocks)
 
 
-def test_empty_toolset_advertises_nothing_and_keeps_the_guardrail():
-    block = build_behavior_block([])
-    assert block.advertises == []
-    for fragment in (
-        "todo_write",
-        "job_start",
-        "job_output",
-        "subagent",
-        "workflow",
-        "Use present for",
-        "create_goal",
-        "update_goal",
-    ):
-        assert fragment not in block.text
-    # 护栏句与固定纪律仍在
-    assert "If no graph state block is present, do not use graph_* tools." in block.text
-    assert "Inspect the relevant files before editing." in block.text
-    assert "Run the relevant tests/build before claiming completion" in block.text
+def test_empty_toolset_keeps_only_the_core_discipline():
+    blocks = _by_name(build_behavior_blocks([]))
+    assert set(blocks) == {"agent:behavior"}
+    core = blocks["agent:behavior"]
+    assert core.advertises == []
+    for name in ADVERTISED:
+        assert name not in core.text
+    assert "Inspect the relevant files before editing." in core.text
+    assert "Run the relevant tests/build before claiming completion" in core.text
 
 
-def test_only_todo_write_keeps_just_that_sentence():
-    block = build_behavior_block(["todo_write"])
-    assert "task tree with todo_write" in block.text
-    assert block.advertises == ["todo_write"]
-    assert "job_start" not in block.text
-    assert "create_goal" not in block.text
+def test_each_fragment_only_appears_with_its_tools():
+    todo = _by_name(build_behavior_blocks(["todo_write"]))
+    assert todo["behavior:task-tree"].advertises == ["todo_write"]
+    assert "job_start" not in todo["behavior:task-tree"].text
+
+    jobs = _by_name(build_behavior_blocks(["job_start", "job_output", "job_kill"]))
+    assert jobs["behavior:jobs"].advertises == ["job_start", "job_output", "job_kill"]
+
+    # requires_all：缺 job_output / job_kill 就不写整段，而不是写半句。
+    assert "behavior:jobs" not in _by_name(build_behavior_blocks(["job_start"]))
+
+    goals = _by_name(build_behavior_blocks(["create_goal", "update_goal"]))
+    assert goals["behavior:goals"].advertises == ["create_goal", "update_goal"]
+    assert "behavior:goals" not in _by_name(build_behavior_blocks(["create_goal"]))
 
 
-def test_job_start_without_job_output_drops_the_poll_hint():
-    block = build_behavior_block(["job_start"])
-    assert "Use job_start for long-running commands." in block.text
-    assert "job_output" not in block.text
-    assert block.advertises == ["job_start"]
+def test_graph_guard_only_when_graph_tools_are_present():
+    assert "behavior:graph" in _by_name(build_behavior_blocks(["graph_advance"]))
+    assert "behavior:graph" not in _by_name(build_behavior_blocks(["read"]))
 
 
-def test_job_output_alone_is_not_advertised():
-    """没有 job_start 时，单独提 job_output 没有意义：整句不写，也不声明。"""
-    block = build_behavior_block(["job_output"])
-    assert "job_output" not in block.text
-    assert block.advertises == []
-
-
-def test_single_research_tool_is_named_alone():
-    block = build_behavior_block(["subagent"])
-    assert "Use subagent for independent read-only research." in block.text
-    assert "workflow" not in block.text
-    assert block.advertises == ["subagent"]
-
-
-def test_create_goal_without_update_goal_drops_the_revision_hint():
-    block = build_behavior_block(["create_goal"])
-    assert (
-        "create a goal with create_goal, and mark it complete only with verified evidence."
-        in block.text
-    )
-    assert "update_goal" not in block.text
-    assert block.advertises == ["create_goal"]
-
-
-def test_task_planning_block_declares_only_when_todo_write_is_known_present():
-    assert build_task_planning_block(["todo_write"]).advertises == ["todo_write"]
-    assert build_task_planning_block(["read"]).advertises == []
-    assert build_task_planning_block(None).advertises == []
-    assert build_task_planning_block([]).advertises == []
-
-
-def test_system_blocks_drop_task_planning_when_todo_write_is_absent():
+def test_system_blocks_never_name_tools_that_were_not_provided():
     blocks = build_system_blocks(tools=["read", "bash"])
-    names = [block.name for block in blocks]
-    assert "task:planning" not in names
-    behavior = next(block for block in blocks if block.name == "agent:behavior")
-    assert behavior.advertises == []
-    assert "todo_write" not in behavior.text
+    text = "\n".join(block.text for block in blocks)
+    for name in ADVERTISED:
+        assert name not in text
+    # 没有专用 guidance 的工具不再复读通用模板。
+    assert not any(block.name == "tool:generic" for block in blocks)
 
 
-def test_system_blocks_keep_task_planning_when_todo_write_is_present():
-    blocks = build_system_blocks(tools=["read", "todo_write"])
-    planning = next(block for block in blocks if block.name == "task:planning")
-    assert planning.advertises == ["todo_write"]
-    behavior = next(block for block in blocks if block.name == "agent:behavior")
-    assert behavior.advertises == ["todo_write"]
-
-
-def test_registry_section_follows_the_toolset_from_context():
-    """注册表路径：section 的 text/advertises 都要能从 ctx 拿到工具集。"""
+def test_registry_drops_fragments_and_declarations_for_absent_tools():
+    """注册表路径：when 与 advertises 都要能从 ctx 拿到工具集（与内核注册方式一致）。"""
     registry = SystemPromptRegistry()
-    registry.section(
-        name="agent:behavior",
-        order=500,
-        text=lambda ctx: build_behavior_block(ctx.get("tools")).text,
-        advertises=lambda ctx: build_behavior_block(ctx.get("tools")).advertises,
-        source="portico.prompt",
-    )
+    for rule in BEHAVIOR_RULES:
+        registry.section(
+            name=rule.name,
+            order=rule.order,
+            text=rule.text,
+            source="portico.prompt",
+            when=lambda ctx, rule=rule: behavior_rule_applies(
+                rule,
+                None if not ctx.get("tools_known") else ctx.get("tool_names", set()),
+            ),
+            advertises=lambda ctx, rule=rule: (
+                list(rule.advertises) if ctx.get("tools_known") else []
+            ),
+        )
 
-    scoped = registry.assemble(tools=[ToolDef(name="read")], context={"tools": ["read"]})
-    block = next(section for section in scoped.sections if section.name == "agent:behavior")
-    assert block.advertises == []
-    assert "todo_write" not in block.text
+    scoped = registry.assemble(tools=[ToolDef(name="read")], context={})
+    assert {section.name for section in scoped.sections} == {"agent:behavior"}
+    assert scoped.sections[0].advertises == []
 
-    unknown = registry.assemble(tools=[], context={})
-    fallback = next(section for section in unknown.sections if section.name == "agent:behavior")
-    assert fallback.advertises == []
-    assert "todo_write" in fallback.text
+    unknown = registry.assemble(tools=None, context={})
+    assert [section.name for section in unknown.sections] == [rule.name for rule in BEHAVIOR_RULES]
+    assert all(section.advertises == [] for section in unknown.sections)

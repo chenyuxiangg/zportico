@@ -4090,9 +4090,10 @@ class Plugin(PluginBase):
             # （同源不变量）。以前两边不一致，压缩模型同样可能被诱导吐文本标记。
             prompt_plan = build_prompt_plan(
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
-                tools=None,
+                tools=[],
                 instruction_root=self._instruction_root(session),
                 approval_mode=resolve_approval_mode(self._ctx.runtime, session_id),
+                approval_tools=[],
             )
             meta: dict[str, Any] = {}
             if session.get("workspace"):
@@ -5805,9 +5806,10 @@ class Plugin(PluginBase):
             ]
             prompt_plan = build_prompt_plan(
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
-                tools=tool_names or None,
+                tools=tool_names,
                 instruction_root=self._instruction_root(session),
                 approval_mode=resolve_approval_mode(self._ctx.runtime, session_id),
+                approval_tools=[spec.name for spec in tool_specs if spec.requires_approval],
             )
             registry = getattr(self._ctx.runtime, "system_prompt", None)
             if registry is not None:
@@ -5817,10 +5819,10 @@ class Plugin(PluginBase):
                         "provider": None,
                         "model": model,
                         "workspace": session.get("workspace"),
-                        # 注册表里的散文块（行为准则）要按这一轮真的给出去的工具拼句子。
-                        # 传 None（工具集为空）时退化成「全部保留、不声明」，与
-                        # `build_prompt_plan(tools=tool_names or None)` 的口径保持一致。
-                        "tools": tool_names or None,
+                        # 工具集由上面的 tools 参数给出：assemble 自己按它填
+                        # ctx["tools"] / ["tool_names"] / ["tools_known"]，注册表里的
+                        # 片段据此过滤与声明宣传。空列表表示「这一轮明确没有工具」，
+                        # 与 build_prompt_plan(tools=tool_names) 的口径一致。
                     },
                 )
                 # 注册表只管它自己注册的 section；`build_prompt_plan` 生成的 per-tool
