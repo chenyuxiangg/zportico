@@ -14,7 +14,9 @@ from portico.kernel.harness import FakeLLMProvider
 from portico.kernel.prompt import (
     INSTRUCTION_MAX_BYTES,
     build_prompt_plan,
+    build_runtime_context,
     build_system_blocks,
+    build_tool_blocks,
     load_instruction_text,
     resolve_approval_mode,
 )
@@ -49,7 +51,7 @@ def test_sections_have_dsh_style_order_and_names():
     names = [block.name for block in blocks]
     assert names[0] == "harness:identity"
     assert names[1] == "deployment:persona-prefix"
-    assert "task:planning" in names
+    assert "behavior:task-tree" in names
     assert "tool:read" in names and "tool:edit" in names
     orders = [(block.order, block.name) for block in blocks]
     assert orders == sorted(orders)
@@ -76,6 +78,109 @@ def test_tools_get_their_own_guidance_section():
     assert "tool:bash" in names and "tool:read" in names
     bash = next(b for b in blocks if b.name == "tool:bash")
     assert "bash" in bash.text.lower()
+
+
+def test_generic_tool_guidance_is_not_emitted():
+    """没有专用 guidance 的工具不再复读同一句模板。"""
+    assert build_tool_blocks(None) == []
+    assert [b.name for b in build_tool_blocks(["read", "ask_user", "job_list"])] == ["tool:read"]
+
+
+def test_behavior_fragments_follow_tool_set():
+    blocks = build_system_blocks(workspace=None, tools=["read"])
+    names = [b.name for b in blocks]
+    assert "agent:behavior" in names
+    assert "behavior:deliverables" not in names
+    assert "behavior:task-tree" not in names
+    assert "behavior:present" not in names
+    assert "behavior:jobs" not in names
+
+    blocks = build_system_blocks(
+        workspace=None,
+        tools=["read", "todo_write", "present", "job_start", "job_output", "job_kill"],
+    )
+    names = [b.name for b in blocks]
+    assert "behavior:task-tree" in names
+    assert "behavior:present" in names
+    assert "behavior:jobs" in names
+    assert "behavior:goals" not in names
+    deliverables = next(b for b in blocks if b.name == "behavior:deliverables")
+    assert "Markdown" in deliverables.text
+    present = next(b for b in blocks if b.name == "behavior:present")
+    assert "present" in present.text
+
+
+def test_behavior_does_not_name_missing_tools():
+    tools = ["read", "bash", "edit", "git_commit", "git_sync", "glob", "grep", "write", "ask_user"]
+    text = "\n".join(b.text for b in build_system_blocks(tools=tools))
+    for name in ("todo_write", "present", "create_goal", "update_goal", "subagent", "workflow"):
+        assert name not in text
+
+
+def test_runtime_context_only_lists_available_approval_tools(tmp_path: Path):
+    item = build_runtime_context(
+        tmp_path,
+        tools=["read", "bash", "ask_user"],
+        approval_mode="manual",
+        approval_tools=["bash", "git_push"],
+    )
+    assert item is not None
+    text = item.text()
+    assert "bash" in text
+    assert "git_push" not in text
+    assert "ask_user is different" in text
+
+    item = build_runtime_context(
+        tmp_path,
+        tools=["read"],
+        approval_mode="auto",
+        approval_tools=[],
+    )
+    assert item is not None
+    text = item.text()
+    assert "approval_mode=auto" in text
+    assert "ask_user is different" not in text
+    assert "explicit approval" not in text
+
+    item = build_runtime_context(tmp_path, tools=["read"], approval_mode="manual", approval_tools=[])
+    assert item is not None
+    assert "No tool in this request requires explicit approval" in item.text()
+
+
+def test_runtime_context_approval_list_comes_from_this_request(tmp_path: Path):
+    """审批清单的来源必须是本次 requires_approval，而不是内置默认表。
+
+    三条分支各钉一次：本次没有要审批的工具时，即使默认表里的 bash 就在工具集里也
+    不能列出来；默认表之外但本次真要审批的工具必须列出来；调用方没派生（None）时
+    才退回默认表。
+    """
+    item = build_runtime_context(
+        tmp_path,
+        tools=["read", "bash"],
+        approval_mode="manual",
+        approval_tools=[],
+    )
+    assert item is not None
+    text = item.text()
+    assert "No tool in this request requires explicit approval" in text
+    assert "Tools requiring explicit approval in this request" not in text
+
+    item = build_runtime_context(
+        tmp_path,
+        tools=["read", "custom_gate"],
+        approval_mode="manual",
+        approval_tools=["custom_gate"],
+    )
+    assert item is not None
+    text = item.text()
+    assert "Tools requiring explicit approval in this request: custom_gate." in text
+    assert "No tool in this request requires explicit approval" not in text
+
+    item = build_runtime_context(tmp_path, tools=None, approval_mode="manual")
+    assert item is not None
+    text = item.text()
+    assert "Tools requiring explicit approval in this request" in text
+    assert "bash" in text
 
 
 def test_instruction_file_loaded_and_capped(tmp_path: Path):
@@ -109,27 +214,32 @@ def test_runtime_context_approval_lines_follow_the_mode(tmp_path: Path):
     """
     auto = build_prompt_plan(workspace=tmp_path, approval_mode="auto")
     auto_text = auto.context_items[0].text()
-    assert "auto" in auto_text
-    assert "需要用户逐个确认" not in auto_text
-    assert "every bash call needs approval" not in auto_text
+    assert "approval_mode=auto" in auto_text
+    assert "without an interactive approval prompt" in auto_text
+    assert "Tools requiring explicit approval" not in auto_text
 
     manual = build_prompt_plan(workspace=tmp_path, approval_mode="manual")
     manual_text = manual.context_items[0].text()
-    assert "需要用户逐个确认" in manual_text
+    assert "Tools requiring explicit approval in this request" in manual_text
+    assert "bash" in manual_text
 
     always = build_prompt_plan(workspace=tmp_path, approval_mode="always")
-    assert "任何工具调用都要用户逐个确认" in always.context_items[0].text()
+    assert "every tool call in this request requires explicit approval" in (
+        always.context_items[0].text()
+    )
 
     partition = build_prompt_plan(workspace=tmp_path, approval_mode="partition")
-    assert "放行白名单" in partition.context_items[0].text()
+    assert "only tools on the allow list run without approval" in (
+        partition.context_items[0].text()
+    )
 
 
 def test_runtime_context_without_mode_makes_no_promise(tmp_path: Path):
     """拿不到模式时只陈述事实：既不说「要确认」也不说「不用确认」。"""
     text = build_prompt_plan(workspace=tmp_path).context_items[0].text()
-    assert "需要用户逐个确认" not in text
-    assert "不再逐条弹人工确认" not in text
-    assert "审批模式决定" in text
+    assert "Tools requiring explicit approval" not in text
+    assert "without an interactive approval prompt" not in text
+    assert "decided by the current approval mode" in text
 
 
 def test_resolve_approval_mode_prefers_project_override():
@@ -156,10 +266,38 @@ def test_resolve_approval_mode_prefers_project_override():
     assert resolve_approval_mode(_Runtime(), "sess_y") == "auto"
 
 
-def test_now_is_used():
-    blocks = build_system_blocks(workspace=None, now=dt.datetime(2026, 12, 10))
-    persona = next(b for b in blocks if b.name == "deployment:persona-prefix")
-    assert "2026-12-10" in persona.text
+def test_now_is_used_in_runtime_context(tmp_path: Path):
+    plan = build_prompt_plan(
+        workspace=tmp_path, tools=["read"], now=dt.datetime(2026, 12, 10)
+    )
+    assert "2026-12-10" in plan.context_items[0].text()
+    persona = next(
+        b for b in plan.system_blocks if b.name == "deployment:persona-prefix"
+    )
+    assert "Today" not in persona.text
+
+
+def test_portico_dev_section_only_for_portico_checkout(tmp_path: Path):
+    repo = tmp_path / "repo"
+    (repo / "src" / "portico").mkdir(parents=True)
+    (repo / "src" / "portico" / "version.py").write_text('__version__ = "0.0.0"\n')
+    names = [b.name for b in build_system_blocks(workspace=repo, tools=["read"])]
+    assert "portico:web-dev" in names
+    other = tmp_path / "other"
+    other.mkdir()
+    assert "portico:web-dev" not in [
+        b.name for b in build_system_blocks(workspace=other, tools=["read"])
+    ]
+
+
+def test_runtime_context_marks_git_worktree(tmp_path: Path):
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    (worktree / ".git").write_text("gitdir: /tmp/repo/.git/worktrees/wt\n")
+    item = build_runtime_context(worktree, tools=["read"])
+    assert item is not None
+    assert "git worktree" in item.text()
+    assert "git rev-parse --show-toplevel" in item.text()
 
 
 # ---------- api.v1 装配 ----------
@@ -211,8 +349,9 @@ async def test_workspace_session_gets_system_sections_and_context_items(client, 
     assert "deployment:persona-prefix" in names
     assert "agent:behavior" in names
     assert "runtime:context" in names
-    # 注册表装配不能吞掉 per-tool guidance（线上事故里模型没看到 read/bash 规则）
-    assert any(name.startswith("tool:") for name in names)
+    # 本 fixture 只有内置工具，没有专用 guidance；不应再出现 tool:generic 兜底。
+    # 专用 guidance 的合并由 test_tools_get_their_own_guidance_section 覆盖。
+    assert not any(name == "tool:generic" for name in names)
     # AGENTS.md 不再是 system block，而是 user 消息
     assert "instructions" not in names
     runtime_text = "\n".join(b.text for b in req.system_blocks if b.name == "runtime:context")
