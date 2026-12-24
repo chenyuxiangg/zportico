@@ -504,9 +504,11 @@ async def test_compaction_uses_dsh_style_summary_checkpoint(tmp_path):
         assert result.request.items[0].text().startswith("This is an automatically generated checkpoint")
         assert "<compacted-summary>" in result.request.items[0].text()
         assert result.estimated_tokens_after < result.estimated_tokens_before
-        # 摘要请求确实包含了被裁剪的原始任务
-        summary_req = harness.fake_llm.requests[-1]
-        assert "给对话界面加轮次跳转，参考 DSH" in summary_req.items[0].text()
+        # 原始任务是锚点：现在它不再被裁掉，而是逐字留在请求里（比塞进摘要更强）。
+        kept_texts = [item.text() for item in result.request.items]
+        assert any("给对话界面加轮次跳转，参考 DSH" in text for text in kept_texts), (
+            "首条用户任务必须逐字留下（锚点），不能只出现在摘要里"
+        )
     finally:
         await harness.stop()
 
@@ -1105,5 +1107,159 @@ async def test_summary_request_advertises_no_tools(tmp_path):
         assert "create_goal" not in summary_behavior.text
         assert "job_start" not in summary_behavior.text
         assert summary_behavior.advertises == []
+    finally:
+        await harness.stop()
+
+
+# ---------- 插件：热区分层（HLCC） ----------
+
+VALID_SUMMARY = """## Primary Request and Intent
+- 实现分档价，按 todo 推进。
+## Key Technical Concepts
+- Python, YAML 价目表。
+## Files and Code
+- src/portico/kernel/pricing.py
+## Errors and Fixes
+- (none)
+## Pending Jobs
+- 选档逻辑。
+## Current Work
+- 正在写 tiers 解析。
+## Next Step
+- 落 price_for()。
+## Critical Context
+- 用户要求先算准再扩展。"""
+
+
+def _read_pair(call_id: str, path: str, text: str, *, offset: int = 1, limit: int = 40) -> list[Item]:
+    return [
+        Item(type="function_call", call_id=call_id, name="read",
+             arguments={"path": path, "offset": offset, "limit": limit}),
+        Item(type="function_call_output", call_id=call_id,
+             content=[ContentPart(type="text", text=text)]),
+    ]
+
+
+def _todo_item(text: str) -> Item:
+    return Item(
+        type="function_call",
+        call_id="todo1",
+        name="todo_write",
+        arguments={"todos": [{"id": "p1", "content": text, "status": "in_progress"}]},
+    )
+
+
+async def test_compaction_pins_edit_target_named_by_todo(tmp_path):
+    """todo 里 in_progress 的文件，压缩后原文必须还在（I2）。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [_msg("user", "继续实现分档价")]
+        items.append(_todo_item("P1-1 在 src/portico/kernel/pricing.py 加 tiers"))
+        items += _read_pair("c1", "src/portico/kernel/pricing.py", "pricing 的核心代码" * 12)
+        items += [_msg("assistant", "噪音" * 300) for _ in range(10)]
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted
+        assert result.layers.get("pins", 0) >= 1
+        texts = [item.text() for item in result.request.items]
+        assert any("pricing 的核心代码" in text for text in texts), "钉住的原文被压掉了"
+    finally:
+        await harness.stop()
+
+
+async def test_repeated_read_folds_to_reference(tmp_path):
+    """同一文件同一区间读两遍且内容一致：第二遍折成引用行（L0）。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        items = [_msg("user", "看看 pricing")] + [
+            _msg("assistant", "填充" * 220) for _ in range(8)
+        ]
+        items += _read_pair("c1", "src/portico/kernel/pricing.py", "同样的二十行" * 10, offset=10)
+        items += _read_pair("c2", "src/portico/kernel/pricing.py", "同样的二十行" * 10, offset=10)
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.layers.get("dedup") == 1
+        texts = [item.text() for item in result.request.items]
+        assert any("same as #" in text for text in texts), "重复读没有被折叠成引用"
+        assert any("同样的二十行" in text for text in texts), "至少保留一份原文"
+    finally:
+        await harness.stop()
+
+
+async def test_checkpoint_carries_ledger_and_handles(tmp_path):
+    """压缩产出的 checkpoint 里要有决策账本与冷素材句柄（I1/I3）。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = VALID_SUMMARY
+        items = [_msg("user", "继续实现分档价")]
+        items += _read_pair("cold", "src/cold.py", "冷文件内容" * 10, offset=1, limit=50)
+        # 让它变冷：十几个工具步之后热度衰减到句柄线以下
+        for index in range(12):
+            items.append(Item(type="function_call", call_id=f"g{index}", name="grep",
+                              arguments={"pattern": "x"}))
+            items.append(Item(type="function_call_output", call_id=f"g{index}",
+                              content=[ContentPart(type="text", text="命中")]))
+        items.append(_todo_item("P1-1 在 src/portico/kernel/pricing.py 加 tiers"))
+        items += _read_pair("hot", "src/portico/kernel/pricing.py", "热区原文" * 10)
+        items += [_msg("assistant", "噪音" * 300) for _ in range(8)]
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted
+        assert result.layers.get("handles", 0) >= 1, "冷素材应当留下句柄"
+        checkpoint = result.request.items[0].text()
+        assert "<decision-ledger>" in checkpoint
+        assert "## 任务" in checkpoint
+        assert "已淘汰的素材" in checkpoint
+        # 账本只有一条（I1），不会随压缩次数增加
+        assert sum("<decision-ledger>" in item.text() for item in result.request.items) == 1
+    finally:
+        await harness.stop()
+
+
+async def test_pruner_skips_hot_results(tmp_path):
+    """热区的超长结果不参与头尾裁剪（L1）。"""
+    harness, _compactor = await _boot(tmp_path)
+    try:
+        pruner = harness.kernel.capabilities.get("tool_result_pruner")
+        assert pruner is not None
+        items = [
+            Item(type="function_call_output", call_id="c1",
+                 content=[ContentPart(type="text", text="x" * 20000)])
+        ]
+        kept, records = pruner.prune(items, heat={0: 100.0}, hot_threshold=60)
+        assert records == []
+        assert len(kept[0].text()) == 20000
+
+        trimmed, trimmed_records = pruner.prune(items, heat={0: 0.0}, hot_threshold=60)
+        assert trimmed_records and len(trimmed[0].text()) < 20000
+    finally:
+        await harness.stop()
+
+
+async def test_heat_disabled_falls_back_to_plain_compaction(tmp_path):
+    """关掉热度时行为回到「纯近端窗口」，不钉住、不给句柄。"""
+    harness, compactor = await _boot(tmp_path, heat={"enabled": False})
+    try:
+        items = [_msg("user", "继续实现")] + [
+            _msg("assistant", "旧" * 400) for _ in range(20)
+        ]
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted
+        assert result.layers.get("pins") == 0
+        assert result.layers.get("handles") == 0
+        assert result.layers.get("dedup") == 0
     finally:
         await harness.stop()
