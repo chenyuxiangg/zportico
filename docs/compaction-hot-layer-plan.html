@@ -508,7 +508,7 @@
   <div class="decision">
     <h4>D10 抄 DSH 的 cache-aware 摘要请求，但保留一条安全约束</h4>
     <div class="row"><span>选项</span><div>照抄「逐字回放 system 头 + 工具声明 + 被遮蔽区间」，或维持现在的 <code>tools: []</code> 冷前缀。</div></div>
-    <div class="row"><span>决定</span><div class="verdict ok">抄回放，工具声明按路由二选一（默认回放）</div></div>
+    <div class="row"><span>决定</span><div class="verdict ok">抄回放（已实现：<code>summary_replay_prefix</code> / <code>summary_replay_tools</code>，默认开；请求失败自动退回冷前缀重试一次）</div></div>
     <div class="row"><span>理由</span><div>我们的摘要调用现在把 <code>tools</code> 清空、system 块换成摘要版，等于每次都是全冷前缀；本事故 26 次压缩 = 26 次冷重建。DSH 的做法让辅助调用成为会话真前缀，只有尾部指令与摘要输出不命中。</div></div>
     <div class="row"><span>代价</span><div>踩过坑：带 tools 但请求里没有执行入口时，模型会吐 DSML 文本标记（线上「收件箱」那次）。所以回放工具必须配「不要调用工具」的硬指令 + 丢弃任何工具调用；不能保证时退回 <code>tools: []</code>，接受冷前缀。</div></div>
   </div>
@@ -877,7 +877,9 @@ class HeatLedger:
   <p>
     已落地：<code>src/portico/kernel/heat.py</code>（热度/钉住/去重/句柄/账本）、
     <code>select_keep_set()</code>、插件里的 L0–L4 编排、pruner 的热区豁免、
-    <code>layers</code> 留痕，以及 <code>scripts/replay-compaction.py</code>。
+    <code>layers</code> 留痕、<b>摘要请求复用热前缀</b>（D10：system 头 + 工具声明 +
+    从第 0 条到最后一个被裁条目的连续切片，失败自动退回冷前缀），
+    以及 <code>scripts/replay-compaction.py</code>。
     用事故那一轮（691 条，<code>req_b6cce46027a4400b</code>）回放：
   </p>
   <table>
@@ -900,8 +902,6 @@ class HeatLedger:
 
   <h3>6.2 第一版没做的</h3>
   <ul>
-    <li><b>D10 摘要请求复用热前缀</b>：需要回放 <code>system_blocks</code> + <code>tools</code>，
-      与现有「摘要请求 <code>tools=[]</code>」的安全约束冲突，单独一批做。</li>
     <li><b>D12 压缩事务事件</b>：目前仍只写 <code>turn.context.compactions</code>（已带 <code>layers</code>），
       <code>compaction/start…end</code> 事件对留下一版。</li>
     <li><b>真正的 <code>recall</code> 工具</b>：句柄现在给的是「路径 + 行区间 + crc」，让模型用

@@ -1031,13 +1031,14 @@ async def test_recompact_ratio_is_configurable(tmp_path):
         await harness.stop()
 
 
-async def test_summary_request_advertises_no_tools(tmp_path):
-    """摘要轮 tools=[]：宣传工具的块必须一起去掉，散文块也不例外。
+async def test_summary_request_advertises_no_tools_when_replay_off(tmp_path):
+    """冷前缀模式：摘要轮 tools=[]，宣传工具的块必须一起去掉，散文块也不例外。
 
     以前只摘 `tool:*` 块，行为准则与技能目录照旧留着——那一轮模型被教着去调
-    并不存在的工具，正是「提示词与请求工具同源」要防的形态。
+    并不存在的工具，正是「提示词与请求工具同源」要防的形态。热前缀复用
+    （`summary_replay_prefix`）关掉、或带 tools 的摘要请求失败回落时，走这条路。
     """
-    harness, compactor = await _boot(tmp_path)
+    harness, compactor = await _boot(tmp_path, summary_replay_prefix=False)
     try:
         harness.fake_llm.complete_text = """## Primary Request and Intent
 - Add turn jump navigation to the chat UI, following DSH.
@@ -1261,5 +1262,101 @@ async def test_heat_disabled_falls_back_to_plain_compaction(tmp_path):
         assert result.layers.get("pins") == 0
         assert result.layers.get("handles") == 0
         assert result.layers.get("dedup") == 0
+    finally:
+        await harness.stop()
+
+
+# ---------- 摘要请求复用热前缀（D10） ----------
+
+
+def _fingerprint(item: Item) -> tuple:
+    return (item.type, item.role, item.call_id, item.name, item.text())
+
+
+async def test_summary_request_replays_hot_prefix(tmp_path):
+    """默认把 system 头与工具声明逐字回放：摘要调用是会话真前缀，缓存只断在指令处。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = VALID_SUMMARY
+        items = [_msg("user", "继续实现分档价")] + [
+            _msg("assistant", "中间输出" * 60) for _ in range(20)
+        ]
+        req = make_request(
+            items=items,
+            model="small",
+            system_blocks=[{"name": "agent:behavior", "text": "谨慎"}, {"name": "runtime:context", "text": "工作区"}],
+            tools=[{"name": "bash"}, {"name": "read"}],
+        )
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.summary_text
+        summary_req = harness.fake_llm.requests[-1]
+        # 工具声明与 system 头原样回放（不再换成摘要版）
+        assert [tool.name for tool in summary_req.tools] == ["bash", "read"]
+        assert [block.name for block in summary_req.system_blocks] == [
+            "agent:behavior",
+            "runtime:context",
+        ]
+        assert result.layers.get("summary_replay") is True
+        assert result.layers.get("summary_items", 0) > 0
+    finally:
+        await harness.stop()
+
+
+async def test_summary_prefix_is_contiguous_from_session_start(tmp_path):
+    """送的是「从第 0 条到最后一个被裁条目」的连续切片，否则前缀缓存一条都不命中。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = VALID_SUMMARY
+        items = [_msg("user", "继续实现分档价")]
+        items += [_read_pair("c1", "src/hot.py", "热区原文" * 10)[0]]
+        items += [_read_pair("c1", "src/hot.py", "热区原文" * 10)[1]]
+        items += [_msg("assistant", "中间输出" * 60) for _ in range(16)]
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=2000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.summary_text
+        summary_req = harness.fake_llm.requests[-1]
+        sent = summary_req.items[:-1]
+        assert sent, "摘要请求至少要带回一段会话前缀"
+        assert [_fingerprint(item) for item in sent] == [
+            _fingerprint(item) for item in req.items[: len(sent)]
+        ], "摘要请求的 items 必须是会话开头的连续切片"
+        assert summary_req.items[-1].text().startswith("You are now acting as a compaction engine")
+    finally:
+        await harness.stop()
+
+
+async def test_summary_replay_falls_back_to_cold_prefix_on_error(tmp_path):
+    """带 tools 的摘要请求被上游拒绝时，退回冷前缀再试一次，不把整轮压缩拖死。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = VALID_SUMMARY
+        original = harness.fake_llm.complete
+        seen: list = []
+
+        async def flaky(req):
+            seen.append(req)
+            if req.tools:
+                raise RuntimeError("provider rejects tools for text-only calls")
+            return await original(req)
+
+        harness.fake_llm.complete = flaky  # type: ignore[method-assign]
+        items = [_msg("user", "继续实现分档价")] + [
+            _msg("assistant", "中间输出" * 60) for _ in range(20)
+        ]
+        req = make_request(items=items, model="small", tools=[{"name": "bash"}])
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.summary_text, "回退后应当仍然拿到摘要"
+        assert len(seen) >= 2
+        assert seen[0].tools, "第一次应当带热前缀"
+        assert seen[-1].tools == [], "回退后应当走冷前缀（tools=[]）"
     finally:
         await harness.stop()

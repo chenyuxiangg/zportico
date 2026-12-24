@@ -138,6 +138,11 @@ class Config(BaseModel):
     heat: HeatConfig = Field(default_factory=HeatConfig)
     #: 决策账本：任务/计划/已改文件/下一步，压缩后仍常驻一条。
     ledger: LedgerConfig = Field(default_factory=LedgerConfig)
+    #: 摘要请求复用会话热前缀：system 头、工具声明与 items 前缀逐字照发，
+    #: 厂商的提示缓存只有尾部压缩指令不命中（对齐 DSH compaction-basic）。
+    summary_replay_prefix: bool = True
+    #: 回放工具声明。关掉它会丢掉缓存命中，但能规避「带 tools 却不执行」的模型。
+    summary_replay_tools: bool = True
 
     @model_validator(mode="after")
     def _check_ratios(self) -> Config:
@@ -280,24 +285,33 @@ class ContextCompactor:
         req: CanonicalRequest,
         old_items: list[Item],
         deployment: Deployment | None,
+        *,
+        replay_prefix: bool | None = None,
     ) -> str | None:
         if not self._cfg.summarize or not old_items:
             return None
         provider = self._provider_for(deployment)
         if provider is None:
             return None
+        replay = self._cfg.summary_replay_prefix if replay_prefix is None else replay_prefix
         instruction = Item(
             type="message",
             role="user",
             content=[ContentPart(type="text", text=SUMMARY_INSTRUCTION)],
         )
+        # 热前缀复用：system 头与工具声明逐字照发，摘要调用就成了会话的真前缀，
+        # 厂商缓存只在尾部这条指令处失效。冷前缀（回放关闭/失败重试）才走
+        # `_summary_blocks()` 摘掉宣传工具的块——那条路会整段重建缓存。
+        tools = list(req.tools) if (replay and self._cfg.summary_replay_tools) else []
+        blocks = list(req.system_blocks) if replay else self._summary_blocks(req.system_blocks)
         summary_req = req.model_copy(
             update={
                 "items": [*old_items, instruction],
-                "tools": [],
-                # 摘要这一轮不要工具：请求里 tools=[]，提示词里宣传工具的块必须一起去掉
-                # （同源不变量）。留着会让模型以为自己能调工具，转而吐文本标记。
-                "system_blocks": self._summary_blocks(req.system_blocks),
+                "tools": tools,
+                # 冷前缀时摘要这一轮不要工具：请求里 tools=[]，提示词里宣传工具的块
+                # 必须一起去掉（同源不变量）。热前缀时 tools 原样回放，靠 SUMMARY_INSTRUCTION
+                # 里「不要调用任何工具」的硬规则约束；真吐了工具调用会因取不到正文而回落。
+                "system_blocks": blocks,
                 "stream": False,
                 "params": req.params.model_copy(
                     update={"max_output_tokens": self._cfg.summary_max_tokens}
@@ -308,6 +322,12 @@ class ContextCompactor:
         try:
             response = await provider.complete(summary_req)
         except Exception as exc:  # noqa: BLE001 - 摘要失败不阻断主请求
+            if replay:
+                # 有的路由不接受「带 tools 的纯文本调用」；退回冷前缀再试一次。
+                LOGGER.info("摘要请求带热前缀失败（%s），退回冷前缀重试一次", exc)
+                return await self._summarize(
+                    req, old_items, deployment, replay_prefix=False
+                )
             LOGGER.warning("生成压缩摘要失败，回退裁剪：%s", exc)
             return None
         await self._record_summary_usage(req, deployment, response)
@@ -575,11 +595,14 @@ class ContextCompactor:
             )
 
         summary = None
+        summary_items = 0
         if dropped_indexes and self._cfg.summarize:
-            # 只把真正被裁掉的条目交给摘要模型；钉住的原文不在里面。
-            summary = await self._summarize(
-                req, [items[index] for index in dropped_indexes], deployment
-            )
+            # 送「从会话开头到最后一个被裁条目」的连续前缀，而不是只送被裁条目：
+            # 前者与上一轮主请求的前缀逐字一致，厂商的提示缓存只有尾部指令不命中。
+            # 钉住/锚点条目也会出现在里面（多花一点缓存输入），换来的是整段前缀命中；
+            # 摘要覆盖的是超集，钉住的原文照样逐字留在新上下文里。
+            summary_items = max(dropped_indexes) + 1
+            summary = await self._summarize(req, items[:summary_items], deployment)
 
         parts: list[str] = []
         if summary:
@@ -620,6 +643,8 @@ class ContextCompactor:
                     "dropped": len(dropped_indexes),
                     "kept_items": len(summarized_items),
                     "summarized": bool(summary),
+                    "summary_items": summary_items,
+                    "summary_replay": bool(summary and self._cfg.summary_replay_prefix),
                     "ledger_chars": len(ledger),
                     "budget": budget,
                 }
@@ -718,6 +743,7 @@ class ContextCompactor:
                 "dropped": len(dropped_indexes),
                 "kept_items": len(kept_items),
                 "summarized": False,
+                "summary_items": summary_items,
                 "ledger_chars": len(ledger),
                 "budget": budget,
                 "fallback": "truncate",
