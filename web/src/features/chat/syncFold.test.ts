@@ -50,4 +50,48 @@ describe('decideSyncFrame', () => {
       finished: false,
     })
   })
+
+  it('工具循环中间那轮的 end 不算结束（脱机重放不能被清屏）', () => {
+    expect(
+      decideSyncFrame(frame('end', { request_id: 'req_a', finish_reason: 'tool_calls' })),
+    ).toEqual({ fold: false, refresh: false, finished: false })
+  })
+
+  it('收尾那轮的 end 才算结束', () => {
+    for (const reason of ['stop', 'error', 'budget', 'dangling', 'length']) {
+      expect(decideSyncFrame(frame('end', { request_id: 'req_a', finish_reason: reason }))).toEqual({
+        fold: false,
+        refresh: true,
+        finished: true,
+      })
+    }
+  })
+
+  it('没有 finish_reason 的 end 不当结束（宁可少收一次尾，也不再清屏）', () => {
+    expect(decideSyncFrame(frame('end', { request_id: 'req_a' })).finished).toBe(false)
+  })
+
+  it('自己那一轮的中间轮次 end 也不刷新（不然几百轮会把查询刷爆）', () => {
+    const decision = decideSyncFrame(
+      frame('end', { request_id: 'req_a', finish_reason: 'tool_calls' }),
+      { localRequestId: 'req_a' },
+    )
+    expect(decision).toEqual({ fold: false, refresh: false, finished: false })
+  })
+
+  it('一轮长任务整轮重放：中间几百个 end 都不收尾，直到最后那个 stop', () => {
+    const decisions = []
+    for (let round = 1; round <= 300; round += 1) {
+      decisions.push(decideSyncFrame(frame('start', { request_id: 'req_a' })))
+      decisions.push(decideSyncFrame(frame('assistant.stream', { request_id: 'req_a' })))
+      decisions.push(
+        decideSyncFrame(frame('end', { request_id: 'req_a', finish_reason: 'tool_calls' })),
+      )
+    }
+    // 重放过程中一次都不能收尾、也不能触发刷新：收尾会让调用方 reset() 清空已重放内容
+    expect(decisions.some((decision) => decision.finished)).toBe(false)
+    expect(decisions.some((decision) => decision.refresh)).toBe(false)
+    const last = decideSyncFrame(frame('end', { request_id: 'req_a', finish_reason: 'stop' }))
+    expect(last.finished).toBe(true)
+  })
 })
