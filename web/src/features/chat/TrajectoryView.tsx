@@ -46,6 +46,20 @@ interface ToolRow {
 
 type Row = StepRow | ToolRow
 
+/** 一次压缩的留痕（来自 `turn.context.compactions`，含 HLCC 的 layers）。 */
+interface CompactionView {
+  trigger: string
+  dropped: number
+  kept: number
+  before: number | null
+  after: number | null
+  window: number | null
+  windowSource: string
+  summarized: boolean
+  summaryChars: number
+  layers: Record<string, unknown> | null
+}
+
 interface TurnView {
   turnId: string
   index: number
@@ -57,6 +71,7 @@ interface TurnView {
   output: number
   cost: number
   rows: Row[]
+  compactions: CompactionView[]
   contextPayload?: Record<string, unknown>
 }
 
@@ -67,6 +82,38 @@ function nested(payload: Record<string, unknown>, key: string): Record<string, u
 
 function numberOr(value: unknown, fallback: number | null): number | null {
   return typeof value === 'number' ? value : fallback
+}
+
+function finiteOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+/** `turn.context.compactions` → 可渲染的压缩记录；字段缺失就按缺省值处理。 */
+function readCompactions(payload: Record<string, unknown>): CompactionView[] {
+  const raw = payload.compactions
+  if (!Array.isArray(raw)) return []
+  const rows: CompactionView[] = []
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue
+    const item = entry as Record<string, unknown>
+    rows.push({
+      trigger: typeof item.trigger === 'string' ? item.trigger : 'pressure',
+      dropped: finiteOrNull(item.dropped_count) ?? 0,
+      kept: finiteOrNull(item.kept_items) ?? 0,
+      before: finiteOrNull(item.estimated_tokens_before),
+      after: finiteOrNull(item.estimated_tokens_after),
+      window: finiteOrNull(item.context_window),
+      windowSource:
+        typeof item.context_window_source === 'string' ? item.context_window_source : '',
+      summarized: Boolean(item.summarized),
+      summaryChars: finiteOrNull(item.summary_chars) ?? 0,
+      layers:
+        item.layers && typeof item.layers === 'object'
+          ? (item.layers as Record<string, unknown>)
+          : null,
+    })
+  }
+  return rows
 }
 
 /** 把事件流折成「turn → step → tool」的账本（M4-b）。 */
@@ -103,12 +150,14 @@ export function buildTurns(events: SessionEvent[]): TurnView[] {
       output: 0,
       cost: 0,
       rows: [],
+      compactions: [],
     }
     for (const event of list) {
       const payload = event.payload ?? {}
       switch (event.type) {
         case 'turn.context':
           turn.contextPayload = payload
+          turn.compactions = readCompactions(payload)
           break
         case 'turn.start':
           turn.status = 'running'
@@ -489,6 +538,9 @@ export function TrajectoryView({ sessionId }: TrajectoryViewProps) {
                 )
               })
             )}
+            {turn.compactions.length > 0 ? (
+              <CompactionBlock compactions={turn.compactions} />
+            ) : null}
           </div>
           <p className="tnum px-1 py-1 text-right text-12 text-ink-3">
             本轮 {formatTokens(turn.input)} in · {formatTokens(turn.output)} out
@@ -507,6 +559,108 @@ function Stat({ label, value }: { label: string; value: string }) {
       <div className="tnum text-15 font-semibold text-ink">{value}</div>
     </div>
   )
+}
+
+function layerNumber(layers: Record<string, unknown> | null, key: string): number {
+  if (!layers) return 0
+  const value = layers[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}
+
+/** 压缩留痕：一行摘要 + 展开后的逐次明细（HLCC 的 pins/handles/dedup 都在这）。 */
+function CompactionBlock({ compactions }: { compactions: CompactionView[] }) {
+  const [open, setOpen] = useState(false)
+  const pins = compactions.reduce((sum, item) => sum + layerNumber(item.layers, 'pins'), 0)
+  const handles = compactions.reduce(
+    (sum, item) => sum + layerNumber(item.layers, 'handles'),
+    0,
+  )
+  const dedup = compactions.reduce((sum, item) => sum + layerNumber(item.layers, 'dedup'), 0)
+  const replay = compactions.some((item) => item.layers?.summary_replay === true)
+  const latest = compactions[compactions.length - 1]
+  const tail = [
+    latest.before !== null && latest.after !== null
+      ? `${formatTokens(latest.before)}→${formatTokens(latest.after)}`
+      : null,
+    pins ? `钉住 ${pins}` : null,
+    handles ? `句柄 ${handles}` : null,
+    dedup ? `去重 ${dedup}` : null,
+    replay ? '热前缀 ✓' : latest.summarized ? '摘要' : '截断',
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  return (
+    <div className="border-t border-line">
+      <button
+        type="button"
+        onClick={() => setOpen((value) => !value)}
+        aria-expanded={open}
+        className="flex min-h-9 w-full items-center gap-2 px-3 py-1.5 text-left text-13 hover:bg-surface-2"
+      >
+        <span className="tnum w-14 shrink-0 text-12 text-ink-3">压缩</span>
+        <span className="min-w-0 flex-1 truncate text-ink-2">
+          压缩 {compactions.length} 次
+        </span>
+        <span className="tnum shrink-0 text-12 text-ink-3">{tail}</span>
+        <ChevronIcon
+          className={`h-3.5 w-3.5 shrink-0 text-ink-3 transition-transform duration-150 ${
+            open ? 'rotate-180' : ''
+          }`}
+        />
+      </button>
+      {open ? (
+        <div className="border-t border-line bg-surface-2 px-3 py-2">
+          {compactions.map((item, index) => (
+            <div
+              key={`${item.trigger}:${index}`}
+              className="flex flex-wrap gap-x-3 gap-y-0.5 py-0.5 text-12 text-ink-3"
+            >
+              <span className="text-ink-2">
+                #{index + 1} {item.trigger}
+              </span>
+              <span className="tnum">
+                {item.before !== null ? formatTokens(item.before) : '—'}→
+                {item.after !== null ? formatTokens(item.after) : '—'}
+              </span>
+              <span className="tnum">
+                裁 {item.dropped} / 留 {item.kept}
+              </span>
+              <span className="tnum">
+                窗口 {item.window !== null ? formatTokens(item.window) : '—'}
+                {item.windowSource ? `（${item.windowSource}）` : ''}
+              </span>
+              <span>{item.summarized ? `摘要 ${item.summaryChars} 字` : '未摘要'}</span>
+              {item.layers ? (
+                <span className="tnum">
+                  {formatLayers(item.layers)}
+                </span>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+/** layers 里值得展示的几项（其余留在事件原始 payload 里）。 */
+function formatLayers(layers: Record<string, unknown>): string {
+  const keys = [
+    'pins',
+    'handles',
+    'dedup',
+    'summary_items',
+    'ledger_chars',
+    'fallback',
+  ] as const
+  const parts: string[] = []
+  for (const key of keys) {
+    const value = layers[key]
+    if (value === undefined || value === null || value === '' || value === 0) continue
+    parts.push(`${key}=${String(value)}`)
+  }
+  if (layers.summary_replay === true) parts.push('summary_replay=on')
+  return parts.join(' · ')
 }
 
 function statusLabel(status: string): string {

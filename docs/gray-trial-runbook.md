@@ -122,7 +122,8 @@ rm -rf /opt/zportico-trial
 
 ## 8. 已知差异与限制
 
-- 试用实例复用线上**前端产物**：界面不显示 `layers`、也不给 `context.compaction.*` 单独出卡片（只在 API/库里可见）；
+- 试用实例现在用自己的前端产物（`/opt/zportico-trial/dist`，随分支构建）：轨迹页的每个轮次底部多一行「压缩」，
+  可展开看每次压缩的 trigger / before→after / 裁留数 / 窗口与来源 / 摘要字数 / HLCC 的 layers（pins、handles、dedup、热前缀）；
 - 试用工作区是本机克隆，不是线上 `/workspaces/zportico`，不会产生会话 worktree 冲突；
 - 试用实例的 `approval_mode` 与线上一致（`auto`），工具调用不弹确认；
 - 重启会丢内存里的 compaction start 缓冲（只影响未落库的“检查过、没压”记录，符合预期）。
