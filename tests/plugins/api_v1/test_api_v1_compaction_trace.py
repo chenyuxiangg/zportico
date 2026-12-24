@@ -56,6 +56,7 @@ async def test_midturn_compaction_is_persisted_as_state_event(client):
             "summarized": True,
             "summary_chars": 14346,
             "dropped": [{"action": "drop", "index": 0}] * 1204,
+            "layers": {"pins": 2, "handles": 1, "dedup": 0, "summarized": True},
         },
     )
 
@@ -70,3 +71,131 @@ async def test_midturn_compaction_is_persisted_as_state_event(client):
     assert payload["context_window_source"] == "caps.compaction"
     # 明细留在 turn.context 里，状态事件只留够判断的字段：别把事件流撑大。
     assert "dropped" not in payload
+    # 分层留痕要进 turn.context 的压缩记录（状态事件里不带，控制体积）。
+    record = plugin._pending["req_c1"]["compactions"][0]
+    assert record["layers"] == {"pins": 2, "handles": 1, "dedup": 0, "summarized": True}
+
+
+async def test_compaction_transaction_events_are_persisted(client):
+    """start/end 成对落进事件流：没配对的 start 就是「压到一半崩了」。"""
+    http, harness = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    plugin = harness.kernel.plugins.get("api.v1").instance
+    plugin._pending["req_c2"] = {"session_id": session["id"], "turn_id": "sess:req_c2"}
+
+    plugin._on_context_compaction_phase(
+        "context.compaction.start",
+        {
+            "request_id": "req_c2",
+            "conversation_id": session["id"],
+            "trigger": "pressure",
+            "previous": False,
+            "trace_id": "trace_c2",
+        },
+    )
+    plugin._on_context_compaction_phase(
+        "context.compaction.end",
+        {
+            "request_id": "req_c2",
+            "conversation_id": session["id"],
+            "trigger": "pressure",
+            "status": "ok",
+            "compacted": True,
+            "duration_ms": 42,
+            "dropped_count": 7,
+            "kept_items": 90,
+            "estimated_tokens_before": 1000,
+            "estimated_tokens_after": 600,
+            "context_window": 131072,
+            "trace_id": "trace_c2",
+        },
+    )
+
+    events = (
+        await http.get(f"/api/v1/sessions/{session['id']}/events")
+    ).json()["items"]
+    phases = [
+        (event["type"], event["payload"])
+        for event in events
+        if event["type"].startswith("context.compaction.")
+    ]
+    assert [kind for kind, _ in phases] == [
+        "context.compaction.start",
+        "context.compaction.end",
+    ]
+    assert phases[0][1]["trigger"] == "pressure"
+    assert phases[0][1]["previous"] is False
+    assert phases[1][1]["status"] == "ok"
+    assert phases[1][1]["dropped_count"] == 7
+    assert phases[1][1]["estimated_tokens_after"] == 600
+    # 只落白名单字段：事件流同时是同步通道，别把 trace 之类的东西带进去。
+    assert "trace_id" not in phases[0][1]
+
+
+async def test_skipped_compaction_writes_no_events(client):
+    """没压成的「检查」不留事件：342 个回合都发 start/end，全落库会把事件流撑爆。"""
+    http, harness = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    plugin = harness.kernel.plugins.get("api.v1").instance
+    plugin._pending["req_c3"] = {"session_id": session["id"], "turn_id": "sess:req_c3"}
+
+    # 三个回合都只是「检查过、没压」
+    for _ in range(3):
+        plugin._on_context_compaction_phase(
+            "context.compaction.start",
+            {"request_id": "req_c3", "conversation_id": session["id"], "trigger": "pressure"},
+        )
+        plugin._on_context_compaction_phase(
+            "context.compaction.end",
+            {"request_id": "req_c3", "trigger": "pressure", "status": "skipped", "compacted": False},
+        )
+    # 只有 start、没有 end（模拟崩在压缩中间）：缓冲里的东西同样不落库
+    plugin._on_context_compaction_phase(
+        "context.compaction.start",
+        {"request_id": "req_c3", "conversation_id": session["id"], "trigger": "pressure"},
+    )
+
+    events = (
+        await http.get(f"/api/v1/sessions/{session['id']}/events")
+    ).json()["items"]
+    phases = [event for event in events if event["type"].startswith("context.compaction.")]
+    assert phases == []
+
+
+async def test_only_real_compactions_leave_a_pair(client):
+    """同一轮里多次检查 + 一次真压：事件流里只有那一次的两条。"""
+    http, harness = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    plugin = harness.kernel.plugins.get("api.v1").instance
+    plugin._pending["req_c4"] = {"session_id": session["id"], "turn_id": "sess:req_c4"}
+
+    for _ in range(2):
+        plugin._on_context_compaction_phase(
+            "context.compaction.start",
+            {"request_id": "req_c4", "trigger": "pressure"},
+        )
+        plugin._on_context_compaction_phase(
+            "context.compaction.end",
+            {"request_id": "req_c4", "trigger": "pressure", "status": "skipped"},
+        )
+    plugin._on_context_compaction_phase(
+        "context.compaction.start",
+        {"request_id": "req_c4", "trigger": "pressure", "previous": True},
+    )
+    plugin._on_context_compaction_phase(
+        "context.compaction.end",
+        {
+            "request_id": "req_c4",
+            "trigger": "pressure",
+            "status": "ok",
+            "compacted": True,
+            "dropped_count": 3,
+            "duration_ms": 12,
+        },
+    )
+
+    events = (
+        await http.get(f"/api/v1/sessions/{session['id']}/events")
+    ).json()["items"]
+    phases = [event["type"] for event in events if event["type"].startswith("context.compaction.")]
+    assert phases == ["context.compaction.start", "context.compaction.end"]

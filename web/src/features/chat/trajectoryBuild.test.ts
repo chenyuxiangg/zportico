@@ -71,3 +71,77 @@ describe('buildTurns 实时步骤', () => {
     expect(turns[0].durationMs).toBe(5000)
   })
 })
+
+describe('buildTurns 压缩留痕', () => {
+  it('turn.context 里的 compactions 会被解析（含 HLCC 的 layers）', () => {
+    const turns = buildTurns([
+      event(0, 'turn.start'),
+      event(1, 'turn.context', {
+        compactions: [
+          {
+            trigger: 'pressure',
+            dropped_count: 3,
+            kept_items: 12,
+            estimated_tokens_before: 120000,
+            estimated_tokens_after: 78000,
+            context_window: 131072,
+            context_window_source: 'caps.compaction',
+            summarized: true,
+            summary_chars: 1200,
+            layers: { pins: 2, handles: 1, dedup: 0, summary_replay: true },
+          },
+          {
+            trigger: 'context-overflow',
+            dropped_count: 1,
+            kept_items: 3,
+            summarized: false,
+            summary_chars: 0,
+          },
+        ],
+      }),
+    ])
+    expect(turns[0].compactions).toHaveLength(2)
+    expect(turns[0].compactions[0]).toMatchObject({
+      trigger: 'pressure',
+      dropped: 3,
+      kept: 12,
+      before: 120000,
+      after: 78000,
+      window: 131072,
+      windowSource: 'caps.compaction',
+      summarized: true,
+    })
+    expect(turns[0].compactions[0].layers).toMatchObject({
+      pins: 2,
+      handles: 1,
+      summary_replay: true,
+    })
+    expect(turns[0].compactions[1]).toMatchObject({
+      trigger: 'context-overflow',
+      window: null,
+      layers: null,
+    })
+  })
+
+  it('没有压缩记录的轮次是空数组，脏条目被跳过', () => {
+    const plain = buildTurns([event(0, 'turn.start')])
+    expect(plain[0].compactions).toEqual([])
+
+    const dirty = buildTurns([
+      event(0, 'turn.start'),
+      event(1, 'turn.context', {
+        compactions: [null, 'x', { dropped_count: 'bad', trigger: 42 }],
+      }),
+    ])
+    expect(dirty[0].compactions).toHaveLength(1)
+    expect(dirty[0].compactions[0]).toMatchObject({
+      trigger: 'pressure',
+      dropped: 0,
+      kept: 0,
+      before: null,
+      after: null,
+      summarized: false,
+      layers: null,
+    })
+  })
+})
