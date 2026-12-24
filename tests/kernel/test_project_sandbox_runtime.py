@@ -263,34 +263,53 @@ def _extra_layout(tmp_path: Path) -> tuple[Path, Path, Path]:
     return workspace, reads, writes
 
 
-async def test_tools_code_fence_includes_project_extra_roots(tmp_path: Path):
-    """read 工具能读到额外授权目录里的文件——改之前这里会 path_escape。"""
-    workspace, reads, writes = _extra_layout(tmp_path)
+async def _fence_provider(tmp_path: Path, *, use_zgraph: bool):
+    """加载 tool.runtime + tools.code，返回 (harness, provider)。"""
     harness = PluginHarness(root=tmp_path)
     await harness.start()
+    await harness.load(TOOL_RUNTIME_DIR)
+    await harness.load(TOOLS_CODE_DIR, config={"use_zgraph": use_zgraph})
+    provider = harness.kernel.capabilities.require("tool_provider")
+    return harness, provider
+
+
+def _grant_extra_roots(provider, reads: Path, writes: Path) -> None:
+    provider._project_policy = lambda: SimpleNamespace(
+        session_policy=lambda sid: {
+            "extra_read_roots": [str(reads)],
+            "extra_write_roots": [str(writes)],
+        }
+    )
+
+
+async def _assert_extra_roots_usable(provider, workspace: Path, reads: Path, writes: Path) -> dict:
+    """两条执行路径共用的正向判据：额外只读根读得到、额外可写根写得了。"""
+    ctx = {"session_id": "s1", "workspace": str(workspace)}
+    result = await provider.execute("read", {"path": str(reads / "spec.md")}, context=ctx)
+    assert "规范" in result.value
+
+    await provider.execute(
+        "write",
+        {"path": str(writes / "note.txt"), "content": "hello\n"},
+        context=ctx,
+    )
+    assert (writes / "note.txt").read_text() == "hello\n"
+    return ctx
+
+
+async def test_tools_code_fence_includes_project_extra_roots_python_executor(tmp_path: Path):
+    """Python 执行器：额外根读得到、写得了；只读根写入被围栏拒绝（path_escape）。
+
+    改之前读额外目录会 path_escape；判据钉的是「授权生效」+「只读根不可写」。
+    """
+    workspace, reads, writes = _extra_layout(tmp_path)
+    harness, provider = await _fence_provider(tmp_path, use_zgraph=False)
     try:
-        await harness.load(TOOL_RUNTIME_DIR)
-        await harness.load(TOOLS_CODE_DIR)
-        provider = harness.kernel.capabilities.require("tool_provider")
-        provider._project_policy = lambda: SimpleNamespace(
-            session_policy=lambda sid: {
-                "extra_read_roots": [str(reads)],
-                "extra_write_roots": [str(writes)],
-            }
-        )
-        ctx = {"session_id": "s1", "workspace": str(workspace)}
-        result = await provider.execute("read", {"path": str(reads / "spec.md")}, context=ctx)
-        assert "规范" in result.value
+        assert provider.backend is None  # 这条钉的就是 Python 执行器
+        _grant_extra_roots(provider, reads, writes)
+        ctx = await _assert_extra_roots_usable(provider, workspace, reads, writes)
 
-        # 可写根：write 能落盘。
-        await provider.execute(
-            "write",
-            {"path": str(writes / "note.txt"), "content": "hello\n"},
-            context=ctx,
-        )
-        assert (writes / "note.txt").read_text() == "hello\n"
-
-        # 只读根仍然不许写。
+        # 只读根仍然不许写：围栏拒绝，且文件没落盘。
         with pytest.raises(ValueError) as excinfo:
             await provider.execute(
                 "write",
@@ -298,6 +317,58 @@ async def test_tools_code_fence_includes_project_extra_roots(tmp_path: Path):
                 context=ctx,
             )
         assert "path_escape" in str(excinfo.value)
+        assert not (reads / "x.txt").exists()
+    finally:
+        await harness.stop()
+
+
+async def test_tools_code_fence_includes_project_extra_roots_zgraph_backend(tmp_path: Path):
+    """zgraph 后端：额外根同样读得到、写得了；只读根写入由 jail 自己拒绝。
+
+    后端的只读根拒绝码是 `path_read_only`（比 Python 侧的 `path_escape` 更细），
+    判据按执行路径分开钉，两条都能独立变红——不许把其中一条改成另一条的码。
+    """
+    workspace, reads, writes = _extra_layout(tmp_path)
+    harness, provider = await _fence_provider(tmp_path, use_zgraph=True)
+    try:
+        if provider.backend is None:
+            pytest.skip("本机没有可用的 zgraph-tool-exec（缺二进制 / 非 macOS）；该路径由 Python 执行器用例覆盖")
+        _grant_extra_roots(provider, reads, writes)
+        ctx = await _assert_extra_roots_usable(provider, workspace, reads, writes)
+
+        with pytest.raises(ValueError) as excinfo:
+            await provider.execute(
+                "write",
+                {"path": str(reads / "x.txt"), "content": "nope\n"},
+                context=ctx,
+            )
+        assert "path_read_only" in str(excinfo.value)
+        assert not (reads / "x.txt").exists()
+    finally:
+        await harness.stop()
+
+
+@pytest.mark.parametrize("use_zgraph", [False, True])
+async def test_tools_code_extra_root_sensitive_file_refused(tmp_path: Path, use_zgraph: bool):
+    """额外授权目录里的 .env 两条执行路径都读不到。
+
+    后端只吃路径白名单、不做敏感判定：以前没有工作令牌能力时 read/glob/grep 根本
+    不做 Python 侧解析，`.env` 会被后端直接读出来。判据钉「拒绝 + 内容不泄漏 +
+    同目录普通文件照常可读」（拒绝是按敏感名单，不是整个根被封）。
+    """
+    workspace, reads, writes = _extra_layout(tmp_path)
+    (reads / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    harness, provider = await _fence_provider(tmp_path, use_zgraph=use_zgraph)
+    try:
+        _grant_extra_roots(provider, reads, writes)
+        ctx = {"session_id": "s1", "workspace": str(workspace)}
+        with pytest.raises(ValueError) as excinfo:
+            await provider.execute("read", {"path": str(reads / ".env")}, context=ctx)
+        assert "sensitive" in str(excinfo.value)
+        assert "SECRET" not in str(excinfo.value)
+
+        ok = await provider.execute("read", {"path": str(reads / "spec.md")}, context=ctx)
+        assert "规范" in ok.value
     finally:
         await harness.stop()
 
