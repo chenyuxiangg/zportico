@@ -347,9 +347,91 @@ LiteLLM 的 `model_prices_and_context_window.json` 可以当兜底，但对国�
 - `web`：`tsc --noEmit` 通过、`vitest run` 45 文件 / 401 passed、`npm run build` 成功（本次未改前端，作为回归跑）；
 - `ruff check src plugins tests`：All checks passed。
 
-已知遗留（P2）：
+已知遗留（P2，已在 §10.3 接手）：
 
-- 字段名 `cost_usd` 实为「按 currency 计的成本」，改名要动前端类型与历史数据，留到 P2；
-- 节假日表需人工维护；`glm-4.7` 一类二维矩阵仍是近似；
-- `cost_snapshots` 还没有查询界面（`snapshots()` 已在 meter 上，`/api/v1/usage` 未暴露）。
+- 节假日表需人工维护；`glm-4.7` 一类二维矩阵仍是近似（本次未动，属于价目表内容而非工具）；
+- 字段名 `cost_usd` 实为「按 currency 计的成本」——**本次仍不改**：改名要动前端类型、历史表与
+  所有第三方 meter 实现，价值低于风险；界面上统一按币种符号显示，口径写在 §10.3 的表格标题里。
+
+### 10.3 P2（可维护）——已完成
+
+价目表从「改代码 / 手写 YAML」变成设置页里的一张表：能看合并后的生效价、能改、改完能对账。
+一条贯穿本次的主线是 **`budgets.yaml` 是覆盖层，不是价目表本身**（见 §10.3.4）。
+
+#### 10.3.1 四层职责
+
+| 层 | 位置 | 谁改 | 变了会怎样 |
+|---|---|---|---|
+| 内置价目表 | `src/portico/kernel/pricing_book.yaml` | 随版本发布 | 升级即生效；部署不复制它 |
+| 部署覆盖 | `budgets.yaml` 的 `pricing:` + `pricing_version` / `pricing_tier_version` | 设置页「价目表」tab | 写盘 → `apply_settings()` 重载 meter.sqlite |
+| 插件配置 | `portico.yaml` 的 `plugins.meter.sqlite.config.pricing` | 手写（逃生口） | 优先级最高，界面标「插件配置」 |
+| 内层覆盖 | 单价字段 / `tiers` / `peak` | — | 三层**按字段**合并，只写 `output` 就只改输出价 |
+
+写入只走 `SettingsWriter`（唯一写入器）：`validate_pricing()` → 写 `.staged` → 复核 →
+`.bak` → `os.replace`。校验不通过时原文件字节不变。
+
+#### 10.3.2 后端接口
+
+| 接口 | 行为 |
+|---|---|
+| `GET /api/v1/pricing` | `pricing_snapshot()` 的合并表（`rows` + 摊平的 `effective`）、`version` / `price_version` / `currency` / `has_tier_rules`、每个字段的 `origins`（`builtin` / `budgets` / `plugin`）、`unpriced`（注册表里有部署但没配价，调用会记 NULL）、`budgets`（本部署实际写了什么 + 脱敏原文） |
+| `PUT /api/v1/pricing` | 写 `budgets.yaml`；保留无关顶层键（`limits:` 等）、备份上一份、原子替换；改单价必须换 `pricing_version`、改 `tiers`/`peak` 必须换 `pricing_tier_version`（否则 400）；内容没变返回 `changed: false` 不落盘；写成功后 `apply_settings()` 重载并**如实报告** `applied.reloaded` / `applied.skipped` |
+| `POST /api/v1/usage/reprice` | 转给 `SqliteMeter.reprice()`；`dry_run` 缺省 **true**（先看差额再落库），`force` 覆盖同版本快照，`limit` 分批 |
+| `GET /api/v1/usage/snapshots` | `reconciliation()`：快照 `LEFT JOIN` 原账按 `request_id` 对齐，一行给出 `cost_before` / `cost_usd` / `delta` / 两个 `price_version` |
+
+写与对账都过 `_require_local_origin`（跨站请求 403）；没有 meter 能力时四个接口一律
+`501 not_implemented`（写价写进去也没人读，静默成功比报错更糟）。
+
+热重载：`kernel.apply_settings()` 的 reload 列表加入 `meter.sqlite`，并顺带刷新
+`config.budgets_file` / `source_path`、清掉缓存的 `SettingsWriter`——否则改了 `budgets_file`
+之后，界面还会把价写回旧路径。
+
+#### 10.3.3 前端「价目表」tab
+`web/src/features/settings/PricingSettings.tsx` + `pricingDraft.ts`（纯函数层，20 条 vitest）：
+
+- **可编辑表格**：6 个单价列 + 每行「档位」折叠区；有线覆盖的行可编辑，其余行只读显示生效价
+  （点「改价」才把生效值抄进草稿），可「收回覆盖」；
+- **tiers / peak 结构化编辑**：长度档逐个加删（四个半开区间条件 + 6 个单价），分时档给
+  倍数 / 时区 / 时段（每行一个 `HH:MM-HH:MM`）/ 星期 1–7 / 节假日；
+- **版本确认**：改价或改档位后输入框旁出现红字提示，并提供「用 2026-12-25」「用 3」建议值；
+  本地 `checkDraft()` 与后端同一套规则（键形状、负数、非数字、空档、倍数 ≤1、时段倒置、
+  星期越界、日期格式），错误一次列全，不让人等一次往返；
+- **未计价提示**：`unpriced` 非空时顶部横幅列出型号，提示「调用会记空金额」；
+- **对账**：先「试算差额」（dry-run，只报不写）再「落库快照」，结果显示
+  `¥before → ¥after`、带符号差额、没配价的条数、按原版本分组；快照表与原账并排
+  （`+¥` 加价 / `−¥` 降价 / `—` 明细已被清理）；
+- 脏检测接入「离开设置页前确认」：改到一半直接返回对话会被拦下。
+
+#### 10.3.4 三条不能踩的线（都有测试钉住）
+
+1. **不把合并表写回 `budgets.yaml`**。写回等于把当天内置价钉成覆盖层，以后升级内置价
+   这份部署不再跟着变，也看不见「哪些是厂商改价」。所以界面只提交有覆盖的行，且只提交
+   填了的字段（空单元格 = 沿用下层；`0` 才是「官方免费」）。`pricingFromRows()` 与
+   `rowsFromPricing()` 成对，`pricingDraft.test.ts` 里有「0 保留成 0」「只读行不参与提交」
+   「点了改价又一格没填的行整行丢掉」（`{key: {}}` 会被写侧判成「至少要写一个单价」，
+   而空覆盖的语义本来就是没有覆盖）。
+2. **改了就必须换版本**。同 `price_version` 两套价会让 `cost_snapshots` 撞唯一键、也让
+   历史账复现不出来。写侧 `SettingsWriter.write_pricing()` 里 `_without_rules()` /
+   `_only_rules()` 分别判断「改价」与「改档位」，任一命中而版本未换就 400；
+   `budgets.yaml` 里只写**差量**，版本键与价格同进同出（清空覆盖时三个键一起摘掉）。
+3. **没配价的明细永远不落快照**。落一份 0 或占位会让「同版本已算过」挡住以后补价后的
+   重算；`reprice()` 只计数（`unpriced_requests`）并每次重新尝试。
+
+#### 10.3.5 验证
+
+- `pytest tests`（全量）：**1544 passed, 6 skipped**（约 9 分 19 秒）；
+- `tests/kernel/test_pricing.py`（新增 36 条）：键形状 / 重复 / 负数 / 非有限 / 未知字段 /
+  空档 / `when:` 白名单 / 时段倒置 / 星期越界 / 节假日格式 / `requires_tier_version` / `check_version`；
+- `tests/kernel/test_settings.py`（+13 条，共 74）：创建文件、保留无关键、备份、同版本拒绝
+  且字节不变、幂等 `changed=False`、换 `tier_version` 才允许改 `tiers`、清空覆盖、`budgets`
+  原文仍带手写注释、`budgets_path` 默认位置；
+- `tests/plugins/meter_sqlite`（+4 条，共 58）：`pricing_snapshot` 的分层来源与 `unpriced`、
+  内置行标 `builtin`、`reconciliation` 并排与过滤；
+- `tests/plugins/api_v1/test_api_v1_pricing.py`（新增 12 条）：合并读、未计价、`budgets` 覆盖层、
+  写盘后**真的按新价算钱**（`apply_settings` 生效）、同版本 400 且文件不变、坏形状 400、
+  跨站 403、清空覆盖、dry-run 不落快照、落库并排、四个接口无 meter 时 501；
+- `web`：`vitest run` 47 文件 / 430 passed（新增 `pricingDraft.test.ts` 20 条、
+  `PricingSettings.test.tsx` 4 条、`client.test.ts` +5 条契约）；`tsc --noEmit` 与
+  `vite build` 通过；
+- `ruff check src plugins tests`：All checks passed。
 

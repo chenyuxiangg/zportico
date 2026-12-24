@@ -195,10 +195,11 @@ export function isDirty(parts: {
   vendorsDirty: boolean
   agentDirty: boolean
   providerDirty: boolean
-  /** 子组件草稿：Web 搜索 / MCP / 工作令牌。 */
+  /** 子组件草稿：Web 搜索 / MCP / 工作令牌 / 价目表。 */
   searchDirty?: boolean
   mcpDirty?: boolean
   tokensDirty?: boolean
+  pricingDirty?: boolean
 }): boolean {
   return (
     parts.vendorsDirty ||
@@ -206,6 +207,7 @@ export function isDirty(parts: {
     parts.providerDirty ||
     parts.searchDirty === true ||
     parts.mcpDirty === true ||
-    parts.tokensDirty === true
+    parts.tokensDirty === true ||
+    parts.pricingDirty === true
   )
 }

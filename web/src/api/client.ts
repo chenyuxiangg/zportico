@@ -46,6 +46,12 @@ import type {
   GraphModelSummary,
   GraphSnapshot,
   UsageTurnsResponse,
+  PricingResponse,
+  PricingWritePayload,
+  PricingWriteResponse,
+  RepricePayload,
+  RepriceResponse,
+  SnapshotListResponse,
   SettingsRaw,
   SettingsSnapshot,
   SettingsWriteResponse,
@@ -736,9 +742,40 @@ export const api = {
       body: JSON.stringify({ agent }),
     }),
 
-  /** 配置文件原文（已脱敏）；file 只能是 config 或 models，密钥文件不预览。 */
-  settingsRaw: (file: 'config' | 'models') =>
+  /** 配置文件原文（已脱敏）；config / models / budgets 可预览，密钥文件不给看。 */
+  settingsRaw: (file: 'config' | 'models' | 'budgets') =>
     request<SettingsRaw>(`/settings/raw?file=${encodeURIComponent(file)}`),
+
+  /** 合并后的价目表（含分层来源、版本、币种、没配价的型号）。缺 meter 时 501。 */
+  pricing: () => request<PricingResponse>('/pricing'),
+
+  /** 写 budgets.yaml 的 pricing: 段（唯一写入器：校验 → .bak → 原子替换 → 重载 meter）。 */
+  putPricing: (payload: PricingWritePayload) =>
+    request<PricingWriteResponse>('/pricing', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  /** 按当前价目表重算历史明细；缺省 dry-run（只报差额，不落库）。 */
+  repriceUsage: (payload: RepricePayload = {}) =>
+    request<RepriceResponse>('/usage/reprice', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  /** 对账快照与原账并排（按 request_id 对齐）。 */
+  usageSnapshots: (
+    opts: { since?: string; until?: string; price_version?: string; request_id?: string; limit?: number } = {},
+  ) =>
+    request<SnapshotListResponse>(
+      `/usage/snapshots${query({
+        since: opts.since,
+        until: opts.until,
+        price_version: opts.price_version,
+        request_id: opts.request_id,
+        limit: opts.limit,
+      })}`,
+    ),
 
   /** 整体替换厂商表。 */
   putVendors: (vendors: VendorSetting[]) =>

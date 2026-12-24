@@ -325,7 +325,7 @@ class Kernel:
     # ---------- 配置平面 ----------
 
     def settings(self) -> SettingsWriter:
-        """三个 YAML 的唯一写入口（懒建）。"""
+        """三个 YAML（+ budgets.yaml）的唯一写入口（懒建）。"""
         if self._settings is None:
             path = self.config_path or os.environ.get("PORTICO_CONFIG") or Path(
                 "~/.portico/portico.yaml"
@@ -335,6 +335,8 @@ class Kernel:
                 models_path=self.config.models_file,
                 secrets=self.secrets,
                 secrets_path=self.config.base_dir / "secrets.yaml",
+                budgets_path=self.config.budgets_path
+                or Path(path).expanduser().parent / "budgets.yaml",
                 logger=self.logger,
             )
         return self._settings
@@ -352,13 +354,21 @@ class Kernel:
         self.config.agent = fresh.agent
         # 插件段同理：设置页写的 plugins.<id>.config 要让插件重新读到（见 reload 列表）
         self.config.plugins = fresh.plugins
+        # 价目表覆盖写在 budgets.yaml：它的位置可能刚被配置改过，跟着换新
+        self.config.budgets_file = fresh.budgets_file
+        # 配置文件位置决定 budgets.yaml 的默认落点（同目录），也要跟着换
+        if fresh.source_path is not None:
+            self.config.source_path = fresh.source_path
+        # 写入器缓存了 budgets 路径：配置变了就重建，别把价写回旧文件
+        self._settings = None
         self.registry.load(self.config.models_file)
         await self.refresh_catalog()
 
         reloaded: list[str] = []
         skipped: list[str] = []
-        # 读 agent 配置的插件：工具执行器（沙箱/helper）与技能（目录）
-        for plugin_id in ("llm.litellm", "tools.code", "skills.ade", "tools.web"):
+        # 读 agent 配置的插件：工具执行器（沙箱/helper）与技能（目录）；
+        # meter.sqlite 在 setup 时解析价目表与币种，改价后必须重载才会生效。
+        for plugin_id in ("llm.litellm", "tools.code", "skills.ade", "tools.web", "meter.sqlite"):
             if not self.plugins.is_active(plugin_id):
                 continue
             if self.plugins.hard_dependents(plugin_id):

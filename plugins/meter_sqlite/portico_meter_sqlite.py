@@ -32,7 +32,7 @@ import re
 import sqlite3
 import threading
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from functools import lru_cache
@@ -43,6 +43,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
+from portico.kernel.pricing import RATE_KEYS
 from portico.kernel.storage import migrate
 from portico.sdk import (
     CanonicalRequest,
@@ -118,15 +119,9 @@ class Config(BaseModel):
 
 #: 分时档的兜底时区：容器里常没有 tzdata，取不到 IANA 时区就按固定 +08:00 判高峰。
 _PEAK_FALLBACK_OFFSET = timezone(timedelta(hours=8))
-#: 单价的字段名（基础档与长度档共用）：分时档乘倍、分档覆盖都只动这些字段。
-_RATE_KEYS = (
-    "input",
-    "output",
-    "cached_read",
-    "cached_write",
-    "cached_write_5m",
-    "cached_write_1h",
-)
+#: 单价字段（基础档与长度档共用）：分时档乘倍、分档覆盖都只动这些字段。
+#: 与写侧校验共用一份定义（`kernel/pricing.py`），避免字段名漂移。
+_RATE_KEYS = RATE_KEYS
 
 
 def _as_float(value: Any, default: float = 0.0) -> float:
@@ -197,7 +192,9 @@ class PeakRule:
             for day in (_as_int(value) for value in data.get("weekdays") or (1, 2, 3, 4, 5))
             if day is not None
         )
-        holidays = frozenset(str(day).strip() for day in data.get("holidays") or () if str(day).strip())
+        holidays = frozenset(
+            str(day).strip() for day in data.get("holidays") or () if str(day).strip()
+        )
         return cls(
             factor=factor,
             timezone=str(data.get("timezone") or "Asia/Shanghai"),
@@ -205,6 +202,19 @@ class PeakRule:
             weekdays=weekdays,
             holidays=holidays,
         )
+
+    def to_mapping(self) -> dict[str, Any]:
+        """导出成 `peak:` 段的形状（界面与写回 budgets.yaml 用）。"""
+        return {
+            "factor": self.factor,
+            "timezone": self.timezone,
+            "windows": [
+                f"{start // 60:02d}:{start % 60:02d}-{end // 60:02d}:{end % 60:02d}"
+                for start, end in self.windows
+            ],
+            "weekdays": sorted(self.weekdays),
+            "holidays": sorted(self.holidays),
+        }
 
     def active(self, moment: datetime) -> bool:
         """这个时刻是否落在高峰时段（本地时区、工作日、非节假日）。"""
@@ -247,6 +257,19 @@ class Tier:
             output_gte=_as_int(when.get("output_gte")),
             rates=rates,
         )
+
+    def to_mapping(self) -> dict[str, Any]:
+        """导出成 `tiers:` 条目的形状（界面与写回 budgets.yaml 用）。"""
+        when: dict[str, int] = {}
+        for key in ("input_lt", "input_gte", "output_lt", "output_gte"):
+            value = getattr(self, key)
+            if value is not None:
+                when[key] = value
+        mapping: dict[str, Any] = {}
+        if when:
+            mapping["when"] = when
+        mapping.update(self.rates)
+        return mapping
 
     def matches(self, usage: Usage) -> bool:
         """这条档位是否覆盖本次用量（输出侧把推理 token 算进去，与计费口径一致）。"""
@@ -308,6 +331,25 @@ class Price:
             tiers=tiers,
             peak=PeakRule.from_mapping(peak_data) if isinstance(peak_data, dict) else None,
         )
+
+    def to_mapping(self) -> dict[str, Any]:
+        """导出成一行价目表的形状（`tiers:` / `peak:` 也一并展开，界面与写回用）。
+
+        只写非零字段：写回 `budgets.yaml` 时是一份「只覆盖这些字段」的差量，
+        省略的字段继续沿用下层（内置表 / 插件配置），语义与 `load_pricing` 一致。
+        """
+        mapping: dict[str, Any] = {}
+        for key in _RATE_KEYS:
+            value = getattr(self, key)
+            if value:
+                mapping[key] = value
+        if self.source:
+            mapping["source"] = self.source
+        if self.tiers:
+            mapping["tiers"] = [tier.to_mapping() for tier in self.tiers]
+        if self.peak is not None:
+            mapping["peak"] = self.peak.to_mapping()
+        return mapping
 
     def resolve(self, usage: Usage | None = None, ts: datetime | None = None) -> Price:
         """选出这次调用该用的单价：先按长度选档，再按时段乘倍。
@@ -391,6 +433,9 @@ class PricingBook:
     currency: str | None = None
     #: 美元等外币标价折算成本币的汇率（仅兜底外国模型时用）
     exchange_rates: dict[str, float] = field(default_factory=dict)
+    #: 每个型号的每个字段来自哪一层（`builtin` / `budgets` / `plugin`）。
+    #: 只给人看（界面上标「这行的 output 是 budgets.yaml 改的」），不参与计算。
+    origins: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def combined_version(self) -> str:
         """`version` + 分档规则版本 → 写进 `price_version` 的口径。
@@ -407,6 +452,17 @@ class PricingBook:
     def has_tier_rules(self) -> bool:
         """价目表里有没有任何 `tiers:` / `peak:`（有就必须写 `tier_version`）。"""
         return any(price.tiers or price.peak is not None for price in self.models.values())
+
+
+def _budgets_file(config: Any) -> Path | None:
+    """`budgets.yaml` 的位置：优先用配置对象的 `budgets_path`，退回 `budgets_file`。
+
+    兼容不带 `budgets_path` 的第三方 `KernelConfig`（老版本内核）。
+    """
+    path = getattr(config, "budgets_path", None)
+    if path is None:
+        path = getattr(config, "budgets_file", None)
+    return Path(path) if path is not None else None
 
 
 def default_pricing_book() -> Path | None:
@@ -437,10 +493,22 @@ def load_pricing(
     只是成本留空），并把版本留给上层配置。
     """
     merged: dict[str, dict[str, Any]] = {}
+    origins: dict[str, dict[str, str]] = {}
     version = ""
     tier_version = ""
     book_currency: str | None = None
     exchange_rates: dict[str, float] = {}
+
+    def _merge(rows: dict[str, Any], layer: str) -> None:
+        """按字段覆盖；同时记住每个字段最后是被哪一层改写的。"""
+        for key, value in rows.items():
+            if not isinstance(value, dict):
+                continue
+            name = str(key)
+            merged.setdefault(name, {}).update(value)
+            slot = origins.setdefault(name, {})
+            for field_name in value:
+                slot[str(field_name)] = layer
 
     path = Path(book_path).expanduser() if book_path is not None else default_pricing_book()
     document: Any = None
@@ -465,9 +533,7 @@ def load_pricing(
                     continue
         models = section.get("models")
         if isinstance(models, dict):
-            for key, value in models.items():
-                if isinstance(value, dict):
-                    merged[str(key)] = dict(value)
+            _merge(models, "builtin")
 
     if budgets_file is not None:
         budgets = Path(budgets_file).expanduser()
@@ -476,19 +542,25 @@ def load_pricing(
                 document = yaml.safe_load(budgets.read_text(encoding="utf-8")) or {}
             except (OSError, yaml.YAMLError):
                 document = {}
+            if isinstance(document, dict):
+                # 部署自带价目表版本：`budgets.yaml` 里改了价就必须换版本号，否则
+                # 历史账里同一个 `price_version` 对应两套价格（`cost_snapshots` 会撞
+                # 唯一键，也复现不出当时的钱）。界面写回时一并写这两行。
+                if str(document.get("pricing_version") or "").strip():
+                    version = str(document["pricing_version"]).strip()
+                if str(document.get("pricing_tier_version") or "").strip():
+                    tier_version = str(document["pricing_tier_version"]).strip()
             section = document.get("pricing") if isinstance(document, dict) else None
             if isinstance(section, dict):
-                for key, value in section.items():
-                    if isinstance(value, dict):
-                        merged.setdefault(str(key), {}).update(value)
-    for key, value in config_pricing.items():
-        merged.setdefault(key, {}).update(value)
+                _merge(section, "budgets")
+    _merge(config_pricing, "plugin")
     return PricingBook(
         models={key: Price.from_mapping(value) for key, value in merged.items()},
         version=version,
         tier_version=tier_version,
         currency=book_currency,
         exchange_rates=exchange_rates,
+        origins=origins,
     )
 
 
@@ -664,6 +736,7 @@ class SqliteMeter:
         currency: str = "CNY",
         estimate: bool = True,
         publish: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
+        book: PricingBook | None = None,
     ) -> None:
         self._conn = conn
         self._pricing = pricing
@@ -671,6 +744,7 @@ class SqliteMeter:
         self._currency = (currency or "CNY").upper()
         self._estimate = estimate
         self._publish = publish
+        self._book = book or PricingBook(models=pricing)
         self._lock = asyncio.Lock()
         self._groups: dict[tuple[str, str, str, str, str, str], _GroupAgg] = {}
 
@@ -706,6 +780,38 @@ class SqliteMeter:
     def price_version(self) -> str:
         """价目表版本（`YYYY-MM-DD`）：写进每条记录，改价后旧账仍能对上号。"""
         return self._price_version
+
+    def pricing_snapshot(self, models: Iterable[str] | None = None) -> dict[str, Any]:
+        """导出合并后的价目表，给设置界面看（也用于写回 `budgets.yaml` 前核对）。
+
+        `models` 是注册表里实际在用的 `provider/model` 清单：有部署却没配价的型号
+        单独列出来（界面提示「这些型号记 NULL」），不影响已配价的行。
+        """
+        book = self._book
+        rows = [
+            {
+                "key": key,
+                "rates": {name: getattr(price, name) for name in _RATE_KEYS},
+                "source": price.source,
+                "tiers": [tier.to_mapping() for tier in price.tiers],
+                "peak": price.peak.to_mapping() if price.peak is not None else None,
+                # 每个字段最后被哪一层改写（builtin / budgets / plugin）
+                "origins": dict(book.origins.get(key, {})),
+            }
+            for key, price in sorted(book.models.items())
+        ]
+        unpriced = sorted(key for key in (models or ()) if key not in book.models)
+        return {
+            "price_version": self._price_version,
+            "version": book.version,
+            "tier_version": book.tier_version,
+            "currency": self._currency,
+            "book_currency": book.currency,
+            "exchange_rates": dict(book.exchange_rates),
+            "has_tier_rules": book.has_tier_rules(),
+            "rows": rows,
+            "unpriced": unpriced,
+        }
 
     async def _write(self, record: UsageRecord) -> bool:
         cost = record.cost_usd
@@ -1042,6 +1148,56 @@ class SqliteMeter:
             params.append(int(limit))
         return [dict(row) for row in self._conn.execute(sql, params)]
 
+    async def reconciliation(self, **filters: Any) -> list[dict[str, Any]]:
+        """对账并排视图：快照与**原账**（usage_events）按 request_id 对齐。
+
+        界面要在同一行看到「当时记的钱 / 按新表算的钱 / 差额」，分两次查再前端拼
+        容易错位，这里一次 JOIN 出来。按快照的 created_at 倒序（最近一次对账在最前）。
+        """
+        clauses: list[str] = []
+        params: list[Any] = []
+        if filters.get("price_version") is not None:
+            clauses.append("s.price_version = ?")
+            params.append(filters["price_version"])
+        if filters.get("request_id") is not None:
+            clauses.append("s.request_id = ?")
+            params.append(filters["request_id"])
+        start = parse_time(filters.get("since"))
+        end = parse_time(filters.get("until"), end=True)
+        if start is not None:
+            clauses.append("s.created_at >= ?")
+            params.append(_iso(start))
+        if end is not None:
+            clauses.append("s.created_at <= ?")
+            params.append(_iso(end))
+        sql = (
+            "SELECT s.request_id, s.price_version, s.cost_usd, s.cost_currency, s.created_at,"
+            " e.ts, e.provider, e.model, e.alias,"
+            " e.input_tokens, e.output_tokens, e.reasoning_tokens,"
+            " e.cached_tokens, e.cache_write_tokens,"
+            " e.cache_write_5m_tokens, e.cache_write_1h_tokens,"
+            " e.cost_usd AS cost_before, e.price_version AS price_version_before"
+            " FROM cost_snapshots s"
+            " LEFT JOIN usage_events e ON e.request_id = s.request_id"
+        )
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY s.created_at DESC, s.id DESC"
+        limit = filters.get("limit")
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        rows = []
+        for row in self._conn.execute(sql, params):
+            item = dict(row)
+            before = item.get("cost_before")
+            after = item.get("cost_usd")
+            item["delta"] = (
+                float(after) - float(before) if before is not None and after is not None else None
+            )
+            rows.append(item)
+        return rows
+
     # ---------- 查询 ----------
 
     async def query(self, **filters: Any) -> list[dict[str, Any]]:
@@ -1179,7 +1335,7 @@ class Plugin(PluginBase):
         self._conn = conn
         book = load_pricing(
             cfg.pricing,
-            getattr(ctx.runtime.config, "budgets_file", None),
+            _budgets_file(ctx.runtime.config),
             cfg.pricing_book or None,
         )
         # 版本号：插件配置显式写了就用它（运维对账口径），否则用内置价目表的 version。
@@ -1197,6 +1353,7 @@ class Plugin(PluginBase):
             currency=cfg.currency or book.currency or "CNY",
             estimate=cfg.estimate,
             publish=ctx.events.publish,
+            book=book,
         )
         ctx.capabilities.provide("meter", self._meter)
         ctx.events.subscribe("request.started", self._on_request_started)

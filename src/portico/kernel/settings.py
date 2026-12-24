@@ -30,6 +30,13 @@ from .atomic import atomic_write_text
 from .config import AgentConfig, KernelConfig, VendorConfig, load_config
 from .errors import ConfigError
 from .model_caps import parse_override
+from .pricing import (
+    RATE_KEYS,
+    PricingError,
+    check_version,
+    requires_tier_version,
+    validate_pricing,
+)
 from .registry import ModelRegistry, RoutingConfig
 from .secrets import SecretStore
 from .types import Deployment
@@ -70,6 +77,25 @@ def _is_reference(value: str) -> bool:
     """值是不是 `${secret:NAME}` 引用或占位符——是的话原样保留。"""
     bare = value.strip().strip("'\"")
     return bool(bare) and (_SECRET_REF_RE.fullmatch(bare) is not None or bare.startswith(_PLACEHOLDER_PREFIX))
+
+
+def _without_rules(pricing: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """只留单价字段（去掉 `tiers` / `peak` / `source`）：判断「改了价没有」。"""
+    return {
+        key: {name: value for name, value in row.items() if name in RATE_KEYS}
+        for key, row in pricing.items()
+        if any(name in row for name in RATE_KEYS)
+    }
+
+
+def _only_rules(pricing: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """只留档位规则（`tiers` / `peak`）：判断「改了档位没有」。空规则一律归一成 {}。"""
+    rules: dict[str, dict[str, Any]] = {}
+    for key, row in pricing.items():
+        entry = {name: row[name] for name in ("tiers", "peak") if row.get(name)}
+        if entry:
+            rules[key] = entry
+    return rules
 
 
 def redact_raw_text(text: str) -> tuple[str, int]:
@@ -159,12 +185,14 @@ class SettingsWriter:
         models_path: str | Path | None,
         secrets: SecretStore,
         secrets_path: str | Path,
+        budgets_path: str | Path | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._config_path = Path(config_path).expanduser()
         self._models_path = Path(models_path).expanduser() if models_path else None
         self._secrets = secrets
         self._secrets_path = Path(secrets_path).expanduser()
+        self._budgets_path = Path(budgets_path).expanduser() if budgets_path else None
         self._logger = logger or logging.getLogger("portico")
 
     # ---------- 读（脱敏） ----------
@@ -208,8 +236,8 @@ class SettingsWriter:
 
     # ---------- 读：配置原文（脱敏） ----------
 
-    #: 只能预览这两个文件；`secrets.yaml` 是密钥本体，任何界面都不该看到它。
-    _RAW_FILES = ("config", "models")
+    #: 只能预览这三个文件；`secrets.yaml` 是密钥本体，任何界面都不该看到它。
+    _RAW_FILES = ("config", "models", "budgets")
 
     def raw(self, which: str) -> dict[str, Any]:
         """配置文件原文（已脱敏），给界面预览与保存前核对用。
@@ -218,10 +246,15 @@ class SettingsWriter:
         """
         name = (which or "").strip().lower()
         if name not in self._RAW_FILES:
-            raise SettingsError(f"只能预览 config 或 models，收到 {which!r}")
-        path = self._config_path if name == "config" else self._models_path
+            raise SettingsError(f"只能预览 {' / '.join(self._RAW_FILES)}，收到 {which!r}")
+        if name == "config":
+            path = self._config_path
+        elif name == "models":
+            path = self._models_path
+        else:
+            path = self._budgets_path
         if path is None:
-            raise SettingsError("没有配置 models_file，无法预览模型注册表")
+            raise SettingsError(f"没有配置 {name} 文件路径，无法预览")
         if not path.exists():
             return {"path": str(path), "exists": False, "text": "", "redacted": 0}
         try:
@@ -419,6 +452,123 @@ class SettingsWriter:
         plugins["tools.web"] = entry
         raw["plugins"] = plugins
         return self._commit_yaml(self._config_path, raw, verify=self._verify_config)
+
+    # ---------- 写：价目表（budgets.yaml） ----------
+
+    def budgets_pricing(self) -> dict[str, Any]:
+        """`budgets.yaml` 里的价目表覆盖（**不合并**内置表；合并由 meter 负责）。
+
+        界面要同时看见两层：meter 给的「合并后生效价」与这里的「部署改过什么」。
+        写回时只需要后者——把合并结果整份写进 budgets.yaml 会把内置价复制一遍，
+        以后改内置表就不再影响这份部署了。
+        """
+        path = self._require_budgets_path()
+        if not path.exists():
+            return {"path": str(path), "exists": False, "pricing": {}, "version": "", "tier_version": ""}
+        raw = self._read_yaml(path)
+        section = raw.get("pricing")
+        return {
+            "path": str(path),
+            "exists": True,
+            "pricing": section if isinstance(section, dict) else {},
+            "version": str(raw.get("pricing_version") or ""),
+            "tier_version": str(raw.get("pricing_tier_version") or ""),
+            "raw": redact_raw_text(path.read_text(encoding="utf-8"))[0],
+        }
+
+    def write_pricing(
+        self,
+        pricing: dict[str, Any],
+        *,
+        version: str | None = None,
+        tier_version: str | None = None,
+    ) -> WriteResult:
+        """把价目表覆盖写进 `budgets.yaml` 的 `pricing:` 段（+ 两个版本键）。
+
+        三条硬规则，都为了「历史账能复现」：
+
+        1. 改了单价就必须换 `pricing_version`（同版本两套价 → 快照撞唯一键、也复现
+           不出当时的钱）；
+        2. 改了 `tiers:` / `peak:` 就必须换 `pricing_tier_version`（它拼进
+           `price_version`，规则变了版本不变等于换了算法却说是同一份）；
+        3. 校验不通过就不落盘（原文件字节不变，留一份 `.bak`）。
+        """
+        path = self._require_budgets_path()
+        try:
+            cleaned = validate_pricing(pricing)
+        except PricingError as exc:
+            raise SettingsError(str(exc)) from exc
+
+        raw = self._read_yaml(path) if path.exists() else {}
+        try:
+            old = validate_pricing(raw.get("pricing"))
+        except PricingError:
+            # 手写的旧段读不懂（例如多了个注释字段）：不做「有没有改动」的判断，
+            # 但仍然要求新版本号——这次写回正好把它规范掉。
+            old = None
+        old_version = str(raw.get("pricing_version") or "").strip()
+        old_tier = str(raw.get("pricing_tier_version") or "").strip()
+
+        new_version = str(version or "").strip() or old_version
+        new_tier = str(tier_version or "").strip() or old_tier
+        try:
+            if cleaned:
+                new_version = check_version(new_version, where="pricing_version")
+                if requires_tier_version(cleaned) or new_tier:
+                    new_tier = check_version(new_tier, where="pricing_tier_version")
+        except PricingError as exc:
+            raise SettingsError(str(exc)) from exc
+
+        if old is not None and cleaned == old and new_version == old_version and new_tier == old_tier:
+            return WriteResult(path=path, backup=None, changed=False)
+
+        if cleaned:
+            if old is not None:
+                old_rates = _without_rules(old)
+                new_rates = _without_rules(cleaned)
+                if old_rates != new_rates and new_version == old_version:
+                    raise SettingsError(
+                        "改了单价就必须换 pricing_version：同一个版本号对应两套价格，"
+                        f"历史账单与对账快照都对不上（当前版本 {old_version or '未设置'}）"
+                    )
+                if _only_rules(old) != _only_rules(cleaned) and new_tier == old_tier:
+                    raise SettingsError(
+                        "改了 tiers/peak 就必须换 pricing_tier_version：档位规则变了而"
+                        f"版本不变，等于换了算法却挂同一个 price_version（当前 tier 版本 "
+                        f"{old_tier or '未设置'}）"
+                    )
+            raw["pricing"] = cleaned
+            raw["pricing_version"] = new_version
+            if new_tier:
+                raw["pricing_tier_version"] = new_tier
+            else:
+                raw.pop("pricing_tier_version", None)
+        else:
+            # 清空覆盖：把两个版本键一起摘掉，别留一份「有版本没价格」的悬空记录。
+            raw.pop("pricing", None)
+            raw.pop("pricing_version", None)
+            raw.pop("pricing_tier_version", None)
+
+        return self._commit_yaml(path, raw, verify=self._verify_budgets)
+
+    def _require_budgets_path(self) -> Path:
+        if self._budgets_path is None:
+            raise SettingsError(
+                "没有配置 budgets_file，也定位不到配置文件目录：无法读写 budgets.yaml"
+            )
+        return self._budgets_path
+
+    def _verify_budgets(self, path: Path) -> None:
+        """用读侧的形状复核：版本键 + pricing 段都要能原样读回来。"""
+        document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(document, dict):
+            raise SettingsError("budgets.yaml 的顶层必须是映射")
+        section = document.get("pricing")
+        if section is not None:
+            validate_pricing(section)
+            check_version(document.get("pricing_version"), where="pricing_version")
+            if requires_tier_version(validate_pricing(section)):
+                check_version(document.get("pricing_tier_version"), where="pricing_tier_version")
 
     # ---------- 写：模型注册表 ----------
 

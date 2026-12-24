@@ -496,3 +496,90 @@ def test_book_reports_whether_tier_rules_need_a_version() -> None:
         models={"fake/tiered": module.Price.from_mapping(PRICING["fake/tiered"])}
     )
     assert tiered.has_tier_rules() is True
+
+
+# ---------- 价目表导出（给设置页用的视图） ----------
+
+
+async def test_pricing_snapshot_reports_layers_and_unpriced(make_meter):
+    """导出要能回答三件事：生效价是多少、每个字段来自哪一层、哪些部署没配价。"""
+    async with make_meter(db_name=DB_NAME, pricing=PRICING) as h:
+        meter = _meter(h)
+        body = meter.pricing_snapshot(models=["fake/tiered", "fake/missing"])
+        assert body["price_version"] == meter.price_version
+        assert body["currency"] == "CNY"
+        assert body["has_tier_rules"] is True
+        assert body["unpriced"] == ["fake/missing"]
+
+        row = next(item for item in body["rows"] if item["key"] == "fake/tiered")
+        assert row["rates"]["input"] == 2.0
+        assert row["tiers"][0]["when"] == {"input_gte": 32768}
+        # 这份价来自插件配置，每一层都标 plugin（内置表里没有 fake/*）
+        assert set(row["origins"].values()) == {"plugin"}
+
+
+def test_pricing_snapshot_marks_builtin_rows(make_meter):
+    """内置表的行也要出现在导出里（界面要看全表），来源标 builtin。"""
+    module = _plugin_module()
+    book = module.load_pricing({}, None)
+    builtin_key = sorted(book.models)[0]
+    body = module.SqliteMeter.__new__(module.SqliteMeter)  # 只为拿方法，不建库
+    body._book = book
+    body._pricing = book.models
+    body._currency = book.currency
+    body._price_version = book.combined_version()
+    snapshot = module.SqliteMeter.pricing_snapshot(body)
+    row = next(item for item in snapshot["rows"] if item["key"] == builtin_key)
+    assert set(row["origins"].values()) == {"builtin"}
+
+
+# ---------- 对账并排视图 ----------
+
+
+async def test_reconciliation_pairs_snapshot_with_original_row(make_meter):
+    async with make_meter(db_name=DB_NAME, pricing=PRICING) as h:
+        meter = _meter(h)
+        conn = sqlite3.connect(h.kernel.storage.sqlite_path(DB_NAME))
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO usage_events (request_id, ts, provider, model, input_tokens,"
+                    " output_tokens, reasoning_tokens, cached_tokens, cache_write_tokens,"
+                    " usage_source, cost_usd, cost_currency, price_version)"
+                    " VALUES ('r_pair', '2026-12-24T02:00:00.000000+00:00', 'fake', 'tiered',"
+                    " 1000, 10, 0, 0, 0, 'provider', 0.00208, 'CNY', '2026-12-23')"
+                )
+        finally:
+            conn.close()
+
+        await meter.reprice()
+        rows = await meter.reconciliation()
+        assert len(rows) == 1
+        item = rows[0]
+        assert item["request_id"] == "r_pair"
+        assert item["provider"] == "fake" and item["model"] == "tiered"
+        assert item["cost_before"] == pytest.approx(0.00208)
+        assert item["price_version_before"] == "2026-12-23"
+        assert item["price_version"] == meter.price_version
+        assert item["cost_usd"] == pytest.approx(0.00208)
+        assert item["delta"] == pytest.approx(0.0)
+
+
+async def test_reconciliation_filters_by_version_and_request(make_meter):
+    async with make_meter(db_name=DB_NAME, pricing=PRICING) as h:
+        meter = _meter(h)
+        for request_id in ("r_a", "r_b"):
+            await meter.record(
+                UsageRecord(
+                    request_id=request_id,
+                    provider="fake",
+                    model="tiered",
+                    usage=Usage(input_tokens=1000, output_tokens=10),
+                )
+            )
+        await meter.reprice()
+
+        assert len(await meter.reconciliation()) == 2
+        assert len(await meter.reconciliation(request_id="r_a")) == 1
+        assert len(await meter.reconciliation(price_version="nope")) == 0
+        assert len(await meter.reconciliation(limit=1)) == 1

@@ -517,6 +517,19 @@
   }
 
   /* ===== 本文档新增：三级标题编号 / 标签段 / 语言标记 ===== */
+  h3 {
+    font-size: 15px;
+    font-weight: 600;
+    margin: 28px 0 10px;
+  }
+
+  h4 {
+    font-size: 13.5px;
+    font-weight: 600;
+    margin: 20px 0 8px;
+    color: var(--ink-2);
+  }
+
   h3 .n3 {
     font-variant-numeric: tabular-nums;
     color: var(--ink-3);
@@ -545,13 +558,13 @@
     <div class="eyebrow"><span class="dot"></span>ZPortico · 技术方案</div>
     <h1>用量费用（cost）计算方案</h1>
     <p class="lede">
-      把「用量」从「只有 token」推进到「有可对账的钱」：定一套确定的定价来源、公式、币种、缺价兜底和改价规则，并给出第一版价目表；P1 再把它算准——分档价、分时价、缓存写 TTL 分档，以及对账用的 cost_snapshots。
+      把「用量」从「只有 token」推进到「有可对账的钱」：定一套确定的定价来源、公式、币种、缺价兜底和改价规则，并给出第一版价目表；P1 把它算准——分档价、分时价、缓存写 TTL 分档与 cost_snapshots；P2 把它变成设置页里可维护的一张表：改价必须换版本、写入经唯一写入器、改完能对账。
     </p>
     <div class="meta">
-      <span class="chip accent">方案 v1（P0 + P1 已实现）</span>
+      <span class="chip accent">方案 v1（P0 + P1 + P2 已实现）</span>
       <span class="chip">参照 docs/token-cost.md、设计文档 §07</span>
     </div>
-    <p class="note">「现状」一节的每条结论都按当前代码核对，行号为核对时的实际位置；价目表数字按厂商官方定价页于 2026-12-23 逐条核对。P0 实现记录见 §10.1，P1 见 §10.2。</p>
+    <p class="note">「现状」一节的每条结论都按当前代码核对，行号为核对时的实际位置；价目表数字按厂商官方定价页于 2026-12-23 逐条核对。P0 实现记录见 §10.1，P1 见 §10.2，P2（设置页可维护 + 对账界面）见 §10.3。</p>
   </header>
 
   <nav class="toc" aria-label="目录">
@@ -953,19 +966,77 @@ plugins.meter.sqlite.config.pricing                ← 单点覆盖/临时试验
       <li><code>web</code>：<code>tsc --noEmit</code> 通过、<code>vitest run</code> 45 文件 / 401 passed、<code>npm run build</code> 成功（本次未改前端，作为回归跑）；</li>
       <li><code>ruff check src plugins tests</code>：All checks passed。</li>
     </ul>
-    <p>已知遗留（P2）：</p>
+    <p>已知遗留（P2，已在 §10.3 接手）：</p>
     <ul class="plain">
-      <li>字段名 <code>cost_usd</code> 实为「按 currency 计的成本」，改名要动前端类型与历史数据，留到 P2；</li>
-      <li>节假日表需人工维护；<code>glm-4.7</code> 一类二维矩阵仍是近似；</li>
-      <li><code>cost_snapshots</code> 还没有查询界面（<code>snapshots()</code> 已在 meter 上，<code>/api/v1/usage</code> 未暴露）。</li>
+      <li>节假日表需人工维护；<code>glm-4.7</code> 一类二维矩阵仍是近似（本次未动，属于价目表内容而非工具）；</li>
+      <li>字段名 <code>cost_usd</code> 实为「按 currency 计的成本」——<strong>本次仍不改</strong>：改名要动前端类型、历史表与 所有第三方 meter 实现，价值低于风险；界面上统一按币种符号显示，口径写在 §10.3 的表格标题里。</li>
+    </ul>
+    <h3><span class="n3">10.3</span>P2（可维护）——已完成</h3>
+    <p>价目表从「改代码 / 手写 YAML」变成设置页里的一张表：能看合并后的生效价、能改、改完能对账。 一条贯穿本次的主线是 <strong><code>budgets.yaml</code> 是覆盖层，不是价目表本身</strong>（见 §10.3.4）。</p>
+    <h4><span class="n3">10.3.1</span>四层职责</h4>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>层</th><th>位置</th><th>谁改</th><th>变了会怎样</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>内置价目表</td><td><code>src/portico/kernel/pricing_book.yaml</code></td><td>随版本发布</td><td>升级即生效；部署不复制它</td></tr>
+          <tr><td>部署覆盖</td><td><code>budgets.yaml</code> 的 <code>pricing:</code> + <code>pricing_version</code> / <code>pricing_tier_version</code></td><td>设置页「价目表」tab</td><td>写盘 → <code>apply_settings()</code> 重载 meter.sqlite</td></tr>
+          <tr><td>插件配置</td><td><code>portico.yaml</code> 的 <code>plugins.meter.sqlite.config.pricing</code></td><td>手写（逃生口）</td><td>优先级最高，界面标「插件配置」</td></tr>
+          <tr><td>内层覆盖</td><td>单价字段 / <code>tiers</code> / <code>peak</code></td><td>—</td><td>三层<strong>按字段</strong>合并，只写 <code>output</code> 就只改输出价</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>写入只走 <code>SettingsWriter</code>（唯一写入器）：<code>validate_pricing()</code> → 写 <code>.staged</code> → 复核 → <code>.bak</code> → <code>os.replace</code>。校验不通过时原文件字节不变。</p>
+    <h4><span class="n3">10.3.2</span>后端接口</h4>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>接口</th><th>行为</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>GET /api/v1/pricing</code></td><td><code>pricing_snapshot()</code> 的合并表（<code>rows</code> + 摊平的 <code>effective</code>）、<code>version</code> / <code>price_version</code> / <code>currency</code> / <code>has_tier_rules</code>、每个字段的 <code>origins</code>（<code>builtin</code> / <code>budgets</code> / <code>plugin</code>）、<code>unpriced</code>（注册表里有部署但没配价，调用会记 NULL）、<code>budgets</code>（本部署实际写了什么 + 脱敏原文）</td></tr>
+          <tr><td><code>PUT /api/v1/pricing</code></td><td>写 <code>budgets.yaml</code>；保留无关顶层键（<code>limits:</code> 等）、备份上一份、原子替换；改单价必须换 <code>pricing_version</code>、改 <code>tiers</code>/<code>peak</code> 必须换 <code>pricing_tier_version</code>（否则 400）；内容没变返回 <code>changed: false</code> 不落盘；写成功后 <code>apply_settings()</code> 重载并<strong>如实报告</strong> <code>applied.reloaded</code> / <code>applied.skipped</code></td></tr>
+          <tr><td><code>POST /api/v1/usage/reprice</code></td><td>转给 <code>SqliteMeter.reprice()</code>；<code>dry_run</code> 缺省 <strong>true</strong>（先看差额再落库），<code>force</code> 覆盖同版本快照，<code>limit</code> 分批</td></tr>
+          <tr><td><code>GET /api/v1/usage/snapshots</code></td><td><code>reconciliation()</code>：快照 <code>LEFT JOIN</code> 原账按 <code>request_id</code> 对齐，一行给出 <code>cost_before</code> / <code>cost_usd</code> / <code>delta</code> / 两个 <code>price_version</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>写与对账都过 <code>_require_local_origin</code>（跨站请求 403）；没有 meter 能力时四个接口一律 <code>501 not_implemented</code>（写价写进去也没人读，静默成功比报错更糟）。</p>
+    <p>热重载：<code>kernel.apply_settings()</code> 的 reload 列表加入 <code>meter.sqlite</code>，并顺带刷新 <code>config.budgets_file</code> / <code>source_path</code>、清掉缓存的 <code>SettingsWriter</code>——否则改了 <code>budgets_file</code> 之后，界面还会把价写回旧路径。</p>
+    <h4><span class="n3">10.3.3</span>前端「价目表」tab</h4>
+    <p><code>web/src/features/settings/PricingSettings.tsx</code> + <code>pricingDraft.ts</code>（纯函数层，20 条 vitest）：</p>
+    <ul class="plain">
+      <li><strong>可编辑表格</strong>：6 个单价列 + 每行「档位」折叠区；有线覆盖的行可编辑，其余行只读显示生效价 （点「改价」才把生效值抄进草稿），可「收回覆盖」；</li>
+      <li><strong>tiers / peak 结构化编辑</strong>：长度档逐个加删（四个半开区间条件 + 6 个单价），分时档给 倍数 / 时区 / 时段（每行一个 <code>HH:MM-HH:MM</code>）/ 星期 1–7 / 节假日；</li>
+      <li><strong>版本确认</strong>：改价或改档位后输入框旁出现红字提示，并提供「用 2026-12-25」「用 3」建议值； 本地 <code>checkDraft()</code> 与后端同一套规则（键形状、负数、非数字、空档、倍数 ≤1、时段倒置、 星期越界、日期格式），错误一次列全，不让人等一次往返；</li>
+      <li><strong>未计价提示</strong>：<code>unpriced</code> 非空时顶部横幅列出型号，提示「调用会记空金额」；</li>
+      <li><strong>对账</strong>：先「试算差额」（dry-run，只报不写）再「落库快照」，结果显示 <code>¥before → ¥after</code>、带符号差额、没配价的条数、按原版本分组；快照表与原账并排 （<code>+¥</code> 加价 / <code>−¥</code> 降价 / <code>—</code> 明细已被清理）；</li>
+      <li>脏检测接入「离开设置页前确认」：改到一半直接返回对话会被拦下。</li>
+    </ul>
+    <h4><span class="n3">10.3.4</span>三条不能踩的线（都有测试钉住）</h4>
+    <ol class="plain">
+      <li><strong>不把合并表写回 <code>budgets.yaml</code></strong>。写回等于把当天内置价钉成覆盖层，以后升级内置价 这份部署不再跟着变，也看不见「哪些是厂商改价」。所以界面只提交有覆盖的行，且只提交 填了的字段（空单元格 = 沿用下层；<code>0</code> 才是「官方免费」）。<code>pricingFromRows()</code> 与 <code>rowsFromPricing()</code> 成对，<code>pricingDraft.test.ts</code> 里有「0 保留成 0」「只读行不参与提交」 「点了改价又一格没填的行整行丢掉」（<code>{key: {}}</code> 会被写侧判成「至少要写一个单价」， 而空覆盖的语义本来就是没有覆盖）。</li>
+      <li><strong>改了就必须换版本</strong>。同 <code>price_version</code> 两套价会让 <code>cost_snapshots</code> 撞唯一键、也让 历史账复现不出来。写侧 <code>SettingsWriter.write_pricing()</code> 里 <code>_without_rules()</code> / <code>_only_rules()</code> 分别判断「改价」与「改档位」，任一命中而版本未换就 400； <code>budgets.yaml</code> 里只写<strong>差量</strong>，版本键与价格同进同出（清空覆盖时三个键一起摘掉）。</li>
+      <li><strong>没配价的明细永远不落快照</strong>。落一份 0 或占位会让「同版本已算过」挡住以后补价后的 重算；<code>reprice()</code> 只计数（<code>unpriced_requests</code>）并每次重新尝试。</li>
+    </ol>
+    <h4><span class="n3">10.3.5</span>验证</h4>
+    <ul class="plain">
+      <li><code>pytest tests</code>（全量）：<strong>1544 passed, 6 skipped</strong>（约 9 分 19 秒）；</li>
+      <li><code>tests/kernel/test_pricing.py</code>（新增 36 条）：键形状 / 重复 / 负数 / 非有限 / 未知字段 / 空档 / <code>when:</code> 白名单 / 时段倒置 / 星期越界 / 节假日格式 / <code>requires_tier_version</code> / <code>check_version</code>；</li>
+      <li><code>tests/kernel/test_settings.py</code>（+13 条，共 74）：创建文件、保留无关键、备份、同版本拒绝 且字节不变、幂等 <code>changed=False</code>、换 <code>tier_version</code> 才允许改 <code>tiers</code>、清空覆盖、<code>budgets</code> 原文仍带手写注释、<code>budgets_path</code> 默认位置；</li>
+      <li><code>tests/plugins/meter_sqlite</code>（+4 条，共 58）：<code>pricing_snapshot</code> 的分层来源与 <code>unpriced</code>、 内置行标 <code>builtin</code>、<code>reconciliation</code> 并排与过滤；</li>
+      <li><code>tests/plugins/api_v1/test_api_v1_pricing.py</code>（新增 12 条）：合并读、未计价、<code>budgets</code> 覆盖层、 写盘后<strong>真的按新价算钱</strong>（<code>apply_settings</code> 生效）、同版本 400 且文件不变、坏形状 400、 跨站 403、清空覆盖、dry-run 不落快照、落库并排、四个接口无 meter 时 501；</li>
+      <li><code>web</code>：<code>vitest run</code> 47 文件 / 430 passed（新增 <code>pricingDraft.test.ts</code> 20 条、 <code>PricingSettings.test.tsx</code> 4 条、<code>client.test.ts</code> +5 条契约）；<code>tsc --noEmit</code> 与 <code>vite build</code> 通过；</li>
+      <li><code>ruff check src plugins tests</code>：All checks passed。</li>
     </ul>
   </section>
 
 
   <footer>
     <span>用量费用（cost）计算方案 · v1</span>
-    <span>2026-12-24</span>
-    <span>状态：§8 已拍板，P0 / P1 均已落地</span>
+    <span>2026-12-25</span>
+    <span>状态：已实现</span>
     <span>由 <code>docs/usage-cost-plan.md</code> 生成，单文件自包含：无外链样式、无脚本，可离线打开 / 直接打印</span>
   </footer>
 
