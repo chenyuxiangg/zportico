@@ -7,8 +7,20 @@
 价格缺失时成本留空（NULL，界面显示「—」，不是 0），但价格版本照记，避免改价后
 历史账单失真。
 
+分档价（P1）：价目表的单行可以带 `tiers:`（按输入/输出长度选档）与 `peak:`
+（按时段乘倍），由 `price_for(provider, model, usage, ts)` 选好档再算钱；
+`compute_cost` 拿到的已经是选好档的价格。带分档规则的价目表必须写 `tier_version`，
+它会拼进 `price_version`（`2026-12-24+tier.1`），否则历史账无法复现。
+
+缓存写入按 TTL 拆两档（Kimi / Anthropic）：`cache_write_5m_tokens` 与
+`cache_write_1h_tokens` 分别按 `cached_write_5m` / `cached_write_1h` 计价，
+没拆的余量仍按 `cached_write` 算。
+
 厂商没回 usage 时按 §07 兜底：优先用 LiteLLM 的分词器，不可用则按
 "CJK 逐字 1 token、ASCII 每 4 字符 1 token" 粗估，并把来源标记为 `estimated`。
+
+对账：`reprice()` 按当前价目表重算一段时间的明细，结果**追加**进 `cost_snapshots`
+（只追加不 UPDATE），两份账并排看。
 """
 
 from __future__ import annotations
@@ -21,10 +33,12 @@ import sqlite3
 import threading
 from collections import deque
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -102,32 +116,222 @@ class Config(BaseModel):
     estimate: bool = True
 
 
+#: 分时档的兜底时区：容器里常没有 tzdata，取不到 IANA 时区就按固定 +08:00 判高峰。
+_PEAK_FALLBACK_OFFSET = timezone(timedelta(hours=8))
+#: 单价的字段名（基础档与长度档共用）：分时档乘倍、分档覆盖都只动这些字段。
+_RATE_KEYS = (
+    "input",
+    "output",
+    "cached_read",
+    "cached_write",
+    "cached_write_5m",
+    "cached_write_1h",
+)
+
+
+def _as_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_int(value: Any) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+@lru_cache(maxsize=8)
+def _load_zone(name: str) -> tzinfo:
+    """取 IANA 时区；系统没有 tzdata 时退回固定 +08:00（中国不实行夏令时）。"""
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return _PEAK_FALLBACK_OFFSET
+
+
+def _parse_clock(text: str) -> int | None:
+    """`"09:00"` → 540（当天第几分钟）；格式不对返回 None。"""
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})", text.strip())
+    if match is None:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if not (0 <= hour <= 24 and 0 <= minute < 60):
+        return None
+    return hour * 60 + minute
+
+
+@dataclass(frozen=True)
+class PeakRule:
+    """分时档：落在高峰时段内就把单价乘 `factor`。
+
+    时段按 `timezone` 的本地时间判，`windows` 是半开区间 `[起, 止)`；`weekdays`
+    用 ISO 编号（周一 1 … 周日 7）；`holidays` 是本地日期（`YYYY-MM-DD`），
+    节假日全天按闲时算。厂商的节假日表每年变，写在价目表里，改表就改规则版本。
+    """
+
+    factor: float = 1.0
+    timezone: str = "Asia/Shanghai"
+    windows: tuple[tuple[int, int], ...] = ()
+    weekdays: frozenset[int] = frozenset({1, 2, 3, 4, 5})
+    holidays: frozenset[str] = frozenset()
+
+    @classmethod
+    def from_mapping(cls, data: dict[str, Any]) -> PeakRule | None:
+        """解析 `peak:` 段；`factor <= 1` 或没有可用时段时返回 None（不参与计算）。"""
+        factor = _as_float(data.get("factor"), 1.0)
+        windows: list[tuple[int, int]] = []
+        for entry in data.get("windows") or ():
+            start_text, _, end_text = str(entry).partition("-")
+            start, end = _parse_clock(start_text), _parse_clock(end_text)
+            if start is not None and end is not None and start < end:
+                windows.append((start, end))
+        if factor <= 1.0 or not windows:
+            return None
+        weekdays = frozenset(
+            day
+            for day in (_as_int(value) for value in data.get("weekdays") or (1, 2, 3, 4, 5))
+            if day is not None
+        )
+        holidays = frozenset(str(day).strip() for day in data.get("holidays") or () if str(day).strip())
+        return cls(
+            factor=factor,
+            timezone=str(data.get("timezone") or "Asia/Shanghai"),
+            windows=tuple(windows),
+            weekdays=weekdays,
+            holidays=holidays,
+        )
+
+    def active(self, moment: datetime) -> bool:
+        """这个时刻是否落在高峰时段（本地时区、工作日、非节假日）。"""
+        local = moment.astimezone(_load_zone(self.timezone))
+        if local.date().isoformat() in self.holidays:
+            return False
+        if self.weekdays and local.isoweekday() not in self.weekdays:
+            return False
+        minutes = local.hour * 60 + local.minute
+        return any(start <= minutes < end for start, end in self.windows)
+
+
+@dataclass(frozen=True)
+class Tier:
+    """长度档：按这次调用的 input/output token 数选档，命中就用本条的单价。
+
+    条件是半开区间（`input_lt` 不含、`input_gte` 含），缺省字段表示不限。同一行
+    多条 `tiers` 按书写顺序取第一条命中的，所以更窄的档写在前面。`rates` 只覆盖
+    写出来的字段，没写的沿用基础档。
+    """
+
+    input_lt: int | None = None
+    input_gte: int | None = None
+    output_lt: int | None = None
+    output_gte: int | None = None
+    rates: dict[str, float] = field(default_factory=dict)
+
+    @classmethod
+    def from_mapping(cls, data: dict[str, Any]) -> Tier | None:
+        """解析一条 `tiers:` 条目；条件写在 `when:` 里，也接受平铺写法。"""
+        when = data.get("when")
+        when = when if isinstance(when, dict) else data
+        rates = {key: _as_float(data[key]) for key in _RATE_KEYS if key in data}
+        if not rates:
+            return None
+        return cls(
+            input_lt=_as_int(when.get("input_lt")),
+            input_gte=_as_int(when.get("input_gte")),
+            output_lt=_as_int(when.get("output_lt")),
+            output_gte=_as_int(when.get("output_gte")),
+            rates=rates,
+        )
+
+    def matches(self, usage: Usage) -> bool:
+        """这条档位是否覆盖本次用量（输出侧把推理 token 算进去，与计费口径一致）。"""
+        input_tokens = usage.input_tokens
+        output_tokens = usage.output_tokens + usage.reasoning_tokens
+        if self.input_lt is not None and input_tokens >= self.input_lt:
+            return False
+        if self.input_gte is not None and input_tokens < self.input_gte:
+            return False
+        if self.output_lt is not None and output_tokens >= self.output_lt:
+            return False
+        if self.output_gte is not None and output_tokens < self.output_gte:
+            return False
+        return True
+
+
 @dataclass(frozen=True)
 class Price:
-    """某个 `provider/model` 的价格（每 1M tokens，币种见价目表 / 配置的 currency）。"""
+    """某个 `provider/model` 的价格（每 1M tokens，币种见价目表 / 配置的 currency）。
+
+    基础字段是「没选档时」的单价；`tiers` 按长度选档、`peak` 按时段乘倍，都由
+    `resolve()` 落到具体一次调用上，`compute_cost` 只拿选好档的 `Price`。
+    """
 
     input: float = 0.0
     output: float = 0.0
     cached_read: float = 0.0
     cached_write: float = 0.0
+    #: 缓存写入按 TTL 分档时的单价（每 1M tokens）。都为 0 表示不分档：整笔按 cached_write。
+    cached_write_5m: float = 0.0
+    cached_write_1h: float = 0.0
     #: 价格出处（厂商定价页 / 「按某型号同价」等），只给人排查用，不参与计算。
     source: str = ""
+    #: 长度档：按书写顺序取第一条命中的；都不命中就用基础字段。
+    tiers: tuple[Tier, ...] = ()
+    #: 分时档：命中高峰时段时整行单价乘 factor。
+    peak: PeakRule | None = None
 
     @classmethod
     def from_mapping(cls, data: dict[str, Any]) -> Price:
-        def number(key: str) -> float:
-            try:
-                return float(data.get(key, 0.0))
-            except (TypeError, ValueError):
-                return 0.0
-
-        return cls(
-            input=number("input"),
-            output=number("output"),
-            cached_read=number("cached_read"),
-            cached_write=number("cached_write"),
-            source=str(data.get("source") or ""),
+        tiers = tuple(
+            tier
+            for tier in (
+                Tier.from_mapping(item)
+                for item in data.get("tiers") or ()
+                if isinstance(item, dict)
+            )
+            if tier is not None
         )
+        peak_data = data.get("peak")
+        return cls(
+            input=_as_float(data.get("input")),
+            output=_as_float(data.get("output")),
+            cached_read=_as_float(data.get("cached_read")),
+            cached_write=_as_float(data.get("cached_write")),
+            cached_write_5m=_as_float(data.get("cached_write_5m")),
+            cached_write_1h=_as_float(data.get("cached_write_1h")),
+            source=str(data.get("source") or ""),
+            tiers=tiers,
+            peak=PeakRule.from_mapping(peak_data) if isinstance(peak_data, dict) else None,
+        )
+
+    def resolve(self, usage: Usage | None = None, ts: datetime | None = None) -> Price:
+        """选出这次调用该用的单价：先按长度选档，再按时段乘倍。
+
+        `usage` 缺省（只查到型号、不知道用了多少）时用基础档；`ts` 缺省按当前
+        时间判时段。返回值里 `tiers` / `peak` 已清空，避免重复选档。
+        """
+        rates: dict[str, float] = {}
+        if usage is not None:
+            for tier in self.tiers:
+                if tier.matches(usage):
+                    rates = dict(tier.rates)
+                    break
+        if self.peak is not None:
+            moment = ts or datetime.now(UTC)
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=UTC)
+            if self.peak.active(moment):
+                base = {key: getattr(self, key) for key in _RATE_KEYS}
+                base.update(rates)
+                rates = {key: value * self.peak.factor for key, value in base.items()}
+        if not rates:
+            return replace(self, tiers=(), peak=None)
+        return replace(self, tiers=(), peak=None, **rates)
 
 
 @dataclass
@@ -148,6 +352,10 @@ def compute_cost(usage: Usage, price: Price | None) -> float | None:
 
     （输入 − 缓存命中）× 输入价 + 缓存命中 × 缓存读价 + 缓存写入 × 缓存写价 + 输出 × 输出价，
     推理 token 计入输出。缓存命中数被夹到输入以内，避免厂商数据不一致时算出负成本。
+
+    缓存写入按 TTL 分档时（Kimi / Anthropic 回报 5min / 1h 两档），两档各按自己的
+    单价算；没有分档价（`cached_write_5m`/`cached_write_1h` 都为 0）时整笔仍按
+    `cached_write`，所以没拆 TTL 的厂商口径不变。
     """
     if price is None:
         return None
@@ -156,9 +364,17 @@ def compute_cost(usage: Usage, price: Price | None) -> float | None:
     total = (
         (usage.input_tokens - cached) * price.input
         + cached * price.cached_read
-        + usage.cache_write_tokens * price.cached_write
         + output * price.output
     )
+    if price.cached_write_5m or price.cached_write_1h:
+        # 两档之和不超过总缓存写入数：多出来的（厂商口径不一致）按 cached_write 计。
+        five = min(usage.cache_write_5m_tokens, usage.cache_write_tokens)
+        hour = min(usage.cache_write_1h_tokens, usage.cache_write_tokens - five)
+        rest = usage.cache_write_tokens - five - hour
+        total += five * price.cached_write_5m + hour * price.cached_write_1h
+        total += rest * price.cached_write
+    else:
+        total += usage.cache_write_tokens * price.cached_write
     return total / 1_000_000
 
 
@@ -169,10 +385,28 @@ class PricingBook:
     models: dict[str, Price] = field(default_factory=dict)
     #: 内置价目表的版本（`YYYY-MM-DD`），写进 usage_events.price_version
     version: str = ""
+    #: 分档规则版本：价目表里有任何 `tiers:` / `peak:` 就必须写它，会拼进 price_version
+    tier_version: str = ""
     #: 内置价目表声明的币种；插件配置显式给了 currency 时以配置为准
     currency: str | None = None
     #: 美元等外币标价折算成本币的汇率（仅兜底外国模型时用）
     exchange_rates: dict[str, float] = field(default_factory=dict)
+
+    def combined_version(self) -> str:
+        """`version` + 分档规则版本 → 写进 `price_version` 的口径。
+
+        带 `tiers:` / `peak:` 的价目表必须同时写 `tier_version`：档位规则一改，
+        历史账里的钱就换了算法，只有把规则版本也编码进去才能复现当时的账。
+        """
+        if not self.tier_version:
+            return self.version
+        if not self.version:
+            return f"tier.{self.tier_version}"
+        return f"{self.version}+tier.{self.tier_version}"
+
+    def has_tier_rules(self) -> bool:
+        """价目表里有没有任何 `tiers:` / `peak:`（有就必须写 `tier_version`）。"""
+        return any(price.tiers or price.peak is not None for price in self.models.values())
 
 
 def default_pricing_book() -> Path | None:
@@ -204,6 +438,7 @@ def load_pricing(
     """
     merged: dict[str, dict[str, Any]] = {}
     version = ""
+    tier_version = ""
     book_currency: str | None = None
     exchange_rates: dict[str, float] = {}
 
@@ -217,6 +452,7 @@ def load_pricing(
     section = document.get("pricing_book") if isinstance(document, dict) else None
     if isinstance(section, dict):
         version = str(section.get("version") or "")
+        tier_version = str(section.get("tier_version") or "")
         currency_value = section.get("currency")
         if isinstance(currency_value, str) and currency_value.strip():
             book_currency = currency_value.strip().upper()
@@ -250,6 +486,7 @@ def load_pricing(
     return PricingBook(
         models={key: Price.from_mapping(value) for key, value in merged.items()},
         version=version,
+        tier_version=tier_version,
         currency=book_currency,
         exchange_rates=exchange_rates,
     )
@@ -443,9 +680,22 @@ class SqliteMeter:
         """记一条用量（request_id 幂等：重复记录直接忽略）。"""
         await self._write(record)
 
-    def price_for(self, provider: str, model: str) -> Price | None:
-        """按 `provider/model` 查价格；没有配置就是 None。"""
-        return self._pricing.get(f"{provider}/{model}")
+    def price_for(
+        self,
+        provider: str,
+        model: str,
+        usage: Usage | None = None,
+        ts: datetime | None = None,
+    ) -> Price | None:
+        """按 `provider/model` 查价格并选好档；没有配置就是 None。
+
+        `usage` 用来选长度档，`ts` 用来判分时档；两者缺省时给基础档（只问「这个型号
+        多少钱」，不落到具体一次调用）。`compute_cost` 拿到的永远是选好档的价格。
+        """
+        price = self._pricing.get(f"{provider}/{model}")
+        if price is None:
+            return None
+        return price.resolve(usage, ts)
 
     @property
     def currency(self) -> str:
@@ -460,7 +710,10 @@ class SqliteMeter:
     async def _write(self, record: UsageRecord) -> bool:
         cost = record.cost_usd
         if cost is None:
-            cost = compute_cost(record.usage, self.price_for(record.provider, record.model))
+            cost = compute_cost(
+                record.usage,
+                self.price_for(record.provider, record.model, record.usage, record.ts),
+            )
         # 有成本就带币种：账单不能只给一个数字，历史行（NULL）按当时的 USD 口径解释。
         currency = (record.cost_currency or self._currency) if cost is not None else None
         record = record.model_copy(
@@ -478,13 +731,15 @@ class SqliteMeter:
                     "INSERT OR IGNORE INTO usage_events ("
                     " request_id, ts, trace_id, conversation_id, task_id, node_id,"
                     " client, endpoint, alias, provider, model, input_tokens, output_tokens,"
-                    " reasoning_tokens, cached_tokens, cache_write_tokens, usage_source,"
+                    " reasoning_tokens, cached_tokens, cache_write_tokens,"
+                    " cache_write_5m_tokens, cache_write_1h_tokens, usage_source,"
                     " cost_usd, cost_currency, price_version, injected_memory_tokens,"
                     " injected_kb_tokens, ttft_ms, latency_ms, status, retries"
                     ") VALUES ("
                     " :request_id, :ts, :trace_id, :conversation_id, :task_id, :node_id,"
                     " :client, :endpoint, :alias, :provider, :model, :input_tokens, :output_tokens,"
-                    " :reasoning_tokens, :cached_tokens, :cache_write_tokens, :usage_source,"
+                    " :reasoning_tokens, :cached_tokens, :cache_write_tokens,"
+                    " :cache_write_5m_tokens, :cache_write_1h_tokens, :usage_source,"
                     " :cost_usd, :cost_currency, :price_version, :injected_memory_tokens,"
                     " :injected_kb_tokens, :ttft_ms, :latency_ms, :status, :retries"
                     ")",
@@ -518,6 +773,8 @@ class SqliteMeter:
             "reasoning_tokens": usage.reasoning_tokens,
             "cached_tokens": usage.cached_tokens,
             "cache_write_tokens": usage.cache_write_tokens,
+            "cache_write_5m_tokens": usage.cache_write_5m_tokens,
+            "cache_write_1h_tokens": usage.cache_write_1h_tokens,
             "usage_source": usage.source,
             "cost_usd": record.cost_usd,
             "cost_currency": record.cost_currency,
@@ -627,6 +884,163 @@ class SqliteMeter:
                 1 if row["status"] == "failed" else 0,
             ),
         )
+
+    # ---------- 对账 ----------
+
+    async def reprice(
+        self,
+        *,
+        since: Any = None,
+        until: Any = None,
+        dry_run: bool = False,
+        force: bool = False,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """按当前价目表重算历史明细，结果**追加**进 `cost_snapshots`（只追加不 UPDATE）。
+
+        `usage_events` 是当时的账：改价后不能回头改它，否则「当时花了多少」就查不出来。
+        这里按现在的价目表再算一遍，另存一份快照，两份并排看：差额就是价目表改动的
+        影响面。`dry_run` 只算不写；默认跳过已经存过同一价目表版本的明细（`force`
+        重算并覆盖同版本快照）。`limit` 限制本次处理条数，方便大库分批跑。
+
+        当前表里没配价的明细只计数、不落快照：否则「同一版本已算过」会挡住以后补价
+        后的重算（同版本只留一份快照）。补上价之后重跑就能把它们算进来。
+        """
+        start = parse_time(since)
+        end = parse_time(until, end=True)
+        clauses: list[str] = []
+        params: list[Any] = []
+        if start is not None:
+            clauses.append("e.ts >= ?")
+            params.append(_iso(start))
+        if end is not None:
+            clauses.append("e.ts <= ?")
+            params.append(_iso(end))
+        if not force and not dry_run:
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM cost_snapshots s"
+                " WHERE s.request_id = e.request_id AND s.price_version = ?)"
+            )
+            params.append(self._price_version)
+        sql = (
+            "SELECT e.request_id, e.ts, e.provider, e.model, e.input_tokens, e.output_tokens,"
+            " e.reasoning_tokens, e.cached_tokens, e.cache_write_tokens,"
+            " e.cache_write_5m_tokens, e.cache_write_1h_tokens, e.cost_usd, e.price_version"
+            " FROM usage_events e"
+        )
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY e.ts ASC"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        rows = [dict(row) for row in self._conn.execute(sql, params)]
+
+        snapshots: list[dict[str, Any]] = []
+        unpriced = 0
+        changed = 0
+        cost_before = 0.0
+        cost_after = 0.0
+        created_at = _iso(datetime.now(UTC))
+        stats: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            usage = Usage(
+                input_tokens=row["input_tokens"] or 0,
+                output_tokens=row["output_tokens"] or 0,
+                reasoning_tokens=row["reasoning_tokens"] or 0,
+                cached_tokens=row["cached_tokens"] or 0,
+                cache_write_tokens=row["cache_write_tokens"] or 0,
+                cache_write_5m_tokens=row["cache_write_5m_tokens"] or 0,
+                cache_write_1h_tokens=row["cache_write_1h_tokens"] or 0,
+            )
+            moment = parse_time(row["ts"]) or datetime.now(UTC)
+            price = self.price_for(row["provider"], row["model"], usage, moment)
+            cost = compute_cost(usage, price)
+            before = row["cost_usd"]
+            if before is not None:
+                cost_before += float(before)
+            if cost is None:
+                # 没配价的行不落快照：否则「同一版本已经算过」会挡住以后补价后的重算
+                # （同版本只留一份快照）。这类行每次 reprice 都会重新尝试，补上价就自动算进来。
+                unpriced += 1
+            else:
+                cost_after += cost
+                if before is None or abs(cost - float(before)) > 1e-12:
+                    changed += 1
+                snapshots.append(
+                    {
+                        "request_id": row["request_id"],
+                        "price_version": self._price_version,
+                        "cost_usd": cost,
+                        "cost_currency": self._currency,
+                        "created_at": created_at,
+                    }
+                )
+            # 按「原来的价目表版本」分组统计，一眼看出是哪次改价造成的差额。
+            bucket = stats.setdefault(
+                str(row["price_version"] or "unknown"),
+                {"requests": 0, "cost_before": 0.0, "cost_after": 0.0, "unpriced": 0},
+            )
+            bucket["requests"] += 1
+            bucket["cost_before"] += float(before or 0.0)
+            bucket["cost_after"] += float(cost or 0.0)
+            if cost is None:
+                bucket["unpriced"] += 1
+        written = 0
+        if not dry_run and snapshots:
+            async with self._lock:
+                with self._conn:
+                    for item in snapshots:
+                        if force:
+                            self._conn.execute(
+                                "DELETE FROM cost_snapshots"
+                                " WHERE request_id = ? AND price_version = ?",
+                                (item["request_id"], item["price_version"]),
+                            )
+                        cursor = self._conn.execute(
+                            "INSERT OR IGNORE INTO cost_snapshots ("
+                            " request_id, price_version, cost_usd, cost_currency, created_at"
+                            ") VALUES (:request_id, :price_version, :cost_usd,"
+                            " :cost_currency, :created_at)",
+                            item,
+                        )
+                        written += cursor.rowcount
+        return {
+            "price_version": self._price_version,
+            "currency": self._currency,
+            "since": since,
+            "until": until,
+            "dry_run": dry_run,
+            "scanned": len(rows),
+            "written": written,
+            "unpriced_requests": unpriced,
+            "changed": changed,
+            "cost_before": cost_before,
+            "cost_after": cost_after,
+            "delta": cost_after - cost_before,
+            "groups": stats,
+            # 明细一直带上：CLI 只打印摘要，需要逐条核对的人拿 JSON 也能看到。
+            "snapshots": snapshots,
+        }
+
+    async def snapshots(self, **filters: Any) -> list[dict[str, Any]]:
+        """读对账快照（新→旧），可与 usage_events 按 request_id 并排比对。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        for column in ("request_id", "price_version"):
+            value = filters.get(column)
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        sql = "SELECT * FROM cost_snapshots"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at DESC, id DESC"
+        limit = filters.get("limit")
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        return [dict(row) for row in self._conn.execute(sql, params)]
 
     # ---------- 查询 ----------
 
@@ -770,10 +1184,16 @@ class Plugin(PluginBase):
         )
         # 版本号：插件配置显式写了就用它（运维对账口径），否则用内置价目表的 version。
         # 币种同理：配置优先，其次价目表声明的币种，最后兜底 CNY。
+        version = cfg.price_version or book.combined_version()
+        if book.has_tier_rules() and not book.tier_version and not cfg.price_version:
+            # 有档位规则却没写规则版本：历史账只能「大概是那天算的」，明确喊一声。
+            ctx.logger.warning(
+                "价目表带 tiers/peak 但没写 tier_version：price_version 无法区分档位规则版本"
+            )
         self._meter = SqliteMeter(
             conn,
             book.models,
-            cfg.price_version or book.version or "unknown",
+            version or "unknown",
             currency=cfg.currency or book.currency or "CNY",
             estimate=cfg.estimate,
             publish=ctx.events.publish,
@@ -802,12 +1222,17 @@ class Plugin(PluginBase):
         if self._needs_estimate(resp):
             usage = await self._estimate(req, resp)
         deployment = req.deployment
+        # 一次调用只取一个时间点：算钱（分时档）与落库用同一个 ts，对账才不会有边界差。
+        moment = datetime.now(UTC)
         # 把成本写回响应：api.v1 落库的 usage_json 与 turn 卡片上的费用都读它。
         # （meter 的 cost 列保留同名，币种由 pricing.currency 决定。）
         if usage.cost_usd is None:
+            # 选档要用这次调用的 usage（长度档）与时间（分时档），与落库口径一致。
             price = meter.price_for(
                 resp.provider or (deployment.provider if deployment else "unknown"),
                 resp.model or (deployment.model if deployment else "unknown"),
+                usage,
+                moment,
             )
             if price is not None:
                 target = resp.usage if usage is resp.usage else usage
@@ -817,7 +1242,7 @@ class Plugin(PluginBase):
                 target.price_version = getattr(meter, "price_version", None)
         record = UsageRecord(
             request_id=request_id,
-            ts=datetime.now(UTC),
+            ts=moment,
             trace_id=req.trace_id,
             conversation_id=req.conversation_id or context.get("conversation_id"),
             task_id=_as_str(req.metadata.get("task_id")),

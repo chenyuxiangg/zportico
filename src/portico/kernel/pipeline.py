@@ -15,6 +15,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from .compaction import COMPACTOR_CAPABILITY, CompactionResult, CompactionTrigger
@@ -337,6 +338,8 @@ def _merge_usage(total: Usage, delta: Usage) -> Usage:
         reasoning_tokens=total.reasoning_tokens + delta.reasoning_tokens,
         cached_tokens=total.cached_tokens + delta.cached_tokens,
         cache_write_tokens=total.cache_write_tokens + delta.cache_write_tokens,
+        cache_write_5m_tokens=total.cache_write_5m_tokens + delta.cache_write_5m_tokens,
+        cache_write_1h_tokens=total.cache_write_1h_tokens + delta.cache_write_1h_tokens,
         source=delta.source or total.source,
         cost_usd=(
             (total.cost_usd or 0.0) + (delta.cost_usd or 0.0)
@@ -533,18 +536,31 @@ class ChatPipeline:
         price = None
         price_for = getattr(meter, "price_for", None)
         if callable(price_for):
-            price = price_for(deployment.provider, deployment.model)
+            # 选档要这次调用的用量（长度档）与时间（分时档）；2 参数的第三方 meter 也能用。
+            try:
+                price = price_for(deployment.provider, deployment.model, usage, datetime.now(UTC))
+            except TypeError:
+                price = price_for(deployment.provider, deployment.model)
         if price is None:
             return None, currency
         cached = min(usage.cached_tokens, usage.input_tokens)
-        # 口径与 meter.sqlite 的 compute_cost 一致：推理 token 计入输出。
+        # 口径与 meter.sqlite 的 compute_cost 一致：推理 token 计入输出；
+        # 缓存写入按 TTL 分档时各按自己的价算，没分档的余量仍走 cached_write。
         cost = (
             (usage.input_tokens - cached) * price.input
             + cached * price.cached_read
-            + usage.cache_write_tokens * price.cached_write
             + (usage.output_tokens + usage.reasoning_tokens) * price.output
-        ) / 1_000_000
-        return cost, currency
+        )
+        write_5m = float(getattr(price, "cached_write_5m", 0.0) or 0.0)
+        write_1h = float(getattr(price, "cached_write_1h", 0.0) or 0.0)
+        if write_5m or write_1h:
+            five = min(usage.cache_write_5m_tokens, usage.cache_write_tokens)
+            hour = min(usage.cache_write_1h_tokens, usage.cache_write_tokens - five)
+            rest = usage.cache_write_tokens - five - hour
+            cost += five * write_5m + hour * write_1h + rest * price.cached_write
+        else:
+            cost += usage.cache_write_tokens * price.cached_write
+        return cost / 1_000_000, currency
 
     def _money(self, value: float, currency: str) -> str:
         symbol = self._CURRENCY_SYMBOLS.get((currency or "CNY").upper(), "")

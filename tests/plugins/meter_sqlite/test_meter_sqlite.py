@@ -66,7 +66,13 @@ def _book_version() -> str:
 
     path = Path(__file__).resolve().parents[3] / "src" / "portico" / "kernel" / "pricing_book.yaml"
     document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    return str((document.get("pricing_book") or {}).get("version") or "")
+    book = document.get("pricing_book") or {}
+    version = str(book.get("version") or "")
+    # 价目表里有 tiers/peak 时，price_version 会把分档规则版本也编码进去。
+    tier_version = str(book.get("tier_version") or "")
+    if not tier_version:
+        return version
+    return f"{version}+tier.{tier_version}" if version else f"tier.{tier_version}"
 
 
 @pytest.fixture
@@ -705,7 +711,9 @@ def test_pricing_merges_by_field_across_three_layers(tmp_path):
     assert price.output == pytest.approx(99.0)  # budgets.yaml 覆盖
     assert price.cached_read == pytest.approx(7.0)  # 插件配置覆盖
     assert price.source  # 出处留在表里，排查时能看出依据
-    assert book.version == _book_version()
+    assert book.version == "2026-12-24"
+    assert book.combined_version() == _book_version()  # 分档规则版本拼进 price_version
+    assert book.tier_version  # 带 tiers/peak 的价目表必须写规则版本
     assert book.currency == "CNY"
     assert book.exchange_rates["USD"] == pytest.approx(7.15)
 
@@ -736,11 +744,18 @@ def test_migration_upgrades_a_legacy_database(tmp_path):
 
         done = migrate(conn, "meter.sqlite", PLUGIN_DIR / "migrations")
         assert "002_cost_currency" in done
+        assert "003_tiers_and_ttl" in done
         row = dict(conn.execute("SELECT * FROM usage_events").fetchone())
         assert row["cost_usd"] == pytest.approx(0.5)
         # 历史行没有币种：保持 NULL（当时口径），不猜也不改
         assert row["cost_currency"] is None
+        # 历史行没拆 TTL：两列保持 NULL，成本仍按 cache_write_tokens 整笔算
+        assert row["cache_write_5m_tokens"] is None
+        assert row["cache_write_1h_tokens"] is None
         columns = {r["name"] for r in conn.execute("PRAGMA table_info(usage_daily)")}
         assert {"cost_currency", "unpriced_requests"} <= columns
+        # 对账快照表跟着建好，reprice 才有地方落
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "cost_snapshots" in tables
     finally:
         conn.close()
