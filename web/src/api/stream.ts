@@ -5,6 +5,8 @@
  * 断线后带 Last-Event-ID 与 resume 请求体重连一次。
  */
 
+import { CHAT_PROTOCOL } from '../lib/protocol'
+import { APP_VERSION } from '../lib/version'
 import { ApiError, readErrorBody } from './client'
 import { SSEParser, type SSEFrame } from './sse'
 import type { ChatStreamRequest } from './types'
@@ -40,10 +42,17 @@ async function streamOnce(opts: StreamChatOptions): Promise<StreamChatResult> {
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   if (opts.cursor.lastEventId) headers['last-event-id'] = opts.cursor.lastEventId
 
+  // 带上页面构建号与对话协议版本：网关用它把「旧页面」与「坏请求」分开
+  // （见 web/src/lib/protocol.ts）。body 里已有的值以本次为准——重连也是同一代页面。
+  const payload: ChatStreamRequest = {
+    ...opts.body,
+    client_build: APP_VERSION,
+    client_protocol: CHAT_PROTOCOL,
+  }
   const res = await fetch('/api/v1/chat/stream', {
     method: 'POST',
     headers,
-    body: JSON.stringify(opts.body),
+    body: JSON.stringify(payload),
     signal: opts.signal,
   })
 
@@ -55,6 +64,7 @@ async function streamOnce(opts: StreamChatOptions): Promise<StreamChatResult> {
       requestId: detail?.request_id,
       status: res.status,
       retryable: res.status >= 500 || res.status === 429,
+      details: detail?.details,
     })
   }
   if (!res.body) {
@@ -107,6 +117,10 @@ export async function streamChatWithResume(opts: StreamChatOptions): Promise<Str
     return await streamOnce(opts)
   } catch (err) {
     if (opts.signal.aborted || isAbortError(err)) throw err
+    // 网关明确拒绝（4xx：页面太旧、参数非法、没权限…）时重发只会再被拒一次，
+    // 还会在服务端留下两条一模一样的失败记录——线上就出现过同秒两条 400。
+    // 只有网络中断（非 ApiError）与 5xx/429 才值得带 resume 续传。
+    if (err instanceof ApiError && !err.retryable) throw err
     const body: ChatStreamRequest = {
       ...opts.body,
       resume: true,

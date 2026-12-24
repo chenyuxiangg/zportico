@@ -100,6 +100,19 @@ class StreamExpired(GatewayError):
     status = 409
 
 
+class ClientOutdated(GatewayError):
+    """客户端构建太旧：刷新页面就能解决，不是用户的请求写错了。
+
+    与 `InvalidRequest` 分开，是因为两者的「下一步动作」完全不同：
+    参数错要用户改输入，而旧页面只需要刷新。前端按 `code` 给出「刷新页面」按钮，
+    并且不对它做自动续传（重发同一份旧请求只会再被拒一次）。
+    """
+
+    code = "client_outdated"
+    status = 409
+    retryable = False
+
+
 class RateLimited(GatewayError):
     code = "rate_limited"
     status = 429

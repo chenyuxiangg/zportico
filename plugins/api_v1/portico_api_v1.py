@@ -73,6 +73,7 @@ from portico.kernel.auth import (
 )
 from portico.kernel.errors import (
     AuthError,
+    ClientOutdated,
     Conflict,
     GatewayError,
     InvalidRequest,
@@ -90,6 +91,7 @@ from portico.kernel.prompt import (
     build_prompt_plan,
     resolve_approval_mode,
 )
+from portico.kernel.protocol import CHAT_PROTOCOL, MIN_CHAT_PROTOCOL
 from portico.kernel.sandbox_policy import (
     EXTRA_ROOT_FIELDS,
     PROJECT_POLICY_FIELDS,
@@ -1155,6 +1157,33 @@ class ChatRequest(BaseModel):
     tool_decisions: dict[str, str] = Field(default_factory=dict)
     #: 请求级配置与凭证（见 RequestOverrides）。
     overrides: RequestOverrides | None = None
+    #: 前端构建号（`web/src/lib/version.ts` 的 APP_VERSION）与对话协议版本
+    #: （`web/src/lib/protocol.ts` 的 CHAT_PROTOCOL）。只用于把「旧页面」认出来并
+    #: 回一句能照做的提示，不参与鉴权与路由；缺省表示客户端没上报，按兼容处理。
+    client_build: str | None = Field(default=None, max_length=64)
+    client_protocol: int | None = Field(default=None, ge=0)
+
+
+def _client_outdated(body: ChatRequest, reason: str) -> ClientOutdated:
+    """旧页面被协议挡下：文案要能让用户照做（刷新页面），而不是让用户猜。"""
+    LOGGER.info(
+        "旧版客户端被拒：build=%s protocol=%s（服务端 %s / 协议 %s）",
+        body.client_build,
+        body.client_protocol,
+        __version__,
+        CHAT_PROTOCOL,
+    )
+    return ClientOutdated(
+        f"{reason}。请强制刷新页面（桌面按 Cmd/Ctrl+Shift+R，手机下拉刷新）后重新发送；"
+        "这条消息没有发出去，刷新后重发即可。",
+        details={
+            "client_build": body.client_build,
+            "client_protocol": body.client_protocol,
+            "server_version": __version__,
+            "current_chat_protocol": CHAT_PROTOCOL,
+            "min_chat_protocol": MIN_CHAT_PROTOCOL,
+        },
+    )
 
 
 class ApprovalRequest(BaseModel):
@@ -1607,6 +1636,8 @@ class HealthOut(BaseModel):
     status: str
     version: str
     plugins: PluginCounts
+    #: 当前对话协议版本：排障时对一眼「页面 vs 网关」是不是同一代协议。
+    chat_protocol: int = CHAT_PROTOCOL
 
 
 class ModelsOut(BaseModel):
@@ -3076,6 +3107,7 @@ class Plugin(PluginBase):
             return HealthOut(
                 status="ok",
                 version=__version__,
+                chat_protocol=CHAT_PROTOCOL,
                 plugins=PluginCounts(
                     active=sum(1 for i in infos if i["state"] == "active"),
                     failed=sum(1 for i in infos if i["state"] == "failed"),
@@ -5852,10 +5884,18 @@ class Plugin(PluginBase):
 
         # 工具集由服务端按步骤捕获（DSH 的 ToolStep）：客户端再声明一遍只会造出
         # 第二个真相来源——线上「提示词宣传 39 个工具、请求 0 个」就是这么来的。
-        # 传了直接 400：老客户端显式报错，而不是静默被忽略。
+        # 传了直接拒绝（0.1.93 起），但**不按参数错误报**：带 tools 的只有内存里
+        # 跑着旧构建的页面，用户能做的只有刷新。线上真实案例见
+        # docs 与 src/portico/kernel/protocol.py 的说明。
         if "tools" in body.model_fields_set:
-            raise InvalidRequest(
-                "工具集由服务端按步骤捕获，请求体不再接受 tools；请去掉该字段"
+            raise _client_outdated(body, "这个页面还在发送已废弃的 tools 字段（0.1.92 及更早的前端）")
+        # 协议版本握手：新客户端会带上 client_protocol；低于下限说明页面太旧，
+        # 同样给可照做的提示。没上报的客户端（命令行、旧但兼容）按兼容处理。
+        if body.client_protocol is not None and body.client_protocol < MIN_CHAT_PROTOCOL:
+            raise _client_outdated(
+                body,
+                f"这个页面的对话协议版本是 {body.client_protocol}，"
+                f"低于服务端要求的 {MIN_CHAT_PROTOCOL}",
             )
 
         # 带请求级配置与凭证的请求等于「用某把钥匙调某个部署」，跟写设置一样只允许本机界面发起：

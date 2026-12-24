@@ -316,7 +316,12 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
    某一轮手里的领取**落定**而不是放回（`settle_all_claimed`，DSH：清空队列的取消会落定领取），
    并在承载轮次的任务结束前不再领新的插话、放回一律改成落定——否则取消后的「放回」会把用户
    明确不要的输入塞回队首。意图随被取消的任务结束而清掉，不影响之后的正常放回。
-6. **`body.tools` 传了就 400**（含空数组）：前端已不再发送，`/inbox/claim` 已移除。
+6. **`body.tools` 传了就拒**（含空数组）：前端已不再发送，`/inbox/claim` 已移除。
+   补充（2026-12-24）：拒绝的形状改成 `409 client_outdated` + 「请刷新页面」文案——
+   线上唯一会带 `tools` 的，是内存里跑着旧构建、一直没刷新的标签页（案例
+   `sess_c54b91c2b82a4bad`），按参数错误回 400 用户没法照做。协议版本见
+   `src/portico/kernel/protocol.py` 与 `web/src/lib/protocol.ts`（两边由
+   `tests/kernel/test_client_protocol.py` 钉住），前端也不再对 4xx 自动续传。
 7. **同步通道**新增 `agent/inbox/*` 六种事件（`SYNC_DEFAULT_TYPES` + `SYNC_RAW_TYPES` +
    前端 `syncFold.ts` 的 `REFRESH_ONLY`）。
 
