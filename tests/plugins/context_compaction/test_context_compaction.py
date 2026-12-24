@@ -25,7 +25,15 @@ from portico.kernel.compaction import (
 from portico.kernel.errors import UpstreamError
 from portico.kernel.harness import PluginHarness
 from portico.kernel.plugins import PluginState
-from portico.kernel.types import ContentPart, Deployment, Item, ModelCaps
+from portico.kernel.prompt import build_behavior_block
+from portico.kernel.types import (
+    ContentPart,
+    Deployment,
+    Item,
+    ModelCaps,
+    SystemBlock,
+    ToolDef,
+)
 
 PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins" / "context_compaction"
 PRUNER_DIR = Path(__file__).resolve().parents[3] / "plugins" / "tool_result_pruner"
@@ -1017,5 +1025,80 @@ async def test_recompact_ratio_is_configurable(tmp_path):
             reuse, deployment=deployment, trigger="pressure", previous=first
         )
         assert second.compacted
+    finally:
+        await harness.stop()
+
+
+async def test_summary_request_advertises_no_tools(tmp_path):
+    """摘要轮 tools=[]：宣传工具的块必须一起去掉，散文块也不例外。
+
+    以前只摘 `tool:*` 块，行为准则与技能目录照旧留着——那一轮模型被教着去调
+    并不存在的工具，正是「提示词与请求工具同源」要防的形态。
+    """
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = """## Primary Request and Intent
+- Add turn jump navigation to the chat UI, following DSH.
+## Key Technical Concepts
+- React, MessageList, DSH turn outline.
+## Files and Code
+- web/src/features/chat/MessageList.tsx
+## Errors and Fixes
+- (none)
+## Pending Jobs
+- Implement the turn outline.
+## Current Work
+- Read the existing chat UI and DSH behavior.
+## Next Step
+- Add the turn navigation component.
+## Critical Context
+- User asked to reference DSH."""
+        items = [_msg("user", "给对话界面加轮次跳转，参考 DSH")] + [
+            _msg("assistant", "中间工具输出" * 80) for _ in range(20)
+        ]
+        behavior = build_behavior_block(["todo_write", "create_goal"])
+        req = make_request(
+            items=items,
+            model="small",
+            system_blocks=[
+                SystemBlock(
+                    name="skills",
+                    order=50,
+                    text="以下技能可用（按需用 skill 工具加载正文）",
+                    advertises=["skill"],
+                ),
+                behavior,
+                SystemBlock(
+                    name="task:planning",
+                    order=600,
+                    text="## Task planning\n用 todo_write 拆任务树",
+                    advertises=["todo_write"],
+                ),
+                SystemBlock(name="tool:bash", order=1000, text="## bash"),
+                SystemBlock(name="runtime:context", order=9000, text="工作区：/tmp/demo"),
+            ],
+            tools=[ToolDef(name="bash"), ToolDef(name="todo_write")],
+        )
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.summary_text
+
+        summary_req = harness.fake_llm.requests[-1]
+        assert summary_req.tools == []
+        names = {block.name for block in summary_req.system_blocks}
+        assert "tool:bash" not in names
+        assert "task:planning" not in names
+        assert "skills" not in names
+        # 与工具无关的块照旧保留
+        assert "runtime:context" in names
+        summary_behavior = next(
+            block for block in summary_req.system_blocks if block.name == "agent:behavior"
+        )
+        assert "todo_write" not in summary_behavior.text
+        assert "create_goal" not in summary_behavior.text
+        assert summary_behavior.advertises == []
     finally:
         await harness.stop()

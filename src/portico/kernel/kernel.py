@@ -127,7 +127,10 @@ class Kernel:
         registry.section(
             name="agent:behavior",
             order=ORDER_BEHAVIOR,
-            text=build_behavior_block().text,
+            # 行为准则按这一轮真的给出去的工具拼句子；ctx 里没有 tools（调用方没传）
+            # 时退化成「全部保留 + 不声明 advertises」，不会误触发一致性闸门。
+            text=lambda ctx: build_behavior_block(tools=ctx.get("tools")).text,
+            advertises=lambda ctx: build_behavior_block(tools=ctx.get("tools")).advertises,
             source="portico.prompt",
         )
         registry.section(

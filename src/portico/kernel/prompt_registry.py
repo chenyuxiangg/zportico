@@ -25,6 +25,8 @@ class Section:
     text: str | Callable[[dict[str, Any]], str]
     complete: bool = False
     source: str | None = None
+    #: 这块散文点名宣传的工具名（可随 ctx 变化）；闸门据此判「宣传了但请求里没有」。
+    advertises: list[str] | Callable[[dict[str, Any]], list[str]] | None = None
 
 
 @dataclass
@@ -50,11 +52,17 @@ class SystemPromptRegistry:
         text: str | Callable[[dict[str, Any]], str],
         complete: bool = False,
         source: str | None = None,
+        advertises: list[str] | Callable[[dict[str, Any]], list[str]] | None = None,
     ) -> None:
         if name in self._sections:
             raise ValueError(f"prompt section {name!r} already registered")
         self._sections[name] = Section(
-            name=name, order=order, text=text, complete=complete, source=source
+            name=name,
+            order=order,
+            text=text,
+            complete=complete,
+            source=source,
+            advertises=advertises,
         )
 
     def drop_source(self, source: str) -> list[str]:
@@ -122,12 +130,16 @@ class SystemPromptRegistry:
             raw = section.text(ctx) if callable(section.text) else section.text
             rendered = self._render(raw, variables)
             if rendered.strip():
+                advertised = section.advertises
+                if callable(advertised):
+                    advertised = advertised(ctx)
                 blocks.append(
                     SystemBlock(
                         name=section.name,
                         order=section.order,
                         text=rendered,
                         source=section.source,
+                        advertises=list(advertised or []),
                     )
                 )
         # 工具 guidance 以 ToolDef.description 为准；只有第三方（如 MCP）

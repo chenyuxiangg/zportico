@@ -5712,6 +5712,10 @@ class Plugin(PluginBase):
                         "provider": None,
                         "model": model,
                         "workspace": session.get("workspace"),
+                        # 注册表里的散文块（行为准则）要按这一轮真的给出去的工具拼句子。
+                        # 传 None（工具集为空）时退化成「全部保留、不声明」，与
+                        # `build_prompt_plan(tools=tool_names or None)` 的口径保持一致。
+                        "tools": tool_names or None,
                     },
                 )
                 # 注册表只管它自己注册的 section；`build_prompt_plan` 生成的 per-tool

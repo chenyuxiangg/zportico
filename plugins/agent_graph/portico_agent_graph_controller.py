@@ -667,7 +667,12 @@ class GraphController:
         if registry is not None:
             assembly = registry.assemble(
                 tools=node_tools,
-                context={"workspace": workspace, "model": node.model},
+                context={
+                    "workspace": workspace,
+                    "model": node.model,
+                    # 与 build_prompt_plan 同一口径：空工具集传 None，散文块保守保留。
+                    "tools": [tool.name for tool in node_tools] or None,
+                },
             )
             base_blocks = assembly.sections
             node_tools = assembly.tools
