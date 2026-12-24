@@ -1312,6 +1312,44 @@ class SessionStore:
             for row in rows
         ]
 
+    def tool_output(self, session_id: str, call_id: str) -> dict[str, Any] | None:
+        """按工具调用 id 取回原始结果正文（压缩句柄的还原入口）。
+
+        压缩把结果正文换成句柄后，模型需要时可以用 `recall` 把原文取回来；
+        原文一直在 `messages` 里（`function_call_output` 全量落库），这里只做
+        一次按会话的 LIKE 预筛 + 精确比对，不做全表扫描。
+        """
+        rows = self._conn.execute(
+            "SELECT id, seq, content_json, meta_json, created_at FROM messages "
+            "WHERE session_id = ? AND item_type = 'function_call_output' "
+            "AND meta_json LIKE ? ORDER BY seq DESC LIMIT 50",
+            (session_id, f"%{call_id}%"),
+        ).fetchall()
+        for row in rows:
+            try:
+                meta = json.loads(row["meta_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if str(meta.get("call_id") or "") != call_id:
+                continue
+            try:
+                content = json.loads(row["content_json"] or "[]")
+            except (TypeError, json.JSONDecodeError):
+                content = []
+            text = "\n".join(
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") in (None, "text")
+            )
+            return {
+                "call_id": call_id,
+                "text": text,
+                "message_id": row["id"],
+                "seq": int(row["seq"]),
+                "created_at": row["created_at"],
+            }
+        return None
+
     def get_compaction(self, session_id: str) -> dict[str, Any] | None:
         row = self._conn.execute(
             "SELECT compacted_through_seq, compacted_summary FROM sessions WHERE id = ?",

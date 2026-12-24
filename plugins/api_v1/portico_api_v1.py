@@ -2094,6 +2094,27 @@ class SessionRunner:
             self._tasks.pop(session_id, None)
 
 
+class SessionHistoryService:
+    """只读的会话历史能力：给 `recall` 工具把压缩句柄还原成原文。
+
+    句柄（路径 + 行区间 + CRC + call_id）只是地址；正文一直在 `messages` 里。
+    这里只暴露「按 call_id 取回原始工具结果」一个动作，不开放任意历史查询，
+    避免工具层把整段会话读回上下文（那等于绕开压缩）。
+    """
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+
+    def tool_output(self, session_id: str, call_id: str) -> dict[str, Any] | None:
+        if not session_id or not call_id:
+            return None
+        try:
+            return self._store.tool_output(session_id, call_id)
+        except Exception:  # noqa: BLE001 - 读历史失败不该打断工具调用
+            LOGGER.warning("读取原始工具结果失败：%s/%s", session_id, call_id, exc_info=True)
+            return None
+
+
 class SessionInboxService:
     """收件箱能力：管线在步骤边界来取「插话」（对齐 DSH 的 next-step 队列）。
 
@@ -2321,6 +2342,10 @@ class Plugin(PluginBase):
         )
         # 收件箱：正在生成时排队的消息 + step 边界的插话
         ctx.capabilities.provide("session_inbox", SessionInboxService(self), priority=50)
+        # 压缩句柄的还原入口：tools.recall 按 call_id 取回原始工具结果
+        ctx.capabilities.provide(
+            "session_history", SessionHistoryService(self._store), priority=50
+        )
         # 单轮预算：掉线后自动收紧（0 = 用户不额外限制）
         ctx.capabilities.provide("turn_budget", DetachedBudget(self), priority=50)
         # agent 侧发布工具（需要人工审批）：让自开发流程能自己走到 push + tag。

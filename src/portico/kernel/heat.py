@@ -603,7 +603,10 @@ def render_handles(handles: list[dict[str, Any]]) -> str:
     """句柄段：给模型看的「这些内容不在上下文里，但在哪儿、怎么取」。"""
     if not handles:
         return ""
-    lines = ["## 已淘汰的素材（需要时按路径重新读取，行区间与校验值可用于确认没变）"]
+    lines = [
+        "## 已淘汰的素材（需要时用 recall 按原调用取回，或用 read 重读路径；"
+        "文件可能已变，行区间与 crc 可用于核对）"
+    ]
     for handle in handles:
         path = handle.get("path") or "?"
         lines_of = handle.get("lines") or [None, None]
@@ -613,7 +616,7 @@ def render_handles(handles: list[dict[str, Any]]) -> str:
             span = "整文件"
         lines.append(
             f"- {path} {span} · crc {handle.get('crc')} · {handle.get('chars')}B"
-            f"（原调用 {handle.get('call_id')}）"
+            f" · 原调用 {handle.get('call_id')}（recall(call_id=…) 可原样取回）"
         )
     return "\n".join(lines)
 
