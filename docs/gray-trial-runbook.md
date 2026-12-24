@@ -69,6 +69,8 @@ ls /opt/zportico-trial/workspaces    # 试用工作区（自带 zportico 克隆�
 systemctl stop zportico-trial
 mv /opt/zportico-trial/data /opt/zportico-trial/data-backup-$(date +%Y%m%d)
 install -d -o portico -g portico /opt/zportico-trial/data
+# 关键：secrets.yaml 在 data 目录里，重置后必须重新放回去，否则所有厂商都会被跳过
+install -m 600 -o portico -g portico /opt/zportico/data/secrets.yaml /opt/zportico-trial/data/secrets.yaml
 systemctl start zportico-trial
 ```
 
