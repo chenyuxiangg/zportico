@@ -96,7 +96,7 @@ plugins:
 agent:
   # 没有轮次硬上限；用单轮预算兜底
   max_turn_input_tokens: 2000000 # 单轮输入 token 预算；0 = 不限制
-  max_turn_cost: 2.0             # 单轮费用预算（币种见计量配置）；0 = 不限制
+  max_turn_cost: 2.0             # 单轮费用预算（元；币种跟价目表 currency）；0 = 不限制
 ```
 
 检查点在一轮「模型 + 工具」都结束之后，所以已经做完的改动不会白费。
@@ -129,18 +129,28 @@ goal 通过 `create_goal` 创建（只允许在用户直接发起的轮次里）
 
 ## 4. 定价与币种：让界面显示 ¥
 
-> 价目表的来源、公式、缺价兜底与改价规则见 `docs/usage-cost-plan.md`（方案稿）。
-> 本节只说明**怎么配置**。
+> 价目表的来源、公式、缺价兜底与改价规则见 `docs/usage-cost-plan.md`。
 
-`plugins.meter.sqlite.config`：
+**开箱即用**：内置价目表 `src/portico/kernel/pricing_book.yaml` 已经按国内厂商的
+人民币挂牌价配好（版本 `2026-12-23`），随 wheel 一起发布；不写任何配置也能算出
+`¥` 账单。三层覆盖，后层按字段合并、只改你写的那几项：
+
+```
+src/portico/kernel/pricing_book.yaml   ← 内置（改价要发版）
+budgets.yaml 的 pricing: 段            ← 这份部署的调价
+plugins.meter.sqlite.config.pricing    ← 单点覆盖 / 试验
+```
+
+`plugins.meter.sqlite.config` 只需要写例外：
 
 ```yaml
 plugins:
   meter.sqlite:
     config:
-      currency: CNY          # 价格与 cost 字段的币种：USD / CNY
-      price_version: "2026-12-13"
-      pricing:
+      currency: CNY          # 价格与 cost 字段的币种：USD / CNY（默认跟价目表，CNY）
+      pricing_book: /opt/zportico/pricing.yaml   # 换一份价目表（离线/内网部署才需要）
+      price_version: "2026-12-23"                # 留空则用价目表的 version
+      pricing:                # 只写要改的字段，其余沿用下层
         volcengine/deepseek-v4-1-flash-261017:
           input: 2.0        # 元 / 1M tokens（高峰未命中）
           cached_read: 0.04 # 元 / 1M tokens（缓存命中）
@@ -148,10 +158,14 @@ plugins:
           output: 8.0       # 元 / 1M tokens
 ```
 
-- 价格表按 `provider/model` 匹配；没配的型号成本留空，界面显示 `—`，不会假装是 0。
+- 价格表按 `provider/model` 匹配；`zhipuai/*`（Coding Plan 订阅额度）按标价折算，
+  是「等价成本」不是实际扣费。
+- 没配价的型号成本留空（`NULL`），界面显示 `—`，不会假装是 0；官方标免费的型号
+  才是 `¥0.00`。`/api/v1/usage` 的 `totals.cost_usd` 在一条都没价时返回 `null`，
+  并给出 `unpriced_requests` 计数，用量页据此提示金额不完整。
 - 成本会写回响应的 usage，所以每轮卡片、会话用量页、`/api/v1/usage` 都用同一份数字。
 - 币种随 usage 一起返回（`cost_currency` / `totals.currency`），界面按它显示 `¥` 或 `$`。
-- 改价后要改 `price_version`，历史账单不会因为改价失真。
+- 改价后要改 `price_version`（或价目表的 `version`），历史账单不会因为改价失真。
 
 ## 5. Agent 侧纪律（写进 prompt）
 

@@ -31,3 +31,16 @@ agent:
   # 对齐 DSH：沙箱只管文件效果，网络默认放开，agent 才能在工作区里装依赖。
   # 需要严格无网时改为 false（bash 将无法访问外网）。
   sandbox_network: true
+
+plugins:
+  meter.sqlite:
+    config:
+      # 账单币种：内置价目表按人民币挂牌价，所以这里也写 CNY（与默认值一致，
+      # 写出来是为了让运维一眼看到口径，不用去翻插件源码）。
+      # 换成 USD 时请同时确认 pricing 里的数字确实是美元标价。
+      currency: CNY
+      # 价目表随代码发布（src/portico/kernel/pricing_book.yaml）；
+      # 临时改价/试算写下面的 pricing:，它按字段覆盖内置表，改完记得动 price_version。
+      # price_version: "2026-12-23"
+      # pricing:
+      #   zhipu/glm-4.7: { output: 9.0 }

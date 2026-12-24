@@ -84,6 +84,7 @@ export function UsageView({ sessionId, model }: UsageViewProps) {
   }
   const items = usageQuery.data?.items ?? []
   const totals = usageQuery.data?.totals
+  const unpriced = Number(totals?.unpriced_requests ?? 0)
 
   if (items.length === 0) {
     return (
@@ -104,6 +105,12 @@ export function UsageView({ sessionId, model }: UsageViewProps) {
         <StatCell label="缓存读" value={formatTokens(totals?.cached_tokens)} />
         <StatCell label="费用" value={formatCost(totals?.cost_usd, totals?.currency)} />
       </div>
+
+      {unpriced > 0 ? (
+        <p className="rounded-[var(--radius-card)] border border-line bg-surface-2 px-3 py-2 text-12 text-ink-3">
+          {unpriced} 次调用没有配置价目，金额只统计了已计价的部分。
+        </p>
+      ) : null}
 
       {contextInfo.available ? (
         <div className="flex items-center gap-3 rounded-[var(--radius-card)] border border-line bg-surface px-3 py-2">

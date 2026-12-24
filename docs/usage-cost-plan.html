@@ -548,12 +548,10 @@
       把「用量」从「只有 token」推进到「有可对账的钱」：定一套确定的定价来源、公式、币种、缺价兜底和改价规则，并给出第一版价目表。
     </p>
     <div class="meta">
-      <span class="chip accent">方案稿 v1</span>
-      <span class="chip">2026-12-23</span>
-      <span class="chip">状态：待拍板（§8 有 6 个待定点）</span>
+      <span class="chip accent">方案 v1（P0 已实现）</span>
       <span class="chip">参照 docs/token-cost.md、设计文档 §07</span>
     </div>
-    <p class="note">「现状」一节的每条结论都按当前代码核对，行号为核对时的实际位置；价目表数字按厂商官方定价页于 2026-12-23 逐条核对。</p>
+    <p class="note">「现状」一节的每条结论都按当前代码核对，行号为核对时的实际位置；价目表数字按厂商官方定价页于 2026-12-23 逐条核对。P0 实现记录见 §10。</p>
   </header>
 
   <nav class="toc" aria-label="目录">
@@ -568,6 +566,7 @@
         <li><a href="#s7"><span class="n">7</span>实现计划</a></li>
         <li><a href="#s8"><span class="n">8</span>需要你拍板的 6 个点</a></li>
         <li><a href="#s9"><span class="n">9</span>第一版价目表（元 / 1M tokens）</a></li>
+        <li><a href="#s10"><span class="n">10</span>实施记录（P0 已完成）</a></li>
     </ol>
   </nav>
 
@@ -575,6 +574,7 @@
   <section id="s1">
     <h2 class="sec"><span class="n">1</span>现状：钱现在是算不出来的</h2>
 
+    <div class="callout"><span class="mark">›</span><div>本节保留立项时（P0 之前）核对到的代码事实，作为「为什么先做这件事」的底稿； 每一行现在是否还成立，看 §10 的实施记录。</div></div>
     <p>已核对的代码事实：</p>
     <div class="table-wrap">
       <table>
@@ -743,7 +743,7 @@ plugins.meter.sqlite.config.pricing                ← 单点覆盖/临时试验
   <section id="s7">
     <h2 class="sec"><span class="n">7</span>实现计划</h2>
 
-    <h3>P0（让钱算出来，约 1 个 PR）</h3>
+    <h3>P0（让钱算出来，约 1 个 PR）——已全部落地，见 §10</h3>
     <ol class="plain">
       <li>新增 <code>src/portico/kernel/pricing_book.yaml</code>（第一版价目表，见 §9），并在打包配置里带上（<code>pyproject</code> 的 package data）。</li>
       <li><code>meter_sqlite.load_pricing</code> 加 <code>book_path</code> 参数，优先级 内置表 &lt; budgets.yaml &lt; 插件配置；<code>Price</code> 加 <code>source</code> 字段（不参与计算，仅日志/排查用）。</li>
@@ -773,12 +773,12 @@ plugins.meter.sqlite.config.pricing                ← 单点覆盖/临时试验
     <h2 class="sec"><span class="n">8</span>需要你拍板的 6 个点</h2>
 
     <ol class="plain">
-      <li><strong>币种</strong>：全局 <code>CNY</code>（我的建议），还是保持 <code>USD</code> 并在价目表里折算？</li>
-      <li><strong>价目表放哪</strong>：内置 <code>pricing_book.yaml</code>（我的建议，开箱即用、可被配置覆盖），还是只写进 <code>deploy/portico.container.yaml</code> 的 <code>plugins.meter.sqlite.config.pricing</code>（改价不用发版，但线上已部署的实例不会自动更新）？</li>
-      <li><strong>阶梯价 P0 取哪档</strong>：标准档/闲时档（我的建议，低估、安全），还是最高档（高估、预算更早触发）？</li>
-      <li><strong>Kimi 缓存写入两档 TTL</strong>：P0 先按 <code>kimi-k3</code> 的 5min 价（¥20/MTok）统一计，还是留空（显示 <code>—</code>，等 P1 做完 TTL 拆分）？</li>
-      <li><strong>第一批价目表覆盖到哪</strong>：<code>deploy/models.yaml</code> 的 40 个部署里，§9.1 已核对 <strong>26 个</strong>可直接落表（其中 <code>glm-4.5-flash</code> 一条存疑），§9.2 有 <strong>9 个</strong>待你逐条确认（滚动别名 / 已下架换代 / 官方页查不到），剩 <strong>5 个</strong> <code>zhipuai/*</code> 订阅钥匙归问题 6 —— 26 + 9 + 5 = 40，已全部有着落。</li>
-      <li><strong>Coding Plan 订阅额度的 <code>zhipuai/*</code></strong>（§9.4）：按标价折算等价成本（A，我的建议），还是一律留空（B）？</li>
+      <li><strong>币种</strong>：全局 <code>CNY</code>（我的建议），还是保持 <code>USD</code> 并在价目表里折算？ → <strong>采纳：全局 CNY</strong>（<code>currency</code> 默认跟价目表，CNY）。</li>
+      <li><strong>价目表放哪</strong>：内置 <code>pricing_book.yaml</code>（我的建议，开箱即用、可被配置覆盖），还是只写进 <code>deploy/portico.container.yaml</code> 的 <code>plugins.meter.sqlite.config.pricing</code>（改价不用发版，但线上已部署的实例不会自动更新）？ → <strong>采纳：内置 <code>pricing_book.yaml</code></strong>，三层按字段合并。</li>
+      <li><strong>阶梯价 P0 取哪档</strong>：标准档/闲时档（我的建议，低估、安全），还是最高档（高估、预算更早触发）？ → <strong>采纳：标准档/闲时档</strong>（低估方向，预算更安全）。</li>
+      <li><strong>Kimi 缓存写入两档 TTL</strong>：P0 先按 <code>kimi-k3</code> 的 5min 价（¥20/MTok）统一计，还是留空（显示 <code>—</code>，等 P1 做完 TTL 拆分）？ → <strong>采纳：先按 5min 价统一计</strong>，P1 再拆 <code>cache_write_5m</code> / <code>cache_write_1h</code>。</li>
+      <li><strong>第一批价目表覆盖到哪</strong>：<code>deploy/models.yaml</code> 的 40 个部署里，§9.1 已核对 <strong>26 个</strong>可直接落表（其中 <code>glm-4.5-flash</code> 一条存疑），§9.2 有 <strong>9 个</strong>待你逐条确认（滚动别名 / 已下架换代 / 官方页查不到），剩 <strong>5 个</strong> <code>zhipuai/*</code> 订阅钥匙归问题 6 —— 26 + 9 + 5 = 40，已全部有着落。 → <strong>采纳：按 §9.2 的处置原则落表</strong>。40 个部署里 <strong>36 个有价</strong>，4 个故意留空显示 <code>—</code>： <code>zhipu/glm-4</code>、<code>zhipu/glm-4.5</code>、<code>zhipu/glm-4.5-airx</code>、<code>zhipu/glm-4v</code>（官方页查不到同档，编数字比留空更糟）。</li>
+      <li><strong>Coding Plan 订阅额度的 <code>zhipuai/*</code></strong>（§9.4）：按标价折算等价成本（A，我的建议），还是一律留空（B）？ → <strong>采纳：A</strong>（按标价折算等价成本）。价目表与 <code>source</code> 里都注明「订阅额度，按标价折算」。</li>
     </ol>
   </section>
 
@@ -858,14 +858,55 @@ plugins.meter.sqlite.config.pricing                ← 单点覆盖/临时试验
       <li><strong>A（推荐）</strong>：价目表里 <code>zhipuai/*</code> 全部指向与 <code>zhipu/*</code> 相同的价，但界面上给这些请求打「订阅额度」标记，明确「这是按标价折算的等价成本，不是实际扣费」；</li>
       <li><strong>B</strong>：<code>zhipuai/*</code> 一律不配价，显示 <code>—</code>，只用 token 看用量。</li>
     </ul>
-    <p>这直接决定了用量页会不会出现「看着花了 200 元，实际套餐已付」的误读——所以列入待拍板项。</p>
+    <p>这直接决定了用量页会不会出现「看着花了 200 元，实际套餐已付」的误读——所以列入待拍板项。 （已拍板：按 A 执行，见 §8 第 6 条与 §10。）</p>
+  </section>
+
+
+  <!-- ================= 10 ================= -->
+  <section id="s10">
+    <h2 class="sec"><span class="n">10</span>实施记录（P0 已完成）</h2>
+
+    <p>代码改动（与 §7 P0 一一对应）：</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>项</th><th>落地位置</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>内置价目表（版本 <code>2026-12-23</code>）</td><td><code>src/portico/kernel/pricing_book.yaml</code>；随 wheel 发布（已验证 <code>portico/kernel/pricing_book.yaml</code> 在包里）</td></tr>
+          <tr><td>三层合并 + <code>Price.source</code></td><td><code>plugins/meter_sqlite/portico_meter_sqlite.py</code> 的 <code>load_pricing()</code> / <code>PricingBook</code> / <code>default_pricing_book()</code></td></tr>
+          <tr><td>币种默认 CNY、版本默认跟价目表</td><td>同文件 <code>Config</code>（<code>currency</code> 缺省 <code>None</code> → 价目表 → CNY；<code>price_version</code> 缺省空 → 价目表 <code>version</code>）</td></tr>
+          <tr><td>每行带币种</td><td>迁移 <code>plugins/meter_sqlite/migrations/002_cost_currency.sql</code>：<code>usage_events.cost_currency</code>、<code>usage_daily.cost_currency</code> + <code>unpriced_requests</code></td></tr>
+          <tr><td>NULL ≠ 0</td><td><code>_upsert_daily()</code>（CASE WHEN 传播 NULL）、<code>summary()</code>（去掉 <code>COALESCE(SUM(cost_usd),0)</code>，加 <code>unpriced_requests</code>）、<code>plugins/api_v1/portico_api_v1.py::_aggregate_rows()</code>（保留 <code>None</code>）、<code>portico_api_v1_store.py::usage_by_turn()</code></td></tr>
+          <tr><td><code>/api/v1/usage</code> totals</td><td>增加 <code>unpriced_requests</code>；一条都没价时 <code>cost_usd</code> 为 <code>null</code></td></tr>
+          <tr><td>前端</td><td><code>web/src/lib/format.ts</code>：<code>formatCost(..., {estimated})</code> 加 <code>≈</code>；<code>UsageView</code> 在 <code>unpriced_requests &gt; 0</code> 时提示金额不完整</td></tr>
+          <tr><td>预算币种</td><td><code>src/portico/kernel/pipeline.py</code> 的 <code>_turn_cost</code> / <code>_money</code> 兜底从 <code>USD</code> 改 <code>CNY</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>验证：</p>
+    <ul class="plain">
+      <li><code>pytest tests</code>（全量）：<strong>1377 passed, 5 skipped</strong>（497s）；</li>
+      <li><code>tests/plugins/meter_sqlite</code>：26 passed（新增内置表命中、免费=0、无价=NULL + <code>unpriced_requests</code>、日汇总 NULL 传播、三层按字段合并、老库升级不丢数据）；</li>
+      <li><code>tests/plugins/api_v1</code>：448 passed（新增两条 <code>_aggregate_rows</code> 兜底聚合用例）；</li>
+      <li><code>web</code>：<code>vitest run</code> 43 文件 / 383 passed（新增 <code>formatCost(null)</code> → <code>—</code>、无币种默认 <code>¥</code>、估算 → <code>≈</code>）；<code>tsc --noEmit</code> 与 <code>vite build</code> 均通过；</li>
+      <li><code>ruff check src plugins tests</code>：All checks passed；</li>
+      <li>打包验证：<code>uv build --wheel</code> 的 whl 内含 <code>portico/kernel/pricing_book.yaml</code>；</li>
+      <li>覆盖度核对：<code>deploy/models.yaml</code> 的 40 个部署里 36 个有价，4 个故意留空（见 §8 第 5 条）。</li>
+    </ul>
+    <p>已知遗留（进 P1，不阻塞）：</p>
+    <ul class="plain">
+      <li>分档价仍按最低档算（低估）；<code>tiers:</code> + <code>price_for(provider, model, usage, ts)</code> 未做；</li>
+      <li>缓存写入 TTL 未拆分；历史账重算命令 <code>portico usage reprice</code> 未做；</li>
+      <li>字段名仍叫 <code>cost_usd</code>（实为「按 currency 计的成本」），改名留到 P2。</li>
+    </ul>
   </section>
 
 
   <footer>
     <span>用量费用（cost）计算方案 · v1</span>
     <span>2026-12-23</span>
-    <span>状态：待拍板，未实现</span>
+    <span>状态：§8 已拍板，P0 已落地</span>
     <span>由 <code>docs/usage-cost-plan.md</code> 生成，单文件自包含：无外链样式、无脚本，可离线打开 / 直接打印</span>
   </footer>
 

@@ -1,11 +1,14 @@
 # 用量费用（cost）计算方案
 
 > 目标：把「用量」从「只有 token」推进到「有可对账的钱」——定一套确定的定价来源、公式、币种、缺价兜底和改价规则，并给出第一版价目表。
-> 状态：**方案稿，待拍板**（§8 有 6 个必须由你决定的点）。拍板后按 §7 的 P0 实现。
-> 相关：`docs/token-cost.md` §4（现存的定价配置说明）、设计文档 §07（meter 账本）。
+> 状态：**§8 已全部按推荐拍板，P0 已实现**（见 §10 实施记录）；§9 价目表已落到 `src/portico/kernel/pricing_book.yaml`。
+> 相关：`docs/token-cost.md` §4（配置说明）、设计文档 §07（meter 账本）。
 > 阅读版：`docs/usage-cost-plan.html`（由 `scripts/md-to-html.py` 从本文件生成，单文件自包含）。
 
 ## 1. 现状：钱现在是算不出来的
+
+> 本节保留立项时（P0 之前）核对到的代码事实，作为「为什么先做这件事」的底稿；
+> 每一行现在是否还成立，看 §10 的实施记录。
 
 已核对的代码事实：
 
@@ -150,7 +153,7 @@ P0 先不做 tier 的另一理由：一旦带 tier，`price_version` 必须把�
 
 ## 7. 实现计划
 
-### P0（让钱算出来，约 1 个 PR）
+### P0（让钱算出来，约 1 个 PR）——已全部落地，见 §10
 
 1. 新增 `src/portico/kernel/pricing_book.yaml`（第一版价目表，见 §9），并在打包配置里带上（`pyproject` 的 package data）。
 2. `meter_sqlite.load_pricing` 加 `book_path` 参数，优先级 内置表 < budgets.yaml < 插件配置；`Price` 加 `source` 字段（不参与计算，仅日志/排查用）。
@@ -172,11 +175,18 @@ P0 先不做 tier 的另一理由：一旦带 tier，`price_version` 必须把�
 ## 8. 需要你拍板的 6 个点
 
 1. **币种**：全局 `CNY`（我的建议），还是保持 `USD` 并在价目表里折算？
+   → **采纳：全局 CNY**（`currency` 默认跟价目表，CNY）。
 2. **价目表放哪**：内置 `pricing_book.yaml`（我的建议，开箱即用、可被配置覆盖），还是只写进 `deploy/portico.container.yaml` 的 `plugins.meter.sqlite.config.pricing`（改价不用发版，但线上已部署的实例不会自动更新）？
+   → **采纳：内置 `pricing_book.yaml`**，三层按字段合并。
 3. **阶梯价 P0 取哪档**：标准档/闲时档（我的建议，低估、安全），还是最高档（高估、预算更早触发）？
+   → **采纳：标准档/闲时档**（低估方向，预算更安全）。
 4. **Kimi 缓存写入两档 TTL**：P0 先按 `kimi-k3` 的 5min 价（¥20/MTok）统一计，还是留空（显示 `—`，等 P1 做完 TTL 拆分）？
+   → **采纳：先按 5min 价统一计**，P1 再拆 `cache_write_5m` / `cache_write_1h`。
 5. **第一批价目表覆盖到哪**：`deploy/models.yaml` 的 40 个部署里，§9.1 已核对 **26 个**可直接落表（其中 `glm-4.5-flash` 一条存疑），§9.2 有 **9 个**待你逐条确认（滚动别名 / 已下架换代 / 官方页查不到），剩 **5 个** `zhipuai/*` 订阅钥匙归问题 6 —— 26 + 9 + 5 = 40，已全部有着落。
+   → **采纳：按 §9.2 的处置原则落表**。40 个部署里 **36 个有价**，4 个故意留空显示 `—`：
+   `zhipu/glm-4`、`zhipu/glm-4.5`、`zhipu/glm-4.5-airx`、`zhipu/glm-4v`（官方页查不到同档，编数字比留空更糟）。
 6. **Coding Plan 订阅额度的 `zhipuai/*`**（§9.4）：按标价折算等价成本（A，我的建议），还是一律留空（B）？
+   → **采纳：A**（按标价折算等价成本）。价目表与 `source` 里都注明「订阅额度，按标价折算」。
 
 ## 9. 第一版价目表（元 / 1M tokens）
 
@@ -248,3 +258,35 @@ LiteLLM 的 `model_prices_and_context_window.json` 可以当兜底，但对国�
 - **B**：`zhipuai/*` 一律不配价，显示 `—`，只用 token 看用量。
 
 这直接决定了用量页会不会出现「看着花了 200 元，实际套餐已付」的误读——所以列入待拍板项。
+（已拍板：按 A 执行，见 §8 第 6 条与 §10。）
+
+## 10. 实施记录（P0 已完成）
+
+代码改动（与 §7 P0 一一对应）：
+
+| 项 | 落地位置 |
+|---|---|
+| 内置价目表（版本 `2026-12-23`） | `src/portico/kernel/pricing_book.yaml`；随 wheel 发布（已验证 `portico/kernel/pricing_book.yaml` 在包里） |
+| 三层合并 + `Price.source` | `plugins/meter_sqlite/portico_meter_sqlite.py` 的 `load_pricing()` / `PricingBook` / `default_pricing_book()` |
+| 币种默认 CNY、版本默认跟价目表 | 同文件 `Config`（`currency` 缺省 `None` → 价目表 → CNY；`price_version` 缺省空 → 价目表 `version`） |
+| 每行带币种 | 迁移 `plugins/meter_sqlite/migrations/002_cost_currency.sql`：`usage_events.cost_currency`、`usage_daily.cost_currency` + `unpriced_requests` |
+| NULL ≠ 0 | `_upsert_daily()`（CASE WHEN 传播 NULL）、`summary()`（去掉 `COALESCE(SUM(cost_usd),0)`，加 `unpriced_requests`）、`plugins/api_v1/portico_api_v1.py::_aggregate_rows()`（保留 `None`）、`portico_api_v1_store.py::usage_by_turn()` |
+| `/api/v1/usage` totals | 增加 `unpriced_requests`；一条都没价时 `cost_usd` 为 `null` |
+| 前端 | `web/src/lib/format.ts`：`formatCost(..., {estimated})` 加 `≈`；`UsageView` 在 `unpriced_requests > 0` 时提示金额不完整 |
+| 预算币种 | `src/portico/kernel/pipeline.py` 的 `_turn_cost` / `_money` 兜底从 `USD` 改 `CNY` |
+
+验证：
+
+- `pytest tests`（全量）：**1377 passed, 5 skipped**（497s）；
+- `tests/plugins/meter_sqlite`：26 passed（新增内置表命中、免费=0、无价=NULL + `unpriced_requests`、日汇总 NULL 传播、三层按字段合并、老库升级不丢数据）；
+- `tests/plugins/api_v1`：448 passed（新增两条 `_aggregate_rows` 兜底聚合用例）；
+- `web`：`vitest run` 43 文件 / 383 passed（新增 `formatCost(null)` → `—`、无币种默认 `¥`、估算 → `≈`）；`tsc --noEmit` 与 `vite build` 均通过；
+- `ruff check src plugins tests`：All checks passed；
+- 打包验证：`uv build --wheel` 的 whl 内含 `portico/kernel/pricing_book.yaml`；
+- 覆盖度核对：`deploy/models.yaml` 的 40 个部署里 36 个有价，4 个故意留空（见 §8 第 5 条）。
+
+已知遗留（进 P1，不阻塞）：
+
+- 分档价仍按最低档算（低估）；`tiers:` + `price_for(provider, model, usage, ts)` 未做；
+- 缓存写入 TTL 未拆分；历史账重算命令 `portico usage reprice` 未做；
+- 字段名仍叫 `cost_usd`（实为「按 currency 计的成本」），改名留到 P2。

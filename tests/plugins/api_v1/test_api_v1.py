@@ -1418,3 +1418,62 @@ async def test_turn_index_covers_whole_session(client):
     latest = (await http.get(f"/api/v1/sessions/{session['id']}/messages", params={"limit": 2})).json()
     assert len(latest["items"]) == 2
     assert turns[-1]["turn_id"] == latest["items"][0]["turn_id"]
+
+
+class QueryOnlyMeter:
+    """只有 query 的计量实现：走 _aggregate_rows 的兜底聚合路径。"""
+
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self._rows = rows
+
+    async def record(self, usage: Any) -> None:
+        return None
+
+    async def query(self, **filters: Any) -> list[dict[str, Any]]:
+        return list(self._rows)
+
+
+async def test_usage_aggregates_query_rows_and_keeps_unpriced_null(client):
+    """兜底聚合：没价的记录保持 null（不是 0.0），并单独计数 unpriced_requests。"""
+    http, harness = client
+    harness.provide(
+        "meter",
+        QueryOnlyMeter(
+            [
+                {"provider": "fake", "model": "fake-model", "usage": {"input_tokens": 10},
+                 "cost_usd": 0.002},
+                {"provider": "fake", "model": "fake-model", "usage": {"input_tokens": 5},
+                 "cost_usd": None},
+            ]
+        ),
+        plugin_id="harness.query_meter",
+        priority=2000,
+    )
+    response = await http.get("/api/v1/usage", params={"group_by": "model"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["items"][0]["cost_usd"] == pytest.approx(0.002)
+    assert body["items"][0]["unpriced_requests"] == 1
+    assert body["totals"]["cost_usd"] == pytest.approx(0.002)
+    assert body["totals"]["unpriced_requests"] == 1
+
+
+async def test_usage_totals_cost_is_null_when_nothing_is_priced(client):
+    """一条都没配价时 totals.cost_usd 必须是 null，否则界面会显示成「花了 0 元」。"""
+    http, harness = client
+    harness.provide(
+        "meter",
+        QueryOnlyMeter(
+            [
+                {"provider": "fake", "model": "mystery", "usage": {"input_tokens": 10}},
+                {"provider": "fake", "model": "mystery", "usage": {"input_tokens": 5}},
+            ]
+        ),
+        plugin_id="harness.query_meter2",
+        priority=2000,
+    )
+    response = await http.get("/api/v1/usage", params={"group_by": "model"})
+    body = response.json()
+    assert body["totals"]["cost_usd"] is None
+    assert body["totals"]["unpriced_requests"] == 2
+    assert body["items"][0]["cost_usd"] is None

@@ -113,8 +113,8 @@ class AgentConfig(BaseModel):
     #: 单个 turn 的输入 token 预算（工具循环里每个模型回合累加）；0 = 不限制。
     #: 超限时管线停下来把账单与进度讲清楚，等用户回复怎么继续，不自动续跑。
     max_turn_input_tokens: int = 0
-    #: 单个 turn 的费用预算（币种由 meter 的 pricing.currency 决定）；0 = 不限制。
-    #: 需要配好价目表才有意义；算不出费用时按 token 预算兜底。
+    #: 单个 turn 的费用预算（币种跟 meter 的 pricing.currency / 价目表，默认 CNY）；0 = 不限制。
+    #: 需要配好价目表才有意义（现在内置价目表已覆盖多数国内型号）；算不出费用时按 token 预算兜底。
     max_turn_cost: float = 0.0
     #: 页面挂起/断网后（这一轮没有任何读者）自动收紧的输入 token 预算；
     #: 0 = 不额外限制（仍受上面的全局预算约束）。读者回来后自动恢复全局预算。
