@@ -656,25 +656,39 @@ class GraphController:
         conversation_id = f"{session_id}/node/{node.id}/{state.attempt}-{token}"
         workspace = self._session_workspace.get(session_id)
         node_tools = [_tool_to_def(spec) for spec in self._child_tool_specs(node, session_id)]
+        runtime_config = getattr(self._runtime, "config", None)
+        approval_mode = str(
+            getattr(getattr(runtime_config, "agent", None), "approval_mode", "manual")
+        )
+        approval_tools = [tool.name for tool in node_tools if tool.requires_approval]
         # 子 Agent 也走同一套 DSH 式 prompt：identity/persona/tool guidance +
         # runtime/instructions user context，然后叠加节点步骤与技能。
         plan = build_prompt_plan(
             workspace=workspace,
-            tools=[tool.name for tool in node_tools] or None,
+            tools=[tool.name for tool in node_tools],
             approval_mode=resolve_approval_mode(self._runtime, session_id),
+            approval_tools=approval_tools,
         )
         registry = getattr(self._runtime, "system_prompt", None)
         if registry is not None:
             assembly = registry.assemble(
                 tools=node_tools,
-                context={"workspace": workspace, "model": node.model},
+                context={
+                    "workspace": workspace,
+                    "model": node.model,
+                    # 工具集由 tools 参数给出，assemble 自己填 ctx 的 tools/tool_names/
+                    # tools_known；空列表表示「这个节点明确没有工具」。
+                },
             )
             base_blocks = assembly.sections
             node_tools = assembly.tools
         else:
             base_blocks = plan.system_blocks
         runtime_block = build_runtime_context_block(
-            workspace, [tool.name for tool in node_tools] or None
+            workspace,
+            [tool.name for tool in node_tools],
+            approval_mode=approval_mode,
+            approval_tools=approval_tools,
         )
         if runtime_block is not None:
             base_blocks = [*base_blocks, runtime_block]

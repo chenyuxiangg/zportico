@@ -145,6 +145,11 @@ class SystemBlock(BaseModel):
     order: int = 100
     source: str | None = None
     budget_tokens: int | None = None
+    #: 这块提示词在散文里点名要求模型使用的工具名。
+    #: 闸门（`_check_tool_consistency`）据此判「宣传了但请求里没有」——`tool:*` 块
+    #: 靠块名就能对上，散文块（行为准则、技能目录）不行，只能由作者显式声明。
+    #: 只在作者确实知道这一轮的工具集时才填；拿不准就留空（宁可少查，不误报）。
+    advertises: list[str] = Field(default_factory=list)
 
 
 class CanonicalRequest(BaseModel):
@@ -190,13 +195,19 @@ class CanonicalRequest(BaseModel):
         budget_tokens: int | None = None,
         order: int = 100,
         source: str | None = None,
+        advertises: list[str] | None = None,
     ) -> CanonicalRequest:
         """返回替换了同名块的新请求（不修改原对象）。"""
         clone = self.model_copy(deep=True)
         blocks = [b for b in clone.system_blocks if b.name != name]
         blocks.append(
             SystemBlock(
-                name=name, text=text, order=order, source=source, budget_tokens=budget_tokens
+                name=name,
+                text=text,
+                order=order,
+                source=source,
+                budget_tokens=budget_tokens,
+                advertises=list(advertises or []),
             )
         )
         clone.system_blocks = sorted(blocks, key=lambda b: (b.order, b.name))
@@ -293,6 +304,8 @@ class UsageRecord(BaseModel):
     latency_ms: int | None = None
     retries: int = 0
     cost_usd: float | None = None
+    #: `cost_usd` 的币种（等同 Usage.cost_currency，币种由 meter 的 pricing.currency 决定）
+    cost_currency: str | None = None
     price_version: str | None = None
 
 

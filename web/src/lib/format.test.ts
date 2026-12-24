@@ -3,9 +3,13 @@ import { describe, expect, it } from 'vitest'
 import { formatBytes, formatCost, formatUsage } from './format'
 
 describe('成本显示', () => {
-  it('默认按美元显示', () => {
-    expect(formatCost(1.234)).toBe('$1.23')
-    expect(formatCost(0)).toBe('$0.00')
+  it('没给币种时按默认账单币种（人民币）显示', () => {
+    expect(formatCost(1.234)).toBe('¥1.23')
+    expect(formatCost(0)).toBe('¥0.00')
+  })
+
+  it('美元仍要显式给币种', () => {
+    expect(formatCost(1.234, 'USD')).toBe('$1.23')
   })
 
   it('按币种换符号（CNY → ¥）', () => {
@@ -16,7 +20,13 @@ describe('成本显示', () => {
 
   it('缺省与未知币种不瞎猜符号', () => {
     expect(formatCost(undefined)).toBe('—')
+    expect(formatCost(null)).toBe('—')
     expect(formatCost(2.5, 'XYZ')).toBe('2.50')
+  })
+
+  it('估算值带 ≈ 前缀', () => {
+    expect(formatCost(0.5, 'CNY', { estimated: true })).toBe('≈¥0.50')
+    expect(formatCost(0, 'CNY', { estimated: true })).toBe('≈¥0.00')
   })
 
   it('计量文案带上 usage 自己的币种', () => {
@@ -28,6 +38,17 @@ describe('成本显示', () => {
         cost_currency: 'CNY',
       }),
     ).toContain('¥0.50')
+  })
+
+  it('估算用量的文案加 ≈', () => {
+    const text = formatUsage({
+      input_tokens: 1200,
+      output_tokens: 30,
+      cost_usd: 0.5,
+      cost_currency: 'CNY',
+      source: 'estimated',
+    })
+    expect(text).toContain('≈¥0.50')
   })
 })
 

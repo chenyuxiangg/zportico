@@ -12,6 +12,7 @@
 - zgraph（graph_framework）复用评估：[`docs/zgraph-assessment.md`](docs/zgraph-assessment.md)
 - zgraph 直接集成方案：[`docs/zgraph-integration.md`](docs/zgraph-integration.md)
 - Token 成本治理（窗口/压缩/单轮预算/定价）：[`docs/token-cost.md`](docs/token-cost.md)
+- 用量费用计算方案（定价来源/公式/币种/缺价兜底，含内置价目表）：[`docs/usage-cost-plan.md`](docs/usage-cost-plan.md)｜HTML 版 [`docs/usage-cost-plan.html`](docs/usage-cost-plan.html)
 - 模型目录裁剪（只展示实测可用的型号）：[`docs/model-catalog.md`](docs/model-catalog.md)
 - 线上「只思考不写代码」复盘与生成解耦方案：[`docs/postmortem-2026-12-15-stalled-turn.md`](docs/postmortem-2026-12-15-stalled-turn.md)
 

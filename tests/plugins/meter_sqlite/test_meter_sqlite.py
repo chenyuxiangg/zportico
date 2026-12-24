@@ -14,7 +14,7 @@ from helpers import make_rc, make_request
 
 from portico.kernel.harness import PluginHarness
 from portico.kernel.plugins import PluginState
-from portico.kernel.storage import migrate
+from portico.kernel.storage import _split_sql, migrate
 from portico.kernel.types import StreamEvent, Usage, UsageRecord
 
 # LiteLLM 导入时会联网拉价格表；测试里强制走本地映射
@@ -60,6 +60,15 @@ def _rows(harness: PluginHarness, sql: str, params: tuple[Any, ...] = ()) -> lis
         conn.close()
 
 
+def _book_version() -> str:
+    """内置价目表声明的版本号（meter 在配置没写 price_version 时用它）。"""
+    import yaml
+
+    path = Path(__file__).resolve().parents[3] / "src" / "portico" / "kernel" / "pricing_book.yaml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return str((document.get("pricing_book") or {}).get("version") or "")
+
+
 @pytest.fixture
 async def make_meter(make_harness):
     """起一个内核并装上 meter.sqlite；用法：async with make_meter(**config) as h。"""
@@ -94,7 +103,7 @@ async def test_migration_is_idempotent(make_meter):
         applied = _rows(
             h, "SELECT COUNT(*) AS n FROM _portico_migrations WHERE plugin_id = 'meter.sqlite'"
         )
-        assert applied[0]["n"] == 1
+        assert applied[0]["n"] == len(list((PLUGIN_DIR / "migrations").glob("*.sql")))
 
 
 async def test_completed_cancelled_and_failed_are_all_recorded(make_meter):
@@ -495,7 +504,8 @@ async def test_end_to_end_stream_chat_records_usage(make_meter):
         assert row["input_tokens"] == 10
         assert row["output_tokens"] == 2
         assert row["cost_usd"] == pytest.approx(0.00006)
-        assert row["price_version"] == "unknown"
+        # 没显式配 price_version 时用内置价目表的版本（改价后历史账能按版本核对）
+        assert row["price_version"] == _book_version()
 
 
 async def test_cancelled_stream_is_recorded_after_drain(make_meter):
@@ -551,8 +561,186 @@ async def test_cost_is_written_back_with_configured_currency(make_meter):
         assert rows[0]["cost_usd"] == pytest.approx(0.00006)
 
 
-async def test_currency_defaults_to_usd(make_meter):
+async def test_currency_defaults_to_the_pricing_book(make_meter):
+    """不配 currency 时跟内置价目表走（当前是 CNY），不是硬编码的 USD。"""
     async with make_meter(db_name=DB_NAME, pricing=PRICING) as h:
-        assert _meter(h).currency == "USD"
+        assert _meter(h).currency == "CNY"
         summary = await _meter(h).summary()
-        assert summary["totals"]["currency"] == "USD"
+        assert summary["totals"]["currency"] == "CNY"
+
+
+async def test_currency_can_be_overridden_to_usd(make_meter):
+    async with make_meter(db_name=DB_NAME, pricing=PRICING, currency="USD") as h:
+        assert _meter(h).currency == "USD"
+
+
+# ---------- 内置价目表（P0：让钱算出来） ----------
+
+
+async def test_builtin_pricing_book_prices_known_model(make_meter):
+    """没配任何 pricing 也能算出钱：内置价目表兜底，币种/版本跟着表走。"""
+    async with make_meter(db_name=DB_NAME) as h:
+        meter = _meter(h)
+        await meter.record(
+            UsageRecord(
+                request_id="r_book",
+                provider="zhipu",
+                model="glm-4.7",
+                usage=Usage(input_tokens=1000, output_tokens=100),
+            )
+        )
+        row = _rows(h, "SELECT cost_usd, cost_currency, price_version FROM usage_events")[0]
+        # glm-4.7：输入 2 元 / 输出 8 元（每 1M token）→ (1000*2 + 100*8)/1e6
+        assert row["cost_usd"] == pytest.approx(0.0028)
+        assert row["cost_currency"] == "CNY"
+        assert row["price_version"] == _book_version()
+
+
+async def test_free_model_costs_zero_not_null(make_meter):
+    """官方标免费的型号是 0，不是「没配价」——两者在界面与汇总里必须能分辨。"""
+    async with make_meter(db_name=DB_NAME) as h:
+        meter = _meter(h)
+        await meter.record(
+            UsageRecord(
+                request_id="r_free",
+                provider="zhipu",
+                model="glm-4.7-flash",
+                usage=Usage(input_tokens=1000, output_tokens=100),
+            )
+        )
+        row = _rows(h, "SELECT cost_usd, cost_currency FROM usage_events")[0]
+        assert row["cost_usd"] == 0
+        summary = await meter.summary()
+        assert summary["totals"]["cost_usd"] == 0
+        assert summary["totals"]["unpriced_requests"] == 0
+
+
+async def test_unpriced_model_keeps_null_and_is_counted(make_meter):
+    """没配价的型号：cost 留 NULL、汇总返回 NULL 并记 unpriced_requests，不能变 0。"""
+    async with make_meter(db_name=DB_NAME) as h:
+        meter = _meter(h)
+        await meter.record(
+            UsageRecord(
+                request_id="r_unknown",
+                provider="fake",
+                model="mystery-model",
+                usage=Usage(input_tokens=10, output_tokens=2),
+            )
+        )
+        await meter.record(
+            UsageRecord(
+                request_id="r_paid",
+                provider="zhipu",
+                model="glm-4.7",
+                usage=Usage(input_tokens=1000, output_tokens=100),
+            )
+        )
+        rows = _rows(h, "SELECT request_id, cost_usd, cost_currency FROM usage_events")
+        by_id = {row["request_id"]: row for row in rows}
+        assert by_id["r_unknown"]["cost_usd"] is None
+        assert by_id["r_unknown"]["cost_currency"] is None
+
+        summary = await meter.summary()
+        # 部分有价 → 有价之和，另记未计价条数（不把 NULL 当 0 加进去）
+        assert summary["totals"]["cost_usd"] == pytest.approx(0.0028)
+        assert summary["totals"]["unpriced_requests"] == 1
+        group = next(g for g in summary["groups"] if g["key"] == "mystery-model")
+        assert group["cost_usd"] is None
+        assert group["unpriced_requests"] == 1
+
+
+async def test_daily_summary_does_not_turn_null_cost_into_zero(make_meter):
+    """日汇总同样 NULL 传播：全未计价 → NULL；免费 → 0。"""
+    async with make_meter(db_name=DB_NAME) as h:
+        meter = _meter(h)
+        await meter.record(
+            UsageRecord(
+                request_id="r_u1",
+                provider="fake",
+                model="mystery-model",
+                alias="smart",
+                usage=Usage(input_tokens=10, output_tokens=2),
+            )
+        )
+        await meter.record(
+            UsageRecord(
+                request_id="r_u2",
+                provider="fake",
+                model="mystery-model",
+                alias="smart",
+                usage=Usage(input_tokens=20, output_tokens=4),
+            )
+        )
+        daily = _rows(h, "SELECT cost_usd, unpriced_requests FROM usage_daily")[0]
+        assert daily["cost_usd"] is None
+        assert daily["unpriced_requests"] == 2
+
+        await meter.record(
+            UsageRecord(
+                request_id="r_free",
+                provider="zhipu",
+                model="glm-4.7-flash",
+                alias="fast",
+                usage=Usage(input_tokens=100, output_tokens=10),
+            )
+        )
+        free = _rows(
+            h, "SELECT cost_usd, unpriced_requests FROM usage_daily WHERE alias = 'fast'"
+        )[0]
+        assert free["cost_usd"] == 0
+        assert free["unpriced_requests"] == 0
+
+
+def test_pricing_merges_by_field_across_three_layers(tmp_path):
+    """三层覆盖按字段合并：内置表 < budgets.yaml < 插件配置，只改写的字段。"""
+    module = _plugin_module()
+    budgets = tmp_path / "budgets.yaml"
+    budgets.write_text(
+        "pricing:\n  zhipu/glm-4.7: {output: 99.0}\n",
+        encoding="utf-8",
+    )
+    book = module.load_pricing({"zhipu/glm-4.7": {"cached_read": 7.0}}, budgets)
+    price = book.models["zhipu/glm-4.7"]
+    assert price.input == pytest.approx(2.0)  # 内置表
+    assert price.output == pytest.approx(99.0)  # budgets.yaml 覆盖
+    assert price.cached_read == pytest.approx(7.0)  # 插件配置覆盖
+    assert price.source  # 出处留在表里，排查时能看出依据
+    assert book.version == _book_version()
+    assert book.currency == "CNY"
+    assert book.exchange_rates["USD"] == pytest.approx(7.15)
+
+
+def test_migration_upgrades_a_legacy_database(tmp_path):
+    """老库（只有 001）升级：加列不丢数据，历史行的 cost 仍按原值保留。"""
+    conn = sqlite3.connect(tmp_path / "legacy.db")
+    conn.row_factory = sqlite3.Row
+    try:
+        legacy = (PLUGIN_DIR / "migrations" / "001_init.sql").read_text(encoding="utf-8")
+        for statement in _split_sql(legacy):
+            conn.execute(statement)
+        # 老库的迁移账本里已经记着 001（否则升级会把建表语句再跑一遍）
+        conn.execute(
+            "CREATE TABLE _portico_migrations (plugin_id TEXT NOT NULL, version TEXT NOT NULL,"
+            " applied_at TEXT NOT NULL, PRIMARY KEY (plugin_id, version))"
+        )
+        conn.execute(
+            "INSERT INTO _portico_migrations (plugin_id, version, applied_at)"
+            " VALUES ('meter.sqlite', '001_init', '2026-12-01T00:00:00+00:00')"
+        )
+        conn.execute(
+            "INSERT INTO usage_events (request_id, ts, provider, model, usage_source,"
+            " cost_usd, price_version) VALUES ('old', '2026-12-01T00:00:00+00:00',"
+            " 'zhipu', 'glm-4.7', 'provider', 0.5, '2026-12-01')"
+        )
+        conn.commit()
+
+        done = migrate(conn, "meter.sqlite", PLUGIN_DIR / "migrations")
+        assert "002_cost_currency" in done
+        row = dict(conn.execute("SELECT * FROM usage_events").fetchone())
+        assert row["cost_usd"] == pytest.approx(0.5)
+        # 历史行没有币种：保持 NULL（当时口径），不猜也不改
+        assert row["cost_currency"] is None
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(usage_daily)")}
+        assert {"cost_currency", "unpriced_requests"} <= columns
+    finally:
+        conn.close()

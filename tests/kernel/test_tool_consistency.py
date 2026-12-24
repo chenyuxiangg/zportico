@@ -98,3 +98,49 @@ async def test_tool_call_markup_turn_is_not_completed(harness):
         for part in item.get("content") or []
     ]
     assert any("DSML" in text for text in texts)
+
+
+def _prose_block(name: str, advertises: list[str]) -> SystemBlock:
+    """散文块：块名不是工具名，只能靠 `advertises` 声明它宣传了谁。"""
+    return SystemBlock(name=name, order=500, text=f"{name} 的正文", advertises=advertises)
+
+
+async def test_prose_block_advertising_a_missing_tool_is_refused(harness):
+    """技能目录块声明宣传了 skill、请求里没有：与 tool:* 块同样一律不发。"""
+    req = make_request(system_blocks=[_prose_block("skills", ["skill"])], tools=[])
+    events = await collect(harness.kernel.stream_chat(req, make_rc()))
+
+    assert events[0].code == "tool_set_inconsistent"
+    assert harness.fake_llm.requests == []
+
+
+async def test_prose_block_advertising_a_provided_tool_is_fine(harness):
+    req = make_request(
+        system_blocks=[_prose_block("agent:behavior", ["todo_write"])],
+        tools=[ToolDef(name="todo_write")],
+    )
+    events = await collect(harness.kernel.stream_chat(req, make_rc()))
+
+    assert not any(ev.type == "error" for ev in events)
+    assert harness.fake_llm.requests
+
+
+async def test_prose_block_without_declaration_is_not_checked(harness):
+    """没声明 advertises 的散文块不参与判定：宁可少查，不误报。"""
+    req = make_request(system_blocks=[_prose_block("agent:behavior", [])], tools=[])
+    events = await collect(harness.kernel.stream_chat(req, make_rc()))
+
+    assert not any(ev.type == "error" for ev in events)
+    assert harness.fake_llm.requests
+
+
+async def test_tool_block_and_prose_declaration_are_unioned(harness):
+    """两类来源合起来判：tool: 块有 bash、散文声明了 skill，请求只给 bash。"""
+    req = make_request(
+        system_blocks=[_tool_block("bash"), _prose_block("skills", ["skill"])],
+        tools=[ToolDef(name="bash")],
+    )
+    events = await collect(harness.kernel.stream_chat(req, make_rc()))
+
+    assert events[0].code == "tool_set_inconsistent"
+    assert harness.fake_llm.requests == []
