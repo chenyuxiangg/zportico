@@ -52,6 +52,7 @@ function savedAgent(overrides: Partial<AgentSettingsResponse> = {}): AgentSettin
     approval_mode: 'manual',
     auto_approve: ['read_text_file', 'mcp__jira__*'],
     allow_project_relax: false,
+    deliverable_extensions: ['.html', '.md'],
     ...overrides,
   }
 }
@@ -80,6 +81,7 @@ function draftFromSaved(saved: AgentSettingsResponse): AgentDraft {
     autoResumeSelectionLimit: String(saved.auto_resume_selection_limit ?? 10),
     autoApproveText: saved.auto_approve.join('\n'),
     allowProjectRelax: saved.allow_project_relax ?? false,
+    extensionsText: (saved.deliverable_extensions ?? []).join('\n'),
   }
 }
 
@@ -163,6 +165,28 @@ describe('agentDraftDirty', () => {
     ).toBe(true)
     expect(
       agentDraftDirty({ ...draftFromSaved(saved), approvalMode: 'auto' }, saved),
+    ).toBe(true)
+  })
+
+  it('产出卡片后缀：大小写/前导点/顺序/重复不算脏，真的增删后缀算脏', () => {
+    const saved = savedAgent()
+    expect(
+      agentDraftDirty({ ...draftFromSaved(saved), extensionsText: 'MD\n.html\n' }, saved),
+    ).toBe(false)
+    expect(
+      agentDraftDirty(
+        { ...draftFromSaved(saved), extensionsText: '.md\n.html\n.md' },
+        saved,
+      ),
+    ).toBe(false)
+    expect(
+      agentDraftDirty({ ...draftFromSaved(saved), extensionsText: '.md' }, saved),
+    ).toBe(true)
+    expect(
+      agentDraftDirty(
+        { ...draftFromSaved(saved), extensionsText: '.md\n.xlsx' },
+        saved,
+      ),
     ).toBe(true)
   })
 })

@@ -455,6 +455,59 @@ def test_write_agent_rejects_unknown_bash_sandbox(writer: SettingsWriter, tmp_pa
         writer.write_agent(_agent_payload(tmp_path) | {"bash_sandbox": "nsjail"})
 
 
+def test_agent_deliverable_extensions_default_is_document_suffixes(tmp_path: Path) -> None:
+    """不写这一项时默认收文档类九种后缀（顺序即界面展示顺序）。"""
+    from portico.kernel.config import DEFAULT_DELIVERABLE_EXTENSIONS, AgentConfig
+
+    agent = AgentConfig.model_validate({"allowed_roots": [str(tmp_path)]})
+    assert agent.deliverable_extensions == [
+        ".html",
+        ".docx",
+        ".doc",
+        ".ppt",
+        ".pptx",
+        ".md",
+        ".xlsx",
+        ".xls",
+        ".svg",
+    ]
+    # 默认值不可变：拿到的是副本，改它不能污染下一次实例化。
+    agent.deliverable_extensions.append(".txt")
+    assert list(DEFAULT_DELIVERABLE_EXTENSIONS)[0] == ".html"
+    assert ".txt" not in AgentConfig.model_validate(
+        {"allowed_roots": [str(tmp_path)]}
+    ).deliverable_extensions
+
+
+def test_write_agent_normalizes_deliverable_extensions(writer: SettingsWriter, tmp_path: Path) -> None:
+    """`PDF` / `.md` / 空串 / 重复项 → 规范化后落盘，读回还是一样的列表。"""
+    payload = _agent_payload(tmp_path) | {
+        "deliverable_extensions": ["PDF", ".md", " .Md ", "", ".pdf"]
+    }
+    writer.write_agent(payload)
+    agent = writer._load_config().agent
+    assert agent.deliverable_extensions == [".pdf", ".md"]
+    raw = writer._read_yaml(writer._config_path)
+    assert raw["agent"]["deliverable_extensions"] == [".pdf", ".md"]
+
+
+def test_write_agent_allows_empty_deliverable_extensions(writer: SettingsWriter, tmp_path: Path) -> None:
+    """空列表 = 不按后缀过滤，是合法配置（用户可能就是想把落盘的文件全列出来）。"""
+    writer.write_agent(_agent_payload(tmp_path) | {"deliverable_extensions": []})
+    assert writer._load_config().agent.deliverable_extensions == []
+
+
+@pytest.mark.parametrize("bad", ["*.md", "docs/md", ".", "a b", "md*"])
+def test_write_agent_rejects_glob_like_extensions(
+    writer: SettingsWriter, tmp_path: Path, bad: str
+) -> None:
+    """后缀是白名单不是 glob：通配符、路径分隔符、纯点都拒绝，且文件不动。"""
+    before = writer._config_path.read_bytes()
+    with pytest.raises(SettingsError, match="deliverable_extensions|非法"):
+        writer.write_agent(_agent_payload(tmp_path) | {"deliverable_extensions": [bad]})
+    assert writer._config_path.read_bytes() == before
+
+
 def test_agent_config_ignores_removed_max_rounds(tmp_path: Path) -> None:
     """max_rounds 已移除：旧配置里还留着它时不能报错（升级后线上起不来最糟）。"""
     from portico.kernel.config import AgentConfig

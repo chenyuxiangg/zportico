@@ -13,7 +13,14 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from .errors import ConfigError
 
@@ -89,6 +96,51 @@ _REMOVED_AGENT_FIELDS = {
     "stall_reminder_rounds": "停滞看门狗已移除，不再限制只读回合",
     "stall_stop_rounds": "停滞看门狗已移除，不再限制只读回合",
 }
+
+#: 「本轮产出」卡片默认收的后缀：文档类产物，含用户点名要的 9 种。
+#: 顺序即界面上的展示顺序（保存后原样写回，不做重排）。
+DEFAULT_DELIVERABLE_EXTENSIONS: tuple[str, ...] = (
+    ".html",
+    ".docx",
+    ".doc",
+    ".ppt",
+    ".pptx",
+    ".md",
+    ".xlsx",
+    ".xls",
+    ".svg",
+)
+
+#: 后缀里不可能出现的字符：路径分隔符、空白、通配符。出现即拒绝——
+#: 这一项是「后缀白名单」，不是 glob 模式，`*.html` 之类的写法只会让人以为生效了。
+_EXTENSION_BAD_CHARS = set("*?[]/\\ \t\r\n")
+
+
+def normalize_extensions(values: list[str] | tuple[str, ...]) -> list[str]:
+    """后缀列表规范化：去空白 → 补前导点 → 小写 → 去重（保序）。
+
+    空列表合法（= 不按后缀过滤）；非法项抛 `ValueError`，由 pydantic 或
+    `SettingsWriter` 转成带说明的 400。
+    """
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        if not isinstance(raw, str):
+            raise ValueError(f"后缀必须是字符串，收到 {type(raw).__name__}")
+        text = raw.strip().lower()
+        if not text:
+            continue
+        if any(char in _EXTENSION_BAD_CHARS for char in text):
+            raise ValueError(f"后缀 {raw!r} 含非法字符（只能是 .md / txt 这样的后缀）")
+        if not text.startswith("."):
+            text = "." + text
+        if text == ".":
+            raise ValueError("后缀不能只有一个点")
+        if text in seen:
+            continue
+        seen.add(text)
+        cleaned.append(text)
+    return cleaned
 
 
 class AgentConfig(BaseModel):
@@ -181,6 +233,20 @@ class AgentConfig(BaseModel):
     #: 被管对象（仓库里的代码、模型写出的配置）不该能拆掉自己头顶的墙；
     #: 只有部署方明确接受「项目自己说了算」时才打开这一项。
     allow_project_relax: bool = False
+    #: 会出现在「本轮产出」卡片里的文件后缀（小写、带点）。聊天界面每轮正文后面
+    #: 挂一排文件卡片，数据来自工具结果元数据；bash 会把 `dist/`、`package-lock.json`
+    #: 这类噪音也拍进快照，所以默认只留文档类后缀。留空 = 不按后缀过滤。
+    deliverable_extensions: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_DELIVERABLE_EXTENSIONS)
+    )
+
+    @field_validator("deliverable_extensions", mode="after")
+    @classmethod
+    def _normalize_deliverable_extensions(cls, value: list[str]) -> list[str]:
+        try:
+            return normalize_extensions(value)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
 
     @model_validator(mode="before")
     @classmethod

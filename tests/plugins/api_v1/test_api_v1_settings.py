@@ -403,6 +403,75 @@ async def test_put_agent_rejects_negative_budget(client, tmp_path: Path):
     assert harness.kernel.config.agent.max_turn_input_tokens == 0
 
 
+async def test_agent_deliverable_extensions_default_and_round_trip(client, tmp_path: Path):
+    """产出卡片后缀：默认 9 种文档后缀，可改写并立刻生效。"""
+    http, harness, config_path = client
+    default = (await http.get("/api/v1/settings/agent")).json()["deliverable_extensions"]
+    assert default == [
+        ".html",
+        ".docx",
+        ".doc",
+        ".ppt",
+        ".pptx",
+        ".md",
+        ".xlsx",
+        ".xls",
+        ".svg",
+    ]
+
+    payload = {
+        "allowed_roots": [str(tmp_path)],
+        "default_workspace": str(tmp_path),
+        # 大小写、缺前导点、重复项都该被规范化。
+        "deliverable_extensions": ["PDF", ".pdf", " .Md ", ""],
+    }
+    resp = await http.put("/api/v1/settings/agent", json={"agent": payload})
+    assert resp.status_code == 200, resp.text
+    assert harness.kernel.config.agent.deliverable_extensions == [".pdf", ".md"]
+
+    data = (await http.get("/api/v1/settings/agent")).json()
+    assert data["deliverable_extensions"] == [".pdf", ".md"]
+    text = config_path.read_text(encoding="utf-8")
+    assert "deliverable_extensions:" in text
+
+    # 空列表合法：不按后缀过滤。
+    resp = await http.put(
+        "/api/v1/settings/agent",
+        json={"agent": {**payload, "deliverable_extensions": []}},
+    )
+    assert resp.status_code == 200, resp.text
+    assert harness.kernel.config.agent.deliverable_extensions == []
+
+
+async def test_put_agent_rejects_bad_deliverable_extension(client, tmp_path: Path):
+    """后缀是白名单不是 glob：通配符、路径分隔符一律 400，且文件不变。"""
+    http, harness, config_path = client
+    before = config_path.read_bytes()
+    for bad in ("*.md", "docs/md", ".", "a b"):
+        resp = await http.put(
+            "/api/v1/settings/agent",
+            json={
+                "agent": {
+                    "allowed_roots": [str(tmp_path)],
+                    "deliverable_extensions": [bad],
+                }
+            },
+        )
+        assert resp.status_code == 400, f"{bad}: {resp.text}"
+        assert config_path.read_bytes() == before
+    assert harness.kernel.config.agent.deliverable_extensions == [
+        ".html",
+        ".docx",
+        ".doc",
+        ".ppt",
+        ".pptx",
+        ".md",
+        ".xlsx",
+        ".xls",
+        ".svg",
+    ]
+
+
 async def test_context_windows_can_be_written_per_model(client, tmp_path: Path):
     """按型号配窗口：写进去立刻生效（部署解析时补上 caps），并在 /models 里可见。"""
     http, harness, _ = client

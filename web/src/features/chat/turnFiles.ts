@@ -1,4 +1,4 @@
-import type { Message } from '../../api/types'
+import type { Message, TurnFilesItem } from '../../api/types'
 
 /**
  * 一轮里「产生过的文件」：来自成功的 write/edit 结果、present 交付，
@@ -210,4 +210,131 @@ export function collectTurnFiles(messages: Message[]): Map<string, TurnFile[]> {
     }
   }
   return byTurn
+}
+
+/**
+ * 「本轮产出」卡片默认收的后缀。
+ *
+ * 与内核 `DEFAULT_DELIVERABLE_EXTENSIONS`（`src/portico/kernel/config.py`）保持一致：
+ * 只在服务端配置还没取回时用作兜底，真正的白名单以 `/settings/agent` 为准。
+ */
+export const DEFAULT_DELIVERABLE_EXTENSIONS = [
+  '.html',
+  '.docx',
+  '.doc',
+  '.ppt',
+  '.pptx',
+  '.md',
+  '.xlsx',
+  '.xls',
+  '.svg',
+]
+
+/** 后缀规范化：去空白 → 补前导点 → 小写 → 去重（与服务端同一套规则）。 */
+export function normalizeExtensions(values: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of values) {
+    let text = raw.trim().toLowerCase()
+    if (!text) continue
+    if (!text.startsWith('.')) text = `.${text}`
+    if (seen.has(text)) continue
+    seen.add(text)
+    out.push(text)
+  }
+  return out
+}
+
+/**
+ * 按后缀白名单过滤。
+ *
+ * 空列表 = 不按后缀过滤：用户把白名单清空，就是「工具真落盘的都列出来」。
+ */
+export function filterByExtensions(
+  files: readonly TurnFile[],
+  extensions: readonly string[],
+): TurnFile[] {
+  const allowed = normalizeExtensions(extensions)
+  if (allowed.length === 0) return [...files]
+  return files.filter((file) => {
+    const lower = file.path.toLowerCase()
+    return allowed.some((ext) => lower.endsWith(ext))
+  })
+}
+
+/**
+ * 服务端 `/sessions/{id}/turn-files` 的响应 → 与 `collectTurnFiles` 同形状的 map。
+ *
+ * 服务端给的是整会话聚合（不受消息分页影响），但没有 diff 正文与
+ * `bash` 之外的行数——diff 仍然由卡片按需现取（`TurnDeliverables`）。
+ */
+export function fromServerTurnFiles(items: readonly TurnFilesItem[]): Map<string, TurnFile[]> {
+  const byTurn = new Map<string, TurnFile[]>()
+  for (const item of items) {
+    if (!item.turn_id || item.files.length === 0) continue
+    byTurn.set(
+      item.turn_id,
+      item.files.map((file) => ({
+        path: file.path,
+        name: file.name || basename(file.path),
+        added: file.added,
+        removed: file.removed,
+        diff: null,
+        source: file.source,
+        presented: file.presented,
+      })),
+    )
+  }
+  return byTurn
+}
+
+/**
+ * 合并「本地已加载这一页推出来的产出」与「服务端整会话聚合」。
+ *
+ * 服务端是全集，但只有本地页里的结果才带 diff 正文；所以以服务端为骨架，
+ * 用本地条目补 diff 与更细的行数。服务端还不知道的轮次（正在生成的那一轮，
+ * 或轮询还没刷新到）用本地的顺序追加在后。
+ */
+export function mergeTurnFiles(
+  local: Map<string, TurnFile[]>,
+  server: Map<string, TurnFile[]>,
+): Map<string, TurnFile[]> {
+  const merged = new Map<string, TurnFile[]>()
+  for (const [turnId, serverFiles] of server) {
+    const localFiles = local.get(turnId) ?? []
+    const localByPath = new Map(localFiles.map((file) => [file.path, file]))
+    const out: TurnFile[] = []
+    for (const file of serverFiles) {
+      const patch = localByPath.get(file.path)
+      if (!patch) {
+        out.push(file)
+        continue
+      }
+      localByPath.delete(file.path)
+      out.push(upgrade(file, patch))
+    }
+    // 本地有、服务端还没有（刚写进去还没被聚合到）：按本地顺序补齐。
+    for (const file of localFiles) {
+      if (localByPath.has(file.path)) out.push(file)
+    }
+    merged.set(turnId, out)
+  }
+  for (const [turnId, files] of local) {
+    if (!merged.has(turnId)) merged.set(turnId, files)
+  }
+  return merged
+}
+
+/** 用本地条目补全服务端条目：diff 与行数取本地，交付标记只升不降。 */
+function upgrade(base: TurnFile, patch: TurnFile): TurnFile {
+  const presented = base.presented || patch.presented
+  return {
+    path: base.path,
+    name: base.name || patch.name,
+    added: patch.added ?? base.added,
+    removed: patch.removed ?? base.removed,
+    diff: patch.diff ?? base.diff,
+    presented,
+    source: presented ? 'present' : base.source === 'bash' ? patch.source : base.source,
+  }
 }

@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest'
 
 import type { Message } from '../../api/types'
-import { collectTurnFiles } from './turnFiles'
+import {
+  DEFAULT_DELIVERABLE_EXTENSIONS,
+  collectTurnFiles,
+  filterByExtensions,
+  fromServerTurnFiles,
+  mergeTurnFiles,
+  normalizeExtensions,
+  type TurnFile,
+} from './turnFiles'
 
 let seq = 0
 
@@ -161,5 +169,164 @@ describe('collectTurnFiles', () => {
       added: 1,
       diff: '-a\n+b',
     })
+  })
+})
+
+function file(overrides: Partial<TurnFile> = {}): TurnFile {
+  return {
+    path: 'docs/a.md',
+    name: 'a.md',
+    added: 1,
+    removed: 0,
+    diff: null,
+    source: 'write',
+    presented: false,
+    ...overrides,
+  }
+}
+
+describe('产出卡片后缀白名单', () => {
+  it('默认后缀与内核一致（9 种文档后缀）', () => {
+    expect(DEFAULT_DELIVERABLE_EXTENSIONS).toEqual([
+      '.html',
+      '.docx',
+      '.doc',
+      '.ppt',
+      '.pptx',
+      '.md',
+      '.xlsx',
+      '.xls',
+      '.svg',
+    ])
+  })
+
+  it('规范化：补前导点、转小写、去重、丢空行', () => {
+    expect(normalizeExtensions([' MD ', 'md', '', '.Html'])).toEqual(['.md', '.html'])
+  })
+
+  it('按后缀过滤；空列表 = 不过滤', () => {
+    const files = [
+      file({ path: 'docs/a.md' }),
+      file({ path: 'scripts/b.py' }),
+      file({ path: 'out/c.XLSX' }),
+    ]
+    expect(filterByExtensions(files, ['.md', '.xlsx']).map((item) => item.path)).toEqual([
+      'docs/a.md',
+      'out/c.XLSX',
+    ])
+    expect(filterByExtensions(files, [])).toHaveLength(3)
+  })
+})
+
+describe('fromServerTurnFiles', () => {
+  it('把服务端聚合转成同形状的 map，跳过空轮次', () => {
+    const byTurn = fromServerTurnFiles([
+      {
+        turn_id: 't1',
+        files: [
+          {
+            path: 'docs/a.html',
+            name: 'a.html',
+            source: 'bash',
+            presented: false,
+            added: null,
+            removed: null,
+          },
+        ],
+      },
+      { turn_id: 't2', files: [] },
+    ])
+    expect([...byTurn.keys()]).toEqual(['t1'])
+    expect(byTurn.get('t1')?.[0]).toMatchObject({
+      path: 'docs/a.html',
+      name: 'a.html',
+      source: 'bash',
+      diff: null,
+      added: null,
+    })
+  })
+})
+
+describe('mergeTurnFiles', () => {
+  it('本地补 diff 与行数，本地独有的一轮保留在后面', () => {
+    const local = new Map([
+      [
+        't1',
+        [file({ path: 'docs/a.md', added: 3, removed: 1, diff: '-x\n+y' })],
+      ],
+      ['t-live', [file({ path: 'docs/live.md' })]],
+    ])
+    const server = fromServerTurnFiles([
+      {
+        turn_id: 't1',
+        files: [
+          {
+            path: 'docs/a.md',
+            name: 'a.md',
+            source: 'write',
+            presented: false,
+            added: 2,
+            removed: 0,
+          },
+        ],
+      },
+      { turn_id: 't0', files: [] },
+    ])
+    const merged = mergeTurnFiles(local, server)
+    expect([...merged.keys()]).toEqual(['t1', 't-live'])
+    expect(merged.get('t1')?.[0]).toMatchObject({ added: 3, removed: 1, diff: '-x\n+y' })
+    expect(merged.get('t-live')?.[0]?.path).toBe('docs/live.md')
+  })
+
+  it('服务端有、本地页里没有的轮次也会出现（分页之外的历史）', () => {
+    const server = fromServerTurnFiles([
+      {
+        turn_id: 't-old',
+        files: [
+          {
+            path: 'docs/old.md',
+            name: 'old.md',
+            source: 'edit',
+            presented: false,
+            added: 1,
+            removed: 1,
+          },
+        ],
+      },
+    ])
+    const merged = mergeTurnFiles(new Map(), server)
+    expect(merged.get('t-old')?.map((item) => item.path)).toEqual(['docs/old.md'])
+  })
+
+  it('bash 与写工具撞同一路径时保留更细的来源，presented 只升不降', () => {
+    const local = new Map([
+      ['t1', [file({ path: 'out/r.xlsx', source: 'write', presented: true })]],
+    ])
+    const server = fromServerTurnFiles([
+      {
+        turn_id: 't1',
+        files: [
+          {
+            path: 'out/r.xlsx',
+            name: 'r.xlsx',
+            source: 'bash',
+            presented: false,
+            added: null,
+            removed: null,
+          },
+          {
+            path: 'out/only-bash.md',
+            name: 'only-bash.md',
+            source: 'bash',
+            presented: false,
+            added: null,
+            removed: null,
+          },
+        ],
+      },
+    ])
+    const merged = mergeTurnFiles(local, server)
+    expect(merged.get('t1')?.[0]).toMatchObject({ source: 'present', presented: true })
+    expect(merged.get('t1')?.[1]).toMatchObject({ path: 'out/only-bash.md', source: 'bash' })
   })
 })

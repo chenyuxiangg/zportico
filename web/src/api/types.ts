@@ -361,6 +361,27 @@ export interface TurnIndexResponse {
   items: TurnIndexItem[]
 }
 
+/** 一轮产出的文件（`GET /sessions/{id}/turn-files`）。 */
+export interface TurnFileItem {
+  path: string
+  name: string
+  source: 'write' | 'edit' | 'present' | 'bash'
+  presented: boolean
+  added: number | null
+  removed: number | null
+}
+
+export interface TurnFilesItem {
+  turn_id: string
+  files: TurnFileItem[]
+}
+
+export interface TurnFilesResponse {
+  items: TurnFilesItem[]
+  /** 实际生效的后缀白名单（空 = 不按后缀过滤）。 */
+  extensions: string[]
+}
+
 /** 工作区目录里的一个条目。 */
 export interface FileEntry {
   name: string
@@ -693,6 +714,8 @@ export interface AgentSettingsResponse {
   auto_approve: string[]
   /** 允许项目级覆盖放宽全局沙箱边界；默认 false（项目只能收紧）。 */
   allow_project_relax: boolean
+  /** 「本轮产出」卡片收的后缀（小写带点）；空 = 不按后缀过滤。 */
+  deliverable_extensions: string[]
 }
 
 /** GET/POST /api/v1/auto-resume：重启恢复卡。 */
