@@ -71,6 +71,7 @@ from portico.kernel.auth import (
     is_authenticated,
     issue_session,
 )
+from portico.kernel.config import normalize_extensions
 from portico.kernel.errors import (
     AuthError,
     Conflict,
@@ -1596,6 +1597,8 @@ class AgentSettingsOut(BaseModel):
     auto_approve: list[str] = Field(default_factory=list)
     #: 允许项目级覆盖把沙箱改得比全局更宽；默认 False（项目只能收紧）。
     allow_project_relax: bool = False
+    #: 「本轮产出」卡片收的后缀（小写带点）；空 = 不按后缀过滤。
+    deliverable_extensions: list[str] = Field(default_factory=list)
 
 
 class PluginCounts(BaseModel):
@@ -1841,6 +1844,32 @@ class TurnIndexItemOut(BaseModel):
 
 class TurnIndexOut(BaseModel):
     items: list[TurnIndexItemOut]
+
+
+class TurnFileOut(BaseModel):
+    """一轮里产出的文件（卡片数据）。"""
+
+    path: str
+    name: str = ""
+    #: 最后一次产生该文件的工具：present 交付 / write、edit 写工具 / bash 命令落盘。
+    source: Literal["write", "edit", "present", "bash"] = "write"
+    presented: bool = False
+    #: 写工具结果里带的增删行数；bash 与 present 没有，留 null。
+    added: int | None = None
+    removed: int | None = None
+
+
+class TurnFilesItemOut(BaseModel):
+    turn_id: str
+    files: list[TurnFileOut] = Field(default_factory=list)
+
+
+class TurnFilesOut(BaseModel):
+    """整会话按轮汇总的产出文件（不分页）。"""
+
+    items: list[TurnFilesItemOut] = Field(default_factory=list)
+    #: 实际生效的后缀白名单（空 = 不按后缀过滤）。
+    extensions: list[str] = Field(default_factory=list)
 
 
 class MessageListOut(BaseModel):
@@ -4339,6 +4368,49 @@ class Plugin(PluginBase):
             items = self.store.list_turns(session_id=session_id, limit=limit)
             return TurnIndexOut(items=[TurnIndexItemOut(**item) for item in items])
 
+        @router.get(
+            "/sessions/{session_id}/turn-files",
+            response_model=TurnFilesOut,
+            summary="整会话按轮汇总的产出文件（卡片用，不依赖消息分页）",
+            responses=ERROR_RESPONSES,
+        )
+        async def list_turn_files(
+            request: Request,
+            session_id: str,
+            extensions: str | None = Query(
+                default=None,
+                description="逗号分隔的后缀白名单；缺省用 agent.deliverable_extensions",
+            ),
+            limit: int = Query(default=500, ge=1, le=2000, description="最多汇总多少轮"),
+        ) -> TurnFilesOut:
+            del request
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            if extensions is None:
+                allowed = list(runtime.config.agent.deliverable_extensions)
+            else:
+                try:
+                    allowed = normalize_extensions(extensions.split(","))
+                except ValueError as exc:
+                    raise InvalidRequest(str(exc)) from exc
+            turn_ids = [
+                item["turn_id"]
+                for item in self.store.list_turns(session_id=session_id, limit=limit)
+            ]
+            by_turn = self.store.list_turn_files(
+                session_id=session_id, extensions=allowed, turns=turn_ids
+            )
+            return TurnFilesOut(
+                items=[
+                    TurnFilesItemOut(
+                        turn_id=turn_id,
+                        files=[TurnFileOut(**entry) for entry in by_turn.get(turn_id, [])],
+                    )
+                    for turn_id in turn_ids
+                ],
+                extensions=allowed,
+            )
+
         @router.post(
             "/chat/stream",
             summary="对话流（SSE）",
@@ -4596,6 +4668,7 @@ class Plugin(PluginBase):
                 approval_mode=agent.approval_mode,
                 auto_approve=list(agent.auto_approve),
                 allow_project_relax=agent.allow_project_relax,
+                deliverable_extensions=list(agent.deliverable_extensions),
             )
 
         @router.put(

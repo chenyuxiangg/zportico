@@ -322,6 +322,9 @@ class SettingsWriter:
         if selection < 1:
             raise SettingsError("auto_resume_selection_limit 至少为 1")
 
+        # `deliverable_extensions` 的规范化与非法字符拒绝在 `AgentConfig` 的
+        # field_validator 里（`normalize_extensions`），上面 model_validate 已经
+        # 走过了：这里不重复校验，避免出现两套规则。
 
         raw = self._read_yaml(self._config_path)
         raw["agent"] = cleaned

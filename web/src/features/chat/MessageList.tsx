@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 
-import type { ApprovalDecision, HumanInput, Message, ToolApproval } from '../../api/types'
+import type {
+  ApprovalDecision,
+  HumanInput,
+  Message,
+  ToolApproval,
+  TurnFilesItem,
+} from '../../api/types'
 import { formatTime } from '../../lib/format'
 import { Markdown } from '../../components/Markdown'
 import { EmptyState } from './EmptyState'
@@ -11,7 +17,14 @@ import { ReasoningBlock } from './ReasoningBlock'
 import { ToolCallCard, type PendingQuestion } from './ToolCallCard'
 import { TurnDeliverables } from './TurnDeliverables'
 import { TurnToolSummary } from './TurnToolSummary'
-import { collectTurnFiles } from './turnFiles'
+import {
+  DEFAULT_DELIVERABLE_EXTENSIONS,
+  type TurnFile,
+  collectTurnFiles,
+  filterByExtensions,
+  fromServerTurnFiles,
+  mergeTurnFiles,
+} from './turnFiles'
 import { callIdOf, pairToolResults } from './toolItems'
 import { collectToolRuns, type ToolRun } from './toolRuns'
 import { UsageBadge } from './UsageBadge'
@@ -60,6 +73,15 @@ interface MessageListProps {
   /** 正在取更早的一页。 */
   loadingEarlier?: boolean
   onLoadEarlier?: () => void
+  /**
+   * 服务端整会话的产出文件（`GET /sessions/{id}/turn-files`）。
+   *
+   * 只从已加载的消息页推产出的话，更早轮次根本没有卡片：长会话默认只加载最新
+   * 80 条，前面的轮次看起来像什么都没产出。
+   */
+  serverTurnFiles?: TurnFilesItem[]
+  /** 产出卡片收的后缀白名单；空 = 不按后缀过滤。 */
+  deliverableExtensions?: string[]
   /** 空状态引导：把示例填进输入框。 */
   onPickSuggestion?: (text: string) => void
   onCreateProject?: () => void
@@ -139,6 +161,8 @@ export function MessageList({
   hasEarlier = false,
   loadingEarlier = false,
   onLoadEarlier,
+  serverTurnFiles,
+  deliverableExtensions,
   onPickSuggestion,
   onCreateProject,
   onOpenSettings,
@@ -217,8 +241,28 @@ export function MessageList({
     if (message.item_type === 'function_call') return pending.has(callIdOf(message))
     return true
   })
-  // 每轮最后一条可见消息之后挂「本轮产出」卡片，路径来自成功的写工具结果。
-  const turnFiles = useMemo(() => collectTurnFiles(messages), [messages])
+  // 每轮最后一条可见消息之后挂「本轮产出」卡片，路径来自成功的写工具结果
+  // 与 bash 命令的工作区变更快照（脚本生成的产物不经 write/edit）。
+  //
+  // 数据以服务端整会话聚合为准（不受消息分页影响），本地这一页只用来补 diff
+  // 正文与更细的行数；服务端还没刷新到的那一轮直接用本地的。
+  const localTurnFiles = useMemo(() => collectTurnFiles(messages), [messages])
+  const serverByTurn = useMemo(
+    () => fromServerTurnFiles(serverTurnFiles ?? []),
+    [serverTurnFiles],
+  )
+  const turnFiles = useMemo(() => {
+    const merged = mergeTurnFiles(localTurnFiles, serverByTurn)
+    // 服务端白名单还没到（首次渲染、设置查询未回）就先按默认收，避免闪一下
+    // 被默认排除的文件再消失。
+    const allowed = deliverableExtensions ?? DEFAULT_DELIVERABLE_EXTENSIONS
+    const filtered = new Map<string, TurnFile[]>()
+    for (const [turnId, files] of merged) {
+      const kept = filterByExtensions(files, allowed)
+      if (kept.length > 0) filtered.set(turnId, kept)
+    }
+    return filtered
+  }, [localTurnFiles, serverByTurn, deliverableExtensions])
   const lastVisibleByTurn = new Map<string, string>()
   for (const message of visible) {
     if (message.turn_id) lastVisibleByTurn.set(message.turn_id, message.id)

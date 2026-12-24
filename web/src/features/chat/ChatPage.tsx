@@ -278,6 +278,7 @@ export function ChatPage() {
         ['pulse'],
         ['pending'],
         ['turns'],
+        ['turn-files'],
         ['worktree'],
         ['trajectory'],
         ['usage-turns'],
@@ -349,6 +350,7 @@ export function ChatPage() {
       reset(activeSessionId)
       void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
       void queryClient.invalidateQueries({ queryKey: ['turns', activeSessionId] })
+      void queryClient.invalidateQueries({ queryKey: ['turn-files', activeSessionId] })
       void queryClient.invalidateQueries({ queryKey: ['sessions'] })
     },
     // 状态还没拿到就先不订阅：否则会从 0 回放整段历史，把旧轮次重放成「正在生成」
@@ -497,6 +499,14 @@ export function ChatPage() {
   const turnsQuery = useQuery({
     queryKey: ['turns', activeSessionId],
     queryFn: () => api.listTurns(activeSessionId ?? ''),
+    enabled: Boolean(activeSessionId),
+    refetchInterval: isStreaming ? 5_000 : false,
+  })
+  // 产出文件也走整会话聚合：轮次导航能列出更早的轮次，产出卡片也得跟上，
+  // 否则「第 2 轮做了三份文档」在只加载最新一页时是空白。
+  const turnFilesQuery = useQuery({
+    queryKey: ['turn-files', activeSessionId],
+    queryFn: () => api.turnFiles(activeSessionId ?? ''),
     enabled: Boolean(activeSessionId),
     refetchInterval: isStreaming ? 5_000 : false,
   })
@@ -1653,6 +1663,10 @@ export function ChatPage() {
                 pendingApprovals={pendingApprovals}
                 pendingQuestions={pendingQuestions}
                 turns={turns}
+                serverTurnFiles={turnFilesQuery.data?.items}
+                deliverableExtensions={
+                  turnFilesQuery.data?.extensions ?? agentSettingsQuery.data?.deliverable_extensions
+                }
                 activeTurnId={activeTurnId}
                 onActiveTurnChange={setActiveTurnId}
                 jumpRequest={jumpRequest}

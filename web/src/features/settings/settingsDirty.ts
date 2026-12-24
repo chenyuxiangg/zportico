@@ -40,6 +40,8 @@ export interface AgentDraft {
   autoResumeSelectionLimit: string
   autoApproveText: string
   allowProjectRelax: boolean
+  /** 产出卡片收的后缀，界面上是逐行文本（`.md` / `md` 都认）。 */
+  extensionsText: string
 }
 
 /**
@@ -124,6 +126,29 @@ function sameLines(text: string, saved: readonly string[] | null | undefined): b
   return left.length === right.length && left.every((line, index) => line === right[index])
 }
 
+/**
+ * 后缀逐行文本 → 规范化后的集合。
+ *
+ * 与保存时的规则一致（去空白 → 补前导点 → 小写），并且忽略顺序与重复：
+ * `.md` 写成 `MD`、调换两行都不算修改。
+ */
+function normalizeExtensionsText(text: string): string[] {
+  const cleaned = text
+    .split('\n')
+    .map((line) => line.trim().toLowerCase())
+    .filter(Boolean)
+    .map((line) => (line.startsWith('.') ? line : `.${line}`))
+  return [...new Set(cleaned)].sort()
+}
+
+function sameExtensions(text: string, saved: readonly string[] | null | undefined): boolean {
+  const left = normalizeExtensionsText(text)
+  const right = [...new Set((saved ?? []).map((item) => item.trim().toLowerCase()).filter(Boolean))]
+    .map((item) => (item.startsWith('.') ? item : `.${item}`))
+    .sort()
+  return left.length === right.length && left.every((item, index) => item === right[index])
+}
+
 function sameBool(value: boolean, saved: boolean | null | undefined, fallback = false): boolean {
   return Boolean(value) === Boolean(saved ?? fallback)
 }
@@ -160,7 +185,8 @@ export function agentDraftDirty(
     !sameNumber(draft.autoResumeConcurrency, saved.auto_resume_concurrency, 2) ||
     !sameNumber(draft.autoResumeSelectionLimit, saved.auto_resume_selection_limit, 10) ||
     !sameLines(draft.autoApproveText, saved.auto_approve) ||
-    !sameBool(draft.allowProjectRelax, saved.allow_project_relax)
+    !sameBool(draft.allowProjectRelax, saved.allow_project_relax) ||
+    !sameExtensions(draft.extensionsText, saved.deliverable_extensions)
   )
 }
 
