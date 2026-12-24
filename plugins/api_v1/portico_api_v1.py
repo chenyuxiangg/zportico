@@ -111,6 +111,8 @@ from portico.kernel.tooling import (
     ApprovalDecision,
     HumanInput,
     ToolApproval,
+    ToolCall,
+    ToolErrorCode,
     ToolResult,
     ToolSpec,
     close_dangling_calls,
@@ -139,6 +141,20 @@ SKILL_UPLOAD_MAX_BYTES = 5 * 1024 * 1024
 
 #: 用户没管审批就发了新消息时，悬空的工具调用收口成这句话。
 DANGLING_REASON = "这次工具调用没有等到确认，已取消。"
+#: 内置提问工具名（与 `tool.runtime` 的 `ASK_USER_TOOL` 同名）。审批与提问是两条
+#: 通道：悬空的提问不能按「审批取消」收口，否则界面上一条问题会显示成审批被取消。
+ASK_USER_TOOL = "ask_user"
+#: 提问没等到回答就被新消息顶掉时，回灌给模型的说明。
+HUMAN_INPUT_CANCELLED_REASON = "这条提问没有等到回答就被新的消息顶掉了，已取消。"
+
+
+def dangling_outcome(call: ToolCall) -> tuple[str, ToolErrorCode]:
+    """悬空调用收口时的（说明, 错误码）：提问与审批分开报，别共用一条码。"""
+    if call.name == ASK_USER_TOOL:
+        return HUMAN_INPUT_CANCELLED_REASON, "HUMAN_INPUT_CANCELLED"
+    return DANGLING_REASON, "APPROVAL_CANCELLED"
+
+
 COMPACTION_PREAMBLE = (
     "This is an automatically generated checkpoint condensing an earlier span of the "
     "conversation to free up context. Treat the captured context as established background "
@@ -5097,9 +5113,15 @@ class Plugin(PluginBase):
 
         用户没管审批就发了新消息时必须这么做：模型侧不接受「有 tool_calls 却没有
         tool 结果」的历史，厂商会直接 400，整段会话就废了。
+
+        收口同时关掉背后的等待：审批记录置 `expired`，提问记录同样作废（否则界面
+        会一直挂着一条其实已经取消的提问，用户还能答它并触发一次空的恢复）。
         """
         closed, dangling = close_dangling_calls(
-            items, reason=DANGLING_REASON, code="APPROVAL_CANCELLED"
+            items,
+            reason=DANGLING_REASON,
+            code="APPROVAL_CANCELLED",
+            outcome_for=dangling_outcome,
         )
         if not dangling:
             return closed
@@ -5553,6 +5575,23 @@ class Plugin(PluginBase):
                 },
             )
 
+    def _has_pending_human_work(self, session_id: str) -> bool:
+        """会话里是否还有人没处理的审批或提问。
+
+        读失败按「有」处理（fail-closed）：不确定是不是有人在等，就宁可停在原地，
+        也不要自动续行把那条等待顶掉。
+        """
+        runtime = self._ctx.capabilities.get(TOOL_RUNTIME_CAPABILITY)
+        if runtime is None:
+            return False
+        try:
+            if runtime.list_approvals(session_id=session_id, status="pending"):
+                return True
+            return bool(runtime.list_human_inputs(session_id=session_id, status="pending"))
+        except Exception as exc:  # noqa: BLE001 - 读不到就按「有人在等」处理
+            LOGGER.warning("读取待处理审批/提问失败（%s）：%s", session_id, exc)
+            return True
+
     def _maybe_schedule_goal_round(
         self,
         session_id: str,
@@ -5560,15 +5599,22 @@ class Plugin(PluginBase):
         request_id: str | None,
         status: str,
         finish_reason: str | None,
+        suspended: bool = False,
     ) -> None:
         """turn 结束后由网关开下一轮 goal round（对齐 DSH 的 idle/new-turn）。
 
-        这里有三个硬条件：
+        这里有五个硬条件：
+        - 这一轮不是挂起等人：`suspended=True` 的轮次还开着（判据 9），续行等于
+          用新轮次把悬空的审批/提问顶掉——线上「费用计算」会话就此凭空多出一条
+          「审批取消」，提问卡也被收口；
+        - 会话里没有待处理的审批/提问（含之前遗留的），否则同样是在替用户取消；
         - 这一轮正常 completed，且不是 budget 等止损收尾；
         - goal 是 active + armed，且还有轮次；
         - 没有人类消息排在 next_turn（人类优先），runner 没有被停止按钮暂停。
         """
         if self._stopping or not session_id:
+            return
+        if suspended:
             return
         running = self._running.get(session_id)
         holder = (running or {}).get("task")
@@ -5594,6 +5640,9 @@ class Plugin(PluginBase):
                 self._publish_goal_state(session_id)
             return
         if status != "completed":
+            return
+        if self._has_pending_human_work(session_id):
+            # 有人在等结论：审批/提问没处理就续行，等于替用户把它取消掉。
             return
         reason = (finish_reason or "").strip()
         if reason in ("budget", "cancelled", "error", "degenerate"):
@@ -6495,6 +6544,7 @@ class Plugin(PluginBase):
                 request_id=request_id,
                 status=status,
                 finish_reason=str(payload.get("finish_reason") or ""),
+                suspended=suspended,
             )
         pending.setdefault("trajectory_pending", []).append(
             {"type": event_type, "payload": payload}

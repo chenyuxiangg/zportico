@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -53,6 +54,9 @@ ToolErrorCode = Literal[
     "INVALID_ARGUMENTS",
     "TOOL_FAILED",
     "PERMISSION_DENIED",
+    #: 提问（`ask_user`）没等到回答就被新消息顶掉：它与「审批取消」是两条通道，
+    #: 混用会让界面上一条提问显示成审批被取消。
+    "HUMAN_INPUT_CANCELLED",
 ]
 
 
@@ -450,19 +454,28 @@ def pending_calls(items: list[Item]) -> list[ToolCall]:
 
 
 def close_dangling_calls(
-    items: list[Item], *, reason: str, code: ToolErrorCode = "ABORTED_BEFORE_DISPATCH"
+    items: list[Item],
+    *,
+    reason: str,
+    code: ToolErrorCode = "ABORTED_BEFORE_DISPATCH",
+    outcome_for: Callable[[ToolCall], tuple[str, ToolErrorCode]] | None = None,
 ) -> tuple[list[Item], list[ToolCall]]:
     """给没拿到结果的调用补上「已取消」的结果，返回（新条目列表，被收口的调用）。
 
     模型侧不接受「有 tool_calls 却没有 tool 结果」的历史——厂商会直接 400。
     用户没管审批就发了新消息时，必须先把悬空的调用收口，否则整段历史作废。
     默认码是 `ABORTED_BEFORE_DISPATCH`：这些调用一次都没派发出去。
+
+    `outcome_for` 按调用给出 `(说明, 错误码)`：审批与提问是两条通道，收口时不能
+    共用一条「审批取消」。不传时全部用 `reason` + `code`。
     """
     dangling = pending_calls(items)
     if not dangling:
         return list(items), []
     out = list(items)
-    out.extend(denied_item(call, reason, code=code) for call in dangling)
+    for call in dangling:
+        text, call_code = outcome_for(call) if outcome_for is not None else (reason, code)
+        out.append(denied_item(call, text, code=call_code))
     return out, dangling
 
 
