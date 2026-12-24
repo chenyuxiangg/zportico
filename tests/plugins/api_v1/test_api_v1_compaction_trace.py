@@ -56,6 +56,7 @@ async def test_midturn_compaction_is_persisted_as_state_event(client):
             "summarized": True,
             "summary_chars": 14346,
             "dropped": [{"action": "drop", "index": 0}] * 1204,
+            "layers": {"pins": 2, "handles": 1, "dedup": 0, "summarized": True},
         },
     )
 
@@ -70,6 +71,9 @@ async def test_midturn_compaction_is_persisted_as_state_event(client):
     assert payload["context_window_source"] == "caps.compaction"
     # 明细留在 turn.context 里，状态事件只留够判断的字段：别把事件流撑大。
     assert "dropped" not in payload
+    # 分层留痕要进 turn.context 的压缩记录（状态事件里不带，控制体积）。
+    record = plugin._pending["req_c1"]["compactions"][0]
+    assert record["layers"] == {"pins": 2, "handles": 1, "dedup": 0, "summarized": True}
 
 
 async def test_compaction_transaction_events_are_persisted(client):

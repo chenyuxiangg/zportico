@@ -6746,6 +6746,10 @@ class Plugin(PluginBase):
             "summary_chars": int(payload.get("summary_chars") or 0),
             "dropped": payload.get("dropped") or [],
         }
+        # 分层留痕（HLCC）：钉住/句柄/去重各多少、摘要走了哪条路。
+        # 只在有值时落库，旧版本插件发的压缩事件不会多出一个空字段。
+        if payload.get("layers"):
+            record["layers"] = payload["layers"]
         records.append(record)
         # `turn.context` 每轮只写一次，第二次以后的压缩以前查不到。这里补一条
         # 状态事件：事件流里每次压缩都看得见（不带 dropped 明细，避免事件膨胀）。
