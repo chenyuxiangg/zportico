@@ -80,10 +80,18 @@ export class ApiError extends Error {
   readonly requestId?: string
   readonly status: number
   readonly retryable: boolean
+  /** 网关附带的明细（例如旧页面的 build / 协议版本）。 */
+  readonly details?: Record<string, unknown>
 
   constructor(
     message: string,
-    opts: { code?: string; requestId?: string; status?: number; retryable?: boolean } = {},
+    opts: {
+      code?: string
+      requestId?: string
+      status?: number
+      retryable?: boolean
+      details?: Record<string, unknown>
+    } = {},
   ) {
     super(message)
     this.name = 'ApiError'
@@ -91,6 +99,7 @@ export class ApiError extends Error {
     this.requestId = opts.requestId
     this.status = opts.status ?? 0
     this.retryable = opts.retryable ?? false
+    this.details = opts.details
   }
 }
 
@@ -117,6 +126,7 @@ async function toApiError(res: Response): Promise<ApiError> {
     requestId: detail?.request_id,
     status: res.status,
     retryable: res.status >= 500 || res.status === 429,
+    details: detail?.details,
   })
 }
 
