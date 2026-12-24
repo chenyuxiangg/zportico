@@ -778,7 +778,7 @@ class HeatLedger:
       <tr>
         <td>工具层：<code>read</code> / 新 <code>recall</code></td>
         <td>同区间重复读照常返回全文</td>
-        <td>已实现 <code>recall(call_id=…)</code>：按句柄里的 call_id 从 <code>messages</code> 还原原文（上限 20k 字符，超出给截断提示）；read 命中已读且未变 → 回一行引用 + 提示（下一版）</td>
+        <td>已实现 <code>recall(call_id=…)</code>：按句柄里的 call_id 从 <code>messages</code> 还原原文（上限 20k 字符，超出给截断提示）；read 工具层去重<b>有意不做</b>——工具层不知道旧内容是否已被压缩淘汰，见 §6.2</td>
         <td>小</td>
       </tr>
       <tr>
@@ -907,7 +907,9 @@ class HeatLedger:
 
   <h3>6.2 第一版没做的</h3>
   <ul>
-    <li><b>read 工具层的去重</b>：折叠发生在压缩时（L0），不是每次 read 落地时；后者要改工具层，收益是省掉不必要的往返。</li>
+    <li><b>read 工具层的去重（决定不做）</b>：工具层不知道「上一次读到的内容还在不在模型的上下文里」——
+      压缩可能刚把它淘汰，这时回一句「同上」等于让模型拿到一个指向空处的引用，正是本次事故的形态。
+      去重必须发生在知道保留集合的地方，也就是压缩时的 L0；工具层保持「读什么给什么」。</li>
   </ul>
 </section>
 
