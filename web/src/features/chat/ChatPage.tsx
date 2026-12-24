@@ -74,7 +74,7 @@ import { deriveSessionStatus } from './sessionStatus'
 import { useChatStream } from './useChatStream'
 import { usePendingCenter, useSessionPulse } from './useSessionPulse'
 import { PENDING_KEY, streamKey } from './streamStore'
-import { saveCursor, useSessionSync } from './useSessionSync'
+import { useSessionSync } from './useSessionSync'
 import { SettingsPage } from '../settings/SettingsPage'
 import { GraphModelsDialog } from '../graph/GraphModelsDialog'
 
@@ -116,8 +116,11 @@ export function ChatPage() {
   // 一次性提示（同步结果、续行开关、停止请求…）：渐显→保持→渐隐→自动消失。
   // 生命周期在 NoticeBar 里推进，这里只持有「当前是哪一条 + 自增 id」。
   const [notice, setNotice] = useTransientNotice()
-  // 从后台回来时强制重订阅同步流（从这一轮开头重放）。
-  const [syncResyncKey, setSyncResyncKey] = useState(0)
+  // 从后台回来时强制重订阅同步流：先接最近一段，其余后台补齐。
+  const [syncResync, setSyncResync] = useState<{
+    key: number
+    range: { sessionId: string; from: number; latest: number } | null
+  }>({ key: 0, range: null })
   const localStreamingRef = useRef(false)
   // 生成期间用户发的消息进服务端收件箱（落库、刷新不丢），由网关自己派出。
   // 按会话记：A 正在生成时切到 B，B 里不能冒出 A 刚发的那句话。
@@ -266,6 +269,7 @@ export function ChatPage() {
     stop,
     reset,
     dispatchEvent,
+    mergeHead,
     isLocalStreaming,
   } = useChatStream({
     onSettled: () => {
@@ -339,12 +343,15 @@ export function ChatPage() {
     // 同步帧只折叠进它自己那一桶：会话 id 由订阅方按建立连接时的会话给出，
     // 切到 B 时 A 的帧（哪怕是切换瞬间在途的那几帧）也只会写进 A 的桶。
     dispatchEvent,
+    mergeHead,
     localRequestId,
     latestStreamSeq: serverStatus?.latest_stream_seq,
     remoteRunning: serverStatus?.running ?? false,
-    resyncKey: syncResyncKey,
+    resyncKey: syncResync.key,
+    // 回到前台：先接最近一段（界面马上有内容），这一轮较早的部分后台补齐后并进来。
+    resync: syncResync.range,
     // 从后台回来时，这一轮是自己的，但必须靠同步流整轮重放，不能按 request_id 跳过。
-    ignoreLocalRequestId: syncResyncKey > 0,
+    ignoreLocalRequestId: syncResync.key > 0,
     onFinished: () => {
       // 后台这一轮在同步流里结束了：丢掉本地实时半成品，按库里的最终消息收尾。
       reset(activeSessionId)
@@ -380,9 +387,16 @@ export function ChatPage() {
           reset(activeSessionId)
           if (status.running) {
             const start = status.running_turn_start_seq ?? status.latest_stream_seq ?? 1
-            // 从这一轮的前一条开始订阅：掉线期间的帧不补发，只能整轮重放。
-            saveCursor(activeSessionId, Math.max(0, start - 1))
-            setSyncResyncKey((key) => key + 1)
+            // 这一轮的范围交给同步流：它先接最近一段、其余在后台补齐。
+            // （掉线期间的帧在实时通道里不补发，只能靠会话日志重放。）
+            setSyncResync((current) => ({
+              key: current.key + 1,
+              range: {
+                sessionId: activeSessionId,
+                from: Math.max(0, start - 1),
+                latest: status.latest_stream_seq ?? start,
+              },
+            }))
             setNotice(
               status.detached
                 ? '后台仍在生成这一轮，已恢复同步'

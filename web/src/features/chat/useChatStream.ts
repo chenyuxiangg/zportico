@@ -388,6 +388,16 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     dispatch({ type: 'stream', key: sessionId, action: { type: 'event', event } })
   }, [])
 
+  /**
+   * 把后台补齐回来的「这一轮较早的那一段」并到实时状态前面。
+   *
+   * 回到前台时先接最近一段、其余在后台补（见 `useSessionSync`）：补齐完成后
+   * 前半段按顺序接在前面，工具卡按 call_id 合并，不重放、不清空已有内容。
+   */
+  const mergeHead = useCallback((head: StreamState, sessionId: string) => {
+    dispatch({ type: 'stream', key: sessionId, action: { type: 'mergeHead', head } })
+  }, [])
+
   /** 某个会话的流式视图：没有就是空状态，绝不借用别的会话正在跑的内容。 */
   const streamFor = useCallback(
     (sessionId: string | null): StreamState => streamForSession(store, sessionId),
@@ -441,6 +451,7 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
     stop,
     reset,
     dispatchEvent,
+    mergeHead,
     isLocalStreaming,
   }
 }
