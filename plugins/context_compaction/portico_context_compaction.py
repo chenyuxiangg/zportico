@@ -231,6 +231,28 @@ class ContextCompactor:
             and "## Next Step" in text
         )
 
+    @staticmethod
+    def _summary_blocks(blocks: list[Any]) -> list[Any]:
+        """摘要轮的 system 块：这一轮不给工具，散文块也不能再宣传工具。
+
+        `tool:*` 块按名字摘掉（既有做法）；行为准则换成「无工具」版本——保留与工具
+        无关的纪律句子，但不再点名 todo_write / job_start / create_goal；任务树与
+        技能目录整块去掉，它们通篇都在教模型调一个这一轮并不存在的工具。
+        """
+        from portico.kernel.prompt import build_behavior_block
+
+        out: list[Any] = []
+        for block in blocks:
+            if block.name.startswith("tool:"):
+                continue
+            if block.name == "agent:behavior":
+                out.append(build_behavior_block([]))
+            elif block.name in ("task:planning", "skills"):
+                continue
+            else:
+                out.append(block)
+        return out
+
     async def _summarize(
         self,
         req: CanonicalRequest,
@@ -251,11 +273,9 @@ class ContextCompactor:
             update={
                 "items": [*old_items, instruction],
                 "tools": [],
-                # 摘要这一轮不要工具：请求里 tools=[]，提示词里的 tool:* 块必须一起去掉
+                # 摘要这一轮不要工具：请求里 tools=[]，提示词里宣传工具的块必须一起去掉
                 # （同源不变量）。留着会让模型以为自己能调工具，转而吐文本标记。
-                "system_blocks": [
-                    block for block in req.system_blocks if not block.name.startswith("tool:")
-                ],
+                "system_blocks": self._summary_blocks(req.system_blocks),
                 "stream": False,
                 "params": req.params.model_copy(
                     update={"max_output_tokens": self._cfg.summary_max_tokens}

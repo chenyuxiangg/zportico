@@ -93,8 +93,16 @@ class PromptPlan:
     context_records: list[dict[str, object]] = field(default_factory=list)
 
 
-def _section(name: str, order: int, text: str) -> SystemBlock:
-    return SystemBlock(name=name, order=order, source="portico.prompt", text=text)
+def _section(
+    name: str, order: int, text: str, *, advertises: list[str] | None = None
+) -> SystemBlock:
+    return SystemBlock(
+        name=name,
+        order=order,
+        source="portico.prompt",
+        text=text,
+        advertises=list(advertises or []),
+    )
 
 
 def build_identity_block() -> SystemBlock:
@@ -114,35 +122,103 @@ def build_persona_block(*, now: _dt.datetime | None = None) -> SystemBlock:
     )
 
 
-def build_behavior_block() -> SystemBlock:
-    return _section(
-        "agent:behavior",
-        ORDER_BEHAVIOR,
-        (
-            "Work like a careful senior engineer. Inspect the relevant files before editing; "
-            "for substantive multi-step work, first split the objective into a task tree with "
-            "todo_write: group work by deliverable, create top-level tasks and checkable child "
-            "tasks with parent_id, keep one leaf in_progress at a time, and update statuses as "
-            "you go. Do not flatten a large task into one long flat list. Use job_start "
-            "for long-running commands (poll job_output instead of busy-looping), and subagent/workflow "
-            "for independent read-only research. Use the fewest tools "
-            "needed, read each result, and do not repeat an identical failing call. Ask the user "
-            "when a required fact is missing or a choice is genuinely ambiguous. Run the relevant "
-            "tests/build before claiming completion; report evidence and remaining "
-            "risk. Use present for final reports/documents the user should open. Keep replies concise, "
-            "cite exact paths, and never invent file contents. If no "
-            "graph state block is present, do not use graph_* tools. Treat context as a budget: "
-            "every tool result is re-sent to the model on every later round, so prefer targeted "
-            "reads (offset/limit, grep) over dumping whole files, and do not re-read what you "
-            "already have in context. When the user asks for an objective that needs many rounds, "
-            "create a goal with create_goal, keep its id/revision for update_goal, and mark it "
-            "complete only with verified evidence."
-        ),
+#: 行为准则里「先拆任务树」那一句：只有这一轮真的给了 todo_write 才写。
+_BEHAVIOR_TODO_SENTENCE = (
+    "for substantive multi-step work, first split the objective into a task tree with "
+    "todo_write: group work by deliverable, create top-level tasks and checkable child "
+    "tasks with parent_id, keep one leaf in_progress at a time, and update statuses as "
+    "you go. Do not flatten a large task into one long flat list."
+)
+
+
+def build_behavior_block(tools: list[str] | None = None) -> SystemBlock:
+    """行为准则；只宣传这一轮真的给出去的规划/后台/交付工具。
+
+    `tools=None` 表示「不知道这一轮的工具集」（注册表路径没传 ctx、测试直接调用）：
+    保守保留全部句子，但**不填 advertises**——没有依据的清单会让闸门把本来能跑的
+    请求判成 ToolSetInconsistent。给了工具集就按可用性拼句子，并把真正写出名字的
+    工具登记进 `advertises`。
+
+    「没有图状态就别用 graph_*」是护栏句，与工具集无关，永远保留：删掉它，模型会
+    以为可以随便调图工具。
+    """
+    known = None if tools is None else {name for name in tools if name}
+
+    def has(name: str) -> bool:
+        return known is None or name in known
+
+    advertised: list[str] = []
+
+    def claim(name: str) -> None:
+        if known is not None and name not in advertised:
+            advertised.append(name)
+
+    parts = ["Work like a careful senior engineer."]
+    if has("todo_write"):
+        claim("todo_write")
+        parts.append("Inspect the relevant files before editing; " + _BEHAVIOR_TODO_SENTENCE)
+    else:
+        parts.append("Inspect the relevant files before editing.")
+
+    background = ""
+    if has("job_start"):
+        claim("job_start")
+        background = "Use job_start for long-running commands"
+        if has("job_output"):
+            claim("job_output")
+            background += " (poll job_output instead of busy-looping)"
+    research = [name for name in ("subagent", "workflow") if has(name)]
+    for name in research:
+        claim(name)
+    if background and research:
+        parts.append(
+            f"{background}, and {'/'.join(research)} for independent read-only research."
+        )
+    elif background:
+        parts.append(f"{background}.")
+    elif research:
+        parts.append(f"Use {'/'.join(research)} for independent read-only research.")
+
+    parts.append(
+        "Use the fewest tools needed, read each result, and do not repeat an identical failing call."
     )
+    parts.append(
+        "Ask the user when a required fact is missing or a choice is genuinely ambiguous."
+    )
+    parts.append(
+        "Run the relevant tests/build before claiming completion; report evidence and remaining risk."
+    )
+    if has("present"):
+        claim("present")
+        parts.append("Use present for final reports/documents the user should open.")
+    parts.append("Keep replies concise, cite exact paths, and never invent file contents.")
+    parts.append("If no graph state block is present, do not use graph_* tools.")
+    parts.append(
+        "Treat context as a budget: every tool result is re-sent to the model on every later "
+        "round, so prefer targeted reads (offset/limit, grep) over dumping whole files, and do "
+        "not re-read what you already have in context."
+    )
+    if has("create_goal"):
+        claim("create_goal")
+        sentence = (
+            "When the user asks for an objective that needs many rounds, "
+            "create a goal with create_goal"
+        )
+        if has("update_goal"):
+            claim("update_goal")
+            sentence += ", keep its id/revision for update_goal"
+        parts.append(sentence + ", and mark it complete only with verified evidence.")
+
+    return _section("agent:behavior", ORDER_BEHAVIOR, " ".join(parts), advertises=advertised)
 
 
-def build_task_planning_block() -> SystemBlock:
-    """对齐 DSH Timeline 的任务树指导：先拆分，再执行。"""
+def build_task_planning_block(tools: list[str] | None = None) -> SystemBlock:
+    """对齐 DSH Timeline 的任务树指导：先拆分，再执行。
+
+    只有明确知道这一轮有 `todo_write` 时才声明 `advertises`；`tools=None`（工具集
+    未知或为空）时块照旧保留但不声明——保守保留不能被闸门当成错配。
+    """
+    declares = tools is not None and "todo_write" in tools
     return _section(
         "task:planning",
         ORDER_TASK_PLANNING,
@@ -154,6 +230,7 @@ def build_task_planning_block() -> SystemBlock:
             "leaf in_progress at a time, update the tree at meaningful checkpoints, and re-split "
             "when scope changes."
         ),
+        advertises=["todo_write"] if declares else [],
     )
 
 
@@ -186,10 +263,10 @@ def build_system_blocks(
     blocks = [
         build_identity_block(),
         build_persona_block(now=now),
-        build_behavior_block(),
+        build_behavior_block(tools),
     ]
     if not tools or "todo_write" in tools:
-        blocks.append(build_task_planning_block())
+        blocks.append(build_task_planning_block(tools))
     blocks.extend(build_tool_blocks(tools))
     blocks.append(
         _section(

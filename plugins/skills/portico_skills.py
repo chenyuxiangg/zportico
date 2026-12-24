@@ -572,9 +572,17 @@ class Plugin(PluginBase):
 
     @hook("on_llm_pre")
     async def inject_catalog(self, req: CanonicalRequest) -> CanonicalRequest | None:
-        """把技能目录作为系统块注入；工作区没有 .ade/skills 时也注入自带技能。"""
+        """把技能目录作为系统块注入；工作区没有 .ade/skills 时也注入自带技能。
+
+        这一轮的工具集里没有 `skill` 就不注入：目录块的正文写着「按需用 skill 工具
+        加载正文」，工具不在时它就是在教模型调一个不存在的工具（工作令牌把 skill
+        排除掉时线上真实发生过）。判据用 `req.tools` 而不是再查一次访问控制——与
+        请求同源，不会出现「提示词按授权算、请求按另一份算」。
+        """
         service = self._service
         if service is None:
+            return None
+        if not any(getattr(tool, "name", "") == "skill" for tool in req.tools):
             return None
         workspace = req.metadata.get("workspace")
         try:
@@ -585,7 +593,9 @@ class Plugin(PluginBase):
         if not catalog:
             return None
         text = "以下技能可用（按需用 skill 工具加载正文，不要凭空假设内容）：\n" + catalog
-        return req.with_system_block("skills", text, order=50, source="portico.skills")
+        return req.with_system_block(
+            "skills", text, order=50, source="portico.skills", advertises=["skill"]
+        )
 
     async def teardown(self) -> None:
         self._service = None

@@ -17,7 +17,7 @@ import pytest
 from portico.kernel.app import create_app
 from portico.kernel.harness import FakeLLMProvider
 from portico.kernel.tooling import TOOL_PROVIDER_CAPABILITY
-from portico.kernel.types import StreamEvent, Usage
+from portico.kernel.types import CanonicalRequest, StreamEvent, ToolDef, Usage
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SKILLS_DIR = REPO_ROOT / "plugins" / "skills"
@@ -29,6 +29,7 @@ import sys  # noqa: E402
 
 sys.path.insert(0, str(SKILLS_DIR))
 from portico_skills import (  # noqa: E402
+    Plugin,
     SkillError,
     SkillService,
     SkillStore,
@@ -534,3 +535,40 @@ async def test_delete_bundled_skill_api_is_400(client):
     resp = await http.delete("/api/v1/skills/fake-bundled")
     assert resp.status_code == 400
     assert "只能删除" in resp.json()["error"]["message"]
+
+
+# ---------- 目录块只在这一轮真的有 skill 工具时才注入 ----------
+
+
+def _request_with_tools(*names: str) -> CanonicalRequest:
+    return CanonicalRequest(
+        id="req_1",
+        trace_id="trace_1",
+        model="fake-model",
+        tools=[ToolDef(name=name) for name in names],
+    )
+
+
+async def test_catalog_not_injected_when_skill_tool_is_absent(service: SkillService):
+    """工具集里没有 skill：目录块不注入——否则是在教模型调一个不存在的工具。
+
+    线上真实事故：工作令牌把 skill 排除后，目录块照旧注入，提示词宣传了一个请求里
+    并没有的工具。
+    """
+    plugin = Plugin()
+    plugin._service = service  # noqa: SLF001 - 只测 hook 本身，不起整套插件
+
+    assert await plugin.inject_catalog(_request_with_tools("read", "bash")) is None
+
+
+async def test_catalog_injected_and_declares_the_skill_tool(service: SkillService):
+    plugin = Plugin()
+    plugin._service = service  # noqa: SLF001 - 只测 hook 本身，不起整套插件
+
+    out = await plugin.inject_catalog(_request_with_tools("read", "skill"))
+
+    assert out is not None
+    block = next(item for item in out.system_blocks if item.name == "skills")
+    assert block.advertises == ["skill"]
+    assert "skill 工具" in block.text
+    assert "user-skill" in block.text
