@@ -384,24 +384,30 @@ class ChatPipeline:
             raise InvalidRequest(f"{deployment.key} 不支持思考档位「{effort}」：{reason}")
 
     def _check_tool_consistency(self, req: CanonicalRequest) -> None:
-        """提示词里的 `tool:*` 块与 `req.tools` 必须同源。
+        """提示词里宣传的工具与 `req.tools` 必须同源。
 
         「提示词说有这个工具、请求里没有」是最危险的一种不一致：模型会以为
         自己能调工具，于是把调用写成文本标记（线上真实案例：收件箱派发的一轮
         没带工具定义，DeepSeek 吐了一整段 `<｜｜DSML｜｜ calls>`，这一轮还报了
         completed）。这种请求一律不发，直接失败——静默降级比报错坏得多。
 
-        反方向（请求有工具、提示词没有 per-tool 块）只记日志：图模式的子请求
-        用注册表 assembly 的 sections，本来就不带 per-tool guidance 块。
+        宣传来源有两类：`tool:*` 块（块名就是工具名）和散文块（行为准则、技能
+        目录——它们在正文里点名要求模型用某个工具，块名看不出来）。后者由块自己
+        用 `SystemBlock.advertises` 声明；没声明就当它没宣传（宁可少查，不误报）。
+
+        反方向（请求有工具、提示词没有 per-tool 块）是常态：只有带专用 guidance
+        的工具才生成 `tool:*` 段，其余工具以 `ToolDef.description` 为准，所以这条
+        不再记告警。
         """
         advertised = {
             block.name[len("tool:") :]
             for block in req.system_blocks
             if block.name.startswith("tool:")
         }
-        # `tool:generic` 不是某个工具的名字：`build_tool_blocks` 在没拿到工具名单时
-        # 就会发这一块（src/portico/kernel/prompt.py:139），它不宣传任何具体工具。
+        # `tool:generic` 不是某个工具的名字；保留这段兼容旧插件注册的通用块。
         advertised.discard("generic")
+        for block in req.system_blocks:
+            advertised.update(block.advertises or [])
         provided = {tool.name for tool in req.tools}
         missing = sorted(advertised - provided)
         if missing:
@@ -410,11 +416,6 @@ class ChatPipeline:
                 f"{', '.join(missing)}（请求共 {len(provided)} 个工具）。"
                 "这种请求会让模型把工具调用写成文本标记，已拒绝发送。",
                 details={"advertised": sorted(advertised), "provided": sorted(provided)},
-            )
-        extra = sorted(provided - advertised)
-        if extra:
-            self._k.logger.warning(
-                "请求带工具但提示词没有对应的 tool: 块：%s", ", ".join(extra)
             )
 
     @staticmethod

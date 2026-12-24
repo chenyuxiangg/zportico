@@ -55,6 +55,7 @@ import type {
   HumanInputListResponse,
   ToolListResponse,
   InboxItem,
+  TurnFilesResponse,
   TurnIndexResponse,
   TurnResponse,
   VendorSetting,
@@ -79,10 +80,18 @@ export class ApiError extends Error {
   readonly requestId?: string
   readonly status: number
   readonly retryable: boolean
+  /** 网关附带的明细（例如旧页面的 build / 协议版本）。 */
+  readonly details?: Record<string, unknown>
 
   constructor(
     message: string,
-    opts: { code?: string; requestId?: string; status?: number; retryable?: boolean } = {},
+    opts: {
+      code?: string
+      requestId?: string
+      status?: number
+      retryable?: boolean
+      details?: Record<string, unknown>
+    } = {},
   ) {
     super(message)
     this.name = 'ApiError'
@@ -90,6 +99,7 @@ export class ApiError extends Error {
     this.requestId = opts.requestId
     this.status = opts.status ?? 0
     this.retryable = opts.retryable ?? false
+    this.details = opts.details
   }
 }
 
@@ -116,6 +126,7 @@ async function toApiError(res: Response): Promise<ApiError> {
     requestId: detail?.request_id,
     status: res.status,
     retryable: res.status >= 500 || res.status === 429,
+    details: detail?.details,
   })
 }
 
@@ -416,6 +427,15 @@ export const api = {
   /** 整会话轮次索引（轮次导航用；不依赖已加载的消息页）。 */
   listTurns: (id: string) =>
     request<TurnIndexResponse>(`/sessions/${encodeURIComponent(id)}/turns`),
+
+  /**
+   * 整会话按轮汇总的产出文件（「本轮产出」卡片用）。
+   *
+   * 与消息分页无关：只加载最新一页时，更早轮次的卡片也拿得到。
+   * 后缀白名单由服务端配置（`agent.deliverable_extensions`）决定。
+   */
+  turnFiles: (id: string) =>
+    request<TurnFilesResponse>(`/sessions/${encodeURIComponent(id)}/turn-files`),
 
   /** 会话收件箱：正在生成时排队的消息（落库，刷新不丢）。 */
   // ---------- 附件（对齐 DSH 的 attachment） ----------

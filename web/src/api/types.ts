@@ -364,6 +364,27 @@ export interface TurnIndexResponse {
   items: TurnIndexItem[]
 }
 
+/** 一轮产出的文件（`GET /sessions/{id}/turn-files`）。 */
+export interface TurnFileItem {
+  path: string
+  name: string
+  source: 'write' | 'edit' | 'present' | 'bash'
+  presented: boolean
+  added: number | null
+  removed: number | null
+}
+
+export interface TurnFilesItem {
+  turn_id: string
+  files: TurnFileItem[]
+}
+
+export interface TurnFilesResponse {
+  items: TurnFilesItem[]
+  /** 实际生效的后缀白名单（空 = 不按后缀过滤）。 */
+  extensions: string[]
+}
+
 /** 工作区目录里的一个条目。 */
 export interface FileEntry {
   name: string
@@ -700,6 +721,8 @@ export interface AgentSettingsResponse {
   auto_approve: string[]
   /** 允许项目级覆盖放宽全局沙箱边界；默认 false（项目只能收紧）。 */
   allow_project_relax: boolean
+  /** 「本轮产出」卡片收的后缀（小写带点）；空 = 不按后缀过滤。 */
+  deliverable_extensions: string[]
 }
 
 /** GET/POST /api/v1/auto-resume：重启恢复卡。 */
@@ -857,6 +880,8 @@ export interface ApiErrorBody {
     code: string
     message: string
     request_id?: string
+    /** 可选明细（例如 `client_outdated` 附带的 client_build / 协议版本）。 */
+    details?: Record<string, unknown>
   }
 }
 
@@ -991,10 +1016,14 @@ export interface ChatStreamRequest {
   items?: ChatRequestItem[]
   /**
    * 工具集由服务端按步骤捕获（DSH 的 ToolStep）：这里**不能**再传 tools，
-   * 传了网关直接 400（工具列表见 GET /api/v1/tools）。
+   * 传了网关直接回 `client_outdated`（旧页面），界面提示刷新。
    */
   params?: Record<string, unknown>
   metadata?: Record<string, unknown>
+  /** 页面构建号（`web/src/lib/version.ts`）；网关用它给出「页面过旧」的提示。 */
+  client_build?: string
+  /** 对话协议版本（`web/src/lib/protocol.ts`）；低于网关下限时回 `client_outdated`。 */
+  client_protocol?: number
   /** 断线续传：重连时带上。 */
   resume?: boolean
   /** 断线续传：本次生成的服务端标识。 */

@@ -71,8 +71,10 @@ from portico.kernel.auth import (
     is_authenticated,
     issue_session,
 )
+from portico.kernel.config import normalize_extensions
 from portico.kernel.errors import (
     AuthError,
+    ClientOutdated,
     Conflict,
     GatewayError,
     InvalidRequest,
@@ -90,6 +92,7 @@ from portico.kernel.prompt import (
     build_prompt_plan,
     resolve_approval_mode,
 )
+from portico.kernel.protocol import CHAT_PROTOCOL, MIN_CHAT_PROTOCOL
 from portico.kernel.sandbox_policy import (
     EXTRA_ROOT_FIELDS,
     PROJECT_POLICY_FIELDS,
@@ -1162,6 +1165,33 @@ class ChatRequest(BaseModel):
     tool_decisions: dict[str, str] = Field(default_factory=dict)
     #: 请求级配置与凭证（见 RequestOverrides）。
     overrides: RequestOverrides | None = None
+    #: 前端构建号（`web/src/lib/version.ts` 的 APP_VERSION）与对话协议版本
+    #: （`web/src/lib/protocol.ts` 的 CHAT_PROTOCOL）。只用于把「旧页面」认出来并
+    #: 回一句能照做的提示，不参与鉴权与路由；缺省表示客户端没上报，按兼容处理。
+    client_build: str | None = Field(default=None, max_length=64)
+    client_protocol: int | None = Field(default=None, ge=0)
+
+
+def _client_outdated(body: ChatRequest, reason: str) -> ClientOutdated:
+    """旧页面被协议挡下：文案要能让用户照做（刷新页面），而不是让用户猜。"""
+    LOGGER.info(
+        "旧版客户端被拒：build=%s protocol=%s（服务端 %s / 协议 %s）",
+        body.client_build,
+        body.client_protocol,
+        __version__,
+        CHAT_PROTOCOL,
+    )
+    return ClientOutdated(
+        f"{reason}。请强制刷新页面（桌面按 Cmd/Ctrl+Shift+R，手机下拉刷新）后重新发送；"
+        "这条消息没有发出去，刷新后重发即可。",
+        details={
+            "client_build": body.client_build,
+            "client_protocol": body.client_protocol,
+            "server_version": __version__,
+            "current_chat_protocol": CHAT_PROTOCOL,
+            "min_chat_protocol": MIN_CHAT_PROTOCOL,
+        },
+    )
 
 
 class ApprovalRequest(BaseModel):
@@ -1603,6 +1633,8 @@ class AgentSettingsOut(BaseModel):
     auto_approve: list[str] = Field(default_factory=list)
     #: 允许项目级覆盖把沙箱改得比全局更宽；默认 False（项目只能收紧）。
     allow_project_relax: bool = False
+    #: 「本轮产出」卡片收的后缀（小写带点）；空 = 不按后缀过滤。
+    deliverable_extensions: list[str] = Field(default_factory=list)
 
 
 class PluginCounts(BaseModel):
@@ -1614,6 +1646,8 @@ class HealthOut(BaseModel):
     status: str
     version: str
     plugins: PluginCounts
+    #: 当前对话协议版本：排障时对一眼「页面 vs 网关」是不是同一代协议。
+    chat_protocol: int = CHAT_PROTOCOL
 
 
 class ModelsOut(BaseModel):
@@ -1850,6 +1884,32 @@ class TurnIndexItemOut(BaseModel):
 
 class TurnIndexOut(BaseModel):
     items: list[TurnIndexItemOut]
+
+
+class TurnFileOut(BaseModel):
+    """一轮里产出的文件（卡片数据）。"""
+
+    path: str
+    name: str = ""
+    #: 最后一次产生该文件的工具：present 交付 / write、edit 写工具 / bash 命令落盘。
+    source: Literal["write", "edit", "present", "bash"] = "write"
+    presented: bool = False
+    #: 写工具结果里带的增删行数；bash 与 present 没有，留 null。
+    added: int | None = None
+    removed: int | None = None
+
+
+class TurnFilesItemOut(BaseModel):
+    turn_id: str
+    files: list[TurnFileOut] = Field(default_factory=list)
+
+
+class TurnFilesOut(BaseModel):
+    """整会话按轮汇总的产出文件（不分页）。"""
+
+    items: list[TurnFilesItemOut] = Field(default_factory=list)
+    #: 实际生效的后缀白名单（空 = 不按后缀过滤）。
+    extensions: list[str] = Field(default_factory=list)
 
 
 class MessageListOut(BaseModel):
@@ -3085,6 +3145,7 @@ class Plugin(PluginBase):
             return HealthOut(
                 status="ok",
                 version=__version__,
+                chat_protocol=CHAT_PROTOCOL,
                 plugins=PluginCounts(
                     active=sum(1 for i in infos if i["state"] == "active"),
                     failed=sum(1 for i in infos if i["state"] == "failed"),
@@ -4038,9 +4099,10 @@ class Plugin(PluginBase):
             # （同源不变量）。以前两边不一致，压缩模型同样可能被诱导吐文本标记。
             prompt_plan = build_prompt_plan(
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
-                tools=None,
+                tools=[],
                 instruction_root=self._instruction_root(session),
                 approval_mode=resolve_approval_mode(self._ctx.runtime, session_id),
+                approval_tools=[],
             )
             meta: dict[str, Any] = {}
             if session.get("workspace"):
@@ -4349,6 +4411,49 @@ class Plugin(PluginBase):
             items = self.store.list_turns(session_id=session_id, limit=limit)
             return TurnIndexOut(items=[TurnIndexItemOut(**item) for item in items])
 
+        @router.get(
+            "/sessions/{session_id}/turn-files",
+            response_model=TurnFilesOut,
+            summary="整会话按轮汇总的产出文件（卡片用，不依赖消息分页）",
+            responses=ERROR_RESPONSES,
+        )
+        async def list_turn_files(
+            request: Request,
+            session_id: str,
+            extensions: str | None = Query(
+                default=None,
+                description="逗号分隔的后缀白名单；缺省用 agent.deliverable_extensions",
+            ),
+            limit: int = Query(default=500, ge=1, le=2000, description="最多汇总多少轮"),
+        ) -> TurnFilesOut:
+            del request
+            if self.store.get_session(session_id) is None:
+                raise NotFound(f"未知会话：{session_id}")
+            if extensions is None:
+                allowed = list(runtime.config.agent.deliverable_extensions)
+            else:
+                try:
+                    allowed = normalize_extensions(extensions.split(","))
+                except ValueError as exc:
+                    raise InvalidRequest(str(exc)) from exc
+            turn_ids = [
+                item["turn_id"]
+                for item in self.store.list_turns(session_id=session_id, limit=limit)
+            ]
+            by_turn = self.store.list_turn_files(
+                session_id=session_id, extensions=allowed, turns=turn_ids
+            )
+            return TurnFilesOut(
+                items=[
+                    TurnFilesItemOut(
+                        turn_id=turn_id,
+                        files=[TurnFileOut(**entry) for entry in by_turn.get(turn_id, [])],
+                    )
+                    for turn_id in turn_ids
+                ],
+                extensions=allowed,
+            )
+
         @router.post(
             "/chat/stream",
             summary="对话流（SSE）",
@@ -4606,6 +4711,7 @@ class Plugin(PluginBase):
                 approval_mode=agent.approval_mode,
                 auto_approve=list(agent.auto_approve),
                 allow_project_relax=agent.allow_project_relax,
+                deliverable_extensions=list(agent.deliverable_extensions),
             )
 
         @router.put(
@@ -5710,9 +5816,10 @@ class Plugin(PluginBase):
             ]
             prompt_plan = build_prompt_plan(
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
-                tools=tool_names or None,
+                tools=tool_names,
                 instruction_root=self._instruction_root(session),
                 approval_mode=resolve_approval_mode(self._ctx.runtime, session_id),
+                approval_tools=[spec.name for spec in tool_specs if spec.requires_approval],
             )
             registry = getattr(self._ctx.runtime, "system_prompt", None)
             if registry is not None:
@@ -5722,6 +5829,10 @@ class Plugin(PluginBase):
                         "provider": None,
                         "model": model,
                         "workspace": session.get("workspace"),
+                        # 工具集由上面的 tools 参数给出：assemble 自己按它填
+                        # ctx["tools"] / ["tool_names"] / ["tools_known"]，注册表里的
+                        # 片段据此过滤与声明宣传。空列表表示「这一轮明确没有工具」，
+                        # 与 build_prompt_plan(tools=tool_names) 的口径一致。
                     },
                 )
                 # 注册表只管它自己注册的 section；`build_prompt_plan` 生成的 per-tool
@@ -5862,10 +5973,18 @@ class Plugin(PluginBase):
 
         # 工具集由服务端按步骤捕获（DSH 的 ToolStep）：客户端再声明一遍只会造出
         # 第二个真相来源——线上「提示词宣传 39 个工具、请求 0 个」就是这么来的。
-        # 传了直接 400：老客户端显式报错，而不是静默被忽略。
+        # 传了直接拒绝（0.1.93 起），但**不按参数错误报**：带 tools 的只有内存里
+        # 跑着旧构建的页面，用户能做的只有刷新。线上真实案例见
+        # docs 与 src/portico/kernel/protocol.py 的说明。
         if "tools" in body.model_fields_set:
-            raise InvalidRequest(
-                "工具集由服务端按步骤捕获，请求体不再接受 tools；请去掉该字段"
+            raise _client_outdated(body, "这个页面还在发送已废弃的 tools 字段（0.1.92 及更早的前端）")
+        # 协议版本握手：新客户端会带上 client_protocol；低于下限说明页面太旧，
+        # 同样给可照做的提示。没上报的客户端（命令行、旧但兼容）按兼容处理。
+        if body.client_protocol is not None and body.client_protocol < MIN_CHAT_PROTOCOL:
+            raise _client_outdated(
+                body,
+                f"这个页面的对话协议版本是 {body.client_protocol}，"
+                f"低于服务端要求的 {MIN_CHAT_PROTOCOL}",
             )
 
         # 带请求级配置与凭证的请求等于「用某把钥匙调某个部署」，跟写设置一样只允许本机界面发起：

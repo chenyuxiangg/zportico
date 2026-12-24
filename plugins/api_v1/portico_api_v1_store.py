@@ -73,6 +73,76 @@ def _like_contains(text: str) -> str:
     return f"%{escaped}%"
 
 
+def _arguments_dict(raw: Any) -> dict[str, Any]:
+    """工具调用参数：可能是 dict，也可能是模型给的 JSON 字符串。"""
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _str_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
+
+
+def _has_extension(path: str, allowed: set[str]) -> bool:
+    lower = path.lower()
+    return any(lower.endswith(ext) for ext in allowed)
+
+
+def _vendor_meta(meta: dict[str, Any]) -> dict[str, Any]:
+    vendor = meta.get("vendor")
+    if not isinstance(vendor, dict):
+        return {}
+    inner = vendor.get("meta")
+    return inner if isinstance(inner, dict) else {}
+
+
+def _turn_file_candidates(
+    meta: dict[str, Any], call: dict[str, Any]
+) -> list[tuple[str, str, int | None, int | None, bool]]:
+    """一条工具结果 → (路径, 来源, 增行, 删行, 是否交付) 列表。
+
+    `call` 是配对的调用（call_id 对不上时用结果自带的 name/arguments 兜底）：
+    `write`/`edit` 的老结果里可能只有 `meta.path`，更老的可能连这个都没有，
+    只能回退到调用参数里的 `path`。
+    """
+    vendor = meta.get("vendor")
+    vendor = vendor if isinstance(vendor, dict) else {}
+    status = str(vendor.get("status") or "")
+    if status and status not in ("ok", "completed"):
+        return []
+    inner = _vendor_meta(meta)
+    name = str(call.get("name") or meta.get("name") or "")
+    added = inner.get("added") if isinstance(inner.get("added"), int) else None
+    removed = inner.get("removed") if isinstance(inner.get("removed"), int) else None
+
+    present = inner.get("present")
+    if isinstance(present, dict):
+        path = present.get("path")
+        if isinstance(path, str) and path.strip():
+            return [(path.strip(), "present", added, removed, True)]
+    if name in ("write", "edit"):
+        path = inner.get("path")
+        if not (isinstance(path, str) and path.strip()):
+            argument = _arguments_dict(call.get("arguments")).get("path")
+            path = argument if isinstance(argument, str) else ""
+        if path and path.strip():
+            return [(path.strip(), name, added, removed, False)]
+        return []
+    if name == "bash":
+        paths = _str_list(inner.get("changed_files")) + _str_list(inner.get("created_files"))
+        return [(path, "bash", None, None, False) for path in paths]
+    return []
+
+
 def _session_dict(row: sqlite3.Row) -> dict[str, Any]:
     keys = row.keys()
     return {
@@ -792,6 +862,96 @@ class SessionStore:
                 }
             )
         return items
+
+    def list_turn_files(
+        self,
+        *,
+        session_id: str,
+        extensions: list[str] | None = None,
+        turns: list[str] | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """按轮汇总产出文件（整会话聚合，不依赖消息分页）。
+
+        前端原来的做法是从**已加载的那一页**消息里推「本轮产出」，于是只有最新
+        一页覆盖到的轮次才有卡片——长会话里前面的轮次看起来像什么都没产出。
+        这里直接从库里按 turn_id 聚合，与 `list_turns` 用同一份数据源。
+
+        口径（与前端 `turnFiles.ts` 一致）：
+
+        - 只认成功（`vendor.status` 为 ok/completed，或缺省）的工具结果；
+        - `present` 取 `vendor.meta.present.path`，`write`/`edit` 取
+          `vendor.meta.path`（缺失时退回调用参数里的 `path`）；
+        - `bash` 取结果快照里的 `changed_files` / `created_files`——脚本生成的
+          产物（`python3 x.py --out a.html`、重定向、heredoc）根本不经写工具；
+        - 同一轮同一路径只留一条：presented > 写工具 > bash；
+        - `deleted_files` 不算产出（既不能预览也不能下载）；
+        - 敏感路径（`.env` / `*.pem` / `id_rsa` / `.git/` …，与内核
+          `is_sensitive_path` 同一套规则）不列，否则是一张点开就报错的卡片；
+        - `extensions` 非空时只保留这些后缀（小写、带点），空/None = 不过滤。
+        """
+        from portico.kernel.fs import is_sensitive_path
+
+        allowed = {ext.lower() for ext in (extensions or []) if ext}
+        wanted = set(turns) if turns else None
+        rows = self._conn.execute(
+            "SELECT turn_id, item_type, meta_json FROM messages"
+            " WHERE session_id = ? AND item_type IN ('function_call', 'function_call_output')"
+            " AND turn_id IS NOT NULL AND turn_id != '' ORDER BY seq ASC",
+            (session_id,),
+        ).fetchall()
+        calls: dict[str, dict[str, Any]] = {}
+        by_turn: dict[str, list[dict[str, Any]]] = {}
+        indexed: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in rows:
+            turn_id = str(row["turn_id"])
+            if wanted is not None and turn_id not in wanted:
+                continue
+            try:
+                meta = json.loads(row["meta_json"] or "{}")
+            except ValueError:
+                continue
+            if not isinstance(meta, dict):
+                continue
+            call_id = str(meta.get("call_id") or "")
+            if row["item_type"] == "function_call":
+                calls[call_id] = {
+                    "name": str(meta.get("name") or ""),
+                    "arguments": _arguments_dict(meta.get("arguments")),
+                }
+                continue
+            call = calls.get(call_id) or {
+                "name": str(meta.get("name") or ""),
+                "arguments": _arguments_dict(meta.get("arguments")),
+            }
+            for path, source, added, removed, presented in _turn_file_candidates(meta, call):
+                if is_sensitive_path(path):
+                    continue
+                if allowed and not _has_extension(path, allowed):
+                    continue
+                key = (turn_id, path)
+                existing = indexed.get(key)
+                if existing is not None:
+                    if presented:
+                        existing["presented"] = True
+                        existing["source"] = "present"
+                    elif source != "bash" and existing["source"] == "bash":
+                        existing["source"] = source
+                    if added is not None:
+                        existing["added"] = added
+                    if removed is not None:
+                        existing["removed"] = removed
+                    continue
+                entry = {
+                    "path": path,
+                    "name": path.rsplit("/", 1)[-1] or path,
+                    "source": "present" if presented else source,
+                    "presented": presented,
+                    "added": added,
+                    "removed": removed,
+                }
+                indexed[key] = entry
+                by_turn.setdefault(turn_id, []).append(entry)
+        return by_turn
 
     # ---------- 自动续跑（对齐 DSH session-auto-resume） ----------
 

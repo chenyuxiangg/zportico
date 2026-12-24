@@ -229,6 +229,7 @@ async def prepare() -> tuple[PluginHarness, object]:
         "agent:\n"
         "  allowed_roots:\n    - {code}\n"
         "  default_workspace: {code}\n"
+        "  deliverable_extensions: [.txt, .md, .html]\n"
         "".format(root=root, dist=REPO / "web" / "dist", models=models, code=code),
         encoding="utf-8",
     )
@@ -253,6 +254,9 @@ async def prepare() -> tuple[PluginHarness, object]:
     harness.kernel.config.web.dist = str(REPO / "web" / "dist")
     harness.kernel.config.agent.allowed_roots = [str(code)]
     harness.kernel.config.agent.default_workspace = str(code)
+    # 假模型写的是 demo.txt，默认白名单只文档类后缀；显式放开 .txt，
+    # 顺带让 E2E 走一遍「配置 → /turn-files 过滤」的真实链路。
+    harness.kernel.config.agent.deliverable_extensions = [".txt", ".md", ".html"]
     harness.register_fakes()
     print("e2e: create app", flush=True)
     app = create_app(kernel=harness.kernel)

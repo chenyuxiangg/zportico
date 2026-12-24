@@ -4,7 +4,12 @@
 
 线上真实案例：收件箱派发那一轮没带工具定义（提示词宣传 39 个工具、请求 0 个），
 模型只好把调用写成文本标记。根因是工具集来自 `body.tools`——内部派发路径不传就空了。
-现在工具集来自工具运行时的注册表；客户端再传 `tools` 直接 400（阶段 2 起）。
+现在工具集来自工具运行时的注册表；客户端再传 `tools` 直接拒绝（阶段 2 起）。
+
+拒绝的**形状**从 0.1.118 起改过：带 `tools` 的只有内存里跑着旧构建的页面，
+用户能做的只有刷新，所以回 `client_outdated`（409，文案写明刷新页面），
+而不是一句面向开发者的 `invalid_request`。同秒两条 400 的那个线上案例还顺带
+暴露了前端会对 4xx 自动续传——这里只钉服务端契约，前端行为由 web/src/api/stream.test.ts 守。
 """
 
 from __future__ import annotations
@@ -16,8 +21,11 @@ from typing import Any
 import httpx
 import pytest
 
+from portico import __version__
 from portico.kernel.app import create_app
 from portico.kernel.harness import FakeLLMProvider
+from portico.kernel.prompt import TOOL_GUIDANCE
+from portico.kernel.protocol import CHAT_PROTOCOL, MIN_CHAT_PROTOCOL
 from portico.kernel.types import StreamEvent, Usage
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -82,7 +90,7 @@ async def _registry_tool_names(http: httpx.AsyncClient) -> list[str]:
 
 
 def _assert_same_source(req, expected: list[str]) -> None:
-    """请求工具集 == 注册表，且提示词里的 tool:* 块与它是同一份。"""
+    """请求工具集 == 注册表；tool:* 只覆盖带专用 guidance 的工具，且不超出请求。"""
     provided = sorted(tool.name for tool in req.tools)
     assert provided == expected, "请求工具集必须等于注册表"
     advertised = sorted(
@@ -90,7 +98,9 @@ def _assert_same_source(req, expected: list[str]) -> None:
         for block in req.system_blocks
         if block.name.startswith("tool:")
     )
-    assert advertised == expected, "提示词的 tool:* 块必须与请求工具同源"
+    specialized = sorted(name for name in expected if name in TOOL_GUIDANCE)
+    assert advertised == specialized, "提示词的 tool:* 块必须与专用 guidance 同源"
+    assert set(advertised) <= set(expected), "提示词不能宣传请求里没有的工具"
 
 
 async def test_http_entry_gets_the_registry_tool_set(client):
@@ -107,9 +117,11 @@ async def test_http_entry_gets_the_registry_tool_set(client):
 
 
 async def test_client_declared_tools_are_rejected(client):
-    """客户端再声明工具集：直接 400，一个字节都不发给模型。
+    """客户端再声明工具集：回 client_outdated（409），一个字节都不发给模型。
 
     阶段 1 是「忽略」，阶段 2 起改成显式拒绝——第二个真相来源不该被静默吞掉。
+    阶段 3（0.1.118 起）把「旧页面」与「坏请求」分开：这不是用户写错了参数，
+    是页面没刷新，所以给 409 + 能照做的文案。
     """
     http, harness = client
     llm: ScriptedLLM = harness.fake_llm  # type: ignore[assignment]
@@ -117,7 +129,13 @@ async def test_client_declared_tools_are_rejected(client):
 
     session = (await http.post("/api/v1/sessions", json={})).json()
     for body in (
-        {"session_id": session["id"], "items": USER_ITEMS, "tools": []},
+        {
+            "session_id": session["id"],
+            "items": USER_ITEMS,
+            "tools": [],
+            "client_build": "0.1.92",
+            "client_protocol": CHAT_PROTOCOL,
+        },
         {
             "session_id": session["id"],
             "items": USER_ITEMS,
@@ -125,9 +143,68 @@ async def test_client_declared_tools_are_rejected(client):
         },
     ):
         response = await http.post("/api/v1/chat/stream", json=body)
-        assert response.status_code == 400, response.text
-        assert response.json()["error"]["code"] == "invalid_request"
+        assert response.status_code == 409, response.text
+        error = response.json()["error"]
+        assert error["code"] == "client_outdated"
+        assert "刷新" in error["message"], "文案必须告诉用户刷新页面才有效"
+        assert error["details"]["server_version"] == __version__
+        assert error["details"]["min_chat_protocol"] == MIN_CHAT_PROTOCOL
     assert llm.requests == [], "被拒绝的请求不能发给模型"
+
+
+async def test_outdated_protocol_gets_actionable_error(client):
+    """页面报上来的协议版本低于下限：同样是 client_outdated，而不是 400。"""
+    http, harness = client
+    llm: ScriptedLLM = harness.fake_llm  # type: ignore[assignment]
+    llm.scripts = [text_script("好的")]
+
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    response = await http.post(
+        "/api/v1/chat/stream",
+        json={
+            "session_id": session["id"],
+            "items": USER_ITEMS,
+            "client_build": "0.1.80",
+            "client_protocol": MIN_CHAT_PROTOCOL - 1,
+        },
+    )
+
+    assert response.status_code == 409, response.text
+    error = response.json()["error"]
+    assert error["code"] == "client_outdated"
+    assert "刷新" in error["message"]
+    assert error["details"]["client_build"] == "0.1.80"
+    assert error["details"]["current_chat_protocol"] == CHAT_PROTOCOL
+    assert llm.requests == []
+
+
+async def test_current_protocol_is_accepted(client):
+    """新页面（带 build 与协议版本）照常跑，握手不能误伤正常客户端。"""
+    http, harness = client
+    llm: ScriptedLLM = harness.fake_llm  # type: ignore[assignment]
+    llm.scripts = [text_script("握手通过")]
+
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    response = await http.post(
+        "/api/v1/chat/stream",
+        json={
+            "session_id": session["id"],
+            "items": USER_ITEMS,
+            "client_build": __version__,
+            "client_protocol": CHAT_PROTOCOL,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert llm.requests, "握手通过的请求要真的发给模型"
+
+
+async def test_health_reports_chat_protocol(client):
+    """健康检查暴露协议版本：排障时一眼看出「页面 vs 网关」是不是同一代。"""
+    http, _ = client
+    body = (await http.get("/api/v1/health")).json()
+    assert body["chat_protocol"] == CHAT_PROTOCOL
+    assert body["version"] == __version__
 
 
 async def test_inbox_dispatch_gets_the_same_tool_set(client):

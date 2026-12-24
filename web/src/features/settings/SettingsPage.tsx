@@ -293,6 +293,7 @@ export function SettingsPage({
       autoResumeSelectionLimit: String(agent.auto_resume_selection_limit ?? 10),
       autoApproveText: agent.auto_approve.join('\n'),
       allowProjectRelax: agent.allow_project_relax ?? false,
+      extensionsText: (agent.deliverable_extensions ?? []).join('\n'),
     })
   }, [agentQuery.data, agentDraft])
 
@@ -337,8 +338,11 @@ export function SettingsPage({
   const refresh = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['settings'] }),
+      queryClient.invalidateQueries({ queryKey: ['settings-agent'] }),
       queryClient.invalidateQueries({ queryKey: ['models'] }),
       queryClient.invalidateQueries({ queryKey: ['catalog'] }),
+      // 产出卡片的后缀白名单来自 agent 段：改完回到对话，卡片要按新白名单重算。
+      queryClient.invalidateQueries({ queryKey: ['turn-files'] }),
     ])
   }
 
@@ -927,6 +931,14 @@ export function SettingsPage({
                         setError('恢复卡最多项数至少为 1')
                         return
                       }
+                      // 后缀白名单不接受通配符：`*.md` 看着像生效其实不是。
+                      const badExtension = lines(agentDraft.extensionsText).find((item) =>
+                        /[*?[\]/\\]/.test(item),
+                      )
+                      if (badExtension) {
+                        setError(`产出卡片后缀不能含通配符或路径分隔符：${badExtension}`)
+                        return
+                      }
                       const base = agentQuery.data
                       if (!base) return
                       void run(async () => {
@@ -953,6 +965,8 @@ export function SettingsPage({
                           auto_resume_selection_limit: selectionLimit,
                           auto_approve: lines(agentDraft.autoApproveText),
                           allow_project_relax: agentDraft.allowProjectRelax,
+                          // 后缀是白名单不是 glob：只按行拆、去空白，服务端补前导点并去重。
+                          deliverable_extensions: lines(agentDraft.extensionsText),
                         })
                         await agentQuery.refetch()
                         return describe(result)
@@ -1131,6 +1145,23 @@ export function SettingsPage({
                           className="h-4 w-4 accent-[var(--ade-accent)]"
                         />
                         允许项目放宽沙箱边界
+                      </label>
+                      <label className="flex flex-col gap-1 text-12 text-ink-3 sm:col-span-2">
+                        产出卡片后缀（每行一个；留空 = 不过滤）
+                        <textarea
+                          rows={4}
+                          aria-label="产出卡片后缀"
+                          value={agentDraft.extensionsText}
+                          onChange={(event) =>
+                            setAgentDraft({ ...agentDraft, extensionsText: event.target.value })
+                          }
+                          placeholder={'.md\n.html\n.docx'}
+                          className="w-full rounded-md border border-line-strong bg-surface px-2 py-1 font-mono text-13 text-ink focus:outline-none"
+                        />
+                        <span className="text-11 text-ink-3">
+                          每轮正文后面的「本轮产出」只列这些后缀的文件；写 `.md` 或 `md`
+                          都行，留空则工具真实落盘的文件全列。
+                        </span>
                       </label>
                       <label className="flex flex-col gap-1 text-12 text-ink-3">
                         重启续跑

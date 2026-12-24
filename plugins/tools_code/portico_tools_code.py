@@ -1405,6 +1405,10 @@ class CodeTools:
                 )
             except ToolError as exc:
                 raise ValueError(f"[{exc.code}] {exc.message}") from exc
+            except GatewayError as exc:
+                # Python 侧围栏先命中（path_escape / sensitive / not_regular_file）时，
+                # 对外形状必须与 Python 执行器一致，不能漏成裸 GatewayError。
+                raise ValueError(f"[{exc.code}] {exc.message}") from exc
         # 项目级「可访问目录」：围栏是「工作区 + 项目额外授权的根」，其余规则不变。
         fs = self._workspace_fs(ctx, workspace)
         access = self._access() if self._access is not None else None
@@ -1466,12 +1470,17 @@ class CodeTools:
         old_text: str | None = None
         rel = str(arguments.get("path") or "")
         fs = self._workspace_fs(context or {}, workspace)
-        # zgraph 后端只吃路径白名单，不执行 Python 侧的 guard；这里先解析一遍，
-        # 保证工作令牌对 read/write/edit/glob/grep 的路径授权不会被后端绕过。
+        # zgraph 后端只吃路径白名单，不执行 Python 侧的围栏与敏感判定；这里先解析一遍。
+        # read/glob/grep 无条件做：后端不做敏感判定，没有工作令牌能力时若也跳过 Python 侧
+        # 解析，额外授权目录里的 .env / id_rsa 就会被后端原样读出来（两条执行路径判据不一致）。
+        # write/edit 在下面本来就无条件解析（读模式），工作令牌在场时再补一次写授权判定。
         access = self._access() if self._access is not None else None
-        if access is not None and name in ("read", "write", "edit", "glob", "grep"):
+        if name in ("read", "glob", "grep"):
             path_arg = str(arguments.get("path") or rel or ".")
-            fs.resolve(path_arg, write=name in ("write", "edit"))
+            fs.resolve(path_arg)
+        elif access is not None and name in ("write", "edit"):
+            path_arg = str(arguments.get("path") or rel or ".")
+            fs.resolve(path_arg, write=True)
         if name in ("write", "edit"):
             target = fs.resolve(rel)
             if target.is_file():

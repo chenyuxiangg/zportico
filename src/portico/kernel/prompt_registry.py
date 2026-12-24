@@ -25,6 +25,10 @@ class Section:
     text: str | Callable[[dict[str, Any]], str]
     complete: bool = False
     source: str | None = None
+    #: 这块散文点名宣传的工具名（可随 ctx 变化）；闸门据此判「宣传了但请求里没有」。
+    advertises: list[str] | Callable[[dict[str, Any]], list[str]] | None = None
+    #: 可选的装配条件；ctx 里带 tools / tool_names / tools_known。
+    when: Callable[[dict[str, Any]], bool] | None = None
 
 
 @dataclass
@@ -50,11 +54,19 @@ class SystemPromptRegistry:
         text: str | Callable[[dict[str, Any]], str],
         complete: bool = False,
         source: str | None = None,
+        advertises: list[str] | Callable[[dict[str, Any]], list[str]] | None = None,
+        when: Callable[[dict[str, Any]], bool] | None = None,
     ) -> None:
         if name in self._sections:
             raise ValueError(f"prompt section {name!r} already registered")
         self._sections[name] = Section(
-            name=name, order=order, text=text, complete=complete, source=source
+            name=name,
+            order=order,
+            text=text,
+            complete=complete,
+            source=source,
+            advertises=advertises,
+            when=when,
         )
 
     def drop_source(self, source: str) -> list[str]:
@@ -104,6 +116,13 @@ class SystemPromptRegistry:
         context: dict[str, Any] | None = None,
     ) -> PromptAssembly:
         ctx = dict(context or {})
+        ordered_tools = self.order_tools(tools or [])
+        tool_names = {tool.name for tool in ordered_tools}
+        # `tools=None` 表示调用方不知道工具集（旧调用/纯 section 测试）；
+        # 这时不做工具过滤，保持兼容。传空列表则表示「明确没有工具」。
+        ctx["tools"] = ordered_tools
+        ctx["tool_names"] = tool_names
+        ctx["tools_known"] = tools is not None
         variables: dict[str, str] = {}
         for name, provider in self._variables.items():
             value = provider(ctx)
@@ -115,19 +134,29 @@ class SystemPromptRegistry:
         complete = [section for section in definitions if section.complete]
         if len(complete) > 1:
             raise ValueError("multiple complete prompt sections are active")
-        ordered_tools = self.order_tools(tools or [])
         selected = complete if complete else definitions
         blocks: list[SystemBlock] = []
         for section in selected:
+            if section.when is not None and not section.when(ctx):
+                continue
+            # 第三方（MCP）按工具注册的 section 必须跟本次请求的工具集同源：
+            # 工具被会话访问策略过滤掉时，不能继续在提示词里宣传它。
+            if tools is not None and section.name.startswith("tool:"):
+                if section.name[len("tool:") :] not in tool_names:
+                    continue
             raw = section.text(ctx) if callable(section.text) else section.text
             rendered = self._render(raw, variables)
             if rendered.strip():
+                advertised = section.advertises
+                if callable(advertised):
+                    advertised = advertised(ctx)
                 blocks.append(
                     SystemBlock(
                         name=section.name,
                         order=section.order,
                         text=rendered,
                         source=section.source,
+                        advertises=list(advertised or []),
                     )
                 )
         # 工具 guidance 以 ToolDef.description 为准；只有第三方（如 MCP）
