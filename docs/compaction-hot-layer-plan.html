@@ -795,7 +795,7 @@ class HeatLedger:
       <tr>
         <td><code>session_events</code> 压缩留痕</td>
         <td>只写一条 <code>turn.context.compactions</code></td>
-        <td>补 <code>compaction/start · summary · replace · end</code> 事务对，未闭合的 start 视为 busy</td>
+        <td>已实现：管线发 <code>context.compaction.start/.end</code>，api_v1 只把 ok/failed 的那一对落库（skipped 丢弃），end 带 duration/status/dropped/kept；<code>summary/replace</code> 没单独发，摘要与替换结果在 end + <code>context.compacted</code> 里</td>
         <td>小</td>
       </tr>
       <tr>
@@ -878,7 +878,9 @@ class HeatLedger:
     已落地：<code>src/portico/kernel/heat.py</code>（热度/钉住/去重/句柄/账本）、
     <code>select_keep_set()</code>、插件里的 L0–L4 编排、pruner 的热区豁免、
     <code>layers</code> 留痕、<b>摘要请求复用热前缀</b>（D10：system 头 + 工具声明 +
-    从第 0 条到最后一个被裁条目的连续切片，失败自动退回冷前缀），
+    从第 0 条到最后一个被裁条目的连续切片，失败自动退回冷前缀）、
+    <b>压缩事务事件</b>（D12：管线每回合发 <code>context.compaction.start</code> / <code>.end</code>，
+    只有真正压过（ok/failed）才成对落库，skipped 的检查不留事件——否则 342 回合就是 684 条），
     以及 <code>scripts/replay-compaction.py</code>。
     用事故那一轮（691 条，<code>req_b6cce46027a4400b</code>）回放：
   </p>
@@ -902,8 +904,6 @@ class HeatLedger:
 
   <h3>6.2 第一版没做的</h3>
   <ul>
-    <li><b>D12 压缩事务事件</b>：目前仍只写 <code>turn.context.compactions</code>（已带 <code>layers</code>），
-      <code>compaction/start…end</code> 事件对留下一版。</li>
     <li><b>真正的 <code>recall</code> 工具</b>：句柄现在给的是「路径 + 行区间 + crc」，让模型用
       <code>read</code> 重取；从会话日志直接还原需要工具侧能拿到会话 id，留下一版。</li>
     <li><b>read 工具层的去重</b>：折叠发生在压缩时（L0），不是每次 read 落地时；后者要改工具层，收益是省掉不必要的往返。</li>

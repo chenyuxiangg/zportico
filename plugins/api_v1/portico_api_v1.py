@@ -2218,6 +2218,8 @@ class Plugin(PluginBase):
         self._store: SessionStore | None = None
         self._conn: sqlite3.Connection | None = None
         self._pending: dict[str, dict[str, Any]] = {}
+        #: 压缩 start 的内存缓冲：end 说 skipped 就不落库，只留真正压过的那两次事件。
+        self._compaction_starts: dict[str, tuple[str, dict[str, Any], str]] = {}
         #: 会话 → 最近一次写了全量 header 的那一行（摘要 + 位置）：header 只在变化时写全量。
         self._trace_headers: dict[str, dict[str, Any]] = {}
         #: 已经从库里播种过 header 缓存的会话：避免每个回合都去读最近一行。
@@ -2347,6 +2349,9 @@ class Plugin(PluginBase):
         ctx.events.subscribe("human_input.decided", self._on_approval_event)
         # 压缩留痕：被裁掉的内容模型这一轮没看到，但要能查到
         ctx.events.subscribe("context.compacted", self._on_context_compacted)
+        # 压缩事务：start 没有配对的 end，就说明进程崩/被取消在压缩中间。
+        ctx.events.subscribe("context.compaction.start", self._on_context_compaction_phase)
+        ctx.events.subscribe("context.compaction.end", self._on_context_compaction_phase)
         # 进程重启对账：有 turn.context 没有 turn.end 的轮次补 interrupted
         self._reconcile_interrupted()
         # 重启恢复：marker 扫描 + 恢复卡/自动续跑
@@ -2371,6 +2376,7 @@ class Plugin(PluginBase):
         self._user_stops.clear()
         self._dangling_continues.clear()
         self._pending.clear()
+        self._compaction_starts.clear()
         self._resume_claims.clear()
         for events in self._waiters.values():
             for waiter in events:
@@ -6741,6 +6747,59 @@ class Plugin(PluginBase):
                     },
                 },
             )
+
+    #: 压缩阶段事件只落这些字段：事件流同时是同步通道，payload 别撑大。
+    _COMPACTION_PHASE_FIELDS = (
+        "request_id",
+        "conversation_id",
+        "trigger",
+        "status",
+        "previous",
+        "compacted",
+        "duration_ms",
+        "dropped_count",
+        "kept_items",
+        "estimated_tokens_before",
+        "estimated_tokens_after",
+        "context_window",
+        "error",
+    )
+
+    def _on_context_compaction_phase(self, name: str, payload: dict[str, Any]) -> None:
+        """压缩事务留痕：真正压过（ok/failed）才把 start/end 成对写进事件流。
+
+        管线每回合都会发一对 start/end（342 回合就是 684 条），但绝大多数是
+        `status=skipped`——那不是压缩，是「检查过、没压」。所以 start 只进内存
+        缓冲，等 end 到达时再决定：skipped 直接丢掉，ok/failed 才把两条一起落库。
+        这样一次压缩才两条事件，不会把事件流撑回复盘里那种规模。
+        """
+        request_id = payload.get("request_id")
+        if not request_id:
+            return
+        pending = self._pending.get(request_id)
+        if pending is None:
+            return
+        body = {
+            key: payload[key] for key in self._COMPACTION_PHASE_FIELDS if key in payload
+        }
+        if name.endswith(".start"):
+            # 只缓冲，不落库；上限 64 条，丢了也只影响审计不影响主流程。
+            if len(self._compaction_starts) >= 64:
+                self._compaction_starts.pop(next(iter(self._compaction_starts)))
+            self._compaction_starts[request_id] = (name, body, str(pending["session_id"]))
+            return
+        buffered = self._compaction_starts.pop(request_id, None)
+        if body.get("status") == "skipped":
+            return
+        events: list[tuple[str, dict[str, Any], str]] = []
+        if buffered is not None:
+            events.append(buffered)
+        events.append((name, body, str(pending["session_id"])))
+        with contextlib.suppress(Exception):
+            for event_name, event_body, session_id in events:
+                self.store.append_state_event(
+                    session_id=session_id, type=event_name, payload=event_body
+                )
 
     def _resume(
         self,
