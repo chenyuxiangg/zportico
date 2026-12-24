@@ -304,6 +304,8 @@ class UsageRecord(BaseModel):
     latency_ms: int | None = None
     retries: int = 0
     cost_usd: float | None = None
+    #: `cost_usd` 的币种（等同 Usage.cost_currency，币种由 meter 的 pricing.currency 决定）
+    cost_currency: str | None = None
     price_version: str | None = None
 
 

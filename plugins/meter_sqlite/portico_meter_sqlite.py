@@ -1,8 +1,11 @@
 """meter.sqlite：Token 统计、成本计算与日汇总。
 
 明细表 `usage_events` 只追加不更新；日汇总 `usage_daily` 在每次写入后增量维护，
-报表与用量页直接读它。成本按 `pricing`（USD / 1M tokens）计算，价格缺失时成本留空，
-但价格版本照记，避免改价后历史账单失真。
+报表与用量页直接读它。成本按合并后的价目表（内置 `kernel/pricing_book.yaml` <
+`budgets.yaml` 的 `pricing:` < 插件配置 `pricing:`，每 1M tokens）计算，币种见
+`currency`（缺省跟价目表，当前是 CNY），每条记录都带 `cost_currency`。
+价格缺失时成本留空（NULL，界面显示「—」，不是 0），但价格版本照记，避免改价后
+历史账单失真。
 
 厂商没回 usage 时按 §07 兜底：优先用 LiteLLM 的分词器，不可用则按
 "CJK 逐字 1 token、ASCII 每 4 字符 1 token" 粗估，并把来源标记为 `estimated`。
@@ -83,12 +86,16 @@ class Config(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    #: 价格表：键是 `provider/model`，值是「每 1M token」的单价，币种见 currency
-    pricing: dict[str, dict[str, float]] = Field(default_factory=dict)
+    #: 价格表：键是 `provider/model`，值是「每 1M token」的单价，币种见 currency。
+    #: 它覆盖内置价目表（`src/portico/kernel/pricing_book.yaml`）与 budgets.yaml，按字段合并。
+    pricing: dict[str, dict[str, Any]] = Field(default_factory=dict)
     #: 价格与账单的币种（USD / CNY）。表里的数字按这个币种解释，界面按它显示符号。
-    currency: Literal["USD", "CNY"] = "USD"
-    #: 价格版本：报表里记录它，改价后历史账单不失真
-    price_version: str = "unknown"
+    #: 留空则用内置价目表声明的币种（当前是 CNY）。
+    currency: Literal["USD", "CNY"] | None = None
+    #: 价格版本：报表里记录它，改价后历史账单不失真。留空则用内置价目表的 version。
+    price_version: str = ""
+    #: 换一份价目表（内网/离线部署）：留空用随代码发布的 `kernel/pricing_book.yaml`。
+    pricing_book: str | None = None
     #: 落库文件名；缺省用内核的默认库
     db_name: str | None = None
     #: 厂商没回 usage 时是否本地估算
@@ -97,12 +104,14 @@ class Config(BaseModel):
 
 @dataclass(frozen=True)
 class Price:
-    """某个 `provider/model` 的价格（USD / 1M tokens）。"""
+    """某个 `provider/model` 的价格（每 1M tokens，币种见价目表 / 配置的 currency）。"""
 
     input: float = 0.0
     output: float = 0.0
     cached_read: float = 0.0
     cached_write: float = 0.0
+    #: 价格出处（厂商定价页 / 「按某型号同价」等），只给人排查用，不参与计算。
+    source: str = ""
 
     @classmethod
     def from_mapping(cls, data: dict[str, Any]) -> Price:
@@ -117,6 +126,7 @@ class Price:
             output=number("output"),
             cached_read=number("cached_read"),
             cached_write=number("cached_write"),
+            source=str(data.get("source") or ""),
         )
 
 
@@ -152,29 +162,97 @@ def compute_cost(usage: Usage, price: Price | None) -> float | None:
     return total / 1_000_000
 
 
-def load_pricing(
-    config_pricing: dict[str, dict[str, float]], budgets_file: Path | None
-) -> dict[str, Price]:
-    """合并价格表：budgets.yaml 的 `pricing:` 段打底，插件配置按字段覆盖。
+@dataclass(frozen=True)
+class PricingBook:
+    """合并后的价目表 + 它的元信息（版本、币种、汇率）。"""
 
-    插件配置里的同名键优先；只写了一个字段时，其余字段沿用 budgets.yaml 的值。
+    models: dict[str, Price] = field(default_factory=dict)
+    #: 内置价目表的版本（`YYYY-MM-DD`），写进 usage_events.price_version
+    version: str = ""
+    #: 内置价目表声明的币种；插件配置显式给了 currency 时以配置为准
+    currency: str | None = None
+    #: 美元等外币标价折算成本币的汇率（仅兜底外国模型时用）
+    exchange_rates: dict[str, float] = field(default_factory=dict)
+
+
+def default_pricing_book() -> Path | None:
+    """随代码发布的内置价目表路径；找不到（例如被裁剪的安装）时返回 None。"""
+    try:
+        import portico
+    except ImportError:
+        return None
+    module_file = getattr(portico, "__file__", None)
+    if not module_file:
+        return None
+    path = Path(module_file).parent / "kernel" / "pricing_book.yaml"
+    return path if path.is_file() else None
+
+
+def load_pricing(
+    config_pricing: dict[str, dict[str, Any]],
+    budgets_file: Path | None,
+    book_path: Path | str | None = None,
+) -> PricingBook:
+    """三层合并价格表，后层按字段覆盖前层。
+
+    优先级：内置价目表 ``pricing_book.yaml`` < ``budgets.yaml`` 的 ``pricing:`` 段
+    < 插件配置 ``plugins.meter.sqlite.config.pricing``。只写一个字段就只改那个字段
+    （例如只写 ``output``，输入价与缓存价沿用下层）。
+
+    ``book_path`` 留空用随代码发布的价目表；读不到时降级为空表（不影响记账，
+    只是成本留空），并把版本留给上层配置。
     """
     merged: dict[str, dict[str, Any]] = {}
+    version = ""
+    book_currency: str | None = None
+    exchange_rates: dict[str, float] = {}
+
+    path = Path(book_path).expanduser() if book_path is not None else default_pricing_book()
+    document: Any = None
+    if path is not None and path.is_file():
+        try:
+            document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError):
+            document = None
+    section = document.get("pricing_book") if isinstance(document, dict) else None
+    if isinstance(section, dict):
+        version = str(section.get("version") or "")
+        currency_value = section.get("currency")
+        if isinstance(currency_value, str) and currency_value.strip():
+            book_currency = currency_value.strip().upper()
+        rates = section.get("exchange_rates")
+        if isinstance(rates, dict):
+            for code, rate in rates.items():
+                try:
+                    exchange_rates[str(code).strip().upper()] = float(rate)
+                except (TypeError, ValueError):
+                    continue
+        models = section.get("models")
+        if isinstance(models, dict):
+            for key, value in models.items():
+                if isinstance(value, dict):
+                    merged[str(key)] = dict(value)
+
     if budgets_file is not None:
-        path = Path(budgets_file).expanduser()
-        if path.is_file():
+        budgets = Path(budgets_file).expanduser()
+        if budgets.is_file():
             try:
-                document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+                document = yaml.safe_load(budgets.read_text(encoding="utf-8")) or {}
             except (OSError, yaml.YAMLError):
                 document = {}
             section = document.get("pricing") if isinstance(document, dict) else None
             if isinstance(section, dict):
                 for key, value in section.items():
                     if isinstance(value, dict):
-                        merged[str(key)] = dict(value)
+                        merged.setdefault(str(key), {}).update(value)
     for key, value in config_pricing.items():
         merged.setdefault(key, {}).update(value)
-    return {key: Price.from_mapping(value) for key, value in merged.items()}
+    return PricingBook(
+        models={key: Price.from_mapping(value) for key, value in merged.items()},
+        version=version,
+        currency=book_currency,
+        exchange_rates=exchange_rates,
+    )
 
 
 def _is_cjk(ch: str) -> bool:
@@ -346,14 +424,14 @@ class SqliteMeter:
         pricing: dict[str, Price],
         price_version: str,
         *,
-        currency: str = "USD",
+        currency: str = "CNY",
         estimate: bool = True,
         publish: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self._conn = conn
         self._pricing = pricing
         self._price_version = price_version
-        self._currency = (currency or "USD").upper()
+        self._currency = (currency or "CNY").upper()
         self._estimate = estimate
         self._publish = publish
         self._lock = asyncio.Lock()
@@ -374,12 +452,23 @@ class SqliteMeter:
         """价格与 cost 字段的币种。"""
         return self._currency
 
+    @property
+    def price_version(self) -> str:
+        """价目表版本（`YYYY-MM-DD`）：写进每条记录，改价后旧账仍能对上号。"""
+        return self._price_version
+
     async def _write(self, record: UsageRecord) -> bool:
         cost = record.cost_usd
         if cost is None:
             cost = compute_cost(record.usage, self.price_for(record.provider, record.model))
+        # 有成本就带币种：账单不能只给一个数字，历史行（NULL）按当时的 USD 口径解释。
+        currency = (record.cost_currency or self._currency) if cost is not None else None
         record = record.model_copy(
-            update={"cost_usd": cost, "price_version": record.price_version or self._price_version}
+            update={
+                "cost_usd": cost,
+                "cost_currency": currency,
+                "price_version": record.price_version or self._price_version,
+            }
         )
         row = self._row(record)
         async with self._lock:
@@ -390,14 +479,14 @@ class SqliteMeter:
                     " request_id, ts, trace_id, conversation_id, task_id, node_id,"
                     " client, endpoint, alias, provider, model, input_tokens, output_tokens,"
                     " reasoning_tokens, cached_tokens, cache_write_tokens, usage_source,"
-                    " cost_usd, price_version, injected_memory_tokens, injected_kb_tokens,"
-                    " ttft_ms, latency_ms, status, retries"
+                    " cost_usd, cost_currency, price_version, injected_memory_tokens,"
+                    " injected_kb_tokens, ttft_ms, latency_ms, status, retries"
                     ") VALUES ("
                     " :request_id, :ts, :trace_id, :conversation_id, :task_id, :node_id,"
                     " :client, :endpoint, :alias, :provider, :model, :input_tokens, :output_tokens,"
                     " :reasoning_tokens, :cached_tokens, :cache_write_tokens, :usage_source,"
-                    " :cost_usd, :price_version, :injected_memory_tokens, :injected_kb_tokens,"
-                    " :ttft_ms, :latency_ms, :status, :retries"
+                    " :cost_usd, :cost_currency, :price_version, :injected_memory_tokens,"
+                    " :injected_kb_tokens, :ttft_ms, :latency_ms, :status, :retries"
                     ")",
                     row,
                 )
@@ -431,6 +520,7 @@ class SqliteMeter:
             "cache_write_tokens": usage.cache_write_tokens,
             "usage_source": usage.source,
             "cost_usd": record.cost_usd,
+            "cost_currency": record.cost_currency,
             "price_version": record.price_version,
             "injected_memory_tokens": usage.injected_memory_tokens,
             "injected_kb_tokens": usage.injected_kb_tokens,
@@ -498,17 +588,24 @@ class SqliteMeter:
         day = row["ts"][:10]
         avg_ttft = group.ttft_sum / group.ttft_count if group.ttft_count else None
         p95_latency = percentile95(list(group.latencies))
+        # NULL 传播：没配价的请求不能把这一组的成本拉成 0（0 是「免费」的意思）。
+        # 全组都没价 → cost_usd 保持 NULL；部分有价 → 记有价之和，另记未计价条数。
+        unpriced = 0 if row["cost_usd"] is not None else 1
         self._conn.execute(
             "INSERT INTO usage_daily ("
             " day, alias, provider, model, client, task_id, requests, input_tokens,"
-            " output_tokens, cached_tokens, cost_usd, avg_ttft_ms, p95_latency_ms, errors"
-            ") VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)"
+            " output_tokens, cached_tokens, cost_usd, cost_currency, unpriced_requests,"
+            " avg_ttft_ms, p95_latency_ms, errors"
+            ") VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT(day, alias, provider, model, client, task_id) DO UPDATE SET"
             "  requests = requests + 1,"
             "  input_tokens = usage_daily.input_tokens + excluded.input_tokens,"
             "  output_tokens = usage_daily.output_tokens + excluded.output_tokens,"
             "  cached_tokens = usage_daily.cached_tokens + excluded.cached_tokens,"
-            "  cost_usd = COALESCE(usage_daily.cost_usd, 0) + COALESCE(excluded.cost_usd, 0),"
+            "  cost_usd = CASE WHEN excluded.cost_usd IS NULL THEN usage_daily.cost_usd"
+            "    ELSE COALESCE(usage_daily.cost_usd, 0) + excluded.cost_usd END,"
+            "  cost_currency = COALESCE(excluded.cost_currency, usage_daily.cost_currency),"
+            "  unpriced_requests = usage_daily.unpriced_requests + excluded.unpriced_requests,"
             "  avg_ttft_ms = COALESCE(excluded.avg_ttft_ms, usage_daily.avg_ttft_ms),"
             "  p95_latency_ms = COALESCE(excluded.p95_latency_ms, usage_daily.p95_latency_ms),"
             "  errors = usage_daily.errors + excluded.errors",
@@ -523,6 +620,8 @@ class SqliteMeter:
                 row["output_tokens"],
                 row["cached_tokens"],
                 row["cost_usd"],
+                row["cost_currency"],
+                unpriced,
                 avg_ttft,
                 p95_latency,
                 1 if row["status"] == "failed" else 0,
@@ -554,13 +653,16 @@ class SqliteMeter:
             )
         clauses, params = _where(filters)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        # 成本列不加 COALESCE：SUM 全为 NULL 时结果就是 NULL，表示「这些请求都没配价」。
+        # 免费型号的 0 会正常累加成 0——0 与 NULL 必须能分辨出来。
         rows = self._conn.execute(
             "SELECT " + expression + " AS grp,"
             " COUNT(*) AS requests,"
             " COALESCE(SUM(input_tokens), 0) AS input_tokens,"
             " COALESCE(SUM(output_tokens), 0) AS output_tokens,"
             " COALESCE(SUM(cached_tokens), 0) AS cached_tokens,"
-            " COALESCE(SUM(cost_usd), 0) AS cost_usd,"
+            " SUM(cost_usd) AS cost_usd,"
+            " SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END) AS unpriced_requests,"
             " SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS errors,"
             " AVG(ttft_ms) AS avg_ttft_ms"
             " FROM usage_events" + where + " GROUP BY grp ORDER BY requests DESC, grp",
@@ -571,7 +673,8 @@ class SqliteMeter:
             " COALESCE(SUM(input_tokens), 0) AS input_tokens,"
             " COALESCE(SUM(output_tokens), 0) AS output_tokens,"
             " COALESCE(SUM(cached_tokens), 0) AS cached_tokens,"
-            " COALESCE(SUM(cost_usd), 0) AS cost_usd,"
+            " SUM(cost_usd) AS cost_usd,"
+            " SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END) AS unpriced_requests,"
             " SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS errors,"
             " AVG(ttft_ms) AS avg_ttft_ms"
             " FROM usage_events" + where,
@@ -585,6 +688,7 @@ class SqliteMeter:
                 "output_tokens": row["output_tokens"],
                 "cached_tokens": row["cached_tokens"],
                 "cost_usd": row["cost_usd"],
+                "unpriced_requests": row["unpriced_requests"] or 0,
                 "errors": row["errors"],
                 "avg_ttft_ms": row["avg_ttft_ms"],
             }
@@ -604,6 +708,7 @@ class SqliteMeter:
                 "cached_tokens": total["cached_tokens"],
                 "cost_usd": total["cost_usd"],
                 "currency": self._currency,
+                "unpriced_requests": total["unpriced_requests"] or 0,
                 "errors": total["errors"],
                 "avg_ttft_ms": total["avg_ttft_ms"],
             },
@@ -658,12 +763,18 @@ class Plugin(PluginBase):
         conn = ctx.storage.sqlite(name=cfg.db_name) if cfg.db_name else ctx.storage.sqlite()
         migrate(conn, ctx.plugin_id, MIGRATIONS_DIR)
         self._conn = conn
-        pricing = load_pricing(cfg.pricing, getattr(ctx.runtime.config, "budgets_file", None))
+        book = load_pricing(
+            cfg.pricing,
+            getattr(ctx.runtime.config, "budgets_file", None),
+            cfg.pricing_book or None,
+        )
+        # 版本号：插件配置显式写了就用它（运维对账口径），否则用内置价目表的 version。
+        # 币种同理：配置优先，其次价目表声明的币种，最后兜底 CNY。
         self._meter = SqliteMeter(
             conn,
-            pricing,
-            cfg.price_version,
-            currency=cfg.currency,
+            book.models,
+            cfg.price_version or book.version or "unknown",
+            currency=cfg.currency or book.currency or "CNY",
             estimate=cfg.estimate,
             publish=ctx.events.publish,
         )
@@ -702,7 +813,8 @@ class Plugin(PluginBase):
                 target = resp.usage if usage is resp.usage else usage
                 target.cost_usd = compute_cost(usage, price)
                 target.cost_currency = meter.currency
-                target.price_version = self._cfg.price_version if self._cfg is not None else None
+                # 版本取 meter 生效的那个（插件配置 > 价目表 version），与落库口径一致。
+                target.price_version = getattr(meter, "price_version", None)
         record = UsageRecord(
             request_id=request_id,
             ts=datetime.now(UTC),

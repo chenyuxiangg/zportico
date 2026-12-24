@@ -1449,6 +1449,8 @@ class SessionStore:
                     "context_input_tokens": None,
                     # 没配价目表时保持空：界面显示「—」，不能假装花了 0 元。
                     "cost_usd": None,
+                    # 这一轮里没配价的调用数（>0 表示费用不完整）
+                    "unpriced_requests": 0,
                     "steps": 0,
                     "created_at": row["created_at"],
                 },
@@ -1460,7 +1462,10 @@ class SessionStore:
             for key in ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens"):
                 bucket[key] += int(usage.get(key) or 0)
             cost = usage.get("cost_usd")
-            if cost is not None:
+            if cost is None:
+                # 没配价的调用单独计数：这一轮的钱算不准，界面要能说出来。
+                bucket["unpriced_requests"] = int(bucket.get("unpriced_requests") or 0) + 1
+            else:
                 bucket["cost_usd"] = float(bucket["cost_usd"] or 0.0) + float(cost)
         if turns:
             step_rows = self._conn.execute(

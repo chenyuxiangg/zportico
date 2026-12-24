@@ -1,0 +1,915 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>用量费用（cost）计算方案 · ZPortico</title>
+<style>
+  /* ===== ADE 设计 token（与 web/src/styles/index.css 同源） ===== */
+  :root {
+    --bg: #f5f6f7;
+    --surface: #ffffff;
+    --surface-2: #fafbfc;
+    --line: rgb(0 0 0 / 0.07);
+    --line-strong: #dfe2e6;
+    --ink: #1a1b1e;
+    --ink-2: #5b6168;
+    --ink-3: #71767f;
+    --accent: #4176e6;
+    --accent-soft: #eef4ff;
+    --ok: #1a7f4b;
+    --warn: #a05c00;
+    --warn-soft: #fdf3dd;
+    --bad: #c03434;
+    --radius-card: 12px;
+    --radius-control: 8px;
+    --shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 2px 8px rgb(16 24 40 / 0.03);
+    --shadow-pop: 0 8px 24px rgb(16 24 40 / 0.12);
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115;
+      --surface: #15181d;
+      --surface-2: #1b1f25;
+      --line: rgb(255 255 255 / 0.08);
+      --line-strong: #2a2f37;
+      --ink: #e8eaed;
+      --ink-2: #a9b0b8;
+      --ink-3: #7b828b;
+      --accent: #7aaaff;
+      --accent-soft: #16233d;
+      --ok: #3ba36d;
+      --warn: #e5a63b;
+      --warn-soft: #2c2416;
+      --bad: #e06c6c;
+      --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 2px 8px rgb(0 0 0 / 0.25);
+      --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.45);
+      color-scheme: dark;
+    }
+  }
+
+  * { box-sizing: border-box; }
+
+  html { -webkit-text-size-adjust: 100%; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .page {
+    max-width: 960px;
+    margin: 0 auto;
+    padding: 40px 24px 80px;
+  }
+
+  /* ===== 页头 ===== */
+  .doc-head { margin-bottom: 32px; }
+
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    color: var(--ink-3);
+    margin-bottom: 12px;
+  }
+  .eyebrow .dot {
+    width: 6px; height: 6px; border-radius: 999px;
+    background: var(--accent);
+  }
+
+  h1 {
+    font-size: 27px;
+    line-height: 1.3;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    margin: 0 0 12px;
+  }
+
+  .lede {
+    font-size: 15px;
+    color: var(--ink-2);
+    max-width: 70ch;
+    margin: 0 0 20px;
+  }
+
+  .meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--ink-3);
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    padding: 2px 10px;
+    background: var(--surface);
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .chip.accent {
+    border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  /* ===== 目录 ===== */
+  .toc {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    box-shadow: var(--shadow-card);
+    padding: 16px 20px;
+    margin-bottom: 40px;
+  }
+  .toc h2 {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink-3);
+    margin: 0 0 10px;
+    letter-spacing: 0.02em;
+  }
+  .toc ol {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px 24px;
+  }
+  .toc a {
+    display: flex;
+    gap: 8px;
+    padding: 5px 0;
+    color: var(--ink-2);
+    text-decoration: none;
+    font-size: 13px;
+    border-radius: 6px;
+  }
+  .toc a .n {
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
+    min-width: 18px;
+  }
+  .toc a:hover { color: var(--accent); }
+
+  /* ===== 章节 ===== */
+  section { margin-bottom: 44px; scroll-margin-top: 24px; }
+
+  h2.sec {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    font-size: 19px;
+    font-weight: 650;
+    margin: 0 0 6px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+  }
+  h2.sec .n {
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  h3 {
+    font-size: 15px;
+    font-weight: 600;
+    margin: 28px 0 10px;
+  }
+
+  p { margin: 0 0 12px; max-width: 76ch; }
+
+  strong { font-weight: 650; }
+
+  code {
+    font-family: var(--mono);
+    font-size: 0.86em;
+    /* 长路径 / 长标识符要能断行，否则窄屏整页横向溢出 */
+    overflow-wrap: anywhere;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 0.05em 0.32em;
+    /* 不锁 nowrap：正文里的长路径/长签名要能换行 */
+    white-space: normal;
+    word-break: break-word;
+  }
+
+  a { color: var(--accent); }
+
+  /* ===== 表格 ===== */
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    margin: 14px 0 18px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    min-width: 560px;
+  }
+  thead th {
+    text-align: left;
+    font-weight: 600;
+    color: var(--ink-2);
+    background: var(--surface-2);
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  tbody td {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+    color: var(--ink-2);
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody td:first-child { color: var(--ink); }
+  td code, th code { white-space: normal; }
+
+  /* ===== 列表 ===== */
+  ul.plain, ol.plain {
+    margin: 0 0 14px;
+    padding-left: 20px;
+    max-width: 76ch;
+  }
+  ul.plain li, ol.plain li { margin: 5px 0; color: var(--ink-2); }
+  ul.plain li > strong, ol.plain li > strong { color: var(--ink); }
+  ul.plain li::marker, ol.plain li::marker { color: var(--ink-3); }
+
+  /* ===== 提示块 ===== */
+  .callout {
+    display: flex;
+    gap: 10px;
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--ink-3);
+    border-radius: var(--radius-control);
+    background: var(--surface);
+    padding: 12px 16px;
+    margin: 16px 0;
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+  .callout .mark { font-weight: 700; color: var(--ink-3); flex: 0 0 auto; }
+  .callout.accent { border-left-color: var(--accent); background: var(--accent-soft); }
+  .callout.accent .mark { color: var(--accent); }
+  .callout.warn { border-left-color: var(--warn); background: var(--warn-soft); }
+  .callout.warn .mark { color: var(--warn); }
+  .callout strong { color: var(--ink); }
+
+  /* ===== 代码块 ===== */
+  pre {
+    margin: 14px 0;
+    padding: 14px 16px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.65;
+    color: var(--ink);
+    -webkit-overflow-scrolling: touch;
+  }
+  pre code {
+    background: none;
+    border: none;
+    padding: 0;
+    white-space: pre;
+    font-size: inherit;
+  }
+  .cmt { color: var(--ink-3); }
+  .kw { color: var(--accent); }
+
+  /* ===== 轮次轨示意图 ===== */
+  .mock {
+    position: relative;
+    display: grid;
+    grid-template-columns: 1fr 120px;
+    gap: 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    overflow: hidden;
+    margin: 18px 0;
+    min-height: 200px;
+  }
+  .mock-chat {
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    justify-content: center;
+  }
+  .mock-line {
+    height: 8px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+  }
+  .mock-line.w80 { width: 80%; }
+  .mock-line.w60 { width: 60%; }
+  .mock-line.w45 { width: 45%; }
+  .mock-line.w90 { width: 90%; }
+  .mock-rail {
+    border-left: 1px solid var(--line);
+    background: var(--surface-2);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    padding: 16px 0;
+    position: relative;
+  }
+  .tick {
+    width: 2px;
+    height: 14px;
+    border-radius: 999px;
+    background: var(--line-strong);
+  }
+  .tick.active {
+    width: 6px;
+    height: 18px;
+    background: var(--accent);
+  }
+  .tick.failed { background: var(--warn); opacity: 0.7; }
+  .mock-pop {
+    position: absolute;
+    right: 58px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 200px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    box-shadow: var(--shadow-pop);
+    padding: 10px 12px;
+    text-align: left;
+  }
+  .mock-pop .r1 {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-size: 11px;
+    color: var(--ink-3);
+    margin-bottom: 4px;
+  }
+  .mock-pop .r1 b { font-size: 13px; color: var(--ink); font-variant-numeric: tabular-nums; }
+  .mock-pop .r2 {
+    font-size: 13px;
+    color: var(--ink);
+    margin-bottom: 6px;
+    line-height: 1.45;
+  }
+  .mock-pop .r3 {
+    font-size: 11px;
+    color: var(--ink-3);
+    font-variant-numeric: tabular-nums;
+  }
+  .mock-cap {
+    font-size: 11px;
+    color: var(--ink-3);
+    text-align: center;
+    padding: 0 0 12px;
+    grid-column: 1 / -1;
+    border-top: 1px solid var(--line);
+    padding-top: 10px;
+    background: var(--surface);
+  }
+
+  /* ===== 顶栏胶囊示意 ===== */
+  .bar-mock {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    padding: 10px 12px;
+    margin: 16px 0;
+    flex-wrap: wrap;
+  }
+  .bar-mock .ttl {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 200px;
+  }
+  .bar-mock .spacer { flex: 1 1 auto; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface-2);
+    font-size: 13px;
+    color: var(--ink-2);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .pill.is-active {
+    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .pill .caret { font-size: 10px; opacity: 0.7; }
+  .tab-mock {
+    height: 26px;
+    padding: 0 9px;
+    display: inline-flex;
+    align-items: center;
+    border-radius: 7px;
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+  .tab-mock.on {
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .mock-note {
+    font-size: 11px;
+    color: var(--ink-3);
+    margin: -6px 0 18px;
+  }
+
+  /* ===== 阶段表里的徽章 ===== */
+  .stage {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 650;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--surface-2);
+    color: var(--ink-2);
+    white-space: nowrap;
+  }
+  .stage.p0 { border-color: color-mix(in srgb, var(--accent) 30%, transparent); background: var(--accent-soft); color: var(--accent); }
+  .stage.p2 { border-color: color-mix(in srgb, var(--warn) 30%, transparent); background: var(--warn-soft); color: var(--warn); }
+  .est { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+  /* ===== 页脚 ===== */
+  footer {
+    margin-top: 56px;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+    font-size: 12px;
+    color: var(--ink-3);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 18px;
+  }
+
+  /* ===== 窄屏 ===== */
+  @media (max-width: 767px) {
+    .page { padding: 24px 16px 64px; }
+    /* 窄屏：长 chip（如“参照 docs/…”）必须能换行，否则整页横向溢出 */
+    .chip { white-space: normal; word-break: break-word; }
+    h1 { font-size: 22px; }
+    .lede { font-size: 14px; }
+    .toc ol { grid-template-columns: 1fr; }
+    .mock { grid-template-columns: 1fr 76px; }
+    .mock-pop { display: none; }
+    table { min-width: 520px; }
+    h2.sec { font-size: 17px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+  }
+
+  @media print {
+    body { background: #fff; }
+    .page { max-width: none; padding: 0; }
+    .toc { display: none; }
+    section { break-inside: avoid-page; }
+    pre, .table-wrap, .mock, .bar-mock { box-shadow: none; }
+    a { color: inherit; text-decoration: none; }
+  }
+
+  /* ===== 本文档新增：三级标题编号 / 标签段 / 语言标记 ===== */
+  h3 .n3 {
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-3);
+    font-weight: 600;
+    margin-right: 8px;
+  }
+  p.label {
+    font-size: 13px;
+    color: var(--ink-3);
+    letter-spacing: 0.02em;
+    margin: 20px 0 6px;
+  }
+  p.label strong { color: var(--ink-2); font-weight: 600; }
+  p.note {
+    font-size: 12px;
+    color: var(--ink-3);
+    margin: 14px 0 0;
+  }
+  .callout > div { min-width: 0; }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="doc-head">
+    <div class="eyebrow"><span class="dot"></span>ZPortico · 技术方案</div>
+    <h1>用量费用（cost）计算方案</h1>
+    <p class="lede">
+      把「用量」从「只有 token」推进到「有可对账的钱」：定一套确定的定价来源、公式、币种、缺价兜底和改价规则，并给出第一版价目表。
+    </p>
+    <div class="meta">
+      <span class="chip accent">方案 v1（P0 已实现）</span>
+      <span class="chip">参照 docs/token-cost.md、设计文档 §07</span>
+    </div>
+    <p class="note">「现状」一节的每条结论都按当前代码核对，行号为核对时的实际位置；价目表数字按厂商官方定价页于 2026-12-23 逐条核对。P0 实现记录见 §10。</p>
+  </header>
+
+  <nav class="toc" aria-label="目录">
+    <h2>目录</h2>
+    <ol>
+        <li><a href="#s1"><span class="n">1</span>现状：钱现在是算不出来的</a></li>
+        <li><a href="#s2"><span class="n">2</span>口径与公式</a></li>
+        <li><a href="#s3"><span class="n">3</span>定价来源与优先级</a></li>
+        <li><a href="#s4"><span class="n">4</span>阶梯价与分时价：能不能算清</a></li>
+        <li><a href="#s5"><span class="n">5</span>缺价兜底与展示</a></li>
+        <li><a href="#s6"><span class="n">6</span>改价与历史账</a></li>
+        <li><a href="#s7"><span class="n">7</span>实现计划</a></li>
+        <li><a href="#s8"><span class="n">8</span>需要你拍板的 6 个点</a></li>
+        <li><a href="#s9"><span class="n">9</span>第一版价目表（元 / 1M tokens）</a></li>
+        <li><a href="#s10"><span class="n">10</span>实施记录（P0 已完成）</a></li>
+    </ol>
+  </nav>
+
+  <!-- ================= 1 ================= -->
+  <section id="s1">
+    <h2 class="sec"><span class="n">1</span>现状：钱现在是算不出来的</h2>
+
+    <div class="callout"><span class="mark">›</span><div>本节保留立项时（P0 之前）核对到的代码事实，作为「为什么先做这件事」的底稿； 每一行现在是否还成立，看 §10 的实施记录。</div></div>
+    <p>已核对的代码事实：</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>事实</th><th>位置</th><th>后果</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>usage_events</code> 有 <code>cost_usd</code> / <code>price_version</code> 列，写入时现算</td><td><code>plugins/meter_sqlite/portico_meter_sqlite.py:377</code>（<code>_write</code>）</td><td>公式通了，但<strong>价格表是空的</strong></td></tr>
+          <tr><td>价格表只有两个来源：插件配置 <code>pricing:</code> 与 <code>budgets.yaml</code> 的 <code>pricing:</code> 段</td><td>同文件 <code>load_pricing</code>（:155）</td><td>仓库里<strong>没有任何 <code>pricing:</code> 段</strong>（<code>grep -rn "pricing:" deploy/ plugins/</code> 为空），线上也没建 <code>budgets.yaml</code></td></tr>
+          <tr><td><code>deploy/portico.container.yaml</code> 无 <code>plugins:</code> 段</td><td><code>deploy/portico.container.yaml</code></td><td>容器首启种下的 <code>/app/config/portico.yaml</code> 里没有价目表</td></tr>
+          <tr><td>缺价时 <code>cost=None</code>，前端 <code>formatCost(null)</code> 返回 <code>—</code></td><td><code>web/src/lib/format.ts:20</code></td><td><strong>线上用量页的费用列全是「—」</strong></td></tr>
+          <tr><td>默认币种是 <code>USD</code></td><td><code>Config.currency</code>（:89）</td><td>就算填了价，国内厂商的元价也会被当成美元显示成 <code>$</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>结论：<strong>现在不是「算得不准」，是「一条都没算」</strong>。方案的第一要务是让开箱就有价，第二才是精度。</p>
+    <p>另外四处会<strong>把「没算」污染成「算了 0」</strong>，必须一起改：</p>
+    <ul class="plain">
+      <li><code>summary()</code> 的聚合 SQL 用 <code>COALESCE(SUM(cost_usd), 0)</code>（<code>plugins/meter_sqlite/portico_meter_sqlite.py:563</code>、<code>:574</code>）——<strong>整组都没价时返回 0</strong>，这是 <code>/api/v1/usage</code> 数字的来源；</li>
+      <li><code>usage_daily.cost_usd</code> 累加用 <code>COALESCE(usage_daily.cost_usd, 0) + COALESCE(excluded.cost_usd, 0)</code>（:511）——未计价的请求把日汇总写成 0 而不是 NULL；</li>
+      <li><code>_aggregate_rows</code> 里 <code>cost = float(cost or 0.0)</code>（<code>plugins/api_v1/portico_api_v1.py:954</code>）——给 meter 实现了 <code>query()</code> 而非 <code>summary()</code> 时走的兜底路径，同样把「不知道」混进「0」；</li>
+      <li>另外 <code>usage_events</code> <strong>没有币种列</strong>，列名却叫 <code>cost_usd</code>。一旦从 USD 切到 CNY，历史行无法区分，报表会静默混币。</li>
+    </ul>
+  </section>
+
+
+  <!-- ================= 2 ================= -->
+  <section id="s2">
+    <h2 class="sec"><span class="n">2</span>口径与公式</h2>
+
+    <h3><span class="n3">2.1</span>计费口径</h3>
+    <ul class="plain">
+      <li><strong>按单次上游调用记账</strong>，一条 <code>usage_events</code> = 一次请求。工具循环里的每一圈都是一次独立计费（同一份历史被重复发送），这是账单口径，不是「一轮对话的钱」。</li>
+      <li><strong>估算值单独标记</strong>：厂商没回 usage 时用 LiteLLM <code>token_counter</code> / <code>rough_token_count</code> 估算，<code>usage_source='estimated'</code>。这类费用是<strong>估算的估算</strong>，展示时必须带 <code>≈</code>，不能和厂商回的真值混在一起看。</li>
+    </ul>
+    <h3><span class="n3">2.2</span>公式（沿用现实现，不新增口径）</h3>
+    <pre><code class="lang-text">未命中输入 = max(0, input − min(cached, input))
+output_all = output + reasoning                    # 推理 token 按输出价计
+cost = (未命中输入 × P_in + cached × P_cache_read
+        + cache_write × P_cache_write + output_all × P_out) / 1_000_000</code></pre>
+    <p><code>cached</code> 被夹到 <code>input</code> 以内，防止厂商数据不一致时算出负成本——这条保留。</p>
+    <p class="label"><strong>四类厂商的 usage 语义差异（决定公式是否成立）：</strong></p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>厂商</th><th><code>prompt_tokens</code> 含义</th><th>缓存写入</th><th>现状</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>DeepSeek / MiniMax / 智谱</td><td>含命中部分</td><td>不单独计费</td><td>公式直接成立</td></tr>
+          <tr><td>OpenAI 系</td><td>含命中部分</td><td>不单独计费（订阅制）</td><td>成立</td></tr>
+          <tr><td>Anthropic 系</td><td><strong>不含</strong>缓存写入部分</td><td>单独按 1.25×/2× 计</td><td><code>usage_from_dict</code> 已映射 <code>cache_creation_input_tokens</code>，成立</td></tr>
+          <tr><td>Kimi</td><td>含命中部分</td><td>单独计费，且<strong>按 TTL 分 5min / 1h 两档</strong></td><td>只有一档 <code>cache_write</code>，见 §8-Q4</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <h3><span class="n3">2.3</span>币种</h3>
+    <p>建议<strong>全局 <code>currency: CNY</code></strong>，理由：<code>deploy/models.yaml</code> 里 40 个部署（deepseek / kimi / minimax / zhipu / zhipuai）<strong>全部是国内站点、全部用元标价</strong>（<code>api.deepseek.com</code>、<code>api.minimax.cn</code>、<code>open.bigmodel.cn</code>、<code>api.moonshot.cn</code>）。用 USD 就得先编一个汇率，凭空多一层误差。</p>
+    <p>对真按美元标价的厂商（openai / anthropic / gemini），在价目表行内写 <code>currency: USD</code>，加载时按 <code>exchange_rates</code> 折算成全局币种，<code>Price.source</code> 记下折算痕迹。</p>
+    <p><strong>必须补的库改动</strong>：<code>usage_events</code> 与 <code>usage_daily</code> 各加一列 <code>cost_currency</code>（迁移 <code>002_cost_currency.sql</code>），新记录写入当时的币种；老记录留空，报表按「未知币种」单列，不参与混币求和。</p>
+  </section>
+
+
+  <!-- ================= 3 ================= -->
+  <section id="s3">
+    <h2 class="sec"><span class="n">3</span>定价来源与优先级</h2>
+
+    <p>新增一层<strong>内置价目表</strong>，让开箱即用：</p>
+    <pre><code>优先级（后者按字段覆盖前者）
+内置价目表 src/portico/kernel/pricing_book.yaml   ← 随代码发版，来源可追溯
+  ↓
+budgets.yaml 的 pricing: 段                        ← 运维改价，不动代码
+  ↓
+plugins.meter.sqlite.config.pricing                ← 单点覆盖/临时试验</code></pre>
+    <ul class="plain">
+      <li>覆盖是<strong>按字段</strong>的（<code>load_pricing</code> 已是这个行为）：只写 <code>output</code> 就只改输出价，其余沿用下层。</li>
+      <li>内置表跟着代码版本走，「改了哪一行、依据哪份厂商文档」在 git 里可查；这与 <code>src/portico/kernel/model_caps.py</code>（能力表内置 + <code>models.yaml</code> 覆盖）是同一套做法，不引入新机制。</li>
+      <li><code>load_pricing</code> 签名加 <code>book_path</code>，<code>Plugin.setup</code> 传入默认表路径；插件配置加可选的 <code>pricing_book: &lt;path&gt;</code> 便于内网换表。</li>
+    </ul>
+    <h3><span class="n3">3.1</span>单行格式</h3>
+    <pre><code class="lang-yaml">pricing_book:
+  version: "2026-12-23"          # 写进 price_version
+  currency: CNY
+  exchange_rates: { USD: 7.15 }  # 仅用于把 USD 标价折算成全局币种
+  models:
+    zhipu/glm-5.4:
+      input: 8.0                 # 元 / 1M tokens
+      output: 28.0
+      cached_read: 2.0
+      cached_write: 0.0          # 官方「缓存存储限时免费」
+      source: 智谱开放平台 API 定价页（2026-12-23）
+    kimi/kimi-k3:
+      input: 20.0
+      output: 100.0
+      cached_read: 2.0
+      cached_write: 20.0
+      source: platform.kimi.com/pricing（2026-12-23）</code></pre>
+    <p><code>source</code> 是给人看的，不进计算；<code>version</code> 是给账单看的，进 <code>price_version</code>。</p>
+  </section>
+
+
+  <!-- ================= 4 ================= -->
+  <section id="s4">
+    <h2 class="sec"><span class="n">4</span>阶梯价与分时价：能不能算清</h2>
+
+    <p>现在有一批型号的价格<strong>不是一个数</strong>：</p>
+    <ul class="plain">
+      <li><strong>按输入长度分档</strong>：GLM-5 / 5.1 / 5-Turbo（<code>[0,32K)</code> 一档、<code>≥32K</code> 一档）、GLM-4.7 / 4.5-Air（还有输出长度档）、MiniMax 历史 M3（<code>≤/&gt;512K</code>）；</li>
+      <li><strong>按时段分档</strong>：DeepSeek 高峰（北京时间周一至周五 9:00–12:00、14:00–18:00，法定节假日除外）是闲时的 2 倍；MiniMax <code>DeepSeek-Flash</code> 同样分高峰/闲时。</li>
+    </ul>
+    <p><strong>这两档我们其实都有判断依据</strong>，所以不必永远取一个「平均值」：</p>
+    <ul class="plain">
+      <li>输入长度分档：<code>usage.input_tokens</code> 就在记录里，可以直接选档；</li>
+      <li>时段分档：<code>usage_events.ts</code> 是 ISO8601 UTC，转 <code>Asia/Shanghai</code> 就能判高峰。</li>
+    </ul>
+    <p class="label"><strong>分两期做：</strong></p>
+    <ul class="plain">
+      <li><strong>P0（先能用）</strong>：每个型号只写一档，取<strong>标准档/闲时档</strong>，文档与界面上标注「按标准价估算，DeepSeek 高峰时段实际约为 2 倍」。这是<strong>低估</strong>，方向安全（不会因为高估而误触预算），但要在 <code>max_turn_cost</code> 的说明里写清。</li>
+      <li><strong>P1（算准）</strong>：<code>pricing_book</code> 支持 <code>tiers:</code> 结构，<code>price_for</code> 从 <code>(provider, model)</code> 扩成 <code>price_for(provider, model, usage, ts)</code>，按上表选档。改动集中在 <code>meter_sqlite</code> 一个文件，<code>compute_cost</code> 签名不变（它拿到的已经是选好档的 <code>Price</code>）。</li>
+    </ul>
+    <p>P0 先不做 tier 的另一理由：一旦带 tier，<code>price_version</code> 必须把「档位规则版本」也编码进去，否则历史账无法复现。这件事值得单独一次改动。</p>
+  </section>
+
+
+  <!-- ================= 5 ================= -->
+  <section id="s5">
+    <h2 class="sec"><span class="n">5</span>缺价兜底与展示</h2>
+
+    <p><strong>原则：不知道就留空，永不写 0。</strong> 0 是「免费型号」的事实，<code>None</code> 是「没配价」，两者不能混。</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>场景</th><th>存储</th><th>界面</th><th>API</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>有价</td><td><code>cost=12.34</code>，<code>cost_currency=CNY</code></td><td><code>¥12.34</code></td><td><code>cost_usd: 12.34</code>, <code>currency: CNY</code></td></tr>
+          <tr><td>免费型号（官方标「免费」）</td><td><code>cost=0</code></td><td><code>¥0.00</code></td><td><code>0</code></td></tr>
+          <tr><td>型号没配价</td><td><code>cost=NULL</code></td><td><code>—</code></td><td><code>null</code></td></tr>
+          <tr><td>估算用量</td><td>照算 + <code>usage_source=estimated</code></td><td><code>≈¥0.03</code></td><td><code>estimated: true</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>聚合层要<strong>区分「已计价」和「未计价」</strong>，不能让 NULL 静默变 0：</p>
+    <ul class="plain">
+      <li><code>usage_daily.cost_usd</code> 改成 NULL 传播（全组都没价 → NULL；部分有价 → 有价之和，另存 <code>unpriced_requests</code> 计数）；</li>
+      <li><code>/api/v1/usage</code> 的 <code>totals</code> 增加 <code>unpriced_requests</code>，<code>cost_usd</code> 在「全是 NULL」时返回 <code>null</code> 而不是 <code>0.0</code>；</li>
+      <li>用量页在 <code>unpriced_requests &gt; 0</code> 时显示一行提示：「N 条请求未配置价目，金额仅供参考」。</li>
+    </ul>
+    <p><strong>预算联动</strong>：<code>max_turn_cost</code> 与价目表同币种；型号无价时 <code>_turn_cost</code> 返回 None，预算按 token 停（<code>pipeline.py:525</code> 已有这个分支），并在暂停报告里说明原因——这条已经实现，方案里只是确认口径。</p>
+    <p><strong>命名遗留（不改，只记录）</strong>：对外字段现在还叫 <code>cost_usd</code>（<code>UsageOut</code>、<code>_aggregate_rows</code>、<code>web/src/api/types.ts</code>、<code>formatCost</code> 的第二参数才是币种），实际上它是「按 <code>currency</code> 计的成本」。P0 只把币种补齐到每一行，<strong>不改字段名</strong>——改名要动前端类型、e2e 与既有数据快照，收益只是名字更准，留到 P2 一起做。</p>
+  </section>
+
+
+  <!-- ================= 6 ================= -->
+  <section id="s6">
+    <h2 class="sec"><span class="n">6</span>改价与历史账</h2>
+
+    <ul class="plain">
+      <li><strong><code>price_version</code> 格式统一成 <code>YYYY-MM-DD</code>（价目表 <code>version</code>）</strong>，与现在的 <code>"2026-12-13"</code> 兼容；价目表内每行可单独覆盖（<code>glm-4.7</code> 若只改它自己，就给它 <code>version: 2026-12-23.1</code>）。</li>
+      <li><strong>历史账不重写</strong>：<code>usage_events</code> 只追加。改价后新记录用新版本，旧记录保留旧版本，报表可以按 <code>price_version</code> 分组核对。</li>
+      <li><strong>要重算历史时用对账命令，不 UPDATE</strong>：<code>portico usage reprice --since ... --to ...</code> 按新表算出结果，写进 <code>cost_snapshots(request_id, price_version, cost, currency, created_at)</code>，两份账并排看。这条是 P1，不进 P0。</li>
+    </ul>
+  </section>
+
+
+  <!-- ================= 7 ================= -->
+  <section id="s7">
+    <h2 class="sec"><span class="n">7</span>实现计划</h2>
+
+    <h3>P0（让钱算出来，约 1 个 PR）——已全部落地，见 §10</h3>
+    <ol class="plain">
+      <li>新增 <code>src/portico/kernel/pricing_book.yaml</code>（第一版价目表，见 §9），并在打包配置里带上（<code>pyproject</code> 的 package data）。</li>
+      <li><code>meter_sqlite.load_pricing</code> 加 <code>book_path</code> 参数，优先级 内置表 &lt; budgets.yaml &lt; 插件配置；<code>Price</code> 加 <code>source</code> 字段（不参与计算，仅日志/排查用）。</li>
+      <li><code>Config</code> 默认 <code>currency</code> 改为 <code>CNY</code>（<code>deploy/portico.container.yaml</code> 显式写 <code>currency: CNY</code> 更好，避免影响老配置）。</li>
+      <li>迁移 <code>002_cost_currency.sql</code>：<code>usage_events</code> / <code>usage_daily</code> 加 <code>cost_currency</code>；写入时填 <code>meter.currency</code>。</li>
+      <li>修掉 §1 列的「NULL 变 0」：<code>summary()</code> 聚合 SQL（<code>SUM</code> 外层去掉 <code>COALESCE(...,0)</code>，全组无价时返回 NULL）、<code>_upsert_daily</code>（同上）、<code>_aggregate_rows</code>（<code>cost or 0.0</code> → 保留 None）。</li>
+      <li><code>/api/v1/usage</code> totals 加 <code>unpriced_requests</code>；用量页加未计价提示；<code>formatUsage</code> 对 <code>estimated</code> 加 <code>≈</code>。</li>
+      <li>测试：
+        <ul class="plain">
+          <li><code>tests/plugins/meter_sqlite/</code>：内置表命中、三层覆盖按字段合并、无价 → NULL、免费型号 → 0、日汇总不把 NULL 记 0；</li>
+          <li><code>tests/plugins/api_v1/test_api_v1.py</code>：totals 在混有未计价请求时的 <code>unpriced_requests</code> 与 <code>cost_usd</code> 形状；</li>
+          <li><code>web</code> vitest：<code>formatCost(null)</code> → <code>—</code>、估算 → <code>≈</code>。</li>
+        </ul>
+      </li>
+    </ol>
+    <h3>P1（算准，另一个 PR）</h3>
+    <ol class="plain">
+      <li><code>tiers:</code> 结构 + <code>price_for(..., usage, ts)</code> 选档（输入长度档、DeepSeek 高峰档）。</li>
+      <li><code>portico usage reprice</code> 对账命令 + <code>cost_snapshots</code> 表。</li>
+      <li>缓存写入 TTL 分档（Kimi / Anthropic）：<code>usage</code> 加 <code>cache_write_5m</code> / <code>cache_write_1h</code>，或在价目表里配「加权平均 TTL 比例」。</li>
+    </ol>
+  </section>
+
+
+  <!-- ================= 8 ================= -->
+  <section id="s8">
+    <h2 class="sec"><span class="n">8</span>需要你拍板的 6 个点</h2>
+
+    <ol class="plain">
+      <li><strong>币种</strong>：全局 <code>CNY</code>（我的建议），还是保持 <code>USD</code> 并在价目表里折算？ → <strong>采纳：全局 CNY</strong>（<code>currency</code> 默认跟价目表，CNY）。</li>
+      <li><strong>价目表放哪</strong>：内置 <code>pricing_book.yaml</code>（我的建议，开箱即用、可被配置覆盖），还是只写进 <code>deploy/portico.container.yaml</code> 的 <code>plugins.meter.sqlite.config.pricing</code>（改价不用发版，但线上已部署的实例不会自动更新）？ → <strong>采纳：内置 <code>pricing_book.yaml</code></strong>，三层按字段合并。</li>
+      <li><strong>阶梯价 P0 取哪档</strong>：标准档/闲时档（我的建议，低估、安全），还是最高档（高估、预算更早触发）？ → <strong>采纳：标准档/闲时档</strong>（低估方向，预算更安全）。</li>
+      <li><strong>Kimi 缓存写入两档 TTL</strong>：P0 先按 <code>kimi-k3</code> 的 5min 价（¥20/MTok）统一计，还是留空（显示 <code>—</code>，等 P1 做完 TTL 拆分）？ → <strong>采纳：先按 5min 价统一计</strong>，P1 再拆 <code>cache_write_5m</code> / <code>cache_write_1h</code>。</li>
+      <li><strong>第一批价目表覆盖到哪</strong>：<code>deploy/models.yaml</code> 的 40 个部署里，§9.1 已核对 <strong>26 个</strong>可直接落表（其中 <code>glm-4.5-flash</code> 一条存疑），§9.2 有 <strong>9 个</strong>待你逐条确认（滚动别名 / 已下架换代 / 官方页查不到），剩 <strong>5 个</strong> <code>zhipuai/*</code> 订阅钥匙归问题 6 —— 26 + 9 + 5 = 40，已全部有着落。 → <strong>采纳：按 §9.2 的处置原则落表</strong>。40 个部署里 <strong>36 个有价</strong>，4 个故意留空显示 <code>—</code>： <code>zhipu/glm-4</code>、<code>zhipu/glm-4.5</code>、<code>zhipu/glm-4.5-airx</code>、<code>zhipu/glm-4v</code>（官方页查不到同档，编数字比留空更糟）。</li>
+      <li><strong>Coding Plan 订阅额度的 <code>zhipuai/*</code></strong>（§9.4）：按标价折算等价成本（A，我的建议），还是一律留空（B）？ → <strong>采纳：A</strong>（按标价折算等价成本）。价目表与 <code>source</code> 里都注明「订阅额度，按标价折算」。</li>
+    </ol>
+  </section>
+
+
+  <!-- ================= 9 ================= -->
+  <section id="s9">
+    <h2 class="sec"><span class="n">9</span>第一版价目表（元 / 1M tokens）</h2>
+
+    <p>来源：智谱开放平台 API 定价页、platform.kimi.com/pricing、MiniMax 开放平台定价、DeepSeek 定价页，均于 <strong>2026-12-23</strong> 核对。<code>—</code> 表示官方页面上没查到，需人工确认后才准许填。</p>
+    <h3><span class="n3">9.1</span>已核对（可直接落表）</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th><code>provider/model</code></th><th>输入</th><th>输出</th><th>缓存读</th><th>缓存写</th><th>备注</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>minimax/MiniMax-M4</code></td><td>5</td><td>20</td><td>0.30</td><td>0</td><td></td></tr>
+          <tr><td><code>minimax/MiniMax-M3.1-Flash</code></td><td>1</td><td>4</td><td>0.10</td><td>0</td><td></td></tr>
+          <tr><td><code>minimax/MiniMax-M3</code></td><td>2.10</td><td>8.40</td><td>0.42</td><td>0</td><td>≤512K 五折价；&gt;512K 翻倍</td></tr>
+          <tr><td><code>deepseek/deepseek-v4-pro</code></td><td>4.5</td><td>13.5</td><td>0.15</td><td>0</td><td>闲时；高峰 ×2</td></tr>
+          <tr><td><code>kimi/kimi-k3</code></td><td>20</td><td>100</td><td>2.00</td><td>20.00</td><td>缓存写按 TTL 分档</td></tr>
+          <tr><td><code>zhipu/glm-5.4</code></td><td>8</td><td>28</td><td>2.0</td><td>0</td><td></td></tr>
+          <tr><td><code>zhipu/glm-5.3</code></td><td>8</td><td>28</td><td>2.0</td><td>0</td><td></td></tr>
+          <tr><td><code>zhipu/glm-5.3-flash</code></td><td>0.8</td><td>2.8</td><td>0.23</td><td>0</td><td></td></tr>
+          <tr><td><code>zhipu/glm-5.3-flashx</code></td><td>2</td><td>7</td><td>0.57</td><td>0</td><td></td></tr>
+          <tr><td><code>zhipu/glm-5.3-flashx-legal</code></td><td>2</td><td>7</td><td>0.57</td><td>0</td><td>同 FlashX</td></tr>
+          <tr><td><code>zhipu/glm-5.2</code></td><td>8</td><td>28</td><td>2.0</td><td>0</td><td></td></tr>
+          <tr><td><code>zhipu/glm-5.1</code></td><td>6</td><td>24</td><td>1.3</td><td>0</td><td><code>[0,32K)</code>；<code>≥32K</code> 为 8/28/2</td></tr>
+          <tr><td><code>zhipu/glm-5-turbo</code></td><td>5</td><td>22</td><td>1.2</td><td>0</td><td><code>[0,32K)</code>；<code>≥32K</code> 为 7/26/1.8</td></tr>
+          <tr><td><code>zhipu/glm-5</code></td><td>4</td><td>18</td><td>1.0</td><td>0</td><td><code>[0,32K)</code>；<code>≥32K</code> 为 6/22/1.5</td></tr>
+          <tr><td><code>zhipu/glm-4.7</code></td><td>2</td><td>8</td><td>0.4</td><td>0</td><td>输入&lt;32K 且输出&lt;0.2K；其余档 3/14/0.6、4/16/0.8</td></tr>
+          <tr><td><code>zhipu/glm-4.7-flashx</code></td><td>0.5</td><td>3</td><td>0.10</td><td>0</td><td></td></tr>
+          <tr><td><code>zhipu/glm-4.7-flash</code></td><td>0</td><td>0</td><td>0</td><td>0</td><td>官方标「免费」</td></tr>
+          <tr><td><code>zhipu/glm-4.5-air</code></td><td>0.8</td><td>2</td><td>0.16</td><td>0</td><td>输入&lt;32K 且输出&lt;0.2K；其余档 0.8/6、1.2/8</td></tr>
+          <tr><td><code>zhipu/glm-4.5-flash</code></td><td>0</td><td>0</td><td>0</td><td>0</td><td><strong>官方定价页已不再列出该型号</strong>，此 0/0 来自 LiteLLM 表，待你确认是否仍免费</td></tr>
+          <tr><td><code>zhipu/glm-4-plus</code></td><td>5</td><td>5</td><td>2.5</td><td>0</td><td></td></tr>
+          <tr><td><code>zhipu/glm-5v-turbo</code></td><td>5</td><td>22</td><td>1.2</td><td>0</td><td><code>[0,32K)</code>；<code>≥32K</code> 为 7/26/1.8</td></tr>
+          <tr><td><code>zhipu/glm-4.6v</code></td><td>1</td><td>3</td><td>0.2</td><td>0</td><td><code>[0,32K)</code>；<code>[32K,128K)</code> 为 2/6/0.4</td></tr>
+          <tr><td><code>zhipu/glm-4.6v-flash</code></td><td>0</td><td>0</td><td>0</td><td>0</td><td>免费</td></tr>
+          <tr><td><code>zhipu/glm-4.5v</code></td><td>2</td><td>6</td><td>0.4</td><td>0</td><td><code>[0,32K)</code>；<code>[32K,64K)</code> 为 4/12/0.8</td></tr>
+          <tr><td><code>zhipu/glm-4v-plus</code></td><td>4</td><td>4</td><td>2.0</td><td>0</td><td></td></tr>
+          <tr><td><code>zhipu/glm-4v-flash</code></td><td>0</td><td>0</td><td>0</td><td>0</td><td>免费</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <h3><span class="n3">9.2</span>官方页面没查到 / 型号别名，待确认</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th><code>provider/model</code></th><th>官方有没有</th><th>建议</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>deepseek/deepseek-chat</code></td><td>官方现在只列 <code>deepseek-flash</code> / <code>deepseek-v4-pro</code>，<code>deepseek-chat</code> 是滚动别名</td><td>按 <code>deepseek-flash</code> 计（1 / 4 / 0.02），并在文档标注「别名按 Flash 计」</td></tr>
+          <tr><td><code>kimi/kimi-latest</code></td><td>定价页只列 K3 / K3.1 Pro 系列，<code>kimi-latest</code> 是滚动别名</td><td>按 <code>kimi-k3</code> 计（20 / 100 / 2 / 20）——<strong>会高估</strong>，建议干脆把这个部署从 <code>models.yaml</code> 的 smart 别名里换掉</td></tr>
+          <tr><td><code>kimi/kimi-k3.1-pro</code></td><td>有（13 / 68 / 1.3 / 13）</td><td><code>models.yaml</code> 里还没这个部署，建议加上并配价</td></tr>
+          <tr><td><code>zhipu/glm-4.6</code></td><td>定价页已下架（被 4.7 取代）</td><td>按 <code>glm-4.7</code> 同价计，标注「新代同价假设」</td></tr>
+          <tr><td><code>zhipu/glm-4.5</code></td><td>定价页只列 4.5-Air</td><td>按 <code>glm-4.5-air</code> 计？——<strong>建议留空</strong>，两者不是同一档能力</td></tr>
+          <tr><td><code>zhipu/glm-4.5-airx</code></td><td>定价页只列 <code>GLM-4-AirX</code>（10 / 10，8K）</td><td>留空</td></tr>
+          <tr><td><code>zhipu/glm-4</code> / <code>glm-4-air</code> / <code>glm-4-flash</code></td><td>只列带日期的 <code>GLM-4-Air-250414</code>（0.5/0.5/0.25）、<code>GLM-4-Flash-250414</code>（免费）、<code>GLM-4-FlashX-250414</code>（0.1/0.1/0.05）</td><td><code>glm-4-air</code>→250414 版、<code>glm-4-flash</code>→免费；<code>glm-4</code> 裸名留空</td></tr>
+          <tr><td><code>zhipu/glm-4v</code></td><td>视觉表只列 <code>GLM-4V-Plus-0111</code> / <code>GLM-4V-Flash</code></td><td>留空</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>对上表 8 行（覆盖 9 个已配置型号，<code>glm-4</code> / <code>glm-4-air</code> / <code>glm-4-flash</code> 挤在一行；另加 1 个尚未配置的 <code>kimi-k3.1-pro</code>）的处理原则：<strong>要么按同代型号计并标注假设，要么留空显示 <code>—</code></strong>。我倾向第一列（别名/换代）按假设计、第二列（真的没档）留空——宁可显示 <code>—</code>，也不要编一个数字进账单。</p>
+    <h3><span class="n3">9.3</span>与 LiteLLM 内置表对不上的地方（说明为什么不用它）</h3>
+    <p>LiteLLM 的 <code>model_prices_and_context_window.json</code> 可以当兜底，但对国内厂商<strong>不可靠</strong>：</p>
+    <ul class="plain">
+      <li><code>zai/glm-5.1</code> 标 1.4 / 4.4 USD，按 7.15 折算是 10 / 31.5 元，而官方是 6 / 24 元；缓存命中 0.26 USD（≈1.86 元）对官方 1.3 元——同一个型号里外折算比例不一致（5.7× vs 7.7×），说明它是<strong>不同时间、不同汇率</strong>分别拍进去的。</li>
+      <li><code>deepseek/deepseek-chat</code> 标 0.28 / 0.42 USD，与当前 <code>deepseek-flash</code> 的 1 / 4 元差距过大，明显是旧价格。</li>
+      <li>有一半型号（<code>MiniMax-M4</code>、<code>glm-4-plus</code>、<code>glm-5-turbo</code>、<code>glm-4v</code> 系列等）表里根本没有。</li>
+    </ul>
+    <p><strong>结论：国内厂商以官方人民币价为准，LiteLLM 表只作为外国模型的兜底</strong>（且兜底时在 <code>source</code> 里标 <code>litellm@&lt;日期&gt;</code>，并换算成全局币种）。</p>
+    <h3><span class="n3">9.4</span><code>zhipuai/</code> 前缀怎么办（Coding Plan 订阅钥匙）</h3>
+    <p><code>deploy/models.yaml</code> 的 <code>glm-coding</code> 别名用 <code>provider: zhipuai</code>（走 <code>/api/coding/paas/v4</code> 订阅额度），涉及 5 个部署：<code>zhipuai/glm-4.7</code>、<code>zhipuai/glm-5.2</code>、<code>zhipuai/glm-5.4</code>、<code>zhipuai/glm-4.6</code>、<code>zhipuai/glm-4.5-air</code>。</p>
+    <p><strong>这是订阅套餐额度，不按 token 扣钱</strong>——按 token 计价算出来的数字<strong>不是真花的钱</strong>。两种处理：</p>
+    <ul class="plain">
+      <li><strong>A（推荐）</strong>：价目表里 <code>zhipuai/*</code> 全部指向与 <code>zhipu/*</code> 相同的价，但界面上给这些请求打「订阅额度」标记，明确「这是按标价折算的等价成本，不是实际扣费」；</li>
+      <li><strong>B</strong>：<code>zhipuai/*</code> 一律不配价，显示 <code>—</code>，只用 token 看用量。</li>
+    </ul>
+    <p>这直接决定了用量页会不会出现「看着花了 200 元，实际套餐已付」的误读——所以列入待拍板项。 （已拍板：按 A 执行，见 §8 第 6 条与 §10。）</p>
+  </section>
+
+
+  <!-- ================= 10 ================= -->
+  <section id="s10">
+    <h2 class="sec"><span class="n">10</span>实施记录（P0 已完成）</h2>
+
+    <p>代码改动（与 §7 P0 一一对应）：</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>项</th><th>落地位置</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>内置价目表（版本 <code>2026-12-23</code>）</td><td><code>src/portico/kernel/pricing_book.yaml</code>；随 wheel 发布（已验证 <code>portico/kernel/pricing_book.yaml</code> 在包里）</td></tr>
+          <tr><td>三层合并 + <code>Price.source</code></td><td><code>plugins/meter_sqlite/portico_meter_sqlite.py</code> 的 <code>load_pricing()</code> / <code>PricingBook</code> / <code>default_pricing_book()</code></td></tr>
+          <tr><td>币种默认 CNY、版本默认跟价目表</td><td>同文件 <code>Config</code>（<code>currency</code> 缺省 <code>None</code> → 价目表 → CNY；<code>price_version</code> 缺省空 → 价目表 <code>version</code>）</td></tr>
+          <tr><td>每行带币种</td><td>迁移 <code>plugins/meter_sqlite/migrations/002_cost_currency.sql</code>：<code>usage_events.cost_currency</code>、<code>usage_daily.cost_currency</code> + <code>unpriced_requests</code></td></tr>
+          <tr><td>NULL ≠ 0</td><td><code>_upsert_daily()</code>（CASE WHEN 传播 NULL）、<code>summary()</code>（去掉 <code>COALESCE(SUM(cost_usd),0)</code>，加 <code>unpriced_requests</code>）、<code>plugins/api_v1/portico_api_v1.py::_aggregate_rows()</code>（保留 <code>None</code>）、<code>portico_api_v1_store.py::usage_by_turn()</code></td></tr>
+          <tr><td><code>/api/v1/usage</code> totals</td><td>增加 <code>unpriced_requests</code>；一条都没价时 <code>cost_usd</code> 为 <code>null</code></td></tr>
+          <tr><td>前端</td><td><code>web/src/lib/format.ts</code>：<code>formatCost(..., {estimated})</code> 加 <code>≈</code>；<code>UsageView</code> 在 <code>unpriced_requests &gt; 0</code> 时提示金额不完整</td></tr>
+          <tr><td>预算币种</td><td><code>src/portico/kernel/pipeline.py</code> 的 <code>_turn_cost</code> / <code>_money</code> 兜底从 <code>USD</code> 改 <code>CNY</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>验证：</p>
+    <ul class="plain">
+      <li><code>pytest tests</code>（全量）：<strong>1377 passed, 5 skipped</strong>（497s）；</li>
+      <li><code>tests/plugins/meter_sqlite</code>：26 passed（新增内置表命中、免费=0、无价=NULL + <code>unpriced_requests</code>、日汇总 NULL 传播、三层按字段合并、老库升级不丢数据）；</li>
+      <li><code>tests/plugins/api_v1</code>：448 passed（新增两条 <code>_aggregate_rows</code> 兜底聚合用例）；</li>
+      <li><code>web</code>：<code>vitest run</code> 43 文件 / 383 passed（新增 <code>formatCost(null)</code> → <code>—</code>、无币种默认 <code>¥</code>、估算 → <code>≈</code>）；<code>tsc --noEmit</code> 与 <code>vite build</code> 均通过；</li>
+      <li><code>ruff check src plugins tests</code>：All checks passed；</li>
+      <li>打包验证：<code>uv build --wheel</code> 的 whl 内含 <code>portico/kernel/pricing_book.yaml</code>；</li>
+      <li>覆盖度核对：<code>deploy/models.yaml</code> 的 40 个部署里 36 个有价，4 个故意留空（见 §8 第 5 条）。</li>
+    </ul>
+    <p>已知遗留（进 P1，不阻塞）：</p>
+    <ul class="plain">
+      <li>分档价仍按最低档算（低估）；<code>tiers:</code> + <code>price_for(provider, model, usage, ts)</code> 未做；</li>
+      <li>缓存写入 TTL 未拆分；历史账重算命令 <code>portico usage reprice</code> 未做；</li>
+      <li>字段名仍叫 <code>cost_usd</code>（实为「按 currency 计的成本」），改名留到 P2。</li>
+    </ul>
+  </section>
+
+
+  <footer>
+    <span>用量费用（cost）计算方案 · v1</span>
+    <span>2026-12-23</span>
+    <span>状态：§8 已拍板，P0 已落地</span>
+    <span>由 <code>docs/usage-cost-plan.md</code> 生成，单文件自包含：无外链样式、无脚本，可离线打开 / 直接打印</span>
+  </footer>
+
+</div>
+</body>
+</html>

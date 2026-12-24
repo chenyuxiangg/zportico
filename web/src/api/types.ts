@@ -21,9 +21,12 @@ export interface Usage {
   output_tokens: number
   reasoning_tokens?: number
   cached_tokens?: number
-  cost_usd?: number
-  /** cost_usd 的币种（USD / CNY）；缺省按 USD 显示。 */
+  /** 没配价时为 null（界面显示「—」），不是 0。 */
+  cost_usd?: number | null
+  /** cost_usd 的币种（USD / CNY）；缺省按账单默认币种显示（¥）。 */
   cost_currency?: string
+  /** provider = 厂商回报的用量；estimated = 厂商没回、本地粗估（费用也加 ≈）。 */
+  source?: 'provider' | 'estimated'
 }
 
 /** 一条消息。 */
@@ -411,8 +414,10 @@ export interface TurnUsage {
   context_input_tokens?: number | null
   /** 没配价格时为空：界面显示「—」，不是 0。 */
   cost_usd: number | null
-  /** cost_usd 的币种；缺省按 USD。 */
+  /** cost_usd 的币种；缺省按账单默认币种显示（¥）。 */
   cost_currency?: string
+  /** 这一轮里没配价的调用数：>0 时金额只是部分之和。 */
+  unpriced_requests?: number
   steps: number
   created_at: string
 }
@@ -426,6 +431,8 @@ export interface UsageTurnsResponse {
     cached_tokens: number
     cost_usd: number | null
     currency?: string
+    /** 没配价、金额没算进去的调用数（>0 时界面要标明金额不完整）。 */
+    unpriced_requests?: number
     turns: number
   }
 }

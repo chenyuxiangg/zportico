@@ -4,7 +4,8 @@ import type { Usage } from '../api/types'
 const CURRENCY_SYMBOLS: Record<string, string> = { USD: '$', CNY: '¥', EUR: '€' }
 
 export function currencySymbol(currency: string | undefined): string {
-  if (!currency) return '$'
+  // 缺省跟网关的账单币种走（内置价目表是人民币挂牌价 → CNY），不是美元。
+  if (!currency) return '¥'
   return CURRENCY_SYMBOLS[currency.toUpperCase()] ?? ''
 }
 
@@ -16,12 +17,18 @@ export function formatTokens(value: number | undefined): string {
 }
 
 /** 成本：带币种符号；小于 1 分钱时保留 4 位小数。 */
-export function formatCost(value: number | null | undefined, currency?: string): string {
+export function formatCost(
+  value: number | null | undefined,
+  currency?: string,
+  options?: { estimated?: boolean },
+): string {
+  // null 是「没配价」，与 0（免费型号）不是一回事：前者显示 —，后者显示 ¥0.00。
   if (value === undefined || value === null) return '—'
   const symbol = currencySymbol(currency)
-  if (value === 0) return `${symbol}0.00`
-  if (value < 0.01) return `${symbol}${value.toFixed(4)}`
-  return `${symbol}${value.toFixed(2)}`
+  const prefix = options?.estimated ? '≈' : ''
+  if (value === 0) return `${prefix}${symbol}0.00`
+  if (value < 0.01) return `${prefix}${symbol}${value.toFixed(4)}`
+  return `${prefix}${symbol}${value.toFixed(2)}`
 }
 
 /** 计量条上的完整文案。 */
@@ -33,7 +40,12 @@ export function formatUsage(usage: Usage | null | undefined): string {
   ]
   if (usage.reasoning_tokens) parts.push(`推理 ${formatTokens(usage.reasoning_tokens)}`)
   if (usage.cached_tokens) parts.push(`缓存 ${formatTokens(usage.cached_tokens)}`)
-  parts.push(formatCost(usage.cost_usd, usage.cost_currency))
+  // 厂商没回 usage、本地粗估出来的 token 是近似值，费用也跟着是近似值（加 ≈）。
+  parts.push(
+    formatCost(usage.cost_usd, usage.cost_currency, {
+      estimated: usage.source === 'estimated',
+    }),
+  )
   return parts.join(' · ')
 }
 

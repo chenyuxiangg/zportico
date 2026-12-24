@@ -527,7 +527,7 @@ class ChatPipeline:
         """本 turn 的费用与币种：优先用已算好的，否则按 meter 的价目表现算。"""
         usage = turn.usage
         meter = self._k.capabilities.get("meter")
-        currency = (getattr(meter, "currency", None) or "USD") if meter is not None else "USD"
+        currency = (getattr(meter, "currency", None) or "CNY") if meter is not None else "CNY"
         if usage.cost_usd is not None:
             return usage.cost_usd, usage.cost_currency or currency
         price = None
@@ -547,7 +547,7 @@ class ChatPipeline:
         return cost, currency
 
     def _money(self, value: float, currency: str) -> str:
-        symbol = self._CURRENCY_SYMBOLS.get((currency or "USD").upper(), "")
+        symbol = self._CURRENCY_SYMBOLS.get((currency or "CNY").upper(), "")
         return f"{symbol}{value:.2f}"
 
     @staticmethod

@@ -926,7 +926,9 @@ def _aggregate_rows(rows: list[Any], group_by: str) -> dict[str, Any]:
         "output_tokens": 0,
         "reasoning_tokens": 0,
         "cached_tokens": 0,
-        "cost_usd": 0.0,
+        # None = 这一组里一条都没配价（界面显示「—」），不能写 0.0 冒充免费。
+        "cost_usd": None,
+        "unpriced_requests": 0,
     }
     for row in rows:
         row = row if isinstance(row, dict) else row.model_dump()
@@ -939,7 +941,8 @@ def _aggregate_rows(rows: list[Any], group_by: str) -> dict[str, Any]:
                 "output_tokens": 0,
                 "reasoning_tokens": 0,
                 "cached_tokens": 0,
-                "cost_usd": 0.0,
+                "cost_usd": None,
+                "unpriced_requests": 0,
             },
         )
         usage = row.get("usage") or {}
@@ -954,9 +957,13 @@ def _aggregate_rows(rows: list[Any], group_by: str) -> dict[str, Any]:
         cost = row.get("cost_usd")
         if cost is None:
             cost = usage.get("cost_usd")
-        cost = float(cost or 0.0)
-        bucket["cost_usd"] = round(bucket["cost_usd"] + cost, 10)
-        totals["cost_usd"] = round(totals["cost_usd"] + cost, 10)
+        if cost is None:
+            bucket["unpriced_requests"] += 1
+            totals["unpriced_requests"] += 1
+            continue
+        cost = float(cost)
+        bucket["cost_usd"] = round((bucket["cost_usd"] or 0.0) + cost, 10)
+        totals["cost_usd"] = round((totals["cost_usd"] or 0.0) + cost, 10)
     items = [{group_by: key, **values} for key, values in sorted(groups.items())]
     return {"items": items, "totals": totals}
 
@@ -1829,6 +1836,8 @@ class TurnUsageOut(BaseModel):
     context_input_tokens: int | None = None
     #: 没配价格时为空（界面显示「—」），不能当成免费。
     cost_usd: float | None = None
+    #: 这一轮里没配价的调用数：>0 时费用只是部分之和，界面要标出来。
+    unpriced_requests: int = 0
     steps: int = 0
     created_at: str = ""
 
@@ -4311,7 +4320,8 @@ class Plugin(PluginBase):
                 "cached_tokens": sum(item.cached_tokens for item in items),
                 "cost_usd": sum(costs) if costs else None,
                 "currency": getattr(self._ctx.capabilities.get("meter"), "currency", None)
-                or "USD",
+                or "CNY",
+                "unpriced_requests": sum(item.unpriced_requests for item in items),
                 "turns": len(items),
             }
             return UsageTurnsOut(items=items, totals=totals)
