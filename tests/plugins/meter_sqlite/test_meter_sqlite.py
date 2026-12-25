@@ -6,8 +6,10 @@ import sqlite3
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from helpers import make_rc, make_request
@@ -25,6 +27,7 @@ except Exception:  # noqa: BLE001
     pass
 
 PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins" / "meter_sqlite"
+SHANGHAI = ZoneInfo("Asia/Shanghai")
 DB_NAME = "meter.db"
 
 PRICING = {
@@ -602,6 +605,64 @@ async def test_builtin_pricing_book_prices_known_model(make_meter):
         assert row["price_version"] == _book_version()
 
 
+def test_builtin_book_prices_volcengine_ark_flash() -> None:
+    """火山方舟 deepseek-v4-1-flash：闲时价 = DeepSeek 官方 flash，高峰整行 ×2。
+
+    方舟价目表里「DeepSeek-V4.1-Flash」按 空闲/高峰 两段挂牌（1.00 / 0.02 / 4.00 与
+    2.00 / 0.04 / 8.00 元），与 DeepSeek 官方 deepseek-flash 的空闲价一致。这里把
+    「一行价目 = flash 基础价 + 同一条 peak 规则」钉死，以后谁抄错那行（方舟表里还有个
+    3.00 / 0.10 / 9.00 的「DeepSeek-V4-Flash正式版」）会立刻失败。
+    """
+    module = _plugin_module()
+    book = module.load_pricing({}, None)
+    ark = book.models["volcengine/deepseek-v4-1-flash-261017"]
+    flash = book.models["deepseek/deepseek-chat"]
+    assert (ark.input, ark.output, ark.cached_read, ark.cached_write) == (
+        flash.input,
+        flash.output,
+        flash.cached_read,
+        flash.cached_write,
+    )
+    assert (ark.input, ark.output, ark.cached_read) == (1.0, 4.0, 0.02)
+    assert ark.cached_write == 0.0  # 厂商不收缓存写，显式写 0 而不是省略
+    assert ark.peak is not None and ark.peak.factor == 2.0
+    assert "火山方舟" in ark.source  # 出处留在表里，排查时能看出依据
+
+    # 2026-12-24 是周四：北京 10:00 在高峰窗口里，整行翻倍
+    peak = ark.resolve(None, datetime(2026, 12, 24, 10, 0, tzinfo=SHANGHAI))
+    assert (peak.input, peak.output, peak.cached_read) == (2.0, 8.0, 0.04)
+    # 北京 22:00 是闲时，落回基础价
+    idle = ark.resolve(None, datetime(2026, 12, 24, 22, 0, tzinfo=SHANGHAI))
+    assert (idle.input, idle.output, idle.cached_read) == (1.0, 4.0, 0.02)
+
+
+async def test_peak_hours_double_the_recorded_cost(make_meter):
+    """记账时按记录自己的 ts 判时段：同一份用量，高峰算出来正好是闲时的两倍。"""
+    async with make_meter(db_name=DB_NAME) as h:
+        meter = _meter(h)
+        for request_id, moment in (
+            ("r_ark_peak", datetime(2026, 12, 24, 2, 0, tzinfo=UTC)),  # 北京 10:00（周四）
+            ("r_ark_idle", datetime(2026, 12, 24, 14, 0, tzinfo=UTC)),  # 北京 22:00
+        ):
+            await meter.record(
+                UsageRecord(
+                    request_id=request_id,
+                    ts=moment,
+                    provider="volcengine",
+                    model="deepseek-v4-1-flash-261017",
+                    usage=Usage(input_tokens=1000, output_tokens=100),
+                )
+            )
+        costs = {
+            row["request_id"]: row["cost_usd"]
+            for row in _rows(h, "SELECT request_id, cost_usd FROM usage_events")
+        }
+        # 闲时：(1000*1 + 100*4)/1e6；高峰整行 ×2
+        assert costs["r_ark_idle"] == pytest.approx(0.0014)
+        assert costs["r_ark_peak"] == pytest.approx(0.0028)
+        assert costs["r_ark_peak"] == pytest.approx(costs["r_ark_idle"] * 2)
+
+
 async def test_free_model_costs_zero_not_null(make_meter):
     """官方标免费的型号是 0，不是「没配价」——两者在界面与汇总里必须能分辨。"""
     async with make_meter(db_name=DB_NAME) as h:
@@ -711,7 +772,7 @@ def test_pricing_merges_by_field_across_three_layers(tmp_path):
     assert price.output == pytest.approx(99.0)  # budgets.yaml 覆盖
     assert price.cached_read == pytest.approx(7.0)  # 插件配置覆盖
     assert price.source  # 出处留在表里，排查时能看出依据
-    assert book.version == "2026-12-24"
+    assert book.version == _book_version().split("+tier.")[0]  # 版本号跟内置表走，不硬编码日期
     assert book.combined_version() == _book_version()  # 分档规则版本拼进 price_version
     assert book.tier_version  # 带 tiers/peak 的价目表必须写规则版本
     assert book.currency == "CNY"

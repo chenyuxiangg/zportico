@@ -39,10 +39,12 @@
 
 pricing_book:
   # 写进 usage_events.price_version：改价必须改这个日期（或给单行加自己的 version）。
-  version: "2026-12-24"
-  # 分档规则（tiers / peak）的版本：拼进 price_version → `2026-12-24+tier.1`。
+  version: "2026-12-25"
+  # 分档规则（tiers / peak）的版本：拼进 price_version → `2026-12-25+tier.2`。
   # 改任何档位边界、时段或多档价都要改它：算法变了，历史账才复现得出来。
-  tier_version: "1"
+  # tier.2：新增火山方舟 Volcengine/DeepSeek-V4.1-Flash 一行（它自带 peak 分时档），
+  # 带档位的型号从「DeepSeek v4-pro + MiniMax-M3 + 智谱若干」扩到含方舟这一行。
+  tier_version: "2"
   currency: CNY
   # 仅用于把美元标价的外国模型折算成全局币种；国内厂商直接按人民币价，不经过它。
   exchange_rates:
@@ -99,6 +101,29 @@ pricing_book:
       cached_read: 0.02
       cached_write: 0.0
       source: DeepSeek 定价页（2026-12-23，deepseek-flash 价；别名假设）
+
+    # ---------- 火山方舟（ark.volcengine.com 模型价格页，2026-12-25 核对） ----------
+    # 方舟这张价目表里有两行都叫「DeepSeek-V4-Flash」，别抄错：
+    #   DeepSeek-V4-Flash正式版  3.00 / 0.10 / 9.00，平铺无时段差；
+    #   DeepSeek-V4.1-Flash      1.00 / 0.02 / 4.00（空闲），高峰时段 ×2。
+    # 本行落的是后者——它是方舟 2026-12 起的主推挂牌价（「DeepSeek-V4.1-Flash」
+    # 那两段 空闲时段 / 高峰时段），也正是我方舟账号实际在用的 261017 版本，
+    # 并且与 DeepSeek 官方 deepseek-flash 的价完全一致（好对账、口径统一）。
+    # 高峰与 DeepSeek v4-pro 同一条规则：北京时间工作日 9:00–12:00、14:00–18:00，
+    # 法定节假日除外（holidays 需要人工维护，没加的节假日按高峰算，偏向高估）。
+    # 方舟「DeepSeek-V4.1-Flash经济版」（0.80 / 0.016 / 3.20）本账号未开通，不落表。
+    volcengine/deepseek-v4-1-flash-261017:
+      input: 1.0
+      output: 4.0
+      cached_read: 0.02
+      cached_write: 0.0
+      source: 火山方舟模型价格页（2026-12-25，DeepSeek-V4.1-Flash 空闲时段；高峰 ×2）
+      peak:
+        factor: 2.0
+        timezone: Asia/Shanghai
+        windows: ["09:00-12:00", "14:00-18:00"]
+        weekdays: [1, 2, 3, 4, 5]
+        holidays: []
 
     # ---------- Kimi / Moonshot（platform.kimi.com 定价页，2026-12-23） ----------
     kimi/kimi-k3:

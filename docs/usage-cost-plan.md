@@ -215,7 +215,7 @@ P0 先不做 tier 的另一理由：一旦带 tier，`price_version` 必须把�
 
 ## 9. 第一版价目表（元 / 1M tokens）
 
-来源：智谱开放平台 API 定价页、platform.kimi.com/pricing、MiniMax 开放平台定价、DeepSeek 定价页，均于 **2026-12-23** 核对。`—` 表示官方页面上没查到，需人工确认后才准许填。
+来源：智谱开放平台 API 定价页、platform.kimi.com/pricing、MiniMax 开放平台定价、DeepSeek 定价页，均于 **2026-12-23** 核对；火山方舟（`ark.volcengine.com` 模型价格页）于 **2026-12-25** 补充核对。`—` 表示官方页面上没查到，需人工确认后才准许填。
 
 ### 9.1 已核对（可直接落表）
 
@@ -225,6 +225,7 @@ P0 先不做 tier 的另一理由：一旦带 tier，`price_version` 必须把�
 | `minimax/MiniMax-M3.1-Flash` | 1 | 4 | 0.10 | 0 | |
 | `minimax/MiniMax-M3` | 2.10 | 8.40 | 0.42 | 0 | ≤512K 五折价；>512K 翻倍 |
 | `deepseek/deepseek-v4-pro` | 4.5 | 13.5 | 0.15 | 0 | 闲时；高峰 ×2 |
+| `volcengine/deepseek-v4-1-flash-261017` | 1 | 4 | 0.02 | 0 | 方舟「DeepSeek-V4.1-Flash」空闲价；高峰 ×2（2 / 8 / 0.04），同 `deepseek-flash` |
 | `kimi/kimi-k3` | 20 | 100 | 2.00 | 20.00 | 缓存写按 TTL 分档 |
 | `zhipu/glm-5.4` | 8 | 28 | 2.0 | 0 | |
 | `zhipu/glm-5.3` | 8 | 28 | 2.0 | 0 | |
@@ -247,6 +248,22 @@ P0 先不做 tier 的另一理由：一旦带 tier，`price_version` 必须把�
 | `zhipu/glm-4.5v` | 2 | 6 | 0.4 | 0 | `[0,32K)`；`[32K,64K)` 为 4/12/0.8 |
 | `zhipu/glm-4v-plus` | 4 | 4 | 2.0 | 0 | |
 | `zhipu/glm-4v-flash` | 0 | 0 | 0 | 0 | 免费 |
+
+**火山方舟那张表的坑（2026-12-25 补）**：方舟「在线推理（常规）」表里有两行都能叫
+「DeepSeek-V4-Flash」，数字差三倍，抄错一行账单就偏 3×：
+
+| 方舟表里的行名 | 输入 | 缓存命中 | 输出 | 时段 |
+|---|---|---|---|---|
+| `DeepSeek-V4.1-Flash` | 1.00 | 0.02 | 4.00 | 空闲；高峰 ×2（2.00 / 0.04 / 8.00） |
+| `DeepSeek-V4-Flash正式版` | 3.00 | 0.10 | 9.00 | 无时段差 |
+| `DeepSeek-V4.1-Flash经济版` | 0.80 | 0.016 | 3.20 | 空闲；高峰 ×2 |
+
+线上用的是 `volcengine/deepseek-v4-1-flash-261017`（方舟 V4.1-Flash 的 261017 版本），
+所以落表的是第一行，且它与 DeepSeek 官方 `deepseek-flash` 的空闲价完全一致——两边
+对账时数字应当能对上。高峰窗口与 `deepseek/deepseek-v4-pro` 完全同一条规则（北京时间
+工作日 9:00–12:00、14:00–18:00，法定节假日除外），因此两条 peak 各写一份、不含糊。
+经济版本账号未开通，不落表（真开通了再补 0.80 / 0.016 / 3.20 那一行，它是另一档价，
+不能拿 261017 的行顶）。
 
 ### 9.2 官方页面没查到 / 型号别名，待确认
 
@@ -434,4 +451,42 @@ LiteLLM 的 `model_prices_and_context_window.json` 可以当兜底，但对国�
   `PricingSettings.test.tsx` 4 条、`client.test.ts` +5 条契约）；`tsc --noEmit` 与
   `vite build` 通过；
 - `ruff check src plugins tests`：All checks passed。
+
+### 10.4 P2 增补：火山方舟价目（2026-12-25）——已完成
+
+**问题**：线上走的是方舟 `volcengine/deepseek-v4-1-flash-261017`，内置价目表里没有这一行，
+于是这批会话的费用**永远是 `NULL`**（`price_version=unknown`，界面显示 `—`），
+`docs/postmortem-2026-12-24-fee-session-readonly-loop.md` §「顺手记一笔」记的就是它。
+
+**改动**（`src/portico/kernel/pricing_book.yaml`）：
+
+- 新增一行 `volcengine/deepseek-v4-1-flash-261017`：`1 / 4 / 0.02 / 0`（输入 / 输出 / 缓存读 /
+  缓存写），带 `peak`（倍率 2.0、`Asia/Shanghai`、工作日 9:00–12:00 与 14:00–18:00），
+  也就是方舟「DeepSeek-V4.1-Flash」的空闲/高峰两段价（2 / 8 / 0.04 为高峰）；
+- `version` → `2026-12-25`，`tier_version` → `2`（带 peak 的型号集合变了，规则版本也换）；
+- 抄错的坑写进注释与 §9.1 那张小表：方舟表里另有「DeepSeek-V4-Flash正式版」3 / 0.10 / 9.00，
+  与我们这行差 3×，不是同一个型号。
+
+**两处必须一致的口径**：这行的数字与 `deepseek/deepseek-chat`（`deepseek-flash` 价）
+完全相同——同一份模型在官方与方舟两处挂牌价相同，把两边对齐后对账时不用再记「哪边是
+谁的价格」；`tests/plugins/meter_sqlite/test_meter_sqlite.py::
+test_builtin_book_prices_volcengine_ark_flash` 直接断言两组数字相等，改一侧不改另一侧会失败。
+
+**验证**：
+
+- `tests/plugins/meter_sqlite`（+2 条）：那行价与 `deepseek-flash` 逐字段相等、北京 10:00
+  翻倍为 2 / 8 / 0.04、22:00 落回 1 / 4 / 0.02；记账侧同一份用量在高峰正好是闲时的两倍
+  （`test_peak_hours_double_the_recorded_cost`）；
+- 既有断言 `book.version == "2026-12-24"` 改成跟内置表比（不再硬编码日期），否则每次改价
+  都要顺手改测试；
+- **线上已生效**（2026-12-25）：`PUT /api/v1/pricing` 把这一行写进 `budgets.yaml`
+  （`pricing_version=2026-12-25`、`pricing_tier_version=2`）→ `apply_settings()` 重载
+  `meter.sqlite`（`reloaded` 里有它；`tools.code` 因被硬依赖而 `skipped`，与改价无关）→
+  `GET /api/v1/pricing` 变成 38 行、`price_version=2026-12-25+tier.2`，该型号 `origins`
+  全为 `budgets`，`unpriced` 只剩刻意留空的 4 个智谱型号；
+- **历史账已补**：`POST /api/v1/usage/reprice` 先 `dry_run` 看到 380 条里 374 条可算、差额
+  ¥350.00（unknown 357 条 ¥299.37 / `2026-12-23` 20 条 ¥44.36 / `2026-12-24+tier.1` 3 条
+  ¥6.28），再落库写入 375 份快照、6 条仍无价；`usage_events` 原账未改
+  （落库前后 `cost_before` 只随新记账增加，旧行的 `cost_usd` 仍为 NULL，对账表按
+  `request_id` 并排显示「原账 — / 重算 ¥6.20」）。
 
