@@ -61,6 +61,7 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
 - `agent/request-error`：监听器返回 `{ kind: 'retry' }` 且不调用 `next()` 即接管重试；默认 `undefined` 让失败保持终态。
 - **模型选择投影**：`model/selection` 记录完整选择但**不进模型历史**；匹配的请求头清 `pending`，最近请求保留为 `lastUsed`。
 - `agent/status` 的 `running` 覆盖整个驱动器排空区间，**不能证明某个轮次仍打开**。
+- **收口**：事件/条目落库失败必须让本轮失败（补 `turn.end{status=failed, error.code=storage_error}` 并给客户端一帧 `error`），不能「执行继续、轨迹静默消失」；**关机（teardown）前先把运行中的轮次补成 `interrupted`**（`turn.end` + 助手说明 + 释放写租约），不再依赖下次启动对账（线上 2026-12-24 有一轮因此挂了一夜）。
 
 ### 1.4 工具
 
@@ -92,6 +93,7 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
 - **入队顺序**：`mode === 'steer'` → `agent.steer(message)`，否则 `agent.followup(message)`，随后 `binding.commit()`。
 - **队列模式**：空 `prompt.content` 仅在普通 Session 空闲、最新失败符合继续条件且使用 queue 模式时请求新轮次。
 - **重试幂等**：`requestId` 在准入前后多次检查，已提交则直接返回原接受结果；Host 把它回显为 durable user source 的 `rpcId`，并保留在 inbox 投影中。
+- **重放不重跑**：同一 `rpcId` 的重放只回 `duplicate` + `done{finish_reason=duplicate}`，不再用原 `generation_id` 重新生成——重跑会以同一个 `turn_id` 从 `seq 1` 重写事件，撞 `(session_id, turn_id, seq)` 唯一索引。
 - **失败码**：`session/attachment-invalid`、`session/agent-busy`、`session/model-unavailable`、`session/not-found`、`session/queue-item-not-found`、`session/steer-unavailable`、`session/writer-held`、`session/conflict`。
 
 ### 1.7 审批

@@ -236,6 +236,16 @@ class SessionLog:
                 (session_id, ident),
             )
 
+    def force_release(self, session_id: str) -> None:
+        """无条件释放租约（进程停机时用，不校验 owner）。
+
+        正常路径由 `lease()` 的 finally 释放；但停机时后台任务可能已经被取消、
+        或卡在不可取消的等待里，租约行会一直留到过期（线上 2026-12-24 的会话
+        就留下了一条 17:02:55 过期的写者，恢复卡也因此一直挂着）。
+        """
+        with self._conn:
+            self._conn.execute("DELETE FROM session_writers WHERE session_id = ?", (session_id,))
+
     @property
     def current_owner(self) -> str | None:
         """本对象当前持有的写者标识（没有则为 None）。
