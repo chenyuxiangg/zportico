@@ -81,6 +81,7 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
 - **`keepInbox`**：保留排队与 steering 项，**仍中止活跃 turn**，且不记取消 splice。
 - **标识与校验**：`MessageId` 在两个待处理列表之间唯一；重建 fold 拒绝不安全或越界的 splice 坐标与跨列表重复标识，并**用事件 seq 指出格式错误的历史**。
 - **steering 语义**：空闲 driver 开启轮次；运行中的 driver 在**下一步骤边界**消费。
+- **goal round 的排队条件**：只在轮次**真正结束**后排队。审批/提问挂起（`turn.end{suspended=true}`）的轮次还开着（判据 9），且会话里存在待处理审批/提问时也不续行——否则新轮次会立刻把悬空调用收口成「已取消」，等于替用户取消了那个等待（线上案例：`sess_ebc226ac28b04bac` 的一条 `ask_user` 提问被 goal round 顶掉）。
 
 ### 1.6 API 准入（`dsh-api-session-controller`）
 
@@ -341,9 +342,11 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
    `tool_result_item` 把它写进条目的 `vendor.error`，SSE 的 `tool_result` 帧也带上。
    码表：DSH 对齐的 `APPROVAL_REJECTED|APPROVAL_CANCELLED|APPROVAL_UNAVAILABLE`、
    `ABORTED|ABORTED_BEFORE_DISPATCH`、`TOOL_TIMEOUT`、`UNKNOWN_TOOL`、
-   `TOOL_CONTEXT_UNAVAILABLE`，加 Portico 自己扩展的两个 `INVALID_ARGUMENTS`（参数不合
-   schema）与 `TOOL_FAILED`（工具执行抛异常）——DSH 把这两类放在工具实现内部消化，
-   但 Portico 的运行时必须把失败回灌给模型。
+   `TOOL_CONTEXT_UNAVAILABLE`，加 Portico 自己扩展的 `INVALID_ARGUMENTS`（参数不合
+   schema）、`TOOL_FAILED`（工具执行抛异常）与 `HUMAN_INPUT_CANCELLED`（提问没等到
+   回答就被新消息顶掉）——前两类 DSH 放在工具实现内部消化，但 Portico 的运行时必须
+   把失败回灌给模型；最后一类不能复用 `APPROVAL_CANCELLED`，否则界面上一条提问会
+   显示成「审批被取消」。
 4. **provider 自己的 `[code]` 前缀不再只活在文本里**：运行时把它提取到
    `meta.provider_code`（工具自己的码不进网关的 outcome 码表）。
 5. **对账补的条目补上 `vendor`**：以前它没有 `vendor`，界面按 `vendor.status ?? 'ok'`

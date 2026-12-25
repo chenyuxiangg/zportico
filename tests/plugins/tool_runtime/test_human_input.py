@@ -149,3 +149,18 @@ async def test_answering_twice_with_different_answer_conflicts(runtime) -> None:
     runtime.answer_human_input(first.human_input.input_id, session_id="s1", answer="A")
     with pytest.raises(Conflict):
         runtime.answer_human_input(first.human_input.input_id, session_id="s1", answer="B")
+
+
+async def test_close_approval_expires_pending_question(runtime) -> None:
+    """被新消息顶掉时提问也要收口：只关审批表会让一条作废的提问永远挂着。"""
+    await runtime.decide(_call(), session_id="s1", request_id="r1")
+    assert runtime.list_human_inputs(session_id="s1", status="pending")
+
+    runtime.close_approval("q1", session_id="s1")
+
+    records = runtime.list_human_inputs(session_id="s1")
+    assert [record.status for record in records] == ["expired"]
+    with pytest.raises(Conflict):
+        runtime.answer_human_input(records[0].input_id, session_id="s1", answer="A")
+    with pytest.raises(Conflict):
+        runtime.resume_call("q1", session_id="s1", decision="answered")

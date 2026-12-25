@@ -20,6 +20,7 @@ import pytest
 
 from portico.kernel.app import create_app
 from portico.kernel.harness import FakeLLMProvider
+from portico.kernel.tooling import ToolCall
 from portico.kernel.types import StreamEvent, Usage
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -531,3 +532,60 @@ async def test_auto_goal_defaults_to_no_round_limit(client):
     # 主动暂停，避免 fixture 结束时后台还在续行。
     state.pause_for_human(session["id"])
     assert state.get_goal(session["id"]).phase == "paused"
+
+
+async def test_suspended_question_does_not_schedule_goal_round(client):
+    """挂起等回答的轮次不算结束：goal 不能借机开新轮把提问顶掉。
+
+    线上案例 `sess_ebc226ac28b04bac`：`ask_user` 提问发出 2 秒后，goal round 开跑，
+    `_close_dangling` 把提问收口成「已取消」，用户 14 分钟后回答的是一条已作废的提问。
+    """
+    http, harness = client
+    llm = harness.fake_llm
+    llm.scripts = [
+        tool_call_script(
+            "q1", "ask_user", {"question": "按哪个范围做？", "options": ["A", "B"]}
+        )
+    ]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    state = harness.kernel.capabilities.require("agent_state")
+    state.create_goal(session["id"], objective="把 P2 做完", max_rounds=5)
+
+    await _ask(http, session["id"])
+    await asyncio.sleep(0.2)
+
+    assert llm.rounds == 1, "挂起后不该再发模型请求"
+    prompts = [text for request in llm.requests for text in _user_texts(request)]
+    assert not any(text.startswith("<goal_round>") for text in prompts)
+
+    runtime = harness.kernel.capabilities.require("tool_runtime")
+    pending = runtime.list_human_inputs(session_id=session["id"], status="pending")
+    assert len(pending) == 1, "提问还要等人回答，不能被收口"
+    assert state.get_goal(session["id"]).rounds_started == 0
+
+
+async def test_pending_approval_blocks_goal_round(client):
+    """会话里还有没处理的审批时，正常收尾也不自动续行（否则等于替用户取消）。"""
+    http, harness = client
+    llm = harness.fake_llm
+    llm.scripts = [text_script("先停一下。")]
+    harness.kernel.config.agent.approval_mode = "manual"
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    state = harness.kernel.capabilities.require("agent_state")
+    state.create_goal(session["id"], objective="x", max_rounds=5)
+
+    runtime = harness.kernel.capabilities.require("tool_runtime")
+    decision = await runtime.decide(
+        ToolCall(call_id="stale1", name="read_text_file", arguments={"path": "notes.md"}),
+        session_id=session["id"],
+        requested_approval=True,
+    )
+    assert decision.action == "suspend", "前置条件：先留下一条 pending 审批"
+
+    await _ask(http, session["id"])
+    await asyncio.sleep(0.2)
+
+    assert llm.rounds == 1
+    prompts = [text for request in llm.requests for text in _user_texts(request)]
+    assert not any(text.startswith("<goal_round>") for text in prompts)
+    assert runtime.list_approvals(session_id=session["id"], status="pending"), "审批还在等"

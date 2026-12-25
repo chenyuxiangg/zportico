@@ -12,6 +12,7 @@ const ERROR_CODE_LABEL: Record<string, string> = {
   APPROVAL_REJECTED: '审批被拒绝',
   APPROVAL_CANCELLED: '审批已取消',
   APPROVAL_UNAVAILABLE: '审批不可用',
+  HUMAN_INPUT_CANCELLED: '提问已取消',
   ABORTED: '执行中断',
   ABORTED_BEFORE_DISPATCH: '未派发即中止',
   TOOL_TIMEOUT: '执行超时',
