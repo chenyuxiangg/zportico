@@ -30,10 +30,15 @@ USER_ITEMS = [
 def parse_sse(raw: bytes) -> list[dict]:
     frames = []
     for block in raw.decode("utf-8").split("\n\n"):
-        data_line = next((ln for ln in block.splitlines() if ln.startswith("data: ")), None)
+        lines = block.splitlines()
+        data_line = next((ln for ln in lines if ln.startswith("data: ")), None)
         if data_line is None:
             continue
-        frames.append({"data": json.loads(data_line[len("data: ") :])})
+        frame = {"data": json.loads(data_line[len("data: ") :])}
+        event_line = next((ln for ln in lines if ln.startswith("event: ")), None)
+        if event_line is not None:
+            frame["event"] = event_line[len("event: ") :]
+        frames.append(frame)
     return frames
 
 
@@ -129,3 +134,34 @@ async def test_submitted_request_recorded_in_log(client):
 
     messages = await _messages(http, session_id)
     assert [m["role"] for m in messages] == ["user", "assistant"]
+
+
+async def test_retry_returns_duplicate_without_replaying_the_turn(client):
+    """同一 rpcId 重放不再跑一轮：回 duplicate，且不往原轮次重写事件。
+
+    注入复现过：重放沿用原 turn_id 继续生成，`_record_events` 从 seq 1 重新写，
+    撞 `(session_id, turn_id, seq)` 唯一索引，异常发生在生成泵里，客户端只看到
+    流断掉。
+    """
+    http, harness = client
+    plugin = harness.kernel.plugins.get("api.v1").instance
+    payload = {"items": USER_ITEMS, "metadata": {"rpc_id": "rpc_replay"}}
+    first = await http.post("/api/v1/chat/stream", json=payload)
+    frames = parse_sse(first.content)
+    session_id = frames[0]["data"]["session_id"]
+    turn_id = frames[0]["data"]["generation_id"]
+    before = plugin.store.turn_events(session_id=session_id, turn_id=turn_id)
+    assert before
+
+    second = await http.post(
+        "/api/v1/chat/stream", json={**payload, "session_id": session_id}
+    )
+    replay = parse_sse(second.content)
+    assert second.status_code == 200
+    names = [frame.get("event") for frame in replay]
+    assert "duplicate" in names, names
+    assert replay[-1]["data"]["finish_reason"] == "duplicate"
+    assert replay[0]["data"]["generation_id"] == turn_id
+
+    after = plugin.store.turn_events(session_id=session_id, turn_id=turn_id)
+    assert len(after) == len(before), "重放不能往原轮次再写事件（会撞唯一索引）"
