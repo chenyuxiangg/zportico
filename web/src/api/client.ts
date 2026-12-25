@@ -29,6 +29,7 @@ import type {
   Page,
   PluginInfo,
   Session,
+  SessionFolder,
   SessionPulseResponse,
   SessionStatusResponse,
   SkillInstallResponse,
@@ -176,10 +177,26 @@ export const api = {
 
   models: () => request<ModelsResponse>('/models'),
 
-  listSessions: (opts: { cursor?: string; limit?: number; q?: string } = {}) =>
+  listSessions: (opts: {
+    cursor?: string
+    limit?: number
+    q?: string
+    folderId?: string
+    archived?: boolean
+  } = {}) =>
     request<Page<Session>>(
-      `/sessions${query({ cursor: opts.cursor, limit: opts.limit, q: opts.q })}`,
+      `/sessions${query({
+        cursor: opts.cursor,
+        limit: opts.limit,
+        q: opts.q,
+        folder_id: opts.folderId,
+        archived: opts.archived ? 'true' : undefined,
+      })}`,
     ),
+
+  /** 归档目录（系统按周建；只读，没有新建/删除接口）。 */
+  listSessionFolders: (opts: { scope?: string } = {}) =>
+    request<{ items: SessionFolder[] }>(`/session-folders${query({ scope: opts.scope })}`),
 
   createSession: (body: {
     title?: string

@@ -33,6 +33,7 @@ import {
   type PendingAttachment,
 } from './attachments'
 import { AutoResumeCard } from './AutoResumeCard'
+import { groupArchives, invalidateSessionLists } from './archiveGroups'
 import { Composer } from './Composer'
 import { goalCreateNotice, goalResumeNotice } from './goalRound'
 import { TaskTreePanel } from './TaskTreePanel'
@@ -189,6 +190,21 @@ export function ChatPage() {
   const projectsQuery = useQuery({
     queryKey: ['projects'],
     queryFn: api.listProjects,
+  })
+  // 归档：目录是系统按周建的（只读），归档会话单独拉——活跃列表里不混进它们。
+  const foldersQuery = useQuery({
+    queryKey: ['session-folders'],
+    queryFn: () => api.listSessionFolders(),
+  })
+  const archivedQuery = useQuery({
+    // 搜索时归档区也跟着过滤：不然输入关键词后归档里还挂着一堆不相关的会话。
+    queryKey: ['sessions-archived', sessionSearch],
+    queryFn: () =>
+      api.listSessions({
+        archived: true,
+        limit: 200,
+        q: sessionSearch.trim() || undefined,
+      }),
   })
   // 会话级状态合并成一条 pulse（status/inbox/审批/提问/goal/todos），
   // 页面在后台时自动停掉轮询。
@@ -358,7 +374,7 @@ export function ChatPage() {
       void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
       void queryClient.invalidateQueries({ queryKey: ['turns', activeSessionId] })
       void queryClient.invalidateQueries({ queryKey: ['turn-files', activeSessionId] })
-      void queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      invalidateSessionLists(queryClient)
     },
     // 状态还没拿到就先不订阅：否则会从 0 回放整段历史，把旧轮次重放成「正在生成」
     enabled:
@@ -367,7 +383,7 @@ export function ChatPage() {
       serverStatus?.latest_stream_seq !== undefined,
     onRefresh: () => {
       void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
-      void queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      invalidateSessionLists(queryClient)
       void queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] })
       void queryClient.invalidateQueries({ queryKey: ['pending'] })
     },
@@ -405,7 +421,7 @@ export function ChatPage() {
           } else {
             void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
             void queryClient.invalidateQueries({ queryKey: ['turns', activeSessionId] })
-            void queryClient.invalidateQueries({ queryKey: ['sessions'] })
+            invalidateSessionLists(queryClient)
           }
         } catch {
           /* 状态查询失败就保持原样，兜底轮询会补上 */
@@ -449,6 +465,14 @@ export function ChatPage() {
     [pendingDelete, sessions],
   )
   const projects = projectsQuery.data?.items ?? []
+  const archiveGroups = useMemo(
+    () =>
+      groupArchives(
+        foldersQuery.data?.items ?? [],
+        archivedQuery.data?.items ?? [],
+      ),
+    [foldersQuery.data, archivedQuery.data],
+  )
   const latestMessages = messagesQuery.data?.items ?? []
   const messages = useMemo(
     () => mergeEarlierMessages(earlierMessages, latestMessages),
@@ -456,8 +480,11 @@ export function ChatPage() {
   )
   // 工具集由服务端按步骤捕获（DSH 的 ToolStep）：前端不再声明 tools，传了会被 400。
   const activeSession = useMemo(
-    () => sessions.find((session) => session.id === activeSessionId),
-    [sessions, activeSessionId],
+    () =>
+      sessions.find((session) => session.id === activeSessionId) ??
+      // 归档会话也能打开（点开看一眼历史），标题/模型照旧从这条记录取。
+      (archivedQuery.data?.items ?? []).find((session) => session.id === activeSessionId),
+    [sessions, activeSessionId, archivedQuery.data],
   )
   const pendingCallIds = useMemo(
     () =>
@@ -769,7 +796,7 @@ export function ChatPage() {
         ...(graphModelId ? { graph_model_id: graphModelId } : {}),
       })
       setActiveSessionId(session.id)
-      await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+      await invalidateSessionLists(queryClient)
     } catch (err) {
       setRestError(err instanceof Error ? err.message : '新建会话失败')
     }
@@ -788,7 +815,7 @@ export function ChatPage() {
         })
         setActiveSessionId(session.id)
         await queryClient.invalidateQueries({ queryKey: ['projects'] })
-        await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+        await invalidateSessionLists(queryClient)
       } catch (err) {
         setRestError(err instanceof Error ? err.message : '新建项目对话失败')
       }
@@ -824,7 +851,7 @@ export function ChatPage() {
       setRestError(null)
       try {
         await api.updateSession(id, { title })
-        await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+        await invalidateSessionLists(queryClient)
       } catch (err) {
         setRestError(err instanceof Error ? err.message : '重命名失败')
       }
@@ -842,7 +869,7 @@ export function ChatPage() {
           `项目已同步到 ${result.head.slice(0, 7)}；已有会话的 worktree 不变，新建会话使用新基线。`,
         )
         await queryClient.invalidateQueries({ queryKey: ['projects'] })
-        await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+        await invalidateSessionLists(queryClient)
       } catch (err) {
         setRestError(err instanceof Error ? err.message : '同步项目失败')
       }
@@ -862,7 +889,7 @@ export function ChatPage() {
           const message = err instanceof Error ? err.message : ''
           if (!message.includes('未合并')) throw err
           if (!window.confirm(`${message}\n\n仍然删除这个会话？`)) {
-            await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+            await invalidateSessionLists(queryClient)
             return
           }
           await api.deleteSession(id, { confirm: true })
@@ -871,7 +898,7 @@ export function ChatPage() {
         reset(id)
         clearPendingUser(id)
         if (id === activeSessionId) setActiveSessionId(null)
-        await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+        await invalidateSessionLists(queryClient)
         // 项目卡片上的会话计数来自 projects 查询；删除会话后必须一起刷新
         await queryClient.invalidateQueries({ queryKey: ['projects'] })
         await queryClient.invalidateQueries({ queryKey: ['pending'] })
@@ -1081,7 +1108,7 @@ export function ChatPage() {
         const result = await api.compactSession(activeSessionId)
         setNotice(`已压缩 ${result.dropped_items} 条历史，生成摘要 checkpoint`)
         await queryClient.invalidateQueries({ queryKey: ['messages'] })
-        await queryClient.invalidateQueries({ queryKey: ['sessions'] })
+        await invalidateSessionLists(queryClient)
       } catch (err) {
         setRestError(err instanceof Error ? err.message : '压缩失败')
       }
@@ -1185,7 +1212,7 @@ export function ChatPage() {
     servedSnapshotRef.current = snapshot
     if (previous === null || previous === snapshot) return
     void queryClient.invalidateQueries({ queryKey: ['messages', activeSessionId] })
-    void queryClient.invalidateQueries({ queryKey: ['sessions'] })
+    invalidateSessionLists(queryClient)
   }, [activeSessionId, serverStatus, queryClient])
 
   const handleStop = useCallback(() => {
@@ -1520,6 +1547,8 @@ export function ChatPage() {
               hasMore={sessionsQuery.hasNextPage}
               loadingMore={sessionsQuery.isFetchingNextPage}
               onLoadMore={() => void sessionsQuery.fetchNextPage()}
+              archiveGroups={archiveGroups}
+              archiveLoading={foldersQuery.isLoading || archivedQuery.isLoading}
             />
           </div>
         </div>
@@ -1552,6 +1581,8 @@ export function ChatPage() {
             hasMore={sessionsQuery.hasNextPage}
             loadingMore={sessionsQuery.isFetchingNextPage}
             onLoadMore={() => void sessionsQuery.fetchNextPage()}
+            archiveGroups={archiveGroups}
+            archiveLoading={foldersQuery.isLoading || archivedQuery.isLoading}
           />
           <ResizeHandle
             label="会话栏"
