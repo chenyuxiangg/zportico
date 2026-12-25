@@ -1,0 +1,1078 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>热数据保留的上下文压缩方案（HLCC v1） · ZPortico 设计稿</title>
+<style>
+  :root{
+    --bg:#f6f5f2; --surface:#fff; --surface-2:#fbfaf7; --line:#e8e4da; --line-strong:#d9d3c5;
+    --ink:#191b1f; --ink-2:#4c525c; --ink-3:#787d86;
+    --primary:#2f6f5e; --primary-soft:rgba(47,111,94,.08);
+    --warn:#a4611f; --warn-soft:#fbf1e2;
+    --bad:#a8454a; --bad-soft:#fbebeb;
+    --ok:#1f6b46; --ok-soft:#e9f4ee;
+    --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+    --serif:"Songti SC","Noto Serif SC",Georgia,"Times New Roman",serif;
+    --sans:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+    --shadow:0 1px 2px rgba(24,28,33,.04),0 6px 20px rgba(24,28,33,.05);
+    color-scheme:light;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{
+      --bg:#101216; --surface:#16191e; --surface-2:#1b1f25; --line:#272c34; --line-strong:#333a44;
+      --ink:#e8eaee; --ink-2:#aeb5bf; --ink-3:#7f8792;
+      --primary:#6bbfa5; --primary-soft:rgba(107,191,165,.12);
+      --warn:#d9a05c; --warn-soft:rgba(217,160,92,.12);
+      --bad:#e0858a; --bad-soft:rgba(224,133,138,.12);
+      --ok:#7ec49c; --ok-soft:rgba(126,196,156,.12);
+      --shadow:0 1px 2px rgba(0,0,0,.3),0 10px 30px rgba(0,0,0,.25);
+      color-scheme:dark;
+    }
+  }
+  *{box-sizing:border-box}
+  html{-webkit-text-size-adjust:100%}
+  body{
+    margin:0;background:var(--bg);color:var(--ink);
+    font:15px/1.68 var(--sans);
+    -webkit-font-smoothing:antialiased;
+  }
+  a{color:var(--primary);text-decoration:none;border-bottom:1px solid color-mix(in srgb,var(--primary) 30%,transparent)}
+  a:hover{border-bottom-color:var(--primary)}
+  code,.mono{font-family:var(--mono);font-size:.88em}
+  .wrap{max-width:1060px;margin:0 auto;padding:56px 24px 96px}
+  header.hero{margin-bottom:44px}
+  .eyebrow{display:inline-flex;gap:8px;align-items:center;font-size:12px;letter-spacing:.14em;
+    text-transform:uppercase;color:var(--primary);border:1px solid var(--line);
+    background:var(--surface);padding:5px 11px;border-radius:999px}
+  h1{font-family:var(--serif);font-weight:600;font-size:36px;line-height:1.24;letter-spacing:-.01em;margin:18px 0 10px}
+  .lede{font-size:16.5px;line-height:1.7;color:var(--ink-2);max-width:74ch;margin:0}
+  .lede strong{color:var(--ink)}
+  .meta{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:20px;font-size:13px;color:var(--ink-3)}
+  .meta b{color:var(--ink-2);font-weight:600}
+  .facts{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:28px}
+  .fact{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:14px 16px;box-shadow:var(--shadow)}
+  .fact b{display:block;font-family:var(--mono);font-size:21px;font-weight:500;line-height:1.25}
+  .fact span{display:block;margin-top:4px;font-size:12.5px;color:var(--ink-3)}
+  .fact.bad b{color:var(--bad)} .fact.ok b{color:var(--ok)} .fact.warn b{color:var(--warn)}
+  nav.toc{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:16px 20px;margin:36px 0 8px;box-shadow:var(--shadow)}
+  nav.toc h2{font-family:var(--sans);font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3);margin:0 0 10px}
+  nav.toc ol{margin:0;padding-left:20px;columns:2;column-gap:34px;font-size:14px}
+  nav.toc li{margin:3px 0;break-inside:avoid}
+  section{margin-top:52px}
+  h2{font-family:var(--serif);font-size:26px;font-weight:600;letter-spacing:-.01em;margin:0 0 6px;scroll-margin-top:20px}
+  h2 .num{display:inline-block;font-family:var(--mono);font-size:13px;color:var(--primary);
+    border:1px solid var(--line);border-radius:8px;padding:1px 8px;margin-right:10px;vertical-align:3px;background:var(--surface)}
+  h3{font-size:17px;font-weight:650;margin:26px 0 8px}
+  h4{font-size:14px;font-weight:650;margin:18px 0 6px;color:var(--ink-2)}
+  p{margin:0 0 12px}
+  .sub{color:var(--ink-2);margin:0 0 16px}
+  ul,ol{margin:0 0 12px;padding-left:22px}
+  li{margin:4px 0}
+  .card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px 20px;box-shadow:var(--shadow);margin:16px 0}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .note{border-left:3px solid var(--primary);background:var(--primary-soft);border-radius:0 10px 10px 0;padding:12px 16px;margin:16px 0;font-size:14.5px}
+  .note.warn{border-left-color:var(--warn);background:var(--warn-soft)}
+  .note.bad{border-left-color:var(--bad);background:var(--bad-soft)}
+  .note b{font-weight:650}
+  table{width:100%;border-collapse:separate;border-spacing:0;margin:14px 0 18px;font-size:13.6px;
+    background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden;box-shadow:var(--shadow)}
+  th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid var(--line)}
+  th{background:var(--surface-2);font-weight:650;font-size:12.5px;color:var(--ink-2);letter-spacing:.02em;white-space:nowrap}
+  tr:last-child td{border-bottom:none}
+  tbody tr:hover td{background:color-mix(in srgb,var(--primary) 4%,transparent)}
+  td code{white-space:normal;overflow-wrap:anywhere}
+  .tag{display:inline-block;font-size:11.5px;line-height:1.6;padding:0 7px;border-radius:999px;border:1px solid var(--line);background:var(--surface-2);color:var(--ink-2);white-space:nowrap}
+  .tag.ok{color:var(--ok);background:var(--ok-soft);border-color:transparent}
+  .tag.no{color:var(--bad);background:var(--bad-soft);border-color:transparent}
+  .tag.mid{color:var(--warn);background:var(--warn-soft);border-color:transparent}
+  pre{background:var(--surface-2);border:1px solid var(--line);border-radius:12px;padding:14px 16px;overflow:auto;
+    font-family:var(--mono);font-size:12.6px;line-height:1.62;margin:12px 0 16px}
+  pre code{font-size:inherit;background:none;border:none;padding:0}
+  .kv{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;font-size:13.6px}
+  .kv dt{color:var(--ink-3);white-space:nowrap}
+  .kv dd{margin:0}
+  .flow{margin:18px 0 6px;background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:12px;box-shadow:var(--shadow)}
+  .flow svg{width:100%;height:auto;display:block}
+  .legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12.5px;color:var(--ink-3);margin-top:10px}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+  footer{margin-top:64px;padding-top:20px;border-top:1px solid var(--line);color:var(--ink-3);font-size:13px}
+  .srcs{margin:8px 0 0;padding-left:18px}
+  .srcs li{margin:5px 0;font-size:13px;word-break:break-all}
+  .stack{display:grid;gap:10px}
+  .layer{display:grid;grid-template-columns:64px 1fr;gap:14px;align-items:start;
+    background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px 16px;box-shadow:var(--shadow)}
+  .layer .lvl{font-family:var(--mono);font-size:13px;color:var(--primary);border:1px solid var(--line);
+    border-radius:8px;text-align:center;padding:4px 0;background:var(--surface-2)}
+  .layer h4{margin:0 0 4px;font-size:14px}
+  .layer p{margin:0;font-size:13.6px;color:var(--ink-2)}
+  .layer .cost{font-family:var(--mono);font-size:11.5px;color:var(--ink-3);margin-top:6px}
+  .decision{border:1px solid var(--line);border-radius:14px;background:var(--surface);box-shadow:var(--shadow);padding:16px 18px;margin:14px 0}
+  .decision h4{margin:0 0 8px;font-size:14.5px;color:var(--ink)}
+  .decision .row{display:grid;grid-template-columns:92px 1fr;gap:10px;font-size:13.6px;margin:6px 0}
+  .decision .row > span:first-child{color:var(--ink-3);font-size:12.5px;padding-top:1px}
+  .decision .verdict{font-weight:650}
+  .decision .verdict.ok{color:var(--ok)} .decision .verdict.no{color:var(--bad)} .decision .verdict.mid{color:var(--warn)}
+  @media (max-width:820px){
+    .facts{grid-template-columns:1fr 1fr}
+    .grid2,.grid3{grid-template-columns:1fr}
+    nav.toc ol{columns:1}
+    h1{font-size:29px}
+    .layer{grid-template-columns:48px 1fr}
+    table{font-size:12.8px}
+    th,td{padding:8px 9px}
+    .decision .row{grid-template-columns:1fr;gap:2px}
+    .decision .row > span:first-child{font-size:12px}
+    th{white-space:normal}
+  }
+  @media (max-width:640px){
+    table{display:block;overflow-x:auto}
+  }
+  @media print{
+    body{background:#fff}
+    .wrap{max-width:none;padding:0}
+    nav.toc{display:none}
+    section{break-inside:avoid-page}
+    table,pre,.card,.layer,.decision{break-inside:avoid}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <span class="eyebrow">设计稿 · 第一版已落地</span>
+  <h1>热数据保留的上下文压缩方案</h1>
+  <p class="lede">
+    2026-12-24 线上「费用计算」会话用 <strong>342 个回合、97 分钟、0 次写操作</strong>证明了一件事：
+    当压缩把「刚刚读到、正准备改的那段代码」换成摘要，模型不是变懒，而是<strong>失去了可编辑的对象</strong>——
+    <code>edit</code> 要的是精确原文，摘要给不了。本方案把压缩从「一次性总结」改成
+    <strong>按热度分层的淘汰阶梯</strong>：热区逐字钉住、温区换成可回放句柄、冷区才摘要。
+    横评了 <strong>DeepSeek Harness（DSH）</strong>、Claude Code、Anthropic Context Editing、Codex、Aider、Letta 六家的做法，逐条说明抄什么、改什么、不抄什么；
+    其中 DSH 与我们同源，单独展开（§3.1）。
+  </p>
+  <div class="meta">
+    <span>对象：<b>ZPortico 线上 0.1.12x</b></span>
+    <span>事故会话：<b>sess_ebc226ac28b04bac</b></span>
+    <span>版本：<b>v1 草案</b></span>
+    <span>日期：<b>2026-12-24</b></span>
+  </div>
+  <div class="facts">
+    <div class="fact bad"><b>26 次</b><span>单轮内压缩次数（97 分钟）</span></div>
+    <div class="fact bad"><b>0 次</b><span>write / edit 调用</span></div>
+    <div class="fact warn"><b>68 / 98</b><span>纯重复读 / 全部 read</span></div>
+    <div class="fact ok"><b>78 次</b><span>同一会话 P0 轮「首次写」位置</span></div>
+  </div>
+</header>
+
+<nav class="toc">
+  <h2>目录</h2>
+  <ol>
+    <li><a href="#why">事故里到底发生了什么</a></li>
+    <li><a href="#why-fail">为什么现有压缩必然失败</a></li>
+    <li><a href="#survey">主流方案横评</a></li>
+    <li><a href="#decisions">取舍：抄什么、改什么、不抄什么</a></li>
+    <li><a href="#design">HLCC：热度分层压缩</a></li>
+    <li><a href="#replay">用这次 342 回合回放验证</a></li>
+    <li><a href="#observe">观测、验收与测试</a></li>
+    <li><a href="#rollout">落地计划与风险</a></li>
+    <li><a href="#appendix">附录：参数、代码锚点、参考</a></li>
+  </ol>
+</nav>
+
+<!-- ============================================================ -->
+<section id="why">
+  <h2><span class="num">01</span>事故里到底发生了什么</h2>
+  <p class="sub">只列与「为什么写不出来」直接相关的数据，完整复盘见 <code>docs/postmortem-2026-12-24-fee-session-readonly-loop.md</code>。</p>
+
+  <table>
+    <thead><tr><th>维度</th><th>P1 轮（出事）</th><th>P0 轮（同会话、同模型，写得出来）</th></tr></thead>
+    <tbody>
+      <tr><td>回合 / 时长</td><td>342 / 97.5 分钟</td><td>381 / 68 分钟</td></tr>
+      <tr><td>write + edit</td><td><b>0</b></td><td>49</td></tr>
+      <tr><td>首次写在第几次工具调用</td><td>从未</td><td>第 78 次</td></tr>
+      <tr><td>轮内压缩次数</td><td><b>26</b>（平均 13 回合一次）</td><td>8（平均 48 回合一次）</td></tr>
+      <tr><td>工具结果字符数（中位）</td><td>2,899</td><td>251</td></tr>
+      <tr><td>bash 只读取证占比</td><td>grep 110 + <code>sed -n</code> 101 ≈ 88%</td><td>grep 75 + <code>sed -n</code> 44</td></tr>
+      <tr><td>read 重复率</td><td>68/98 次读的全是已读过的行</td><td>低（小 grep 为主）</td></tr>
+    </tbody>
+  </table>
+
+  <div class="grid2">
+    <div class="card">
+      <h4>轮开始就丢了一次</h4>
+      <dl class="kv">
+        <dt>触发</dt><dd><code>pressure</code>（窗口 131,072）</dd>
+        <dt>丢弃 / 保留</dt><dd>1,064 条 / 553 条</dd>
+        <dt>估算 token</dt><dd>334,663 → 86,218</dd>
+        <dt>摘要长度</dt><dd>11,725 字符（≈ 6.4k token）</dd>
+      </dl>
+      <p style="margin:10px 0 0;font-size:13.6px;color:var(--ink-2)">
+        也就是说：上一轮它刚读完的代码和刚定的设计，在 P1 开局就被换成了 1.17 万字符的散文。
+      </p>
+    </div>
+    <div class="card">
+      <h4>然后每 3.7 分钟再丢一次</h4>
+      <p style="margin:0 0 8px;font-size:13.6px;color:var(--ink-2)">轮内 26 次压缩的回合号：</p>
+      <pre style="margin:0;font-size:12px">28 38 46 54 62 84 102 112 123 132 142 149
+156 164 199 217 225 244 252 258 265 291
+304 322 329 338</pre>
+      <p style="margin:8px 0 0;font-size:13.6px;color:var(--ink-2)">
+        每次都是 items 数骤降、输入从 ~110k 回落到 30–40k；下一次读回来再涨回去。
+      </p>
+    </div>
+  </div>
+
+  <div class="note bad">
+    <b>决定性证据在推理里：</b>321 个回合有推理内容，其中 <b>246 个回合在重画同一份 <code>tiers:</code> YAML schema</b>，
+    版本从 <code>when: {input_gte}</code> 变到 <code>min_input</code>、<code>input_tokens: {gte}</code>、<code>PriceRule.base</code>、<code>Tier</code> dataclass……
+    直到被停止前的第 341 回合，它还在写「Now let me plan the implementation concretely」。
+    这不是想不明白，是<b>记不住</b>——压缩把上一版设计吃掉了。
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="why-fail">
+  <h2><span class="num">02</span>为什么现有压缩必然失败</h2>
+  <p class="sub">现在的实现不是「坏」，而是「只有两级」：先裁超长工具结果，再摘要 + 保留尾部窗口。中间缺了所有「可逆」的层。
+    这套骨架和 DSH 的 <code>compaction-basic</code> 同源（连 pruner 参数与 checkpoint 前导都是逐字对齐的），DSH 只比我们多一层 spill 句柄（§3.1）；
+    所以下面的批评对 DSH 同样成立，只是它「丢得起」一点。</p>
+
+  <table>
+    <thead><tr><th>位置</th><th>现在的行为</th><th>在本事故中的作用</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><code>tool_result_pruner</code><br><span class="tag">8192 / 4096 / 1024</span></td>
+        <td>超过 8k 字符的工具结果，留头 4k + 尾 1k，中间打标记</td>
+        <td>对 100–200 行的 <code>sed</code> 输出（中位 2.9k 字符）基本不触发，等于没帮忙</td>
+      </tr>
+      <tr>
+        <td><code>select_keep_slice()</code><br><span class="tag">compaction.py:187</span></td>
+        <td>从尾部按预算往回收，保证工具调用/结果配对</td>
+        <td><b>纯 recency</b>：正在改的文件如果读得早，先被切掉</td>
+      </tr>
+      <tr>
+        <td><code>compact()</code><br><span class="tag">target_ratio 0.6</span></td>
+        <td>把切点之前的全部历史交给模型做一次 checkpoint 摘要</td>
+        <td>摘要里只有「读过 meter」，没有 <code>old_string</code> 需要的正文</td>
+      </tr>
+      <tr>
+        <td><code>recompact_ratio 0.85</code></td>
+        <td>同一轮里已压过且未逼近窗口就复用上次 checkpoint</td>
+        <td>设计初衷是对的（保前缀缓存），但事故里 13 个回合就再次逼近，挡不住</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <p>把失败拆成三句话，就是三条被破坏的不变量：</p>
+  <div class="grid3">
+    <div class="card">
+      <h4 style="color:var(--bad)">I1 任务与决策</h4>
+      <p style="font-size:13.6px;margin:0">「这个任务已经定了什么」只活在上下文里。压缩一次 → schema 忘了 → 重画。</p>
+    </div>
+    <div class="card">
+      <h4 style="color:var(--bad)">I2 编辑目标原文</h4>
+      <p style="font-size:13.6px;margin:0"><code>edit</code> 需要逐字 <code>old_string</code>。摘要不是原文，等于不能改。</p>
+    </div>
+    <div class="card">
+      <h4 style="color:var(--bad)">I3 其余内容的寻址</h4>
+      <p style="font-size:13.6px;margin:0">被丢的内容没有句柄，只能靠「再 grep 一遍」找回来——这恰好是重复读的来源。</p>
+    </div>
+  </div>
+
+  <div class="note">
+    <b>关键结构判断：</b>压缩的收益是「省 token」，成本是「重新获取信息的往返」。当任务处于<b>编辑密集</b>状态时，
+    重新获取一段原文的成本 = 1 次工具调用 + 1 次模型回合 + 一次上下文再膨胀，通常<b>远高于</b>把这段原文留着。
+    因此正确的判据不是「它有多旧」，而是「下一步会不会用到它」。
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="survey">
+  <h2><span class="num">03</span>主流方案横评</h2>
+  <p class="sub">按「省 token 的激进度」从轻到重排列。真正值得抄的不是某个算法，而是它们的<b>分层顺序</b>与<b>可逆性设计</b>。</p>
+
+  <table>
+    <thead>
+      <tr><th>方案</th><th>核心机制</th><th>保留原文？</th><th>对「编辑型」任务</th><th>可迁移的一点</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><b>DeepSeek Harness</b><br><span class="tag">四件套</span><br><span class="tag mid">上游同源</span></td>
+        <td>工具结果先落 <b>spill 句柄</b>（超过 12,500 估算 token 就换成首尾预览 + 全文文件路径 + <code>read offset/limit</code> / <code>grep</code> 提示）→ 压缩触发时 <b>pruner</b> 把超 8k 字符的结果裁成头 4k/尾 1k → <b>compaction-basic</b> 在 <code>floor(min(W×0.8, W−O−65536))</code> 处把最老的「平衡区间」换成一条 <code>&lt;compacted-summary&gt;</code>，近端逐字保留 <code>0.16×(W−O)</code> → 图片超额时 <b>image-offload</b> 换占位符重试</td>
+        <td>近端逐字保留；远端只有摘要，但被裁的工具结果<b>在 spill 文件里有全文</b></td>
+        <td>中——句柄降低了「重取」的成本，能显著减少重跑一遍 grep 的冲动；但选择仍是 recency</td>
+        <td><b>句柄先于摘要</b>：spill-policy 让「删掉」变成「给了个可读的地址」，这是本次事故最缺的一层</td>
+      </tr>
+      <tr>
+        <td><b>Claude Code</b><br><span class="tag">五级 shaper</span></td>
+        <td>每次模型调用前按序执行：① 工具结果预算（超限替换为内容引用）② snip（裁掉较老的历史段）③ microcompact（细粒度清理旧 <code>tool_result</code> 正文，带 cache 感知）④ context collapse（读取时投影，全量历史仍在）⑤ auto-compact（模型摘要）</td>
+        <td>前四层以引用/投影为主（正文可重建），最后一层摘要不可逆</td>
+        <td>好——摘要只在前面四层都不够时才触发</td>
+        <td><b>顺序即策略</b>：由轻到重、能不清就不清，摘要永远最后</td>
+      </tr>
+      <tr>
+        <td><b>Anthropic API</b><br><span class="tag">context editing</span></td>
+        <td><code>clear_tool_uses_20250919</code>：<code>trigger{input_tokens}</code>、<code>keep{tool_uses=3}</code>、<code>clear_at_least</code>、<code>exclude_tools</code>；清掉的结果换成占位文本；与 memory tool 配对（先落盘再清）</td>
+        <td>否（但占位符 + <code>exclude_tools</code> 可保）</td>
+        <td>一般——按时间顺序清，容易先清到正在改的文件</td>
+        <td><b><code>clear_at_least</code></b>：不值得为几 k token 破坏前缀缓存；<b><code>exclude_tools</code></b>：总得有几类结果不清</td>
+      </tr>
+      <tr>
+        <td><b>Codex</b><br><span class="tag">90% 触发</span></td>
+        <td>到窗口 90% 才压缩；用户消息逐字保留（最近 20k token）；压缩点之前的历史换一条摘要；另有 elision：大输出 3 次调用后按 2k token 折叠、10 次调用后再折</td>
+        <td>用户消息保留，工具结果丢</td>
+        <td>一般——同样丢代码原文</td>
+        <td><b>elision 早于 compaction</b>：先折大块工具输出，再谈摘要；用户消息永不丢</td>
+      </tr>
+      <tr>
+        <td><b>Aider</b><br><span class="tag">repo map</span></td>
+        <td>tree-sitter 抽符号 + PageRank 排序，按 token 预算（默认 1024）二分拟合，只发「结构地图」不发全文</td>
+        <td>否，靠按需再取</td>
+        <td>差——不知道具体行内容就无法 edit</td>
+        <td><b>地图 ≠ 正文</b>：适合定位，不适合修改；可借来做「句柄索引」的排序</td>
+      </tr>
+      <tr>
+        <td><b>Letta / MemGPT</b><br><span class="tag">分页内存</span></td>
+        <td>上下文当 RAM、外部存储当磁盘；可编辑 memory block 常驻系统提示；摘要代理把旧消息写回一个 block；archival memory 随时检索</td>
+        <td>归档保留，窗口内不保留</td>
+        <td>一般——依赖模型主动写/查</td>
+        <td><b>常驻 block</b>：把「已定决策」做成一块常驻、可改写的区域</td>
+      </tr>
+      <tr>
+        <td><b>ZPortico 现状</b><br><span class="tag">两级</span></td>
+        <td>工具结果头尾裁剪 → 尾部窗口 + 模型摘要 checkpoint</td>
+        <td>否</td>
+        <td><b>差</b>（本次事故）</td>
+        <td>—</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h3>3.1 DeepSeek Harness 的做法（本机 0.3.0-rc.4）</h3>
+  <p>
+    ZPortico 的压缩与 DSH 同源：pruner 的 <code>8192 / 4096 / 1024</code>、<code>[... tool result middle pruned ...]</code> 标记、
+    checkpoint 的前导文案都是逐字对齐的。真正的差别是 DSH 比我们多两层——<b>工具层的 spill 句柄</b>和<b>摘要请求的热前缀复用</b>。
+  </p>
+
+  <table>
+    <thead><tr><th>包</th><th>挂载位置 / 时机</th><th>触发与参数</th><th>模型看到什么</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><code>dsh-spill-policy</code></td>
+        <td><code>tools/post-execute</code>（每个工具结果落地时）</td>
+        <td>文字 + 图片共享 <b>12,500 估算 token</b> 内联预算（<code>maxInlineTokens</code>，随附配置就是这个值）</td>
+        <td>首尾预览（各占剩余预算一半）+ 提示行：<code>(Omitted N bytes. Full formatted result stored at: …/xxx.txt. Use read with offset/limit, or grep this path to search within it.)</code>；全文在磁盘上</td>
+      </tr>
+      <tr>
+        <td><code>dsh-compaction-tool-result-pruner</code></td>
+        <td>压缩触发后、选范围之前</td>
+        <td>合并文本 &gt; <b>8,192</b> 字符 → 头 <b>4,096</b> + 标记 + 尾 <b>1,024</b></td>
+        <td>头 + <code>[... tool result middle pruned ...]</code> + 尾；原事件仍在日志里，可确定性回放</td>
+      </tr>
+      <tr>
+        <td><code>dsh-compaction-basic</code></td>
+        <td><code>agent/pre-step</code>（每次派生前）</td>
+        <td>阈值 <code>floor(min(W×0.8, W−O−65536))</code>；近端逐字保留 <code>0.16×(W−O)</code>；<code>modelPolicies</code> 可按路由覆盖；溢出后最多 1 次重试</td>
+        <td>最老的「平衡区间」（不拆工具调用/结果配对、不含初始 system 消息）换成一条 <code>&lt;compacted-summary&gt;</code> user 消息，近端原样</td>
+      </tr>
+      <tr>
+        <td><code>dsh-compaction-image-offload</code></td>
+        <td>提供方按图片预算拒绝请求时</td>
+        <td>无阈值，被动触发</td>
+        <td>最老的图片换占位符后重试</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h4>四个值得抄进方案的细节</h4>
+  <div class="grid2">
+    <div class="card">
+      <h4 style="margin-top:0">① 句柄自带「下一步动作」</h4>
+      <p style="margin:0;font-size:13.6px">spill 的提示行不是「已省略」，而是直接告诉模型用 <code>read</code> 的 <code>offset/limit</code> 或 <code>grep</code> 这个路径。
+      本次事故里 68 次重复读，缺的正是这样一句「你要的东西在哪儿、怎么取」。</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0">② 摘要请求复用热前缀</h4>
+      <p style="margin:0;font-size:13.6px">摘要调用把 <code>surface</code> 节点 0 的 system 头、上次请求的工具声明、被遮蔽区间逐字回放，
+      让这次辅助调用成为会话的「真前缀」，只有尾部压缩指令与摘要输出不命中缓存。这是把「压缩很贵」直接压下来的一招。</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0">③ 事务与可回放</h4>
+      <p style="margin:0;font-size:13.6px"><code>compaction/start → summary → user/message(replace) → end</code> 成对写入日志，未闭合的 start 视为 <code>busy</code>；
+      原事件不删，回放能确定性重建「模型当时看到了哪份压缩」。这比只写一条 <code>turn.context</code> 更能复盘。</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0">④ 按路由策略 + 溢出恢复</h4>
+      <p style="margin:0;font-size:13.6px">同一个后端服务不同窗口的模型，用 <code>modelPolicies</code> 覆盖阈值与余量；上游确认 <code>CONTEXT_WINDOW_EXCEEDED</code> 时绕过阈值做一次最大头部收缩，再重试。
+      注意 64k 的默认余量对小窗口太狠——131k 窗口上 <code>W−O−65536</code> 只剩 6 万上下，阈值会被它压死，小窗口必须显式配 <code>headroomTokens</code>。</p>
+    </div>
+  </div>
+
+  <div class="note warn">
+    <b>DSH 自己的已知缺口（官方 dev note 原话）</b>：pruner「只基于语法——保留开头与结尾，不解释中间哪些行在语义上重要」，
+    「语义化中间选择，尚未决定」；token meter 每 token 四字符的启发式对 CJK 与 JSON 定价偏低（暂缓）；
+    压缩选择仍是「近端 recency + 最老平衡区间」，<b>没有任何「这一步要改哪个文件」的信号</b>。
+    换句话说：DSH 把可逆性做到了工具层和调用层，但「谁热」这件事它也没解——HLCC 补的正是这一块。
+  </div>
+
+  <h3>六条可提炼的共识</h3>
+  <div class="grid2">
+    <div class="card"><h4>① 分层，且顺序固定</h4><p style="margin:0;font-size:13.6px">从「无损」到「有损」逐级降级，前一级不够才动下一级。Claude Code 的五个 shaper 是同一思想最完整的实现。</p></div>
+    <div class="card"><h4>② 摘要不是第一选择</h4><p style="margin:0;font-size:13.6px">摘要贵（一次模型调用）、有损（原文没了）、还会改前缀（缓存全失效）。它是兜底，不是默认。</p></div>
+    <div class="card"><h4>③ 可逆性靠「引用」而非「回忆」</h4><p style="margin:0;font-size:13.6px">「内容引用」「占位符 + memory tool」「读取时投影」都在做同一件事：把正文换成指针，正文留在库里。</p></div>
+    <div class="card"><h4>④ 前缀缓存是硬约束</h4><p style="margin:0;font-size:13.6px">Anthropic 明说清理会让缓存前缀失效，所以要求「一次清够」（<code>clear_at_least</code>）。我们的 <code>recompact_ratio</code> 就是在解这个题。</p></div>
+    <div class="card"><h4>⑤ 句柄要写「下一步动作」</h4><p style="margin:0;font-size:13.6px">DSH 的 spill 提示行带上 <code>read offset/limit</code> 与 <code>grep</code>，比一句「已省略」有用得多；句柄的可用性等于提示的可用性。</p></div>
+    <div class="card"><h4>⑥ 摘要调用也要蹭缓存</h4><p style="margin:0;font-size:13.6px">把 system + 工具声明 + 被遮蔽区间逐字回放，辅助调用就变成会话前缀，只有指令和输出是冷的。</p></div>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="decisions">
+  <h2><span class="num">04</span>取舍：抄什么、改什么、不抄什么</h2>
+  <p class="sub">每一条都给出「为什么」，并且标明代价——没有零成本的选项。</p>
+
+  <div class="decision">
+    <h4>D1 主路径用分层淘汰，而不是「全量摘要」</h4>
+    <div class="row"><span>选项</span><div>Codex / Claude Code auto-compact 的主路径是把历史整体换成一条摘要；我们也可以只调窗口和提示词。</div></div>
+    <div class="row"><span>决定</span><div class="verdict mid">不抄作主路径，降为 L4 兜底</div></div>
+    <div class="row"><span>理由</span><div>本事故里 26 次摘要、0 次写：编辑型任务一旦失去精确原文就无法推进。摘要只能保「知道什么」，保不了「改哪一行」。</div></div>
+    <div class="row"><span>代价</span><div>实现复杂度上升（L0–L4 五级 + 句柄索引），需要离线回放器才能验证。</div></div>
+  </div>
+
+  <div class="decision">
+    <h4>D2 抄 Anthropic 的「工具结果清除」，但把「最旧优先」改成「热度最低优先」</h4>
+    <div class="row"><span>选项</span><div>照搬 <code>keep{tool_uses=3}</code> 按时间清，简单可预期。</div></div>
+    <div class="row"><span>决定</span><div class="verdict ok">抄机制，改排序</div></div>
+    <div class="row"><span>理由</span><div>按时间清会先清掉「最早读、但正是下一步要改」的文件——本事故里 meter 插件读了 57 次，正是这个模式。DSH 的 <code>spill-policy</code> 已经证明「清掉不等于丢失」，但它只按大小决定内联还是落盘，同样不看热度。</div></div>
+    <div class="row"><span>代价</span><div>需要维护一份热度账本；算错热度会留下没用的、清掉有用的，必须有 <code>exclude_tools</code> 式的兜底豁免。</div></div>
+  </div>
+
+  <div class="decision">
+    <h4>D3 丢弃时给「可回放句柄」，不给「摘要句」</h4>
+    <div class="row"><span>选项</span><div>丢的时候写一句「已清理，之前读过 meter 插件」（Anthropic 占位符 / microcompact 文案）。</div></div>
+    <div class="row"><span>决定</span><div class="verdict ok">升级为结构化句柄 + 一键还原</div></div>
+    <div class="row"><span>理由</span><div>「读过 meter」不可执行；<code>path + 行区间 + sha1</code> 可执行。模型可以 <code>recall</code> 精确拿回原字节，且能立刻判断文件是否已变（sha 不符 = 必须重读）。</div></div>
+    <div class="row"><span>代价</span><div>多一个工具/参数；句柄可能失效，需要 stale 标记与重读路径。</div></div>
+  </div>
+
+  <div class="decision">
+    <h4>D4 不引入向量检索 / repo map 作为压缩层</h4>
+    <div class="row"><span>选项</span><div>Aider 式 tree-sitter + PageRank 地图，或直接 RAG：不携带正文，用时再取。</div></div>
+    <div class="row"><span>决定</span><div class="verdict no">本期不做</div></div>
+    <div class="row"><span>理由</span><div><code>edit</code> 需要精确行内容与上下文边界；地图只能定位、不能改。而且索引/检索引入延迟与不确定性，收益可以用「句柄 + read 的 offset/limit」这个原生寻址更便宜地拿到。</div></div>
+    <div class="row"><span>代价</span><div>放弃「从没读过的大文件也能一眼定位」的能力——但那是搜索问题，已有 grep/glob 解决。</div></div>
+  </div>
+
+  <div class="decision">
+    <h4>D5 「热」由确定性信号算，不交给模型自评</h4>
+    <div class="row"><span>选项</span><div>每次压缩前问模型「哪些内容还要用」，或让它自己标注。</div></div>
+    <div class="row"><span>决定</span><div class="verdict no">不采用</div></div>
+    <div class="row"><span>理由</span><div>多一次模型调用（本事故 26 次压缩会变成 52 次），且模型对「下一步要改哪」的判断不稳；确定性信号（read/edit/todo/用户消息）免费且有据可查。</div></div>
+    <div class="row"><span>代价</span><div>信号不完美：模型可能马上要用一个没被信号覆盖的文件。靠 L2 句柄 + 一句「以下内容已淘汰，可用 recall 取回」兜住。</div></div>
+  </div>
+
+  <div class="decision">
+    <h4>D6 采纳「先落盘、再压缩」，但落盘对象是决策账本而不是任意 memory</h4>
+    <div class="row"><span>选项</span><div>Anthropic memory tool 式：模型自己写记忆文件，压缩前提醒它保存。</div></div>
+    <div class="row"><span>决定</span><div class="verdict mid">改成结构性账本（由内核生成/刷新）</div></div>
+    <div class="row"><span>理由</span><div>本事故的 246 次重画说明「靠模型自觉保存」不可靠。账本字段固定（任务/已定决策/已改文件/未决问题/下一步），由内核在压缩时用规则 + 最近文本生成，模型可改但不会因压缩而消失。</div></div>
+    <div class="row"><span>代价</span><div>账本可能过期或与正文冲突；必须「每次整条重写」而不是追加，且带最后更新时间戳。</div></div>
+  </div>
+
+  <div class="decision">
+    <h4>D7 微压缩要「一次清够」，批量执行</h4>
+    <div class="row"><span>选项</span><div>每回合发现超预算就清一点，平滑但每回合都改前缀。</div></div>
+    <div class="row"><span>决定</span><div class="verdict ok">抄 <code>clear_at_least</code> 思想</div></div>
+    <div class="row"><span>理由</span><div>Anthropic 明确：清理会使缓存前缀失效，必须保证清够本（我们取「≥ 窗口 6%」）。批量在工具结果落地后的边界执行，缓存才可能复用。</div></div>
+    <div class="row"><span>代价</span><div>阈值以下的小浪费不清，窗口会略微更满。</div></div>
+  </div>
+
+  <div class="decision">
+    <h4>D8 先修压缩质量，<u>不</u>靠放大窗口掩盖</h4>
+    <div class="row"><span>选项</span><div>把 <code>_FLASH_COMPACTION_WINDOW</code> 从 131,072 提到 256K，压缩次数立刻减半。</div></div>
+    <div class="row"><span>决定</span><div class="verdict no">暂不调，作为兜底开关</div></div>
+    <div class="row"><span>理由</span><div>该值是按「flash 在十几万 token 后只回计划、不调工具」的线上观察设的。直接放大窗口是把退化区一起放大：压缩次数少了，但每回合 prompt 更贵、模型更可能退化。等 L0–L3 上线后看指标再决定。</div></div>
+    <div class="row"><span>代价</span><div>短期压缩仍较频繁——但每次都无损，可接受。</div></div>
+  </div>
+
+  <div class="decision">
+    <h4>D9 抄 DSH 的 spill 句柄，但把触发从「大小」扩成「热度 + 大小」</h4>
+    <div class="row"><span>选项</span><div>沿用现在的 8k 头尾裁（无句柄），或照 DSH 加「12,500 估算 token 内联预算 + 全文落盘 + read/grep 提示」。</div></div>
+    <div class="row"><span>决定</span><div class="verdict ok">抄，并且双触发</div></div>
+    <div class="row"><span>理由</span><div>DSH 的句柄解决「删了还能取」，不解决「该删的没删、不该删的删了」。本次事故 meter 文件读了 57 次：只按大小走，第 1 次就会落盘成句柄，后面 56 次都得重新 <code>read</code>——往返反而更多。所以句柄由「超预算 <b>或</b> 热度低」触发，热区即便超预算也留在正文（改由 L1 折叠）。</div></div>
+    <div class="row"><span>代价</span><div>工具层要能读热度；句柄原文要与工作区解耦（DSH 是快照文件，我们是 session log，后者更稳但少一个「grep 这个文件」的动作）。</div></div>
+  </div>
+
+  <div class="decision">
+    <h4>D10 抄 DSH 的 cache-aware 摘要请求，但保留一条安全约束</h4>
+    <div class="row"><span>选项</span><div>照抄「逐字回放 system 头 + 工具声明 + 被遮蔽区间」，或维持现在的 <code>tools: []</code> 冷前缀。</div></div>
+    <div class="row"><span>决定</span><div class="verdict ok">抄回放（已实现：<code>summary_replay_prefix</code> / <code>summary_replay_tools</code>，默认开；请求失败自动退回冷前缀重试一次）</div></div>
+    <div class="row"><span>理由</span><div>我们的摘要调用现在把 <code>tools</code> 清空、system 块换成摘要版，等于每次都是全冷前缀；本事故 26 次压缩 = 26 次冷重建。DSH 的做法让辅助调用成为会话真前缀，只有尾部指令与摘要输出不命中。</div></div>
+    <div class="row"><span>代价</span><div>踩过坑：带 tools 但请求里没有执行入口时，模型会吐 DSML 文本标记（线上「收件箱」那次）。所以回放工具必须配「不要调用工具」的硬指令 + 丢弃任何工具调用；不能保证时退回 <code>tools: []</code>，接受冷前缀。</div></div>
+  </div>
+
+  <div class="decision">
+    <h4>D11 不把 DSH 的「0.8 阈值 + 0.16 近端尾部」当唯一防线</h4>
+    <div class="row"><span>选项</span><div>直接照搬 0.8 / 0.16，把参数当解药。</div></div>
+    <div class="row"><span>决定</span><div class="verdict no">只作为 L4 的默认值参考</div></div>
+    <div class="row"><span>理由</span><div>它仍是 recency：0.16 × 131k ≈ 21k token ≈ 80KB 工具输出 ≈ 20 个回合。本事故平均 13 个回合就压一次，近端窗口刚好够「读回来、又被压掉」。它能降低损失，不能阻止循环。</div></div>
+    <div class="row"><span>代价</span><div>L0–L3 的实现成本；但 L4 的阈值语义保持与 DSH 一致，迁移与对照都容易。</div></div>
+  </div>
+
+  <div class="decision">
+    <h4>D12 抄 DSH 的压缩事务与事件对</h4>
+    <div class="row"><span>选项</span><div>维持现状：只写一条 <code>turn.context.compactions</code> 留痕。</div></div>
+    <div class="row"><span>决定</span><div class="verdict ok">抄 <code>start / summary / replace / end</code>，落 <code>session_events</code>，不新建表</div></div>
+    <div class="row"><span>理由</span><div>崩溃或取消时能区分「压到一半」与「压完了」；未闭合的 start 就是 busy 信号。本事故 26 次压缩只留下 items 数骤降的痕迹，连「哪次压了什么」都要靠推断。</div></div>
+    <div class="row"><span>代价</span><div>每次压缩多 3~4 条事件；相比逐 token delta 是零头，但要给 <code>expand_stream_records</code> 之类的回放工具补认识。</div></div>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="design">
+  <h2><span class="num">05</span>HLCC：热度分层压缩</h2>
+  <p class="sub">Hot-Layer Context Compaction。一句话：<b>热区逐字保留，温区换成可回放句柄，冷区才做摘要；摘要只负责「知道」，不负责「可编辑」。</b></p>
+
+  <h3>5.1 三条不变量（可测试）</h3>
+  <div class="card">
+    <ul style="margin:0">
+      <li><b>I1 任务与决策不掉</b>：任何一次压缩后，请求里必须存在且仅存在一条决策账本，含「任务原文 / 已定决策 / 已改文件 / 未决问题 / 下一步」五个字段。</li>
+      <li><b>I2 编辑目标原文不掉</b>：当前 <code>todo</code> <code>in_progress</code> 项涉及的编辑目标（文件 + 行区间），要么逐字保留，要么有句柄 + sha 且 <code>recall</code> 可用；不允许只剩摘要。</li>
+      <li><b>I3 其余内容可寻址</b>：被淘汰的工具结果必须留下 <code>path + 行区间 + sha1 + 原文字节数</code>；<code>recall</code> 不读工作区即可还原原始字节。</li>
+    </ul>
+  </div>
+
+  <h3>5.2 热度怎么算</h3>
+  <p>只用一个数：<code>heat(item) = Σ wᵢ · 2^(−Δtᵢ/τ)</code>，τ = 8 个回合的半衰期，<code>Δt</code> 是距上次命中经过的回合数。权重表：</p>
+  <table>
+    <thead><tr><th>信号</th><th>权重</th><th>来源</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>当前 todo <code>in_progress</code> 项点名的路径</td><td><b>+100</b></td><td><code>todo_write</code> 事件</td><td>等于「现在就要改」，直接超阈值 → 必钉住</td></tr>
+      <tr><td>用户消息里出现的路径 / 符号</td><td>+40</td><td>最近一条 user message</td><td>用户点名的地方不能丢</td></tr>
+      <tr><td>最近 3 回合内被 <code>edit</code>/<code>write</code> 过</td><td>+50 / 回合</td><td>工具调用</td><td>正在改的文件，马上还要改</td></tr>
+      <tr><td>最近 3 回合内被 <code>read</code> 命中的区间</td><td>+30</td><td>read 参数</td><td>「刚读过」是最强的下一步信号</td></tr>
+      <tr><td>最近 10 回合内被 <code>grep</code> 命中次数</td><td>+2 / 次（上限 20）</td><td>bash 命令 + 结果</td><td>反复搜同一符号 = 还没定位清楚</td></tr>
+      <tr><td>是 <code>edit</code> 目标文件在改动前的最后一次 read</td><td>+20</td><td>工具序列</td><td>edit 的 <code>old_string</code> 就来自它</td></tr>
+    </tbody>
+  </table>
+  <p><b>分档</b>：<span class="tag ok">heat ≥ 60 钉住（L2 豁免）</span> <span class="tag mid">20 ≤ heat &lt; 60 保句柄</span> <span class="tag no">heat &lt; 20 可进摘要</span></p>
+  <div class="note">
+    <b>为什么用半衰期而不是固定窗口：</b>固定「最近 N 条」会把「读了 20 回合但正是当前编辑目标」的内容切掉（本事故的 meter 插件就是这样），
+    也会把「刚读过但已经无关」的内容一直留着。半衰期让热度自然衰减，同时让强信号（todo / 用户点名）压过时间。
+  </div>
+
+  <h3>5.3 五级阶梯</h3>
+  <div class="stack">
+    <div class="layer">
+      <div class="lvl">L0</div>
+      <div>
+        <h4>去重折叠</h4>
+        <p>同一文件、同一行区间第二次被读时，不再重复注入：换成一行 <code>[same as #12 · src/x.py L100-260 · sha ab12]</code>。相邻两条同文件的小读段合并成一条。</p>
+        <div class="cost">触发：每次工具结果落地 · 门槛：无 · 损失：0</div>
+      </div>
+    </div>
+    <div class="layer">
+      <div class="lvl">L1</div>
+      <div>
+        <h4>工具结果预算（热区豁免）</h4>
+        <p>现有 pruner 升级：超过 8k 字符的结果按头 4k / 尾 1k 裁剪，但<b>热度 ≥ 20 的结果整段保留</b>；<code>bash</code> 的 <code>sed/cat</code> 大段输出走更激进的折叠（保留命中行 ±3 行）。</p>
+        <div class="cost">触发：压缩检查时 · 门槛：能省 ≥ 窗口 3% · 损失：低（可 recall）</div>
+      </div>
+    </div>
+    <div class="layer">
+      <div class="lvl">L2</div>
+      <div>
+        <h4>冷淘汰为句柄</h4>
+        <p>热度 &lt; 20 的工具结果，正文换成一条句柄行：<code>[evicted #17 · plugins/meter_sqlite/…py L400-530 · sha1 3f9a · 7021B · recall]</code>。原文从会话库里取，不重跑命令、不读工作区。
+          两种落地形态：<b>(a)</b> 已引入 spill（对齐 DSH <code>dsh-spill-policy</code>）时，句柄就是落盘文件 + <code>read offset/limit</code> / <code>grep</code> 提示；
+          <b>(b)</b> 没有 spill 时，用 <code>recall(call_id)</code> 经 <code>session_history</code> 从 <code>messages</code> 还原（已实现）。
+          两者都带 crc/行区间，文件变了可以核对。</p>
+        <div class="cost">触发：pressure（0.75）· 门槛：能省 ≥ 窗口 6% · 损失：可恢复</div>
+      </div>
+    </div>
+    <div class="layer">
+      <div class="lvl">L3</div>
+      <div>
+        <h4>决策账本</h4>
+        <p>把「任务 / 已定 schema 与理由 / 已改文件 / 未决问题 / 下一步」写成一条 pinned user 消息，<b>每次压缩整条重写</b>（不追加、不去重），替代自由摘要里最容易被压掉的字段。</p>
+        <div class="cost">触发：随 L2 一起 · 门槛：无 · 损失：只丢措辞，不丢结论</div>
+      </div>
+    </div>
+    <div class="layer">
+      <div class="lvl">L4</div>
+      <div>
+        <h4>摘要兜底</h4>
+        <p>只有在 L0–L3 之后估算仍高于 <code>target_ratio</code> 时，才把最老的冷历史压成 checkpoint。摘要是最后手段，且必须在 L2 之后——因为此时热区已经是句柄/原文，摘要不会再「吃掉可编辑对象」。</p>
+        <div class="cost">触发：仍超 target（0.6）· 门槛：— · 损失：有损（但只作用于冷区）</div>
+      </div>
+    </div>
+  </div>
+
+  <h3>5.4 决策流程</h3>
+  <div class="flow">
+    <svg viewBox="0 0 980 300" role="img" aria-label="压缩决策流程">
+      <defs>
+        <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+        </marker>
+        <style>
+          .b{fill:var(--surface-2);stroke:var(--line-strong);stroke-width:1}
+          .b2{fill:var(--primary-soft);stroke:var(--primary);stroke-width:1}
+          .t{fill:var(--ink);font:13px var(--sans)}
+          .s{fill:var(--ink-3);font:11.5px var(--mono)}
+          .e{stroke:var(--ink-3);stroke-width:1.2;fill:none;marker-end:url(#ar);color:var(--ink-3)}
+        </style>
+      </defs>
+      <rect class="b" x="12" y="20" width="150" height="54" rx="10"/>
+      <text class="t" x="30" y="43">每次模型调用前</text>
+      <text class="s" x="30" y="61">estimate() + heat()</text>
+
+      <rect class="b" x="212" y="20" width="170" height="54" rx="10"/>
+      <text class="t" x="230" y="43">预估 &lt; 65% 窗口</text>
+      <text class="s" x="230" y="61">什么都不做</text>
+
+      <rect class="b2" x="212" y="112" width="170" height="54" rx="10"/>
+      <text class="t" x="230" y="135">L0 去重 + L1 预算</text>
+      <text class="s" x="230" y="153">省 ≥ 3% 才落笔</text>
+
+      <rect class="b" x="432" y="112" width="170" height="54" rx="10"/>
+      <text class="t" x="450" y="135">仍 ≥ 75% ？</text>
+      <text class="s" x="450" y="153">pressure 线</text>
+
+      <rect class="b2" x="652" y="112" width="170" height="54" rx="10"/>
+      <text class="t" x="670" y="135">L2 句柄 + L3 账本</text>
+      <text class="s" x="670" y="153">压到 ≤ 60%</text>
+
+      <rect class="b" x="652" y="206" width="170" height="54" rx="10"/>
+      <text class="t" x="670" y="229">仍 &gt; 60% ？</text>
+      <text class="s" x="670" y="247">热区撑不住</text>
+
+      <rect class="b2" x="852" y="206" width="116" height="54" rx="10"/>
+      <text class="t" x="866" y="229">L4 摘要</text>
+      <text class="s" x="866" y="247">仅冷历史</text>
+
+      <path class="e" d="M162 47 H208"/>
+      <text class="s" x="168" y="40">是</text>
+      <path class="e" d="M297 74 V108"/>
+      <text class="s" x="303" y="96">否</text>
+      <path class="e" d="M382 139 H428"/>
+      <path class="e" d="M602 139 H648"/>
+      <text class="s" x="612" y="132">是</text>
+      <path class="e" d="M737 166 V202"/>
+      <text class="s" x="743" y="190">是</text>
+      <path class="e" d="M822 233 H848"/>
+
+      <text class="s" x="440" y="186">否 → 发送</text>
+      <text class="s" x="440" y="202">（前缀不变，缓存可复用）</text>
+      <text class="s" x="652" y="284">否 → 发送（只做了句柄化，摘要没动）</text>
+    </svg>
+    <div class="legend">
+      <span><i style="background:var(--primary)"></i>可逆 / 无损层</span>
+      <span><i style="background:var(--line-strong)"></i>判断与出口</span>
+      <span>阈值可配：<code>soft 0.65</code> / <code>pressure 0.75</code> / <code>target 0.60</code></span>
+    </div>
+  </div>
+
+  <h3>5.5 数据结构</h3>
+  <pre><code># 一项内容在压缩器眼里的样子（内存态，不落新表）
+@dataclass
+class HeatEntry:
+    index: int                  # items 下标
+    kind: Literal["tool_result", "message", "function_call"]
+    path: str | None            # 工具结果命中的文件（bash 从命令里解析）
+    lines: tuple[int, int] | None
+    sha1: str | None            # 原文摘要，用于 recall 时校验
+    chars: int
+    heat: float = 0.0
+    pinned: bool = False        # heat >= pin_threshold 且未超 pin 预算
+
+@dataclass
+class Handle:
+    index: int                  # 被替换的 items 下标
+    path: str | None
+    lines: tuple[int, int] | None
+    sha1: str
+    chars: int
+    text: str | None = None     # 原文按需从 session log 取；此处仅缓存最近 3 个
+
+@dataclass
+class DecisionLedger:
+    task: str                   # 用户原话（首条 + 最新）
+    decisions: list[str]        # ["tiers 用 when:{input_gte}；首匹配胜；缺字段回落 base"]
+    changed_files: list[str]    # 已 edit/write 过的路径（来自工具元数据）
+    open_questions: list[str]
+    next_step: str
+    updated_round: int
+
+class HeatLedger:
+    tau: int = 8
+    pin_threshold: float = 60.0
+    pin_budget_ratio: float = 0.25       # 最多占窗口 25%
+    def observe(self, round_no: int, event) -> None: ...
+    def heat(self, entry: HeatEntry, round_no: int) -> float: ...
+    def pins(self, items, window: int) -> list[int]:   # 按热度排序后截到预算
+        ...</code></pre>
+
+  <h3>5.6 配置（<code>plugins.context.compaction.config</code>）</h3>
+  <pre><code>plugins:
+  context:
+    compaction:
+      config:
+        # 既有
+        pressure_ratio: 0.75
+        target_ratio: 0.6
+        recompact_ratio: 0.85
+        # 新增：热度分层
+        heat:
+          enabled: true
+          tau_rounds: 8
+          pin_threshold: 60
+          pin_budget_ratio: 0.25       # 钉住集上限（占窗口）
+          handle_threshold: 20         # 低于此热度 → 句柄化
+          soft_ratio: 0.65             # 低于此不做任何压缩
+          min_gain_ratio: 0.03         # L0/L1 至少省 3% 才动
+          min_gain_ratio_evict: 0.06   # L2 至少省 6% 才动（对齐 clear_at_least）
+          keep_recent_items: 8         # 最近 8 条永不句柄化
+        ledger:
+          enabled: true
+          max_chars: 900               # 账本上限，超出按字段裁剪
+        recall:
+          tool: true                   # 注册 recall 工具（或 read 的 restore 参数）
+          cache_recent: 3              # 内存里保留最近 3 段原文，recall 零成本
+        # 对齐 DSH：摘要请求复用会话热前缀（失败自动退回冷前缀）
+        summary_replay_prefix: true
+        summary_replay_tools: true     # 回放工具声明；必须同时下发「不要调用工具」
+        # 对齐 DSH：压缩事务事件（未闭合的 start = busy）
+        transaction_events: true</code></pre>
+
+  <h3>5.7 与现有代码的改动点</h3>
+  <table>
+    <thead><tr><th>文件 / 函数</th><th>现状</th><th>改法</th><th>规模</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><code>plugins/context_compaction/portico_context_compaction.py</code><br><code>compact()</code></td>
+        <td>pruner → select_keep_slice → 摘要</td>
+        <td>改成阶梯编排：L0 → L1 → 判断 → L2/L3 → 判断 → L4；<code>CompactionResult.summary()</code> 增加 <code>layers</code> 字段（每层省了多少、句柄几条、钉住几条）</td>
+        <td>中</td>
+      </tr>
+      <tr>
+        <td><code>src/portico/kernel/compaction.py</code><br><code>select_keep_slice()</code></td>
+        <td>纯尾部窗口 + 工具配对</td>
+        <td>新增 <code>select_keep_set(items, pins)</code>：先收尾部窗口，再把窗口外的 pinned 项按原 index 插回；配对规则保留</td>
+        <td>中</td>
+      </tr>
+      <tr>
+        <td><code>plugins/tool_result_pruner/…</code></td>
+        <td>8k 阈值头尾裁</td>
+        <td><code>prune(items, heat=…)</code>：热区整段保留；<code>sed/cat</code> 输出按 grep 命中行 ±3 行折叠</td>
+        <td>小</td>
+      </tr>
+      <tr>
+        <td>新增 <code>plugins/context_heat/</code></td>
+        <td>—</td>
+        <td>HeatLedger + DecisionLedger 生成器；订阅 <code>tool.call / tool.result / todo_write</code> 事件，纯内存</td>
+        <td>中</td>
+      </tr>
+      <tr>
+        <td>工具层：<code>read</code> / 新 <code>recall</code></td>
+        <td>同区间重复读照常返回全文</td>
+        <td>已实现 <code>recall(call_id=…)</code>：按句柄里的 call_id 从 <code>messages</code> 还原原文（上限 20k 字符，超出给截断提示）；read 工具层去重<b>有意不做</b>——工具层不知道旧内容是否已被压缩淘汰，见 §6.2</td>
+        <td>小</td>
+      </tr>
+      <tr>
+        <td><code>src/portico/kernel/pipeline.py:1574</code><br><code>turn.progress</code></td>
+        <td>只在内存里发，不落库</td>
+        <td>补 <code>compactions / handles / pins / hot_hit</code> 字段，每 10 回合落一条事件，前端可显示「第 n 回合 · 压缩 m 次 · 已改 x 文件」</td>
+        <td>小</td>
+      </tr>
+      <tr>
+        <td><code>plugins/context_compaction/…</code><br><code>_summarize()</code></td>
+        <td>摘要请求把 <code>tools</code> 清空、system 换成摘要版 → 每次都全冷前缀</td>
+        <td>对齐 DSH：逐字回放 system 头 + 工具声明 + 被遮蔽区间（保留「不要调用工具」硬指令），失败退回冷前缀</td>
+        <td>中小</td>
+      </tr>
+      <tr>
+        <td><code>session_events</code> 压缩留痕</td>
+        <td>只写一条 <code>turn.context.compactions</code></td>
+        <td>已实现：管线发 <code>context.compaction.start/.end</code>，api_v1 只把 ok/failed 的那一对落库（skipped 丢弃），end 带 duration/status/dropped/kept；<code>summary/replace</code> 没单独发，摘要与替换结果在 end + <code>context.compacted</code> 里</td>
+        <td>小</td>
+      </tr>
+      <tr>
+        <td><code>src/portico/kernel/model_caps.py:124</code></td>
+        <td><code>_FLASH_COMPACTION_WINDOW = 131_072</code></td>
+        <td><b>不动</b>（见 D8）；保留为灰度开关，单独评估</td>
+        <td>无</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="note warn">
+    <b>不新增数据库表。</b>句柄的原文本来就在 <code>messages</code> / <code>session_events</code> 里（<code>function_call_output</code> 全量落库），
+    <code>recall</code> 直接按键取即可；热度账本是纯内存，压缩事件里留一份快照供离线复算。这样可避免再一次把库撑大。
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="replay">
+  <h2><span class="num">06</span>用这次 342 回合回放验证</h2>
+  <p class="sub">回放器不调模型：读事故的 <code>messages</code> + <code>session_events</code>，把每个回合的工具调用序列喂给新压缩器，检查不变量与指标。</p>
+
+  <table>
+    <thead><tr><th>回合区间</th><th>事故里发生的</th><th>HLCC 下应发生</th><th>可断言</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>1–8</td>
+        <td>读方案文档与 meter，无写</td>
+        <td>L0 把重复 <code>sed</code> 折叠；todo 生成后 meter 变 hot</td>
+        <td>第 9 回合起 meter 区间 <code>pinned=true</code></td>
+      </tr>
+      <tr>
+        <td>28</td>
+        <td>压缩 463→245 items，摘要 1.17 万字符</td>
+        <td>先 L2 句柄化冷结果（省 ≥6%），只剩不到 60% 才可能到 L4；meter 与 pricing_book 仍在</td>
+        <td>压缩后 <code>pins</code> 含 meter 的 3 段；无 L4 事件</td>
+      </tr>
+      <tr>
+        <td>42 / 62 / 84 …</td>
+        <td>又 25 次压缩，每次丢掉刚读的代码</td>
+        <td>句柄行替代全文，token 降但热区不动；重复读到同一区间时 L0 直接引用</td>
+        <td>26 次 → 预期 ≤ 12 次；<code>hot_hit</code> = 100%</td>
+      </tr>
+      <tr>
+        <td>101 / 150 / 201 / 262 / 301 / 327 / 341</td>
+        <td>至少七次从头重画 <code>tiers</code> schema</td>
+        <td>决策账本里已有「tiers 结构 + 首匹配 + 缺字段回落 base」，重画失去动机</td>
+        <td>账本仅 1 条且 <code>decisions</code> 单调增长（或版本号递增），不出现第 2 份同义 schema</td>
+      </tr>
+      <tr>
+        <td>227–342</td>
+        <td>115 个回合完全静默，只有读</td>
+        <td>热区可用 + 句柄可 recall → 继续读的边际收益归零</td>
+        <td>重复读 ≤ 10；首次写 ≤ 40 回合</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="grid2">
+    <div class="card">
+      <h4>回放器要断言的硬指标</h4>
+      <ul style="margin:0;font-size:13.6px">
+        <li><code>hot_hit_rate</code>：每次压缩后，最近 10 回合 read 过的文件区间仍可达（原文或句柄）→ 要求 <b>100%</b></li>
+        <li>句柄开销：句柄行总 token ≤ 被替换原文的 <b>5%</b></li>
+        <li>压缩次数：≤ 12（现状 26）</li>
+        <li>重复读：≤ 10（现状 68）</li>
+        <li>决策账本唯一性：任意回合 ≤ 1 条</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h4>怎么保证不是自欺欺人</h4>
+      <p style="margin:0;font-size:13.6px">回放只验证「信息是否还在」，不验证「模型是否因此会写」。所以另加两类验证：
+      ① 线上灰度对比（同任务重放，看 <code>first_write_round</code> 与 <code>readonly_rounds</code>）；
+      ② 合成任务基准：900 行文件 + 6 处改动，要求模型在 40 回合内落第一笔写。两者都记进验收。</p>
+    </div>
+  </div>
+
+  <h3>6.1 第一版实测（<code>feat/compaction-hot-layer</code>）</h3>
+  <p>
+    已落地：<code>src/portico/kernel/heat.py</code>（热度/钉住/去重/句柄/账本）、
+    <code>select_keep_set()</code>、插件里的 L0–L4 编排、pruner 的热区豁免、
+    <code>layers</code> 留痕、<b>摘要请求复用热前缀</b>（D10：system 头 + 工具声明 +
+    从第 0 条到最后一个被裁条目的连续切片，失败自动退回冷前缀）、
+    <b>压缩事务事件</b>（D12：管线每回合发 <code>context.compaction.start</code> / <code>.end</code>，
+    只有真正压过（ok/failed）才成对落库，skipped 的检查不留事件——否则 342 回合就是 684 条）、
+    <b><code>recall</code> 工具</b>（api_v1 暴露只读的 <code>session_history</code> 能力，tools.recall 按句柄里的
+    <code>call_id</code> 从 <code>messages</code> 取回原文，不必重跑 <code>sed</code>/<code>grep</code>），
+    以及 <code>scripts/replay-compaction.py</code>。
+    用事故那一轮（691 条，<code>req_b6cce46027a4400b</code>）回放：
+  </p>
+  <table>
+    <thead><tr><th>窗口</th><th>模式</th><th>压缩次数</th><th>钉住</th><th>去重</th><th>热目标存活</th><th>近 20 步结果存活</th></tr></thead>
+    <tbody>
+      <tr><td>131,072</td><td>heat</td><td>11</td><td>10 条</td><td>2 条</td><td>11/11（100%）</td><td>—</td></tr>
+      <tr><td>131,072</td><td>tail（对照）</td><td>11</td><td>0</td><td>0</td><td>11/11（100%）</td><td>—</td></tr>
+      <tr><td>45,000</td><td>heat</td><td>37</td><td>38 条</td><td>0 条</td><td>37/37</td><td>91%</td></tr>
+      <tr><td>45,000</td><td>tail（对照）</td><td>37</td><td>0</td><td>0</td><td>37/37</td><td>91%</td></tr>
+    </tbody>
+  </table>
+  <div class="note warn">
+    <b>回放给出的诚实结论：</b>这一轮里「热目标的最新一次读」在两种模式下都是 100% 存活——
+    因为 meter 文件被连续读了 57 次，它的最新读段本来就在近端窗口里。也就是说，本次事故的
+    直接损失<b>不是「最新读被压掉」</b>，而是<b>决策与设计只活在上下文里</b>（246 个回合重画
+    schema）和<b>每次压缩后重新取证</b>。前者由决策账本（I1）治，后者由去重/句柄（I3）治；
+    钉住集（I2）针对的是「编辑目标读得早、之后一直在读别的文件」这种形状，由合成用例
+    <code>test_compaction_pins_edit_target_named_by_todo</code> 覆盖，不靠这条 replay 证明。
+  </div>
+
+  <h3>6.2 第一版没做的</h3>
+  <ul>
+    <li><b>read 工具层的去重（决定不做）</b>：工具层不知道「上一次读到的内容还在不在模型的上下文里」——
+      压缩可能刚把它淘汰，这时回一句「同上」等于让模型拿到一个指向空处的引用，正是本次事故的形态。
+      去重必须发生在知道保留集合的地方，也就是压缩时的 L0；工具层保持「读什么给什么」。</li>
+  </ul>
+</section>
+
+<!-- ============================================================ -->
+<section id="observe">
+  <h2><span class="num">07</span>观测、验收与测试</h2>
+
+  <h3>7.1 指标（每轮落一条，进 <code>turn.progress</code> / <code>turn.end</code>）</h3>
+  <table>
+    <thead><tr><th>指标</th><th>定义</th><th>基线（事故轮）</th><th>目标</th><th>用途</th></tr></thead>
+    <tbody>
+      <tr><td><code>compactions</code></td><td>轮内压缩次数（按 L 层分）</td><td>26（全部走摘要）</td><td>≤ 12，其中 L4 ≤ 2</td><td>直接对照</td></tr>
+      <tr><td><code>hot_hit</code></td><td>压缩后编辑目标仍可达的比例</td><td>≈ 0</td><td>100%</td><td>不变量 I2</td></tr>
+      <tr><td><code>handles</code></td><td>句柄化条数 / 字节</td><td>0</td><td>省 ≥ 40% token</td><td>L2 有效性</td></tr>
+      <tr><td><code>redundant_reads</code></td><td>同区间重复读次数</td><td>68</td><td>≤ 10</td><td>L0 + read 去重</td></tr>
+      <tr><td><code>first_write_round</code></td><td>本轮第一次 write/edit 的回合号</td><td>∞</td><td>≤ 40</td><td>终局指标</td></tr>
+      <tr><td><code>readonly_streak</code></td><td>连续无写回合数</td><td>342</td><td>护栏：20 触发提醒</td><td>与 HLCC 配合</td></tr>
+    </tbody>
+  </table>
+
+  <h3>7.2 测试清单</h3>
+  <div class="grid2">
+    <div class="card">
+      <h4>单元测试（新增，12–18 条）</h4>
+      <ul style="margin:0;font-size:13.6px">
+        <li>热度：todo 路径 +100 必然 pin；半衰期 8 回合后降到 1/2；无信号项 heat=0</li>
+        <li>pin 预算：候选超过 25% 时按热度截断，且不拆工具配对</li>
+        <li>L0：同文件同区间第二次读 → 引用行，token 严格下降</li>
+        <li>L1：热度 ≥ 20 的长结果不被裁剪；<code>sed</code> 输出按命中行折叠</li>
+        <li>L2：句柄行格式、sha1 正确、<code>recall</code> 逐字节相等</li>
+        <li>L2 stale：文件改动后 <code>recall</code> 返回 stale 并要求重读</li>
+        <li>L3：账本唯一、字段齐全、超长按字段裁剪</li>
+        <li>L4：只在 L2 后仍超 target 时触发</li>
+        <li>门槛：省不到 3% / 6% 时不动前缀（缓存保护）</li>
+        <li>不变量 I1–I3 在随机 200 组序列上恒成立（property test）</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h4>回归与集成</h4>
+      <ul style="margin:0;font-size:13.6px">
+        <li>现有 <code>tests/plugins/context_compaction/</code> 全绿（阈值语义不变时不该红）</li>
+        <li>离线回放：事故回合 trace → 硬指标断言（见 §6）</li>
+        <li>合成基准：900 行文件 + 6 处改动，模型 40 回合内首写</li>
+        <li><code>pytest -q</code> + <code>ruff check</code>（按 AGENTS.md）</li>
+        <li>web 无改动则跳过 tsc/vitest；改 <code>turn.progress</code> 展示则补前端用例</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="rollout">
+  <h2><span class="num">08</span>落地计划与风险</h2>
+
+  <table>
+    <thead><tr><th>阶段</th><th>内容</th><th>验收</th><th>估时</th></tr></thead>
+    <tbody>
+      <tr><td><b>P0-1</b></td><td>HeatLedger + pin 逻辑塞进 <code>select_keep_slice</code>（不改协议、不动 UI）</td><td>单测 + 回放 <code>hot_hit=100%</code></td><td>1 天</td></tr>
+      <tr><td><b>P0-2</b></td><td>L0 去重 + L1 热区豁免 + L2 句柄替换（含 <code>recall</code> 或 read restore）</td><td>句柄还原逐字节相等；重复读 ≤ 10</td><td>1.5 天</td></tr>
+      <tr><td><b>P0-3</b></td><td>L3 决策账本 + 压缩事件 <code>layers</code> 留痕 + 离线回放器进 <code>scripts/</code></td><td>账本唯一；回放脚本产出报告</td><td>1 天</td></tr>
+      <tr><td><b>P1</b></td><td>read 去重、<code>turn.progress</code> 指标落库、前端「第 n 回合 · 压缩 m 次 · 已改 x 文件」</td><td>线上可见；无回归</td><td>1 天</td></tr>
+      <tr><td><b>P1-2</b></td><td>只读护栏（20 回合无写 → 提醒 → 收尾 <code>readonly_loop</code>）</td><td>事故回放被拦在第 20 回合</td><td>0.5 天</td></tr>
+      <tr><td><b>P2</b></td><td>灰度：<code>heat.enabled</code> 开关，先 <code>true</code> 在小流量自研会话，观察 2 天</td><td>compactions 中位数 −50%</td><td>—</td></tr>
+    </tbody>
+  </table>
+
+  <h3>风险与缓解</h3>
+  <table>
+    <thead><tr><th>风险</th><th>怎么发生</th><th>缓解</th></tr></thead>
+    <tbody>
+      <tr><td>钉住集膨胀</td><td>什么都像热的 → pin 占满窗口，压缩无效</td><td>pin 预算 25% 封顶；只认 todo/用户/近 3 回合信号；按热度截断</td></tr>
+      <tr><td>句柄失效</td><td>工作区文件在压缩后被改，<code>recall</code> 回来的内容已不是当前文件</td><td>sha1 校验 + stale 标记，强制重读；句柄永远附带行区间</td></tr>
+      <tr><td>账本漂移</td><td>账本说「tiers 用 when」，代码已经改成 <code>min_input</code></td><td>每次整条重写；账本里带 <code>updated_round</code>；冲突时以最近一次 edit 为准（可加一句提示）</td></tr>
+      <tr><td>缓存成本</td><td>L2 频繁触发，前缀反复失效</td><td>6% 门槛 + 只在工具边界批量执行 + 复用上次快照（沿用 <code>recompact_ratio</code>）</td></tr>
+      <tr><td>复杂度与可审计性</td><td>五层逻辑没人能复盘「模型到底看到了什么」</td><td>所有决策进 <code>turn.context.compactions.layers</code>；句柄/钉住清单可离线重算</td></tr>
+      <tr><td>假阳性信号</td><td>grep 命中了一堆无关文件，把热度算高</td><td>热度只对「被 read 过」的区间生效，grep 只加分不单独触发 pin</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <b>为什么这套能解决本次事故，而不是又一个「理论上更好」的方案：</b>
+    事故的直接死因是「编辑目标被摘要吃掉」，HLCC 的 I2 就是针对它的硬不变量；次要死因是「重画设计」，
+    I1（决策账本）针对它；放大器是「重复读」，L0 + 句柄回放针对它。三个都能在离线回放里用数据打脸或证实，
+    不用等线上跑一遍才知道。
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="appendix">
+  <h2><span class="num">09</span>附录</h2>
+
+  <h3>9.1 参数总表</h3>
+  <table>
+    <thead><tr><th>参数</th><th>默认</th><th>含义</th><th>调大的后果</th></tr></thead>
+    <tbody>
+      <tr><td><code>soft_ratio</code></td><td>0.65</td><td>低于此完全不动</td><td>压缩更频繁</td></tr>
+      <tr><td><code>pressure_ratio</code></td><td>0.75</td><td>进入 L2/L3</td><td>更晚清，窗口更紧</td></tr>
+      <tr><td><code>target_ratio</code></td><td>0.60</td><td>压到此比例以下</td><td>每次压得更狠、次数更少</td></tr>
+      <tr><td><code>min_gain_ratio</code></td><td>0.03</td><td>L0/L1 最小收益，否则不动前缀</td><td>缓存更稳，窗口更满</td></tr>
+      <tr><td><code>min_gain_ratio_evict</code></td><td>0.06</td><td>L2 最小收益（对齐 <code>clear_at_least</code>）</td><td>句柄化更少、更划算</td></tr>
+      <tr><td><code>pin_budget_ratio</code></td><td>0.25</td><td>钉住集占窗口上限</td><td>热区更大、冷区被压更多</td></tr>
+      <tr><td><code>pin_threshold</code></td><td>60</td><td>热度 ≥ 此值即钉住</td><td>钉得更多</td></tr>
+      <tr><td><code>handle_threshold</code></td><td>20</td><td>低于此热度进句柄</td><td>句柄化更多</td></tr>
+      <tr><td><code>tau_rounds</code></td><td>8</td><td>热度半衰期</td><td>旧内容衰减更慢</td></tr>
+      <tr><td><code>keep_recent_items</code></td><td>8</td><td>最近 8 条永不句柄化</td><td>尾部窗口更大</td></tr>
+      <tr><td><code>cache_recent</code></td><td>3</td><td>内存保留最近 3 段原文供 recall</td><td>recall 更快、内存更多</td></tr>
+      <tr><td><code>summary_replay_prefix</code></td><td>true</td><td>摘要请求回放 system 头/工具/被遮蔽区间，命中热前缀（对齐 DSH）</td><td>关闭则冷前缀，费用更高</td></tr>
+      <tr><td><code>transaction_events</code></td><td>true</td><td>写 <code>compaction/start…end</code> 事件对，未闭合视为 busy（对齐 DSH）</td><td>关闭则只剩 <code>turn.context</code> 留痕</td></tr>
+    </tbody>
+  </table>
+
+  <h3>9.2 代码锚点（当前实现）</h3>
+  <ul style="font-size:13.6px">
+    <li><code>src/portico/kernel/compaction.py:37</code> <code>pressure_ratio = 0.75</code>；<code>:187</code> <code>select_keep_slice()</code>（纯尾部窗口）</li>
+    <li><code>plugins/context_compaction/portico_context_compaction.py:94</code> <code>target_ratio = 0.6</code>；<code>:98</code> <code>keep_recent_items = 8</code>；<code>:112</code> <code>recompact_ratio = 0.85</code>；<code>:114</code> <code>summarize</code></li>
+    <li><code>plugins/tool_result_pruner/portico_tool_result_pruner.py:19-21</code> 8192 / 4096 / 1024</li>
+    <li><code>src/portico/kernel/model_caps.py:124</code> <code>_FLASH_COMPACTION_WINDOW = 131_072</code></li>
+    <li><code>src/portico/kernel/pipeline.py:1574</code> <code>turn.progress</code>（当前不落库）</li>
+  </ul>
+
+  <h3>9.3 参考：DSH 本机源码（0.3.0-rc.4，Desktop 安装包内）</h3>
+  <ul class="srcs">
+    <li>压缩契约（seam）：<code>…/app.asar/dsh/node_modules/@deepseek-ai/dsh-compaction/README.zh.md</code>
+      —— 三个入口 <code>compactIfNeeded</code> / <code>compactNow</code> / <code>compactRegion</code>、工具配对边界、<code>compaction/start…end</code> 事务与 busy 语义</li>
+    <li>随附后端：<code>@deepseek-ai/dsh-compaction-basic/README.zh.md</code>
+      —— <code>thresholdRatio 0.8</code>、<code>retainRatio 0.16</code>、<code>headroomTokens 65536</code>、<code>modelPolicies</code>、摘要回放热前缀、<code>&lt;compacted-summary&gt;</code> 前导与摘要指令原文</li>
+    <li>工具结果修剪：<code>@deepseek-ai/dsh-compaction-tool-result-pruner/README.zh.md</code>
+      —— <code>8192 / 4096 / 1024</code>、<code>[... tool result middle pruned ...]</code>、明确写着「只基于语法」的已知限制</li>
+    <li>spill 句柄：<code>@deepseek-ai/dsh-spill-policy/README.zh.md</code> + <code>docs/subsystems/spill.zh.md</code>
+      —— <code>maxInlineTokens</code>（随附 <code>dsh-base/cordis.patch.yml</code> 配 12,500）、首尾预览、全文落盘、<code>read offset/limit</code> / <code>grep</code> 提示</li>
+    <li>随附组合：<code>dsh-base/cordis.patch.yml</code> 第 376–466 行
+      —— <code>compaction-basic</code>（默认参数）、<code>command-compact</code>、<code>spill-local</code> + <code>spill-policy</code>（12,500）、<code>tool-result-pruner</code>（8192/4096/1024）、<code>image-offload</code> 的挂载顺序</li>
+  </ul>
+
+  <h3>9.4 参考（外部）</h3>
+  <ul class="srcs">
+    <li>Claude Code 的五个 context shaper（budget reduction → snip → microcompact → context collapse → auto-compact）：
+      <a href="https://arxiv.org/html/2604.14228v1">Dive into Claude Code: The Design Space of Today’s and Future AI Agent Systems</a>，§4.3</li>
+    <li>Anthropic 服务端 context editing 的参数语义（<code>trigger</code> / <code>keep</code> / <code>clear_at_least</code> / <code>exclude_tools</code>、缓存失效与 memory tool 配对）：
+      <a href="https://platform.claude.com/docs/en/build-with-claude/context-editing">Context editing · Claude Platform Docs</a></li>
+    <li>Codex 式压缩参数（90% 触发、用户消息逐字保留最近 20k token、大输出 elision、keep recent calls）：
+      <a href="https://pkg.go.dev/github.com/viktordanov/uah@v1.12.1/internal/compaction">uah/internal/compaction</a></li>
+    <li>Aider repository map（tree-sitter + PageRank + token 预算拟合）：
+      <a href="https://aider.chat/docs/repomap.html">Aider repo map 文档</a></li>
+    <li>Letta / MemGPT 的分层记忆与可编辑 memory block：
+      <a href="https://www.letta.com/blog/agent-memory/">Agent Memory: How to Build Agents That Learn and Remember</a></li>
+  </ul>
+
+  <h3>9.5 术语</h3>
+  <dl class="kv">
+    <dt>热区</dt><dd>下一步很可能要读/改的内容，以「文件 + 行区间」为单位，而不是整条消息。</dd>
+    <dt>钉住</dt><dd>压缩时逐字保留，不参与任何替换。</dd>
+    <dt>句柄</dt><dd>一条可执行的占位行：路径 + 行区间 + sha1 + 字节数，配合 <code>recall</code> 精确还原。</dd>
+    <dt>决策账本</dt><dd>唯一一条常驻 user 消息，记录任务、已定决策、已改文件、未决问题、下一步。</dd>
+    <dt>前缀缓存</dt><dd>厂商对稳定 prompt 前缀的折扣；每次压缩都会让前缀失效，所以要不压则已、压则压够。</dd>
+  </dl>
+</section>
+
+<footer>
+  <p>ZPortico 设计稿 · HLCC v1 · 2026-12-24 · 未落地代码，参数与时序以评审结论为准。</p>
+  <p style="margin:6px 0 0">配套材料：<code>docs/postmortem-2026-12-24-fee-session-readonly-loop.md</code>（事故复盘）、<code>docs/token-cost.md</code>（成本与压缩纪律）。</p>
+</footer>
+
+</div>
+</body>
+</html>
