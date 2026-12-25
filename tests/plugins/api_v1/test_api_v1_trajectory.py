@@ -285,6 +285,86 @@ async def test_usage_by_turn_context_is_last_call_not_sum(client):
     assert turn["context_input_tokens"] == 7
 
 
+async def test_usage_turn_count_matches_chat_turns(client):
+    """用量页的轮数必须和对话里数的轮数一致（都在 `list_turns` 的口径上）。
+
+    回归：在 `ask_user` 上挂起的一轮没有任何助手正文消息，消息上的 `usage_json`
+    也就没有；只按消息算用量的实现会把它整轮丢掉，于是「费用计算」会话对话里
+    4 轮、用量页只显示 3 轮。
+    """
+    http, harness = client
+    harness.fake_llm.scripts = [tool_call_script("q1", "ask_user", {"question": "选哪个？"})]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    response = await http.post(
+        "/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS}
+    )
+    assert response.status_code == 200, response.text
+    turns = (await http.get(f"/api/v1/sessions/{session['id']}/turns")).json()["items"]
+    data = (await http.get(f"/api/v1/sessions/{session['id']}/usage/turns")).json()
+    assert len(turns) == 1, "挂起的一轮也是一轮"
+    assert [item["turn_id"] for item in data["items"]] == [item["turn_id"] for item in turns]
+    # 这一轮确实跑过一次上游调用（有 step），不该因为缺消息被过滤成空行
+    assert data["items"][0]["steps"] == 1
+    assert data["items"][0]["input_tokens"] == 5
+
+
+async def test_usage_skips_turn_without_messages(client):
+    """只有轨迹、一条消息都没落的轮次不进用量：对话里根本看不到它。
+
+    回归：上游卡住/进程中断的轮次会留下 turn.start 与 step.end，但没有消息；
+    用量页若按事件数轮，就会多出一行用户认不出的「Turn N」，和对话轮数对不上。
+    """
+    http, harness = client
+    harness.fake_llm.scripts = [text_script("一", Usage(input_tokens=100, output_tokens=10))]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    await http.post(
+        "/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS}
+    )
+    plugin = harness.kernel.plugins.get("api.v1").instance
+    store = plugin.store
+    ghost = f"{session['id']}:req_ghost"
+    for event_type in ("turn.start", "step.end", "turn.end"):
+        store.append_event(
+            session_id=session["id"],
+            turn_id=ghost,
+            seq=None,
+            type=event_type,
+            payload={"usage": {"input_tokens": 999, "output_tokens": 9}},
+        )
+    data = (await http.get(f"/api/v1/sessions/{session['id']}/usage/turns")).json()
+    assert [item["turn_id"] for item in data["items"]] != [ghost]
+    assert len(data["items"]) == 1
+    assert data["totals"]["input_tokens"] == 100
+
+
+async def test_usage_and_turn_index_ignore_state_turn(client):
+    """合成轮次 `state` 不算一轮：它是旁路消息（等确认超时的工具输出）的容器。
+
+    回归：`list_turns` 以前把 `state` 也数进去，于是它之后的「第 N 轮」整体跳号，
+    用量页还多出一行既没有 token 也没有 step 的 Turn。
+    """
+    http, harness = client
+    harness.fake_llm.scripts = [text_script("一", Usage(input_tokens=100, output_tokens=10))]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    await http.post(
+        "/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS}
+    )
+    plugin = harness.kernel.plugins.get("api.v1").instance
+    # 不传 turn_id 的旁路条目会落到合成轮次 `state`
+    plugin.store.add_item(
+        session_id=session["id"],
+        item_type="function_call_output",
+        role="tool",
+        content=[{"type": "text", "text": "这次工具调用没有等到确认，已取消。"}],
+        meta={"call_id": "call_cancelled", "name": "bash"},
+    )
+    turns = (await http.get(f"/api/v1/sessions/{session['id']}/turns")).json()["items"]
+    data = (await http.get(f"/api/v1/sessions/{session['id']}/usage/turns")).json()
+    assert [item["index"] for item in turns] == [1]
+    assert [item["turn_id"] for item in data["items"]] == [turns[0]["turn_id"]]
+    assert data["totals"]["turns"] == 1
+
+
 async def test_failed_turn_does_not_double_count_usage(client):
     """失败的一轮：失败标记消息不能再带一份 usage，否则会出现 200% 的假上下文。"""
     http, harness = client

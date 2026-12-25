@@ -394,7 +394,7 @@ export function WorkTokenSettings({ onDirtyChange }: { onDirtyChange?: (dirty: b
           ) : null}
           {options?.credentials.map((item) => (
             <li key={item.name} className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 text-13">
-              <span className="font-mono text-ink">{item.name}</span>
+              <span className="font-mono text-ink [overflow-wrap:anywhere]">{item.name}</span>
               <span className="text-ink-3">
                 {item.platform}/{item.kind}
               </span>
@@ -439,15 +439,17 @@ export function WorkTokenSettings({ onDirtyChange }: { onDirtyChange?: (dirty: b
         </ul>
       </div>
 
+      {/* 令牌列表：桌面用表格（权限与操作不换行，窄列不再把「网络 any」这种
+          词拆成两行）；手机放不下五列，表格会把「操作」挤出屏幕，改为卡片。 */}
       <div className="overflow-hidden rounded-[var(--radius-card)] border border-line">
-        <table className="w-full text-13">
+        <table className="hidden w-full text-13 md:table">
           <thead className="bg-surface-2 text-left text-13 text-ink-3">
             <tr>
               <th className="px-3 py-2">名称</th>
               <th className="px-3 py-2">权限</th>
-              <th className="px-3 py-2">绑定</th>
-              <th className="px-3 py-2">状态</th>
-              <th className="px-3 py-2 text-right">操作</th>
+              <th className="whitespace-nowrap px-3 py-2">绑定</th>
+              <th className="whitespace-nowrap px-3 py-2">状态</th>
+              <th className="whitespace-nowrap px-3 py-2 text-right">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -461,59 +463,82 @@ export function WorkTokenSettings({ onDirtyChange }: { onDirtyChange?: (dirty: b
             {items.map((token) => (
               <tr key={token.id} className="border-t border-line align-top">
                 <td className="px-3 py-2">
-                  <div className="font-medium text-ink">{token.name}</div>
-                  <div className="max-w-[280px] truncate text-13 text-ink-3">
+                  <div className="font-medium text-ink [overflow-wrap:anywhere]">{token.name}</div>
+                  <div
+                    className="text-13 text-ink-3 [overflow-wrap:anywhere]"
+                    title={token.description || token.id}
+                  >
                     {token.description || token.id}
                   </div>
                 </td>
-                <td className="px-3 py-2 text-13 text-ink-2">{badges(token).join(' · ')}</td>
                 <td className="px-3 py-2 text-13 text-ink-2">
+                  <div className="flex flex-wrap gap-x-2 gap-y-0.5">
+                    {badges(token).map((badge) => (
+                      <span key={badge} className="whitespace-nowrap">
+                        {badge}
+                      </span>
+                    ))}
+                  </div>
+                </td>
+                <td className="whitespace-nowrap px-3 py-2 text-13 text-ink-2">
                   {token.bound.projects} 项目 / {token.bound.sessions} 会话
                 </td>
-                <td className="px-3 py-2 text-13">
-                  <span className={token.enabled ? 'text-ok' : 'text-ink-3'}>
-                    {token.enabled ? '启用' : '禁用'}
-                  </span>
-                  {token.expires_at ? (
-                    <div className="text-ink-3">至 {token.expires_at.slice(0, 10)}</div>
-                  ) : null}
+                <td className="whitespace-nowrap px-3 py-2 text-13">
+                  <TokenStatus token={token} />
                 </td>
                 <td className="px-3 py-2">
-                  <div className="flex justify-end gap-1">
-                    <button
-                      type="button"
-                      className="rounded px-1.5 py-1 text-13 text-accent hover:bg-surface-2"
-                      onClick={() => void openEdit(token.id)}
-                    >
-                      编辑
-                    </button>
-                    <button
-                      type="button"
-                      className="rounded px-1.5 py-1 text-13 text-ink-2 hover:bg-surface-2"
-                      onClick={() => void duplicate(token)}
-                    >
-                      复制
-                    </button>
-                    <button
-                      type="button"
-                      className="rounded px-1.5 py-1 text-13 text-ink-2 hover:bg-surface-2"
-                      onClick={() => void toggle(token)}
-                    >
-                      {token.enabled ? '禁用' : '启用'}
-                    </button>
-                    <button
-                      type="button"
-                      className="rounded px-1.5 py-1 text-13 text-bad hover:bg-surface-2"
-                      onClick={() => void remove(token)}
-                    >
-                      删除
-                    </button>
-                  </div>
+                  <TokenActions
+                    token={token}
+                    onEdit={() => void openEdit(token.id)}
+                    onDuplicate={() => void duplicate(token)}
+                    onToggle={() => void toggle(token)}
+                    onRemove={() => void remove(token)}
+                  />
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
+
+        <ul className="divide-y divide-line md:hidden">
+          {items.length === 0 ? (
+            <li className="px-3 py-4 text-13 text-ink-3">
+              还没有工作令牌。先建一张「只读代码审查」或「本地开发」。
+            </li>
+          ) : null}
+          {items.map((token) => (
+            <li key={token.id} className="flex flex-col gap-1.5 px-3 py-2.5">
+              <div className="flex items-start gap-2">
+                <div className="min-w-0 flex-1">
+                  <div className="text-13 font-medium text-ink [overflow-wrap:anywhere]">{token.name}</div>
+                  <div className="text-12 text-ink-3 [overflow-wrap:anywhere]">
+                    {token.description || token.id}
+                  </div>
+                </div>
+                <span className="shrink-0 text-12">
+                  <TokenStatus token={token} />
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-12 text-ink-2">
+                {badges(token).map((badge) => (
+                  <span key={badge} className="whitespace-nowrap">
+                    {badge}
+                  </span>
+                ))}
+                <span className="whitespace-nowrap text-ink-3">
+                  {token.bound.projects} 项目 / {token.bound.sessions} 会话
+                </span>
+              </div>
+              <TokenActions
+                token={token}
+                onEdit={() => void openEdit(token.id)}
+                onDuplicate={() => void duplicate(token)}
+                onToggle={() => void toggle(token)}
+                onRemove={() => void remove(token)}
+              />
+            </li>
+          ))}
+        </ul>
       </div>
 
       {draft ? (
@@ -525,11 +550,11 @@ export function WorkTokenSettings({ onDirtyChange }: { onDirtyChange?: (dirty: b
           overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4"
           className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-[var(--radius-card)] border border-line bg-surface shadow-[var(--shadow-pop)]"
         >
-          <div className="flex items-center justify-between border-b border-line px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
             <h3 className="text-15 font-semibold text-ink">
               {draft.id ? '编辑工作令牌' : '新建工作令牌'}
             </h3>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="text-13 text-ink-3">模板</span>
               {TEMPLATES.map((template) => (
                 <button
@@ -583,10 +608,10 @@ export function WorkTokenSettings({ onDirtyChange }: { onDirtyChange?: (dirty: b
               )}
 
               <div className="rounded-[length:var(--radius-control)] border border-line bg-surface px-3 py-2 text-13 leading-5 text-ink-3">
-                <p>
+                <p className="[overflow-wrap:anywhere]">
                   目录：{draft.form.fs.map((rule) => `${rule.root}(${rule.mode})`).join('、') || '（无）'}
                 </p>
-                <p>
+                <p className="[overflow-wrap:anywhere]">
                   仓库：
                   {draft.form.repos
                     .filter((repo) => repo.remote.trim())
@@ -609,7 +634,7 @@ export function WorkTokenSettings({ onDirtyChange }: { onDirtyChange?: (dirty: b
             </aside>
           </div>
 
-          <div className="flex items-center justify-between gap-2 border-t border-line px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line px-4 py-3">
             <span className="text-13 text-ink-3">
               服务端保存时会按部署上限再校验一次；凭证值不进令牌。
             </span>
@@ -647,5 +672,67 @@ export function WorkTokenSettings({ onDirtyChange }: { onDirtyChange?: (dirty: b
         />
       ) : null}
     </section>
+  )
+}
+
+/** 启用状态 + 到期日：表格与手机卡片共用，避免两处文案漂移。 */
+function TokenStatus({ token }: { token: WorkTokenSummary }) {
+  return (
+    <>
+      <span className={token.enabled ? 'text-ok' : 'text-ink-3'}>
+        {token.enabled ? '启用' : '禁用'}
+      </span>
+      {token.expires_at ? (
+        <span className="block text-ink-3">至 {token.expires_at.slice(0, 10)}</span>
+      ) : null}
+    </>
+  )
+}
+
+/** 行内操作：手机端也照样排成一行，不再被表格宽度挤到屏幕外。 */
+function TokenActions({
+  token,
+  onEdit,
+  onDuplicate,
+  onToggle,
+  onRemove,
+}: {
+  token: WorkTokenSummary
+  onEdit: () => void
+  onDuplicate: () => void
+  onToggle: () => void
+  onRemove: () => void
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-start gap-1 md:justify-end">
+      <button
+        type="button"
+        className="rounded px-1.5 py-1 text-13 text-accent hover:bg-surface-2"
+        onClick={onEdit}
+      >
+        编辑
+      </button>
+      <button
+        type="button"
+        className="rounded px-1.5 py-1 text-13 text-ink-2 hover:bg-surface-2"
+        onClick={onDuplicate}
+      >
+        复制
+      </button>
+      <button
+        type="button"
+        className="rounded px-1.5 py-1 text-13 text-ink-2 hover:bg-surface-2"
+        onClick={onToggle}
+      >
+        {token.enabled ? '禁用' : '启用'}
+      </button>
+      <button
+        type="button"
+        className="rounded px-1.5 py-1 text-13 text-bad hover:bg-surface-2"
+        onClick={onRemove}
+      >
+        删除
+      </button>
+    </div>
   )
 }
