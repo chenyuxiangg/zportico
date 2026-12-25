@@ -320,6 +320,30 @@ def tool_to_openai(tool: ToolDef) -> dict[str, Any]:
     return {"type": "function", "function": function}
 
 
+def _cache_write_ttl_split(
+    data: dict[str, Any], prompt_details: dict[str, Any]
+) -> tuple[int, int]:
+    """缓存写入按 TTL 拆两档（5m / 1h）的 token 数；厂商不分档时返回 (0, 0)。
+
+    Anthropic 在 usage 顶层给 `cache_creation: {ephemeral_5m_input_tokens,
+    ephemeral_1h_input_tokens}`；也接受 LiteLLM 归一化后的
+    `prompt_tokens_details.cache_creation_token_details`。两处都没有就说明这次写入
+    只有「总缓存写入数」，由调用方按单档价计。
+    """
+    candidates = (
+        data.get("cache_creation"),
+        prompt_details.get("cache_creation_token_details"),
+    )
+    for entry in candidates:
+        if not isinstance(entry, dict):
+            continue
+        five = int(entry.get("ephemeral_5m_input_tokens") or 0)
+        hour = int(entry.get("ephemeral_1h_input_tokens") or 0)
+        if five or hour:
+            return five, hour
+    return 0, 0
+
+
 def usage_from_dict(raw: Any) -> Usage:
     """litellm 的 usage → 规范 usage。"""
     data = raw if isinstance(raw, dict) else as_dict(raw)
@@ -329,12 +353,15 @@ def usage_from_dict(raw: Any) -> Usage:
         completion_details = {}
     if not isinstance(prompt_details, dict):
         prompt_details = {}
+    cache_write_5m, cache_write_1h = _cache_write_ttl_split(data, prompt_details)
     return Usage(
         input_tokens=int(data.get("prompt_tokens") or 0),
         output_tokens=int(data.get("completion_tokens") or 0),
         reasoning_tokens=int(completion_details.get("reasoning_tokens") or 0),
         cached_tokens=int(prompt_details.get("cached_tokens") or 0),
         cache_write_tokens=int(data.get("cache_creation_input_tokens") or 0),
+        cache_write_5m_tokens=cache_write_5m,
+        cache_write_1h_tokens=cache_write_1h,
         source="provider",
     )
 

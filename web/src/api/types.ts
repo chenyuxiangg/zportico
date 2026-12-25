@@ -1246,3 +1246,173 @@ export interface GraphModelDetail extends GraphModelSummary {
   nodes: string[]
   edges: Array<{ id: string; from: string; to: string; to_port: string }>
 }
+
+// ---------- 价目表与对账 ----------
+
+/** 单价的字段名（每 1M tokens），与后端 `kernel/pricing.py` 的 `RATE_KEYS` 一致。 */
+export type PricingRateKey =
+  | 'input'
+  | 'output'
+  | 'cached_read'
+  | 'cached_write'
+  | 'cached_write_5m'
+  | 'cached_write_1h'
+
+export interface PricingRates {
+  input: number
+  output: number
+  cached_read: number
+  cached_write: number
+  cached_write_5m: number
+  cached_write_1h: number
+}
+
+/** 长度档：`when` 命中就用这里的单价覆盖基础档（半开区间）。 */
+export interface PricingTier {
+  when?: {
+    input_lt?: number
+    input_gte?: number
+    output_lt?: number
+    output_gte?: number
+  }
+  input?: number
+  output?: number
+  cached_read?: number
+  cached_write?: number
+  cached_write_5m?: number
+  cached_write_1h?: number
+}
+
+/** 分时档：落在高峰时段时整行单价乘 `factor`。 */
+export interface PricingPeak {
+  factor: number
+  timezone?: string
+  /** `HH:MM-HH:MM`。 */
+  windows: string[]
+  /** ISO：周一 1 … 周日 7。 */
+  weekdays?: number[]
+  /** 本地日期 `YYYY-MM-DD`。 */
+  holidays?: string[]
+}
+
+export interface PricingRow {
+  /** 合并后的单价（6 个字段都在，缺的是 0）。 */
+  rates: PricingRates
+  /** 手写的来源说明（例如「官方挂牌价」）。 */
+  source?: string
+  tiers: PricingTier[]
+  peak: PricingPeak | null
+  /** 每个字段最后被哪一层改写：builtin / budgets / plugin。显示用，不参与计算。 */
+  origins: Record<string, string>
+}
+
+/** GET /api/v1/pricing：合并后的价目表 + 这份部署的覆盖。 */
+export interface PricingResponse {
+  price_version: string
+  version: string
+  tier_version: string
+  currency: string
+  book_currency?: string | null
+  exchange_rates?: Record<string, number>
+  /** 表里有没有 tiers/peak（有就必须给 tier_version）。 */
+  has_tier_rules: boolean
+  /** 按型号一行（兼容旧形状；界面用 `effective`）。 */
+  rows: Array<PricingRow & { key: string }>
+  /** 注册表里有部署、但价目表里没有的型号：这些调用记 NULL。 */
+  unpriced: string[]
+  /** `provider/model → 合并结果`。 */
+  effective: Record<string, PricingRow>
+  /** `budgets.yaml` 里这份部署实际写了什么（不含内置表）。 */
+  budgets: {
+    path: string
+    exists: boolean
+    pricing: Record<string, Partial<PricingRates> & { tiers?: PricingTier[]; peak?: PricingPeak | null }>
+    version: string
+    tier_version: string
+    /** 脱敏后的原文（写回会冲掉注释，先给人看）。 */
+    raw?: string
+    error?: string
+  }
+}
+
+/** PUT /api/v1/pricing：写 budgets.yaml 的 pricing: 段。 */
+export interface PricingWritePayload {
+  pricing: Record<string, Record<string, unknown>>
+  /** 改价必须换它（后端会拒绝同版本两套价）。 */
+  version?: string
+  /** 改 tiers/peak 必须换它。 */
+  tier_version?: string
+}
+
+export interface PricingWriteResponse {
+  write: { path: string; backup: string | null; changed: boolean }
+  applied: { vendors?: number; aliases?: string[]; reloaded: string[]; skipped: string[] }
+  pricing: PricingResponse
+}
+
+/** POST /api/v1/usage/reprice 的请求体（缺省 dry-run）。 */
+export interface RepricePayload {
+  since?: string
+  until?: string
+  dry_run?: boolean
+  force?: boolean
+  limit?: number
+}
+
+export interface RepriceSnapshot {
+  request_id: string
+  price_version: string
+  cost_usd: number
+  cost_currency: string
+  created_at: string
+}
+
+export interface RepriceResponse {
+  price_version: string
+  currency: string
+  since?: string | null
+  until?: string | null
+  dry_run: boolean
+  scanned: number
+  written: number
+  /** 当前表里没配价、没算进去的明细数。 */
+  unpriced_requests: number
+  changed: number
+  cost_before: number
+  cost_after: number
+  delta: number
+  /** 按原来的价目表版本分组：一眼看出是哪次改价造成的差额。 */
+  groups: Record<
+    string,
+    { requests: number; cost_before: number; cost_after: number; unpriced: number }
+  >
+  snapshots: RepriceSnapshot[]
+}
+
+/** GET /api/v1/usage/snapshots：快照与原账并排（按 request_id 对齐）。 */
+export interface SnapshotRow {
+  request_id: string
+  /** 快照里的金额与版本（按当前价目表算的）。 */
+  price_version: string
+  cost_usd: number
+  cost_currency: string
+  created_at: string
+  /** 原账（usage_events）里那一行；明细被清理时为空。 */
+  ts?: string | null
+  provider?: string | null
+  model?: string | null
+  alias?: string | null
+  input_tokens?: number | null
+  output_tokens?: number | null
+  cached_tokens?: number | null
+  cost_before?: number | null
+  price_version_before?: string | null
+  /** cost_usd - cost_before。 */
+  delta?: number | null
+}
+
+export interface SnapshotListResponse {
+  items: SnapshotRow[]
+  price_version?: string
+  currency?: string
+}

@@ -162,6 +162,21 @@ class Converter:
                 i += 1
                 continue
 
+            if stripped.startswith("#### "):
+                # 四级标题（`#### 10.3.1 四层职责`）：方案文档里细分成小节时用，
+                # 编号样式与 h3 一致但小一号，避免整段退化成「#### xxx」的段落。
+                heading = stripped[5:].strip()
+                match = re.match(r"^(\d+\.\d+\.\d+)\s+(.*)$", heading)
+                if match:
+                    out.append(
+                        f'    <h4><span class="n3">{match.group(1)}</span>'
+                        f"{inline(match.group(2))}</h4>"
+                    )
+                else:
+                    out.append(f"    <h4>{inline(heading)}</h4>")
+                i += 1
+                continue
+
             if stripped.startswith("### "):
                 heading = stripped[4:].strip()
                 match = re.match(r"^(\d+\.\d+)\s+(.*)$", heading)
@@ -400,6 +415,19 @@ def main(argv: list[str] | None = None) -> None:
 <title>{TITLE} · ZPortico</title>
 <style>{STYLE}
   /* ===== 本文档新增：三级标题编号 / 标签段 / 语言标记 ===== */
+  h3 {{
+    font-size: 15px;
+    font-weight: 600;
+    margin: 28px 0 10px;
+  }}
+
+  h4 {{
+    font-size: 13.5px;
+    font-weight: 600;
+    margin: 20px 0 8px;
+    color: var(--ink-2);
+  }}
+
   h3 .n3 {{
     font-variant-numeric: tabular-nums;
     color: var(--ink-3);

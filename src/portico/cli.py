@@ -60,6 +60,28 @@ def _parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="只列出要测的型号，不发请求"
     )
     probe.add_argument("--json", action="store_true", help="以 JSON 输出报告")
+
+    usage = sub.add_parser("usage", parents=[common], help="用量与账单")
+    usage_sub = usage.add_subparsers(dest="usage_command", required=True)
+    reprice = usage_sub.add_parser(
+        "reprice",
+        parents=[common],
+        help="按当前价目表重算历史明细，结果追加进 cost_snapshots（只追加不 UPDATE）",
+    )
+    reprice.add_argument(
+        "--since", default=None, help="起点（ISO8601 / epoch / 相对时间如 7d），含"
+    )
+    reprice.add_argument("--until", default=None, help="终点（同上），含")
+    reprice.add_argument(
+        "--dry-run", action="store_true", help="只算不写：先看看差额有多大"
+    )
+    reprice.add_argument(
+        "--force",
+        action="store_true",
+        help="重算并覆盖同一价目表版本已有的快照（默认跳过已算过的明细）",
+    )
+    reprice.add_argument("--limit", type=int, default=None, help="本次最多处理多少条")
+    reprice.add_argument("--json", action="store_true", help="以 JSON 输出报告")
     return parser
 
 
@@ -91,6 +113,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "models":
         return asyncio.run(_models_probe(config, args))
 
+    if args.command == "usage":
+        return asyncio.run(_usage_reprice(config, args))
+
     kernel = Kernel(config)
     kernel.plugins.discover()
     if args.plugin_command == "list":
@@ -100,6 +125,64 @@ def main(argv: list[str] | None = None) -> int:
     results = kernel.plugins.check()
     print(json.dumps(results, ensure_ascii=False, indent=2))
     return 0 if all(item["ok"] for item in results) else 1
+
+
+async def _usage_reprice(config, args) -> int:
+    """`portico usage reprice`：按当前价目表重算历史明细，结果追加进 cost_snapshots。
+
+    只读 usage_events、只写 cost_snapshots —— 「当时花了多少」永远不被改写。
+    """
+    kernel = Kernel(config, config_path=args.config)
+    try:
+        await kernel.startup()
+        meter = None
+        record = None
+        for plugin_record in kernel.plugins.records():
+            if "meter" in plugin_record.manifest.provides:
+                record = plugin_record
+                break
+        if record is not None:
+            meter = kernel.capabilities.get_from(record.manifest.id, "meter")
+        if meter is None or not hasattr(meter, "reprice"):
+            print(
+                "没有可用的 meter.sqlite 插件（或该 meter 不支持 reprice）：检查插件是否启用",
+                file=sys.stderr,
+            )
+            return 1
+        report = await meter.reprice(
+            since=args.since,
+            until=args.until,
+            dry_run=args.dry_run,
+            force=args.force,
+            limit=args.limit,
+        )
+    finally:
+        await kernel.shutdown()
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    currency = report.get("currency") or ""
+    scope = f"{report.get('since') or '最早'} → {report.get('until') or '现在'}"
+    print(f"对账范围：{scope}，价目表版本 {report.get('price_version')}（{currency}）")
+    print(f"扫描 {report['scanned']} 条明细，其中没配价 {report['unpriced_requests']} 条")
+    print(
+        f"重算后总额 {report['cost_after']:.4f}，原账 {report['cost_before']:.4f}，"
+        f"差额 {report['delta']:+.4f}；金额有变化的 {report['changed']} 条"
+    )
+    if args.dry_run:
+        print("dry-run：只算不写，未落任何快照。")
+    else:
+        print(f"已追加 {report['written']} 条快照到 cost_snapshots（usage_events 未改动）。")
+    groups = report.get("groups") or {}
+    if groups:
+        print("按原价目表版本分组：")
+        for version, item in sorted(groups.items()):
+            print(
+                f"  {version}: {item['requests']} 条，"
+                f"{item['cost_before']:.4f} → {item['cost_after']:.4f}"
+            )
+    return 0
 
 
 async def _models_probe(config, args) -> int:

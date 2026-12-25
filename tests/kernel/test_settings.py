@@ -59,6 +59,7 @@ def writer(tmp_path: Path) -> SettingsWriter:
         models_path=models_path,
         secrets=store,
         secrets_path=tmp_path / "secrets.yaml",
+        budgets_path=tmp_path / "budgets.yaml",
     )
 
 
@@ -547,3 +548,157 @@ def test_agent_config_ignores_removed_stall_watchdog(tmp_path: Path) -> None:
     )
     for field in ("stall_reminder_rounds", "stall_stop_rounds"):
         assert not hasattr(agent, field)
+
+
+# ---------- 价目表（budgets.yaml） ----------
+
+
+def _pricing(**overrides) -> dict:
+    row = {"input": 2.0, "output": 8.0, "cached_read": 0.4, "cached_write": 0.0}
+    row.update(overrides)
+    return {"zhipu/glm-4.7": row}
+
+
+def test_write_pricing_creates_budgets_file_and_round_trips(writer: SettingsWriter) -> None:
+    """原来没有 budgets.yaml：写价要能把它建出来，并带上版本键。"""
+    assert not writer._budgets_path.exists()
+    result = writer.write_pricing(_pricing(), version="2026-12-25")
+    assert result.changed is True
+    assert result.path == writer._budgets_path
+    assert writer._budgets_path.exists()
+
+    raw = writer._read_yaml(writer._budgets_path)
+    assert raw["pricing_version"] == "2026-12-25"
+    assert raw["pricing"]["zhipu/glm-4.7"]["output"] == 8.0
+    # 读回：界面拿的是「这份部署改了什么」，不合并内置表
+    assert writer.budgets_pricing()["pricing"] == _pricing()
+
+
+def test_write_pricing_keeps_unrelated_budgets_keys(writer: SettingsWriter) -> None:
+    """budgets.yaml 里还有别人的段（预算）：写价不能把它们冲掉。"""
+    writer._budgets_path.write_text(
+        "limits:\n  daily_cost: 20\npricing_version: '2026-12-01'\n", encoding="utf-8"
+    )
+    writer.write_pricing(_pricing(), version="2026-12-25")
+    raw = writer._read_yaml(writer._budgets_path)
+    assert raw["limits"] == {"daily_cost": 20}
+    assert raw["pricing_version"] == "2026-12-25"
+
+
+def test_write_pricing_backs_up_previous_file(writer: SettingsWriter) -> None:
+    writer.write_pricing(_pricing(), version="2026-12-25")
+    result = writer.write_pricing(_pricing(output=9.0), version="2026-12-26")
+    assert result.backup is not None and result.backup.exists()
+    assert "output: 8.0" in result.backup.read_text(encoding="utf-8")
+
+
+def test_write_pricing_refuses_same_version_with_new_rates(writer: SettingsWriter) -> None:
+    """同版本号配两套价 → 快照撞唯一键、历史也复现不出，必须拒绝且文件不动。"""
+    writer.write_pricing(_pricing(), version="2026-12-25")
+    before = writer._budgets_path.read_bytes()
+    with pytest.raises(SettingsError, match="pricing_version"):
+        writer.write_pricing(_pricing(output=9.0), version="2026-12-25")
+    assert writer._budgets_path.read_bytes() == before
+
+
+def test_write_pricing_allows_same_version_when_nothing_changed(writer: SettingsWriter) -> None:
+    """没改动就是幂等的：changed=False，也不产生备份。"""
+    writer.write_pricing(_pricing(), version="2026-12-25")
+    again = writer.write_pricing(_pricing(), version="2026-12-25")
+    assert again.changed is False
+    assert again.backup is None
+
+
+def test_write_pricing_requires_new_tier_version_for_rules(writer: SettingsWriter) -> None:
+    """改 tiers 不换 tier_version：等于换了算法还挂同一个 price_version。"""
+    base = _pricing()
+    tiered = _pricing(tiers=[{"when": {"input_gte": 32768}, "output": 16.0}])
+    writer.write_pricing(base, version="2026-12-25")
+    before = writer._budgets_path.read_bytes()
+    with pytest.raises(SettingsError, match="tier"):
+        writer.write_pricing(tiered, version="2026-12-25")
+    assert writer._budgets_path.read_bytes() == before
+
+    result = writer.write_pricing(tiered, version="2026-12-25", tier_version="tier.1")
+    assert result.changed is True
+    assert writer._read_yaml(writer._budgets_path)["pricing_tier_version"] == "tier.1"
+
+
+def test_write_pricing_requires_version_when_creating(writer: SettingsWriter) -> None:
+    with pytest.raises(SettingsError, match="pricing_version"):
+        writer.write_pricing(_pricing())
+
+
+@pytest.mark.parametrize(
+    "bad, message",
+    [
+        ({"no-slash": {"input": 1.0}}, "provider/model"),
+        ({"fake/x": {"input": -1.0}}, "不能是负数"),
+        ({"fake/x": {"input": "1.0"}}, "必须是数字"),
+        ({"fake/x": {"unknown_rate": 1.0}}, "不认识的字段"),
+        ({"fake/x": {}}, "至少要写"),
+        ({"fake/x": {"input": 1.0, "tiers": [{"when": {"nope": 1}, "output": 2.0}]}}, "只认"),
+        ({"fake/x": {"input": 1.0, "peak": {"factor": 1.0, "windows": ["09:00-12:00"]}}}, "大于 1"),
+        (
+            {"fake/x": {"input": 1.0, "peak": {"factor": 2.0, "windows": ["12:00-09:00"]}}},
+            "终点必须晚于起点",
+        ),
+        (
+            {
+                "fake/x": {
+                    "input": 1.0,
+                    "peak": {"factor": 2.0, "timezone": "Nowhere/Nothing", "windows": ["09:00-12:00"]},
+                }
+            },
+            "时区",
+        ),
+        (
+            {"fake/x": {"input": 1.0, "peak": {"factor": 2.0, "windows": ["09:00-12:00"], "weekdays": [0]}}},
+            "1–7",
+        ),
+    ],
+)
+def test_write_pricing_rejects_bad_rows(
+    writer: SettingsWriter, bad: dict, message: str
+) -> None:
+    """写侧必须苛刻：这些形状读侧能忍，但写进钱的计算里就是静默错账。"""
+    with pytest.raises(SettingsError, match=message):
+        writer.write_pricing(bad, version="2026-12-25")
+
+
+def test_write_pricing_clears_overrides_when_empty(writer: SettingsWriter) -> None:
+    writer.write_pricing(_pricing(), version="2026-12-25")
+    result = writer.write_pricing({})
+    assert result.changed is True
+    raw = writer._read_yaml(writer._budgets_path)
+    assert "pricing" not in raw
+    assert "pricing_version" not in raw
+
+
+def test_raw_can_preview_budgets(writer: SettingsWriter) -> None:
+    """原文预览要能看 budgets.yaml：写回会冲掉注释，先让人看见原样。"""
+    assert writer.raw("budgets")["exists"] is False
+    writer._budgets_path.write_text("# 手写注释\npricing: {}\n", encoding="utf-8")
+    body = writer.raw("budgets")
+    assert body["exists"] is True
+    assert "手写注释" in body["text"]
+    assert body["path"] == str(writer._budgets_path)
+
+
+def test_budgets_path_defaults_next_to_config(tmp_path: Path) -> None:
+    """没配 budgets_file 时落在配置文件同目录：设置页写价与 meter 读价认同一个文件。"""
+    from portico.kernel.config import KernelConfig
+
+    config = KernelConfig(root=tmp_path, data_dir=tmp_path / "data", source_path=tmp_path / "portico.yaml")
+    assert config.budgets_path == tmp_path / "budgets.yaml"
+
+    explicit = KernelConfig(
+        root=tmp_path,
+        data_dir=tmp_path / "data",
+        source_path=tmp_path / "portico.yaml",
+        budgets_file=tmp_path / "conf" / "budget.yaml",
+    )
+    assert explicit.budgets_path == tmp_path / "conf" / "budget.yaml"
+
+    # 连配置文件位置都没有：不猜路径（写进没人读的地方比不写更糟）
+    assert KernelConfig(root=tmp_path, data_dir=tmp_path / "data").budgets_path is None

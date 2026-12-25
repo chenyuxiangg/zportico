@@ -57,6 +57,7 @@ from portico_api_v1_inbox import Claim as InboxClaimBatch
 from portico_api_v1_log import project_model_selection
 from portico_api_v1_mcp import register_mcp_routes
 from portico_api_v1_policy import PROJECT_POLICY_CAPABILITY, ProjectPolicyService
+from portico_api_v1_pricing import register_pricing_routes
 from portico_api_v1_store import STATE_TURN, SessionStore, new_id, utcnow_iso
 from portico_api_v1_trace import header_digest, is_slim, slim_request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
@@ -4805,7 +4806,7 @@ class Plugin(PluginBase):
         )
         async def get_settings_raw(
             request: Request,
-            file: str = Query(default="config", description="config 或 models"),
+            file: str = Query(default="config", description="config / models / budgets"),
         ) -> SettingsRawOut:
             # 原文比快照敏感（注释里可能有账号、端点），所以读也要过同源校验。
             _require_local_origin(request)
@@ -5045,6 +5046,9 @@ class Plugin(PluginBase):
 
         register_graph_routes(router, runtime=runtime)
         register_mcp_routes(router, runtime=runtime, require_local_origin=_require_local_origin)
+        register_pricing_routes(
+            router, runtime=runtime, require_local_origin=_require_local_origin
+        )
         return router
 
     # ---------- 对话流 ----------

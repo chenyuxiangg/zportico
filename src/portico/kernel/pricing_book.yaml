@@ -13,19 +13,24 @@
 #   免费型号   显式写 0/0/0/0 —— 0 是「官方标免费」的事实，与「没配价」（缺行）不同，
 #              缺行的型号 cost 落库为 NULL，界面显示「—」。
 #
-# 【分档价】P0 只记标准档/闲时档这一档（低估方向，预算更安全）：
-#   glm-5.1 / glm-5 / glm-5-turbo / glm-5v-turbo 取 [0,32K)，≥32K 更高；
-#   glm-4.7 取输入<32K 且输出<0.2K 这一档；
-#   glm-4.5-air 取输入<32K 且输出<0.2K 这一档；
-#   glm-4.6v 取 [0,32K)，[32K,128K) 为 2/6/0.4；
-#   glm-4.5v 取 [0,32K)，[32K,64K) 为 4/12/0.8；
-#   MiniMax-M3 取 ≤512K 的五折价，>512K 翻倍；
-#   deepseek-v4-pro 取闲时价，高峰 ×2。
-#   分档要等 P1 的 tiers + price_for(provider, model, usage, ts) 落地，那时这些型号
-#   的价格才会按实际 input 长度/时段选档；在那之前一律按上面这档算（偏低）。
+# 【分档价】单行可以带 `tiers:`（按输入/输出长度选档）与 `peak:`（按时段乘倍），
+#   由 `price_for(provider, model, usage, ts)` 选好档再算钱（P1 已落地）：
+#     tiers:            # 按书写顺序取第一条命中的；都不命中用本行基础字段
+#       - when: {input_gte: 32768}   # 半开区间：input_lt 不含、input_gte 含
+#         output: 28.0               # 只覆盖写出来的字段，其余沿用基础字段
+#     peak:             # 落在高峰时段时整行单价乘 factor（闲时档就是基础字段）
+#       factor: 2.0
+#       timezone: Asia/Shanghai
+#       windows: ["09:00-12:00", "14:00-18:00"]
+#       weekdays: [1, 2, 3, 4, 5]    # ISO：周一 1 … 周日 7
+#       holidays: []                 # 本地日期 YYYY-MM-DD，节假日全天按闲时算
+#   带 tiers/peak 的价目表必须写 `tier_version`：它会拼进 price_version
+#   （`2026-12-24+tier.1`）。档位规则一改就要改它，否则历史账无法复现。
 #
-# 【cache_write 的两档 TTL】kimi-k3 的缓存写入按 TTL 分档（5min 20 元 / 1h 更高），
-#   P0 统一按 5min 档记，P1 再拆 cache_write_5m / cache_write_1h。
+# 【cache_write 的两档 TTL】Kimi / Anthropic 的缓存写入按 TTL 分档，回报里能分出
+#   5min 与 1h 部分（`cache_write_5m_tokens` / `cache_write_1h_tokens`）。价目表里写
+#   `cached_write_5m` / `cached_write_1h` 就分别按两档算；没拆出来的余量仍按
+#   `cached_write`。不写这两个字段（都为 0）表示厂商不分档，整笔按 `cached_write`。
 #
 # 【zhipuai/* 是什么】deploy/models.yaml 的 glm-coding 别名走智谱 Coding Plan
 #   订阅额度（端点 /api/coding/paas/v4），不按 token 扣钱。这里给它配与 zhipu/*
@@ -34,7 +39,10 @@
 
 pricing_book:
   # 写进 usage_events.price_version：改价必须改这个日期（或给单行加自己的 version）。
-  version: "2026-12-23"
+  version: "2026-12-24"
+  # 分档规则（tiers / peak）的版本：拼进 price_version → `2026-12-24+tier.1`。
+  # 改任何档位边界、时段或多档价都要改它：算法变了，历史账才复现得出来。
+  tier_version: "1"
   currency: CNY
   # 仅用于把美元标价的外国模型折算成全局币种；国内厂商直接按人民币价，不经过它。
   exchange_rates:
@@ -54,6 +62,13 @@ pricing_book:
       cached_read: 0.42
       cached_write: 0.0
       source: MiniMax 开放平台定价页（2026-12-23，≤512K 五折档）
+      # >512K 档翻倍（本行是 ≤512K 的五折价，翻倍即回到标准价）
+      tiers:
+        - when: {input_gte: 524288}
+          input: 4.20
+          output: 16.80
+          cached_read: 0.84
+          cached_write: 0.0
     minimax/MiniMax-M3.1-Flash:
       input: 1.0
       output: 4.0
@@ -68,6 +83,14 @@ pricing_book:
       cached_read: 0.15
       cached_write: 0.0
       source: DeepSeek 定价页（2026-12-23，闲时档；高峰 ×2）
+      # 高峰：北京时间工作日 9:00–12:00、14:00–18:00（法定节假日除外）。节假日表每年
+      # 变，官方公布后加进 holidays；没加的节假日会按高峰算（偏向高估，但不漏）。
+      peak:
+        factor: 2.0
+        timezone: Asia/Shanghai
+        windows: ["09:00-12:00", "14:00-18:00"]
+        weekdays: [1, 2, 3, 4, 5]
+        holidays: []
     # deepseek-chat 是滚动别名：官方现在只列 deepseek-flash 与 deepseek-v4-pro，
     # 按 Flash 的价记（见 docs/usage-cost-plan.md §9.2）。
     deepseek/deepseek-chat:
@@ -83,7 +106,10 @@ pricing_book:
       output: 100.0
       cached_read: 2.0
       cached_write: 20.0
-      source: Kimi 开放平台定价页（2026-12-23，缓存写按 5min 档）
+      # 缓存写入按 TTL 分档：5min 20 元、1h 40 元（每 1M tokens）。
+      cached_write_5m: 20.0
+      cached_write_1h: 40.0
+      source: Kimi 开放平台定价页（2026-12-23；缓存写 5min 20 元 / 1h 40 元）
     # kimi-latest 是滚动别名，按 k3 记 —— 这是高估方向；更好的做法是把这个部署
     # 从 models.yaml 的 smart 别名里换掉（见 §9.2）。
     kimi/kimi-latest:
@@ -91,6 +117,8 @@ pricing_book:
       output: 100.0
       cached_read: 2.0
       cached_write: 20.0
+      cached_write_5m: 20.0
+      cached_write_1h: 40.0
       source: Kimi 开放平台定价页（2026-12-23，按 kimi-k3 计；别名假设）
     # 定价页有这一档，但 models.yaml 还没挂部署；先配好价，哪天加上就能直接算。
     kimi/kimi-k3.1-pro:
@@ -98,7 +126,10 @@ pricing_book:
       output: 68.0
       cached_read: 1.3
       cached_write: 13.0
-      source: Kimi 开放平台定价页（2026-12-23）
+      # 缓存写入 5min 13 元、1h 26 元（与 k3 同为 2 倍关系）。
+      cached_write_5m: 13.0
+      cached_write_1h: 26.0
+      source: Kimi 开放平台定价页（2026-12-23；缓存写 5min 13 元 / 1h 26 元）
 
     # ---------- 智谱 GLM（open.bigmodel.cn 定价页，2026-12-23） ----------
     zhipu/glm-5.4:
@@ -143,24 +174,54 @@ pricing_book:
       cached_read: 1.3
       cached_write: 0.0
       source: 智谱开放平台 API 定价页（2026-12-23，[0,32K) 档）
+      # ≥32K 档：8 / 28 / 2
+      tiers:
+        - when: {input_gte: 32768}
+          input: 8.0
+          output: 28.0
+          cached_read: 2.0
     zhipu/glm-5-turbo:
       input: 5.0
       output: 22.0
       cached_read: 1.2
       cached_write: 0.0
       source: 智谱开放平台 API 定价页（2026-12-23，[0,32K) 档）
+      # ≥32K 档：7 / 26 / 1.8
+      tiers:
+        - when: {input_gte: 32768}
+          input: 7.0
+          output: 26.0
+          cached_read: 1.8
     zhipu/glm-5:
       input: 4.0
       output: 18.0
       cached_read: 1.0
       cached_write: 0.0
       source: 智谱开放平台 API 定价页（2026-12-23，[0,32K) 档）
+      # ≥32K 档：6 / 22 / 1.5
+      tiers:
+        - when: {input_gte: 32768}
+          input: 6.0
+          output: 22.0
+          cached_read: 1.5
     zhipu/glm-4.7:
       input: 2.0
       output: 8.0
       cached_read: 0.4
       cached_write: 0.0
       source: 智谱开放平台 API 定价页（2026-12-23，输入<32K 且输出<0.2K 档）
+      # 官方是「输入长度 × 输出长度」矩阵，我们塌成三档：两维都在第一档 → 基础价；
+      # 仅输出 ≥0.2K → 3/14/0.6；输入 ≥32K → 4/16/0.8（两维都超也落这一档）。
+      # 这是对官方矩阵的简化假设（取较高档），见 docs/usage-cost-plan.md §10。
+      tiers:
+        - when: {input_gte: 32768}
+          input: 4.0
+          output: 16.0
+          cached_read: 0.8
+        - when: {output_gte: 200}
+          input: 3.0
+          output: 14.0
+          cached_read: 0.6
     zhipu/glm-4.7-flashx:
       input: 0.5
       output: 3.0
@@ -179,6 +240,14 @@ pricing_book:
       cached_read: 0.16
       cached_write: 0.0
       source: 智谱开放平台 API 定价页（2026-12-23，输入<32K 且输出<0.2K 档）
+      # 输出 ≥0.2K → 0.8/6；输入 ≥32K → 1.2/8（同样是对官方矩阵的简化，取较高档）。
+      tiers:
+        - when: {input_gte: 32768}
+          input: 1.2
+          output: 8.0
+        - when: {output_gte: 200}
+          input: 0.8
+          output: 6.0
     zhipu/glm-4.5-flash:
       input: 0.0
       output: 0.0
@@ -197,12 +266,24 @@ pricing_book:
       cached_read: 1.2
       cached_write: 0.0
       source: 智谱开放平台 API 定价页（2026-12-23，[0,32K) 档）
+      # ≥32K 档：7 / 26 / 1.8
+      tiers:
+        - when: {input_gte: 32768}
+          input: 7.0
+          output: 26.0
+          cached_read: 1.8
     zhipu/glm-4.6v:
       input: 1.0
       output: 3.0
       cached_read: 0.2
       cached_write: 0.0
       source: 智谱开放平台 API 定价页（2026-12-23，[0,32K) 档）
+      # [32K,128K) 档：2 / 6 / 0.4
+      tiers:
+        - when: {input_gte: 32768}
+          input: 2.0
+          output: 6.0
+          cached_read: 0.4
     zhipu/glm-4.6v-flash:
       input: 0.0
       output: 0.0
@@ -215,6 +296,12 @@ pricing_book:
       cached_read: 0.4
       cached_write: 0.0
       source: 智谱开放平台 API 定价页（2026-12-23，[0,32K) 档）
+      # [32K,64K) 档：4 / 12 / 0.8
+      tiers:
+        - when: {input_gte: 32768}
+          input: 4.0
+          output: 12.0
+          cached_read: 0.8
     zhipu/glm-4v-plus:
       input: 4.0
       output: 4.0
@@ -253,6 +340,9 @@ pricing_book:
     # zhipu/glm-4v 都在这一类里。
 
     # ---------- 智谱 Coding Plan 订阅额度（按标价折算的等价成本） ----------
+    # 这是订阅套餐额度，不按 token 扣钱：数字是「按标价折算的等价成本」，不是实际扣费。
+    # 长度档在这里不展开（订阅额度本来就不按档扣），一律按基础档折算——低档价，
+    # 属低估方向；要看准的档位请用 zhipu/* 那组（真金白银按档计价的部署）。
     zhipuai/glm-5.4:
       input: 8.0
       output: 28.0

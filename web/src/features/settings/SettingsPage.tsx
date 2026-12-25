@@ -2,7 +2,7 @@
  * 设置页（v3，参考 DSH 的 Models 页层次）：
  *
  *   设置
- *   ├─ 模型与检索：模型（服务商列表 + 编辑器卡片）/ Web 搜索
+ *   ├─ 模型与检索：模型（服务商列表 + 编辑器卡片）/ Web 搜索 / 价目表
  *   ├─ 能力与集成：技能（启停 + 上传安装）/ MCP（mcp_servers.json）
  *   ├─ 安全与授权：沙箱与 agent / 工作令牌 / 授权审计
  *   ├─ 偏好：外观
@@ -25,6 +25,7 @@ import { useThemeStore } from '../../lib/theme'
 import { Button } from '../../components/Button'
 import { ChevronIcon } from '../../components/icons'
 import { McpSettings } from './McpSettings'
+import { PricingSettings } from './PricingSettings'
 import { WebSearchSettings } from './WebSearchSettings'
 import { WorkTokenSettings } from './WorkTokenSettings'
 import { AuthzAuditSettings } from './AuthzAuditSettings'
@@ -37,7 +38,17 @@ import {
   type AgentDraft,
 } from './settingsDirty'
 
-type Tab = 'models' | 'search' | 'sandbox' | 'tokens' | 'audit' | 'skills' | 'mcp' | 'appearance' | 'advanced'
+type Tab =
+  | 'models'
+  | 'search'
+  | 'pricing'
+  | 'sandbox'
+  | 'tokens'
+  | 'audit'
+  | 'skills'
+  | 'mcp'
+  | 'appearance'
+  | 'advanced'
 
 /**
  * 导航分组：tab key 与内容不变，只把 9 个平铺项收进 5 组。
@@ -49,6 +60,7 @@ const TAB_GROUPS: { label: string; tabs: { key: Tab; label: string }[] }[] = [
     tabs: [
       { key: 'models', label: '模型' },
       { key: 'search', label: 'Web 搜索' },
+      { key: 'pricing', label: '价目表' },
     ],
   },
   {
@@ -227,8 +239,13 @@ export function SettingsPage({
   const [tab, setTab] = useState<Tab>('models')
   /** 访问过的分区保持挂载：切走再回来时，子组件的草稿不会丢。 */
   const [visitedTabs, setVisitedTabs] = useState<Set<Tab>>(() => new Set<Tab>(['models']))
-  /** 子组件自己的未保存草稿（Web 搜索 / MCP / 工作令牌）。 */
-  const [childDirty, setChildDirty] = useState({ search: false, mcp: false, tokens: false })
+  /** 子组件自己的未保存草稿（Web 搜索 / MCP / 工作令牌 / 价目表）。 */
+  const [childDirty, setChildDirty] = useState({
+    search: false,
+    mcp: false,
+    tokens: false,
+    pricing: false,
+  })
   const changeTab = (next: Tab) => {
     setTab(next)
     setVisitedTabs((current) => {
@@ -244,7 +261,7 @@ export function SettingsPage({
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [rawOpen, setRawOpen] = useState<'config' | 'models' | null>(null)
+  const [rawOpen, setRawOpen] = useState<'config' | 'models' | 'budgets' | null>(null)
   const [raw, setRaw] = useState<SettingsRaw | null>(null)
   const [rawError, setRawError] = useState<string | null>(null)
   const skillFileRef = useRef<HTMLInputElement | null>(null)
@@ -316,6 +333,7 @@ export function SettingsPage({
     searchDirty: childDirty.search,
     mcpDirty: childDirty.mcp,
     tokensDirty: childDirty.tokens,
+    pricingDirty: childDirty.pricing,
   })
 
   // 刷新 / 关闭标签页时由浏览器弹原生确认；只有脏的时候才挂监听。
@@ -375,7 +393,7 @@ export function SettingsPage({
       return `已安装 ${result.installed.join('、')}${replaced} → ${result.dir}`
     })
 
-  const toggleRaw = async (file: 'config' | 'models') => {
+  const toggleRaw = async (file: 'config' | 'models' | 'budgets') => {
     if (rawOpen === file) {
       setRawOpen(null)
       setRaw(null)
@@ -848,6 +866,20 @@ export function SettingsPage({
                   onDirtyChange={(value) =>
                     setChildDirty((current) =>
                       current.search === value ? current : { ...current, search: value },
+                    )
+                  }
+                />
+              </div>
+            ) : null}
+
+            {visitedTabs.has('pricing') ? (
+              <div className={tab === 'pricing' ? '' : 'hidden'}>
+                <PricingSettings
+                  busy={busy}
+                  run={run}
+                  onDirtyChange={(value) =>
+                    setChildDirty((current) =>
+                      current.pricing === value ? current : { ...current, pricing: value },
                     )
                   }
                 />
@@ -1396,6 +1428,9 @@ export function SettingsPage({
                     </Button>
                     <Button size="sm" onClick={() => void toggleRaw('models')}>
                       {rawOpen === 'models' ? '收起 models.yaml' : '看 models.yaml 原文'}
+                    </Button>
+                    <Button size="sm" onClick={() => void toggleRaw('budgets')}>
+                      {rawOpen === 'budgets' ? '收起 budgets.yaml' : '看 budgets.yaml 原文'}
                     </Button>
                   </div>
                   {rawError ? <p className="text-13 text-bad">读取原文失败：{rawError}</p> : null}

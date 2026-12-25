@@ -324,6 +324,21 @@ class KernelConfig(BaseModel):
     def storage_dir(self) -> Path:
         return self._under(self.base_dir, self.storage.dir)
 
+    @property
+    def budgets_path(self) -> Path | None:
+        """`budgets.yaml` 的实际位置（价目表与预算的部署级覆盖）。
+
+        显式配了 `budgets_file` 就用它；没配时落在配置文件同目录——和 models.yaml
+        一样「跟着配置走」，这样设置页写价与 meter 读价认的是同一个文件。
+        连配置文件位置都不知道（例如纯默认配置）时返回 None：宁可不写，也不要
+        猜一个写进去却没人读的路径。
+        """
+        if self.budgets_file is not None:
+            return Path(self.budgets_file).expanduser()
+        if self.source_path is not None:
+            return Path(self.source_path).expanduser().parent / "budgets.yaml"
+        return None
+
     def root_path(self, value: str | Path) -> Path:
         return self._under(self.root, value)
 

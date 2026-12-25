@@ -77,6 +77,10 @@ class Usage(BaseModel):
     reasoning_tokens: int = 0
     cached_tokens: int = 0
     cache_write_tokens: int = 0
+    #: 缓存写入里 TTL = 5min 的那部分；厂商不分档时留 0（全部按 `cache_write_tokens` 计）。
+    cache_write_5m_tokens: int = 0
+    #: 缓存写入里 TTL = 1h 的那部分（Kimi / Anthropic 会分开回报，价格是 5min 档的近两倍）。
+    cache_write_1h_tokens: int = 0
     source: Literal["provider", "estimated"] = "provider"
     cost_usd: float | None = None
     #: `cost_usd` 的币种（meter 的 pricing.currency）；缺省按 USD 解释。
