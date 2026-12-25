@@ -249,3 +249,46 @@ async def test_sse_carries_question_payload(client):
     assert human[0]["meta"]["question"] == "用哪个方案？"
     assert human[0]["meta"]["options"] == ["A", "B"]
     assert human[0]["meta"]["input_id"]
+
+
+async def test_new_message_cancels_pending_question(client):
+    """用户没答就问下一句：提问收口成 HUMAN_INPUT_CANCELLED，记录置 expired。
+
+    线上案例：提问发出 2 秒后被新轮次顶掉，但提问记录仍是 pending，14 分钟后用户
+    还能回答它，并触发一次对已收口调用的恢复。
+    """
+    http, harness = client
+    llm = harness.fake_llm
+    llm.scripts = [ask_user_script("q1"), text_script("好。")]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    await http.post(
+        "/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS}
+    )
+
+    runtime = harness.kernel.capabilities.require("tool_runtime")
+    pending = runtime.list_human_inputs(session_id=session["id"], status="pending")
+    assert len(pending) == 1
+    input_id = pending[0].input_id
+
+    # 用户没管这条提问，直接发了下一句：悬空的调用必须被收口，否则历史不合法。
+    await http.post(
+        "/api/v1/chat/stream", json={"session_id": session["id"], "items": USER_ITEMS}
+    )
+
+    closed = [
+        item
+        for item in llm.requests[-1].items
+        if item.type == "function_call_output" and item.call_id == "q1"
+    ]
+    assert len(closed) == 1
+    assert closed[0].vendor["error"]["code"] == "HUMAN_INPUT_CANCELLED"
+
+    records = runtime.list_human_inputs(session_id=session["id"])
+    assert [record.status for record in records] == ["expired"]
+    assert runtime.list_human_inputs(session_id=session["id"], status="pending") == []
+
+    late = await http.post(
+        f"/api/v1/sessions/{session['id']}/human-inputs/{input_id}/answer",
+        json={"answer": "A"},
+    )
+    assert late.status_code == 409, "已经取消的提问不能再答"

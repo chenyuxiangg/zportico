@@ -22,6 +22,7 @@ from portico_api_v1_log import (
     DERIVE_VERSION,
     DERIVED_MESSAGES,
     SessionLog,
+    SessionLogError,
     _derive,
 )
 
@@ -1683,21 +1684,29 @@ class SessionStore:
             stream_seq = int(row[0])
             if seq is None:
                 seq = -stream_seq
-            self._conn.execute(
-                "INSERT INTO session_events"
-                " (id, session_id, turn_id, seq, stream_seq, type, payload_json, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    ident,
-                    session_id,
-                    turn_id,
-                    seq,
-                    stream_seq,
-                    type,
-                    json.dumps(payload, ensure_ascii=False, default=str),
-                    now,
-                ),
-            )
+            try:
+                self._conn.execute(
+                    "INSERT INTO session_events"
+                    " (id, session_id, turn_id, seq, stream_seq, type, payload_json, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        ident,
+                        session_id,
+                        turn_id,
+                        seq,
+                        stream_seq,
+                        type,
+                        json.dumps(payload, ensure_ascii=False, default=str),
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                # 典型原因：复用同一个 turn_id 从 seq 1 重新生成（rpcId 重放 /
+                # 显式 generation_id）。给一条能直接定位的错，而不是裸 IntegrityError。
+                raise SessionLogError(
+                    f"事件序号冲突（session={session_id} turn={turn_id} seq={seq}）："
+                    "同一轮不能用重复的 seq 重新生成；重放请分配新的 generation_id。"
+                ) from exc
         self._notify(session_id)
         return {
             "id": ident,

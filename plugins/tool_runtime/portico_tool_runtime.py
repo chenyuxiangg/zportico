@@ -763,6 +763,11 @@ class ToolRuntime:
             record = store.get_by_call(call_id)
             if record is not None:
                 if record.status != "answered":
+                    if record.status == "expired":
+                        raise Conflict(
+                            f"提问 {record.input_id} 已经被新的消息顶掉（已取消），"
+                            "不能再恢复；需要的话重新问一次。"
+                        )
                     raise InvalidRequest(f"提问 {record.input_id} 还没有回答")
                 return
         self.decide_approval(call_id, session_id=session_id, decision=decision)  # type: ignore[arg-type]
@@ -1048,14 +1053,33 @@ class ToolRuntime:
         return decided  # type: ignore[return-value]
 
     def close_approval(self, call_id: str, *, session_id: str) -> None:
-        """悬空的调用被收口（用户没管就发了新消息）时，把记录标成过期。"""
+        """悬空的调用被收口（用户没管就发了新消息）时，把背后的等待标成过期。
+
+        同一条 `call_id` 背后可能是审批，也可能是提问（`ask_user`），两条通道的
+        记录分表存：只关审批那一半，界面上会继续挂着一条早就作废的提问，用户还能
+        答它、并触发一次对已收口调用的恢复。
+        """
         approval = self._store.get(call_id)
-        if approval is None or approval.session_id != session_id:
-            return
-        if approval.status == "pending":
+        if (
+            approval is not None
+            and approval.session_id == session_id
+            and approval.status == "pending"
+        ):
             expired = self._store.set_status(call_id, status="expired", decision=None)
             # 过期也是「这次审批有结论了」：记 decided，与 asked 成对（判据 9）。
             self._announce("decided", expired)
+        store = self._human_store
+        if store is None:
+            return
+        record = store.get_by_call(call_id)
+        if (
+            record is not None
+            and record.session_id == session_id
+            and record.status == "pending"
+        ):
+            closed = store.set_status(record.input_id, status="expired", answer=None)
+            # 提问也补 decided，与 asked 成对（判据 9 对两条通道都成立）。
+            self._announce_human_input("decided", closed)
 
 
 # ---------- 插件 ----------
