@@ -815,13 +815,18 @@ class SessionStore:
         之前的轮次列表由前端从「已加载的消息」里推出来：一旦只加载了最新一页，
         更早的轮次就不存在，既无法跳转、编号也会从 1 重新开始。这里直接从库里
         按 turn_id 聚合，index 是全会话的 1-based 序号。
+
+        合成轮次 `STATE_TURN`（`state`）不算：它装的是不属于任何一轮的旁路
+        消息（比如等确认等到超时的工具输出），对话里根本不渲染。把它算进编号
+        会让它之后每一轮的「第 N 轮」都跳号，也让它占掉用量页的一行。
         """
         groups = self._conn.execute(
             "SELECT turn_id, MIN(seq) AS first_seq, MAX(seq) AS last_seq,"
             " COUNT(*) AS message_count, MIN(created_at) AS created_at"
             " FROM messages WHERE session_id = ? AND turn_id IS NOT NULL AND turn_id != ''"
+            "   AND turn_id != ?"
             " GROUP BY turn_id ORDER BY first_seq ASC LIMIT ?",
-            (session_id, limit),
+            (session_id, STATE_TURN, limit),
         ).fetchall()
         if not groups:
             return []
@@ -1454,8 +1459,20 @@ class SessionStore:
             for row in rows
         ]
 
+    _USAGE_TOKEN_KEYS = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens")
+
     def usage_by_turn(self, session_id: str) -> list[dict[str, Any]]:
-        """按 turn 聚合用量（M4-c）：一条助手消息带的是这一轮的总用量。
+        """按 turn 聚合用量（M4-c）。
+
+        数据源是**轨迹事件**，不是消息上的 `usage_json`：
+
+        * `step.end` 每一圈一条，带着这一圈的 usage；
+        * `turn.end` 一条，带着这一轮各圈累加后的合计（`pipeline._merge_usage`）。
+
+        以前只扫「带 usage_json 的消息」，于是没有正文消息的轮次会整体消失：一轮
+        在 `ask_user` 上挂起（`finish_reason=tool_calls`）时，最后落库的是几只
+        `function_call` 条目，它们不带 usage，这一轮在用量页上就少了一行——而对话
+        界面照样数它（线上真实案例：「费用计算」会话 4 轮只显示 3 轮）。
 
         两个口子必须分开算，别混：
 
@@ -1466,18 +1483,47 @@ class SessionStore:
           这一刻真实压在上下文窗口里的量。界面上的「最近一轮上下文 N%」必须用
           它，用求和值会算出 300%、1200% 这种假数字（线上真实案例）。
         """
-        rows = self._conn.execute(
-            "SELECT turn_id, usage_json, created_at FROM messages"
-            " WHERE session_id = ? AND usage_json IS NOT NULL AND turn_id IS NOT NULL"
-            " ORDER BY seq ASC",
+        # 回溯作废的轮次事件还在日志里（供审计），但已经不是会话的一部分。
+        rewound: set[str] = set()
+        for row in self._conn.execute(
+            "SELECT payload_json FROM session_events"
+            " WHERE session_id = ? AND type = 'turn.rewound'",
             (session_id,),
-        ).fetchall()
+        ).fetchall():
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            if isinstance(payload, dict) and payload.get("turn_id"):
+                rewound.add(str(payload["turn_id"]))
+
+        # 界面上的轮次是**按消息**数出来的（`list_turns` 与前端同一口径）。有的
+        # 轮次只有轨迹、一条消息都没落（上游卡死、进程半路挂掉），对话里根本
+        # 看不到它；用量页若把它算进去，就会多出一行谁也认不出的「Turn N」。
+        # 反过来，两边都必须有：轮数以这份消息口径为准，顺序也按它排。
+        message_turns: dict[str, dict[str, Any]] = {
+            str(row["turn_id"]): {
+                "seq": int(row["first_seq"]),
+                "created_at": str(row["created_at"] or ""),
+            }
+            for row in self._conn.execute(
+                "SELECT turn_id, MIN(seq) AS first_seq, MIN(created_at) AS created_at"
+                " FROM messages WHERE session_id = ? AND turn_id IS NOT NULL"
+                "   AND turn_id != '' AND turn_id != ?"
+                " GROUP BY turn_id",
+                (session_id, STATE_TURN),
+            ).fetchall()
+        }
+
         turns: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            turn_id = str(row["turn_id"])
-            bucket = turns.setdefault(
-                turn_id,
-                {
+        summed: dict[str, dict[str, Any]] = {}
+        closed: set[str] = set()
+        event_turns: set[str] = set()
+
+        def bucket(turn_id: str, created_at: str) -> dict[str, Any]:
+            entry = turns.get(turn_id)
+            if entry is None:
+                entry = {
                     "turn_id": turn_id,
                     "input_tokens": 0,
                     "output_tokens": 0,
@@ -1490,59 +1536,125 @@ class SessionStore:
                     # 这一轮里没配价的调用数（>0 表示费用不完整）
                     "unpriced_requests": 0,
                     "steps": 0,
-                    "created_at": row["created_at"],
-                },
+                    "created_at": created_at,
+                }
+                turns[turn_id] = entry
+            return entry
+
+        for row in self._conn.execute(
+            "SELECT turn_id, type, payload_json, created_at FROM session_events"
+            " WHERE session_id = ? AND type IN ('step.end', 'turn.end')"
+            " ORDER BY created_at ASC, seq ASC",
+            (session_id,),
+        ).fetchall():
+            turn_id = str(row["turn_id"] or "")
+            if not turn_id or turn_id == STATE_TURN or turn_id in rewound:
+                continue
+            try:
+                payload = json.loads(row["payload_json"] or "{}")
+            except json.JSONDecodeError:
+                continue
+            usage = payload.get("usage") if isinstance(payload, dict) else None
+            if not isinstance(usage, dict):
+                usage = {}
+            entry = bucket(turn_id, row["created_at"])
+            event_turns.add(turn_id)
+            if row["type"] == "turn.end":
+                # 轮末合计是权威值：各圈相加的结果，且带着 meter 算好的费用。
+                # 上下文占用不跟着改：它是「最后一次调用」，由 step.end 覆盖写入。
+                closed.add(turn_id)
+                for key in self._USAGE_TOKEN_KEYS:
+                    entry[key] = int(usage.get(key) or 0)
+                if entry["context_input_tokens"] is None:
+                    entry["context_input_tokens"] = int(usage.get("input_tokens") or 0) or None
+                self._apply_usage_cost(entry, usage)
+                continue
+            # step.end：先按圈累加，作为没有 turn.end（老数据/进程半路挂掉）时的兜底。
+            entry["steps"] = int(entry["steps"]) + 1
+            total = summed.setdefault(
+                turn_id,
+                {"tokens": dict.fromkeys(self._USAGE_TOKEN_KEYS, 0), "cost_usd": None,
+                 "unpriced_requests": 0},
             )
+            for key in self._USAGE_TOKEN_KEYS:
+                total["tokens"][key] += int(usage.get(key) or 0)
+            if usage.get("cost_usd") is None:
+                total["unpriced_requests"] += 1
+            else:
+                total["cost_usd"] = float(total["cost_usd"] or 0.0) + float(usage["cost_usd"])
+            # 上下文占用取最后一次上游调用的 prompt token：按时间升序覆盖，
+            # 最后留下的就是「这一刻压进窗口的量」。
+            value = int(usage.get("input_tokens") or 0)
+            if value > 0:
+                entry["context_input_tokens"] = value
+
+        for turn_id, total in summed.items():
+            entry = turns[turn_id]
+            step_tokens = sum(int(total["tokens"][key]) for key in self._USAGE_TOKEN_KEYS)
+            if turn_id in closed and sum(
+                int(entry[key]) for key in self._USAGE_TOKEN_KEYS
+            ) > 0:
+                # 有轮末合计且确实记到了量：以它为准（同一份数据，不重复相加）。
+                # 逐圈没价目但轮末合计有价（meter 在 turn.end 才结账）时不算残缺，
+                # 只有整轮都没价才把「有几圈没算钱」带出来。
+                if entry["cost_usd"] is None and int(total["unpriced_requests"]) > 0:
+                    entry["unpriced_requests"] = int(total["unpriced_requests"])
+                continue
+            # 轮末合计缺失（进程半路挂掉）或全零（失败轮没等到 usage）：退回按圈累加。
+            if step_tokens <= 0:
+                continue
+            for key in self._USAGE_TOKEN_KEYS:
+                entry[key] = int(total["tokens"][key])
+            entry["cost_usd"] = total["cost_usd"]
+            entry["unpriced_requests"] = total["unpriced_requests"]
+        # 没有任何轨迹事件的轮次（老会话、或只落了消息的历史数据）：退回消息上的
+        # usage_json。只在**这一轮完全没有事件**时用，避免和事件相加算成双份。
+        for row in self._conn.execute(
+            "SELECT turn_id, usage_json, created_at FROM messages"
+            " WHERE session_id = ? AND usage_json IS NOT NULL AND turn_id IS NOT NULL"
+            "   AND turn_id != '' AND turn_id != ? ORDER BY seq ASC",
+            (session_id, STATE_TURN),
+        ).fetchall():
+            turn_id = str(row["turn_id"])
+            if turn_id in event_turns or turn_id in rewound:
+                continue
             try:
                 usage = json.loads(row["usage_json"] or "{}")
             except json.JSONDecodeError:
                 usage = {}
-            for key in ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens"):
-                bucket[key] += int(usage.get(key) or 0)
-            cost = usage.get("cost_usd")
-            if cost is None:
-                # 没配价的调用单独计数：这一轮的钱算不准，界面要能说出来。
-                bucket["unpriced_requests"] = int(bucket.get("unpriced_requests") or 0) + 1
-            else:
-                bucket["cost_usd"] = float(bucket["cost_usd"] or 0.0) + float(cost)
-        if turns:
-            step_rows = self._conn.execute(
-                "SELECT turn_id, COUNT(*) AS steps FROM session_events"
-                " WHERE session_id = ? AND type = 'step.end' GROUP BY turn_id",
-                (session_id,),
-            ).fetchall()
-            for row in step_rows:
-                bucket = turns.get(str(row["turn_id"]))
-                if bucket is not None:
-                    bucket["steps"] = int(row["steps"])
-            # 上下文占用取最后一次上游调用的 prompt token：step.end 带着每一轮的
-            # usage，按 seq 升序覆盖，最后留下的就是「这一刻压进窗口的量」。
-            for row in self._conn.execute(
-                "SELECT turn_id, payload_json FROM session_events"
-                " WHERE session_id = ? AND type = 'step.end' ORDER BY seq ASC",
-                (session_id,),
-            ).fetchall():
-                bucket = turns.get(str(row["turn_id"]))
-                if bucket is None:
-                    continue
-                try:
-                    payload = json.loads(row["payload_json"] or "{}")
-                except json.JSONDecodeError:
-                    continue
-                usage = payload.get("usage") if isinstance(payload, dict) else None
-                if not isinstance(usage, dict):
-                    continue
-                value = int(usage.get("input_tokens") or 0)
-                if value > 0:
-                    bucket["context_input_tokens"] = value
-            for bucket in turns.values():
-                # 兜底：只有一次上游调用（或轨迹丢了）时，合计值就等于上下文占用。
-                # 多轮且没有 step 数据的会话算不出真实占用——留空，界面据此不显示
-                # 百分比，而不是拿求和值编一个 300%。
-                if bucket["context_input_tokens"] is None and int(bucket["steps"]) <= 1:
-                    bucket["context_input_tokens"] = int(bucket["input_tokens"]) or None
-        # 按轮次出现顺序（created_at 升序）
-        return sorted(turns.values(), key=lambda item: item["created_at"])
+            entry = bucket(turn_id, row["created_at"])
+            for key in self._USAGE_TOKEN_KEYS:
+                entry[key] += int(usage.get(key) or 0)
+            self._apply_usage_cost(entry, usage)
+
+        # 消息里有、轨迹里一行都没有的轮次（生成还没跑起来进程就没了、老数据）：
+        # 补一行全零，让用量页的「Turn N」与对话里的「第 N 轮」始终一一对应。
+        # 没有数据不等于没有这一轮；缺行会让用户以为少了一轮。
+        for turn_id, meta in message_turns.items():
+            bucket(turn_id, meta["created_at"])
+
+        for entry in turns.values():
+            # 兜底：只有一次上游调用（或轨迹丢了）时，合计值就等于上下文占用。
+            # 多轮且没有 step 数据的会话算不出真实占用——留空，界面据此不显示
+            # 百分比，而不是拿求和值编一个 300%。
+            if entry["context_input_tokens"] is None and int(entry["steps"]) <= 1:
+                entry["context_input_tokens"] = int(entry["input_tokens"]) or None
+        # 轮次顺序直接跟对话一致（`list_turns` 按首条消息的 seq 排）。以前按
+        # 事件 created_at 排，轨迹与消息的落库时刻会差几毫秒，长会话里偶发错位。
+        ordered = sorted(
+            (entry for entry in turns.values() if entry["turn_id"] in message_turns),
+            key=lambda item: message_turns[item["turn_id"]]["seq"],
+        )
+        return ordered
+
+    @staticmethod
+    def _apply_usage_cost(entry: dict[str, Any], usage: dict[str, Any]) -> None:
+        """把一次 usage 的费用并进桶：没价目的单独计数，别当成免费。"""
+        cost = usage.get("cost_usd")
+        if cost is None:
+            entry["unpriced_requests"] = int(entry.get("unpriced_requests") or 0) + 1
+        else:
+            entry["cost_usd"] = float(entry["cost_usd"] or 0.0) + float(cost)
 
     # ---------- 事件流 ----------
 

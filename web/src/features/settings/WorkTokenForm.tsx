@@ -18,6 +18,8 @@ const INPUT =
   'h-8 w-full rounded-[length:var(--radius-control)] border border-line-strong bg-surface px-2 text-13 text-ink placeholder:text-ink-3 focus:outline-none'
 const MONO = `${INPUT} font-mono`
 const CHIP = 'rounded-full border px-3 py-1 text-13'
+/** 工具名是标识符：不许在词中间折行（`job_output` 拆成两行很难读）。 */
+const TOOL_CHIP = `${CHIP} whitespace-nowrap`
 const SECTION = 'flex flex-col gap-3 rounded-[var(--radius-card)] border border-line bg-surface p-4'
 const LEGEND = 'text-15 font-semibold text-ink'
 const HINT = 'text-13 text-ink-3'
@@ -58,7 +60,7 @@ function ToolGroupChips({
               aria-pressed={on}
               disabled={disabled || locked}
               title={locked ? '该工具不受令牌限制，始终可用' : undefined}
-              className={`${CHIP} font-mono ${
+              className={`${TOOL_CHIP} font-mono ${
                 on
                   ? 'border-accent bg-accent-soft text-ink'
                   : 'border-line text-ink-2 hover:bg-surface-2'
@@ -377,7 +379,7 @@ export function WorkTokenFormBody({
                   key={item.name}
                   type="button"
                   aria-pressed={used}
-                  className={`${CHIP} flex items-center gap-1.5 ${
+                  className={`${CHIP} flex max-w-full items-center gap-1.5 ${
                     used
                       ? 'border-accent bg-accent-soft text-ink'
                       : 'border-line text-ink-2 hover:bg-surface-2'
@@ -391,7 +393,7 @@ export function WorkTokenFormBody({
                     })
                   }
                 >
-                  <span className="font-mono">{item.name}</span>
+                  <span className="min-w-0 font-mono [overflow-wrap:anywhere]">{item.name}</span>
                   <span className={item.configured ? 'text-ok' : 'text-warn'}>
                     {item.configured ? '✓' : '未填值'}
                   </span>

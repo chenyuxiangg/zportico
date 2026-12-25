@@ -53,29 +53,40 @@ export function TaskTreePanel({ items }: { items: TodoItem[] }) {
   const roots = buildTaskTree(items)
   const progress = taskProgress(items)
   return (
-    <div role="status" className="border-b border-line bg-surface-2 px-4 py-1.5 text-11.5 text-ink-3">
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        className="flex w-full items-center gap-2 text-left"
-      >
-        <span className="shrink-0 font-medium text-ink-2">任务</span>
-        <span className="shrink-0">
-          {progress.completed}/{progress.total}
-        </span>
-        <span className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-line">
-          <span className="block h-full rounded-full bg-accent" style={{ width: `${progress.percent}%` }} />
-        </span>
-        <span className="shrink-0">{progress.percent}%</span>
-        {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-      </button>
-      {open ? (
-        <ul className="mt-1 max-h-48 overflow-y-auto">
-          {roots.map((node) => (
-            <TaskRow key={node.id} node={node} depth={0} />
-          ))}
-        </ul>
-      ) : null}
+    <div role="status" className="border-b border-line bg-surface-2 text-11.5 text-ink-3">
+      {/* 分隔条本身通栏（它是输入区的上边界），但内容要和输入框同宽居中：
+          任务框比输入框宽出一大截会显得很突兀（尤其在宽屏上）。
+          `px-3 md:px-4` + `max-w-3xl` 与 Composer 的外层包装一字不差，
+          两边的左右边缘正好对齐。 */}
+      <div className="px-3 md:px-4">
+        <div className="mx-auto w-full max-w-3xl py-1.5">
+          <button
+            type="button"
+            onClick={() => setOpen((value) => !value)}
+            className="flex w-full items-center gap-2 text-left"
+          >
+            <span className="shrink-0 font-medium text-ink-2">任务</span>
+            <span className="shrink-0">
+              {progress.completed}/{progress.total}
+            </span>
+            <span className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-line">
+              <span
+                className="block h-full rounded-full bg-accent"
+                style={{ width: `${progress.percent}%` }}
+              />
+            </span>
+            <span className="shrink-0">{progress.percent}%</span>
+            {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          </button>
+          {open ? (
+            <ul className="mt-1 max-h-48 overflow-y-auto">
+              {roots.map((node) => (
+                <TaskRow key={node.id} node={node} depth={0} />
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      </div>
     </div>
   )
 }
