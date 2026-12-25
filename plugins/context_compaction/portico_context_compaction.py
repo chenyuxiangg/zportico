@@ -23,10 +23,20 @@ from portico.kernel.compaction import (
     CompactionPolicy,
     CompactionResult,
     CompactionTrigger,
-    dropped_records,
+    dropped_records_for,
+    estimate_item_tokens,
     estimate_request_tokens,
-    select_keep_slice,
+    select_keep_set,
     truncate_oversized_items,
+)
+from portico.kernel.heat import (
+    HeatConfig,
+    build_handles,
+    build_ledger,
+    compute_heat,
+    dedup_repeated_reads,
+    pin_indexes,
+    render_handles,
 )
 from portico.kernel.types import CanonicalRequest, ContentPart, Deployment, Item
 from portico.sdk import PluginBase, UsageRecord
@@ -81,6 +91,16 @@ SUMMARY_PREAMBLE = (
 FALLBACK_CONTEXT_WINDOW = 128000
 
 
+class LedgerConfig(BaseModel):
+    """决策账本：压缩后仍然常驻的那条「任务 / 计划 / 已改文件 / 下一步」。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    #: 账本上限（字符）。太长会自己变成需要被压的东西。
+    max_chars: int = Field(default=900, gt=0)
+
+
 class Config(BaseModel):
     """插件配置（`~/.portico/portico.yaml` 的 `plugins.context.compaction.config`）。"""
 
@@ -114,6 +134,15 @@ class Config(BaseModel):
     summarize: bool = True
     #: 摘要输出上限（token）；0 表示用适配器默认。
     summary_max_tokens: int = 4096
+    #: 热度分层（HLCC）：让「下一步要改的原文」在压缩时逐字留下。
+    heat: HeatConfig = Field(default_factory=HeatConfig)
+    #: 决策账本：任务/计划/已改文件/下一步，压缩后仍常驻一条。
+    ledger: LedgerConfig = Field(default_factory=LedgerConfig)
+    #: 摘要请求复用会话热前缀：system 头、工具声明与 items 前缀逐字照发，
+    #: 厂商的提示缓存只有尾部压缩指令不命中（对齐 DSH compaction-basic）。
+    summary_replay_prefix: bool = True
+    #: 回放工具声明。关掉它会丢掉缓存命中，但能规避「带 tools 却不执行」的模型。
+    summary_replay_tools: bool = True
 
     @model_validator(mode="after")
     def _check_ratios(self) -> Config:
@@ -256,24 +285,33 @@ class ContextCompactor:
         req: CanonicalRequest,
         old_items: list[Item],
         deployment: Deployment | None,
+        *,
+        replay_prefix: bool | None = None,
     ) -> str | None:
         if not self._cfg.summarize or not old_items:
             return None
         provider = self._provider_for(deployment)
         if provider is None:
             return None
+        replay = self._cfg.summary_replay_prefix if replay_prefix is None else replay_prefix
         instruction = Item(
             type="message",
             role="user",
             content=[ContentPart(type="text", text=SUMMARY_INSTRUCTION)],
         )
+        # 热前缀复用：system 头与工具声明逐字照发，摘要调用就成了会话的真前缀，
+        # 厂商缓存只在尾部这条指令处失效。冷前缀（回放关闭/失败重试）才走
+        # `_summary_blocks()` 摘掉宣传工具的块——那条路会整段重建缓存。
+        tools = list(req.tools) if (replay and self._cfg.summary_replay_tools) else []
+        blocks = list(req.system_blocks) if replay else self._summary_blocks(req.system_blocks)
         summary_req = req.model_copy(
             update={
                 "items": [*old_items, instruction],
-                "tools": [],
-                # 摘要这一轮不要工具：请求里 tools=[]，提示词里宣传工具的块必须一起去掉
-                # （同源不变量）。留着会让模型以为自己能调工具，转而吐文本标记。
-                "system_blocks": self._summary_blocks(req.system_blocks),
+                "tools": tools,
+                # 冷前缀时摘要这一轮不要工具：请求里 tools=[]，提示词里宣传工具的块
+                # 必须一起去掉（同源不变量）。热前缀时 tools 原样回放，靠 SUMMARY_INSTRUCTION
+                # 里「不要调用任何工具」的硬规则约束；真吐了工具调用会因取不到正文而回落。
+                "system_blocks": blocks,
                 "stream": False,
                 "params": req.params.model_copy(
                     update={"max_output_tokens": self._cfg.summary_max_tokens}
@@ -284,6 +322,12 @@ class ContextCompactor:
         try:
             response = await provider.complete(summary_req)
         except Exception as exc:  # noqa: BLE001 - 摘要失败不阻断主请求
+            if replay:
+                # 有的路由不接受「带 tools 的纯文本调用」；退回冷前缀再试一次。
+                LOGGER.info("摘要请求带热前缀失败（%s），退回冷前缀重试一次", exc)
+                return await self._summarize(
+                    req, old_items, deployment, replay_prefix=False
+                )
             LOGGER.warning("生成压缩摘要失败，回退裁剪：%s", exc)
             return None
         await self._record_summary_usage(req, deployment, response)
@@ -421,10 +465,19 @@ class ContextCompactor:
             )
 
         items = req.items
+        # HLCC：热度要在修剪之前算，下标才和 `items` 对齐；修剪本身也热区豁免。
+        heat_cfg = self._cfg.heat
+        entries = compute_heat(items, heat_cfg) if heat_cfg.enabled else {}
+        heat_map = {index: entry.heat for index, entry in entries.items()}
         pruned = []
         pruner = self._ctx.capabilities.get("tool_result_pruner") if self._ctx is not None else None
         if pruner is not None:
-            pruned_items, pruned = pruner.prune(items)
+            hot_threshold = heat_cfg.pin_threshold if heat_cfg.enabled else 0.0
+            try:
+                pruned_items, pruned = pruner.prune(items, heat=heat_map, hot_threshold=hot_threshold)
+            except TypeError:
+                # 旧版修剪器不认 heat：退回原接口，热区保护由选择阶段兜。
+                pruned_items, pruned = pruner.prune(items)
         else:
             pruned_items = items
         if pruned:
@@ -468,14 +521,23 @@ class ContextCompactor:
                 trigger=trigger,
             )
 
-        start, kept_tokens = select_keep_slice(
+        # ---- HLCC：近端窗口 + 钉住集 ----
+        pin_budget = max(1, int(window * heat_cfg.pin_budget_ratio)) if heat_cfg.enabled else 0
+        if calibration > 1.0:
+            pin_budget = max(1, int(pin_budget / calibration))
+        pins = (
+            pin_indexes(items, entries, heat_cfg, token_budget=pin_budget)
+            if heat_cfg.enabled
+            else set()
+        )
+        kept, kept_tokens = select_keep_set(
             items,
             budget=budget,
             keep_recent_items=keep_recent,
             min_kept_items=min_kept,
+            pins=pins,
+            pin_budget=pin_budget,
         )
-        kept_items = items[start:] if start > 0 else list(items)
-        dropped = [*pruned, *(dropped_records(items, start) if start > 0 else [])]
 
         # 任务锚点：压缩从最旧开始裁，而用户的任务描述通常就是最旧的一条。
         # 丢掉它会让后续工具循环失去目标（线上第二轮曾因此只看到工具记录）。
@@ -485,65 +547,132 @@ class ContextCompactor:
             for index, item in enumerate(items)
             if item.type == "message" and item.role == "user" and item.text().strip()
         ]
-        anchor_indexes = []
+        anchor_indexes: list[int] = []
         if user_indexes:
             anchor_indexes.append(user_indexes[0])
             if user_indexes[-1] != user_indexes[0]:
                 anchor_indexes.append(user_indexes[-1])
-        anchor_indexes = [index for index in anchor_indexes if index < start]
+        anchor_indexes = [index for index in anchor_indexes if index not in kept]
         if anchor_indexes:
-            anchor_set = set(anchor_indexes)
-            # 如果被裁的全是用户锚点，重新加回去等于没有压缩；
-            # 这种极端情况（例如连续多条纯用户消息）优先保证请求真的缩小。
-            non_anchor_dropped = [
-                record for record in dropped if record.get("index") not in anchor_set
-            ]
+            # 如果被裁的全是用户锚点，加回去等于没有压缩；这种极端情况
+            # （例如连续多条纯用户消息）优先保证请求真的缩小。
+            non_anchor_dropped = [index for index in range(len(items)) if index not in kept and index not in anchor_indexes]
             if non_anchor_dropped:
-                anchors = [items[index] for index in anchor_indexes]
-                kept_items = [*anchors, *kept_items]
-                dropped = non_anchor_dropped
+                kept |= set(anchor_indexes)
 
-        # DSH 式：用模型把旧跨度压成结构化 checkpoint，替换成一条 user 消息。
-        # 摘要失败/无效时继续走下面的裁剪兜底。
-        if start > 0 and self._cfg.summarize:
-            summary = await self._summarize(req, items[:start], deployment)
-            if summary is not None:
-                checkpoint = Item(
-                    type="message",
-                    role="user",
-                    content=[
-                        ContentPart(
-                            type="text",
-                            text=(
-                                f"{SUMMARY_PREAMBLE}\n\n"
-                                f"<compacted-summary>\n{summary}\n</compacted-summary>"
-                            ),
-                        )
-                    ],
+        dropped_indexes = [index for index in range(len(items)) if index not in kept]
+        dropped = [*pruned, *dropped_records_for(items, kept)]
+
+        # L0：同一文件、被前文完整覆盖且内容一致的重复读，折叠成引用行。
+        dedup_records: list[dict[str, Any]] = []
+        if heat_cfg.enabled and heat_cfg.dedup_repeated_reads and kept:
+            deduped_items, dedup_records = dedup_repeated_reads(items, kept)
+        else:
+            deduped_items = items
+        if dedup_records:
+            dropped.extend(dedup_records)
+
+        kept_items = [deduped_items[index] for index in sorted(kept)]
+
+        # ---- L2 句柄 + L3 账本 + L4 摘要 ----
+        # 摘要是最后一步：先给被淘汰的素材留句柄，再生成/刷新决策账本，
+        # 最后才把「冷历史」交给模型摘要。热区与账本不进摘要，所以压完仍可编辑。
+        handles = (
+            build_handles(items, dropped_indexes, entries, heat_cfg)
+            if heat_cfg.enabled and dropped_indexes
+            else []
+        )
+        ledger = ""
+        if self._cfg.ledger.enabled:
+            changed = [
+                entry.target.path
+                for entry in entries.values()
+                if entry.target is not None
+                and ("edit" in entry.signals or "write" in entry.signals)
+            ]
+            ledger = build_ledger(
+                items, max_chars=self._cfg.ledger.max_chars, changed_paths=changed
+            )
+
+        summary = None
+        summary_items = 0
+        if dropped_indexes and self._cfg.summarize:
+            # 送「从会话开头到最后一个被裁条目」的连续前缀，而不是只送被裁条目：
+            # 前者与上一轮主请求的前缀逐字一致，厂商的提示缓存只有尾部指令不命中。
+            # 钉住/锚点条目也会出现在里面（多花一点缓存输入），换来的是整段前缀命中；
+            # 摘要覆盖的是超集，钉住的原文照样逐字留在新上下文里。
+            summary_items = max(dropped_indexes) + 1
+            summary = await self._summarize(req, items[:summary_items], deployment)
+
+        parts: list[str] = []
+        if summary:
+            parts.append(f"<compacted-summary>\n{summary}\n</compacted-summary>")
+        if ledger:
+            parts.append(f"<decision-ledger>\n{ledger}\n</decision-ledger>")
+        handles_text = render_handles(handles)
+        if handles_text:
+            parts.append(handles_text)
+
+        if parts and dropped_indexes:
+            checkpoint = Item(
+                type="message",
+                role="user",
+                content=[
+                    ContentPart(
+                        type="text",
+                        text=f"{SUMMARY_PREAMBLE}\n\n" + "\n\n".join(parts),
+                    )
+                ],
+            )
+            summarized_items = [checkpoint, *kept_items]
+            summarized_req = req.model_copy(update={"items": summarized_items})
+            after = estimate_request_tokens(summarized_req)
+            if calibration > 1.0:
+                after = int(after * calibration)
+            # 摘要成功时 checkpoint 一定更小；摘要失败只剩账本/句柄时，
+            # 只有不把请求顶出预算才值得插——否则交给下面的截断兜底。
+            if after < before and (summary is not None or after <= budget):
+                pin_tokens = sum(
+                    estimate_item_tokens(items[index]) for index in sorted(pins)
                 )
-                summarized_items = [checkpoint, *items[start:]]
-                summarized_req = req.model_copy(update={"items": summarized_items})
-                after = estimate_request_tokens(summarized_req)
-                if calibration > 1.0:
-                    after = int(after * calibration)
-                if after < before:
-                    LOGGER.info(
-                        "摘要压缩：裁掉 %d 条旧历史，%d → %d token",
-                        start,
-                        before,
-                        after,
-                    )
-                    return CompactionResult(
-                        request=summarized_req,
-                        dropped=dropped_records(items, start),
-                        kept_items=len(summarized_items),
-                        estimated_tokens_before=before,
-                        estimated_tokens_after=after,
-                        context_window=window,
-                        context_window_source=window_source,
-                        trigger=trigger,
-                        summary_text=summary,
-                    )
+                layers = {
+                    "pins": len(pins),
+                    "pin_tokens": pin_tokens,
+                    "handles": len(handles),
+                    "dedup": len(dedup_records),
+                    "dropped": len(dropped_indexes),
+                    "kept_items": len(summarized_items),
+                    "summarized": bool(summary),
+                    "summary_items": summary_items,
+                    "summary_replay": bool(summary and self._cfg.summary_replay_prefix),
+                    "ledger_chars": len(ledger),
+                    "budget": budget,
+                }
+                LOGGER.info(
+                    "压缩历史：触发 %s，裁掉 %d 条，钉住 %d 条、句柄 %d 条、去重 %d 条，"
+                    "%d → %d token（窗口 %d，来源 %s）",
+                    trigger,
+                    len(dropped_indexes),
+                    len(pins),
+                    len(handles),
+                    len(dedup_records),
+                    before,
+                    after,
+                    window,
+                    window_source,
+                )
+                return CompactionResult(
+                    request=summarized_req,
+                    dropped=dropped,
+                    kept_items=len(summarized_items),
+                    estimated_tokens_before=before,
+                    estimated_tokens_after=after,
+                    context_window=window,
+                    context_window_source=window_source,
+                    trigger=trigger,
+                    summary_text=summary,
+                    layers=layers,
+                )
 
         # 丢掉历史还是装不下（单条消息就比窗口还大）：截断过长消息的正文。
         # 用户消息是任务锚点：整条先不裁（留着它当兜底），真到了装不下的
@@ -555,7 +684,7 @@ class ContextCompactor:
                 for index, item in enumerate(kept_items)
                 if item.type == "message" and item.role == "user" and item.text().strip()
             }
-            if trigger == "pressure" and start > 0
+            if trigger == "pressure" and dropped_indexes
             else set()
         )
         kept_items, truncated = truncate_oversized_items(
@@ -604,6 +733,21 @@ class ContextCompactor:
             context_window=window,
             context_window_source=window_source,
             trigger=trigger,
+            # 摘要失败走了截断兜底，分层信息照样留痕：复盘时要能看出
+            # 「钉住了几条、句柄几条、去重几条」，而不是只看到一个 dropped 数。
+            layers={
+                "pins": len(pins),
+                "pin_tokens": sum(estimate_item_tokens(items[index]) for index in sorted(pins)),
+                "handles": len(handles),
+                "dedup": len(dedup_records),
+                "dropped": len(dropped_indexes),
+                "kept_items": len(kept_items),
+                "summarized": False,
+                "summary_items": summary_items,
+                "ledger_chars": len(ledger),
+                "budget": budget,
+                "fallback": "truncate",
+            },
         )
 
 

@@ -73,6 +73,9 @@ class CompactionResult:
     #: 窗口这个数字的来源：`caps` / `catalog` / `config` / `fallback`。
     #: `fallback` 表示是猜的——猜的窗口不拿它当裁内容的依据。
     context_window_source: str = ""
+    #: 分层留痕（HLCC）：每层省了多少、钉住/句柄各几条。
+    #: 为空表示这次压缩没走分层（或没压）。
+    layers: dict[str, Any] = field(default_factory=dict)
 
     @property
     def compacted(self) -> bool:
@@ -80,7 +83,7 @@ class CompactionResult:
 
     def summary(self) -> dict[str, Any]:
         """进事件流的留痕摘要。"""
-        return {
+        payload = {
             "trigger": self.trigger,
             "dropped_count": len(self.dropped),
             "kept_items": self.kept_items,
@@ -92,6 +95,9 @@ class CompactionResult:
             "summary_chars": len(self.summary_text or ""),
             "dropped": self.dropped,
         }
+        if self.layers:
+            payload["layers"] = self.layers
+        return payload
 
 
 # ---------- token 估算 ----------
@@ -243,6 +249,92 @@ def select_keep_slice(
         start = boundary
         total = sum(costs[start:])
     return start, total
+
+
+def pair_indexes(items: list[Item], index: int) -> set[int]:
+    """一条工具调用/结果在历史里的配对项：二者必须同进退。"""
+    item = items[index]
+    if item.type not in ("function_call", "function_call_output") or not item.call_id:
+        return {index}
+    partner: int | None = None
+    for at, other in enumerate(items):
+        if at == index or other.call_id != item.call_id:
+            continue
+        if other.type in ("function_call", "function_call_output"):
+            partner = at
+            break
+    return {index} if partner is None else {index, partner}
+
+
+def select_keep_set(
+    items: list[Item],
+    *,
+    budget: int,
+    keep_recent_items: int,
+    min_kept_items: int,
+    pins: set[int] | None = None,
+    pin_budget: int = 0,
+) -> tuple[set[int], int]:
+    """选出要保留的下标集合：近端窗口 + 钉住集。
+
+    与 `select_keep_slice()` 的区别是「保最近的」不再是唯一规则：热度够高的
+    旧条目（当前编辑目标、用户点名的文件）会被钉住，即使它在窗口之外。
+
+    预算怎么分：
+
+    1. 近端窗口先按 `budget` 正常切（保住「最近发生了什么」，不受钉住集影响）；
+    2. 钉住集**额外**占用 `pin_budget`（默认窗口的 25%），只补窗口外的条目；
+    3. 两边都做工具配对扩展，最后返回并集与总 token 估算。
+
+    总量上界是 `budget + pin_budget`（默认 0.6 + 0.25 = 窗口的 85%），刚好等于
+    插件里 `recompact_ratio` 的默认值：压一次之后允许涨到 85% 再压，不会每轮
+    都改写前缀。若把钉住集从近端预算里扣，尾巴会被挤短，反而丢掉「刚读过
+    的那几段」——那是模型下一步最可能用的东西。
+    """
+    pins = pins or set()
+    costs = [estimate_item_tokens(item) for item in items]
+
+    start, tail_tokens = select_keep_slice(
+        items,
+        budget=budget,
+        keep_recent_items=keep_recent_items,
+        min_kept_items=min_kept_items,
+    )
+    kept = set(range(start, len(items)))
+    pin_spent = 0
+    for index in sorted(pins):
+        if not 0 <= index < len(items) or index in kept:
+            continue
+        pair = {at for at in pair_indexes(items, index) if 0 <= at < len(items)}
+        extra = sum(costs[at] for at in pair if at not in kept)
+        if extra <= 0:
+            continue
+        if pin_budget > 0 and pin_spent + extra > pin_budget:
+            continue
+        kept |= pair
+        pin_spent += extra
+    return kept, tail_tokens + pin_spent
+
+
+def dropped_records_for(items: list[Item], kept: set[int]) -> list[dict[str, Any]]:
+    """按「保留集合」给被裁掉的条目留痕（`dropped_records` 的下标版）。"""
+    records: list[dict[str, Any]] = []
+    for index, item in enumerate(items):
+        if index in kept:
+            continue
+        records.append(
+            {
+                "action": "drop",
+                "index": index,
+                "type": item.type,
+                "role": item.role,
+                "name": item.name,
+                "call_id": item.call_id,
+                "chars": len(item.text()),
+                "estimated_tokens": estimate_item_tokens(item),
+            }
+        )
+    return records
 
 
 def dropped_records(items: list[Item], start: int) -> list[dict[str, Any]]:

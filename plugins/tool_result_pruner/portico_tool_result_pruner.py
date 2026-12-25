@@ -2,6 +2,9 @@
 
 对齐 DSH compaction-tool-result-pruner：只改文本内容，不调用模型，
 不拆散 function_call / function_call_output 配对。完整原文仍在 session log。
+
+比 DSH 多一步「热区豁免」：调用方传入每条结果的热度时，热度达到阈值的
+结果整段保留——压缩把「正在照着我改的那段代码」裁掉，比留着它贵得多。
 """
 from __future__ import annotations
 
@@ -25,11 +28,21 @@ class ToolResultPruner:
     def __init__(self, config: Config) -> None:
         self._cfg = config
 
-    def prune(self, items: list[Item]) -> tuple[list[Item], list[dict[str, Any]]]:
+    def prune(
+        self,
+        items: list[Item],
+        *,
+        heat: dict[int, float] | None = None,
+        hot_threshold: float = 0.0,
+    ) -> tuple[list[Item], list[dict[str, Any]]]:
+        """按预算修剪；`heat` 达到 `hot_threshold` 的结果不动。"""
         result = list(items)
         records: list[dict[str, Any]] = []
         for index, item in enumerate(items):
             if item.type != "function_call_output":
+                continue
+            if heat and hot_threshold > 0 and heat.get(index, 0.0) >= hot_threshold:
+                # 热区豁免：下一步要照着改的原文不能在这里被剪成头尾。
                 continue
             text_parts = [part for part in item.content if part.type == "text" and part.text]
             total = sum(len(part.text or "") for part in text_parts)

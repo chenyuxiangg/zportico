@@ -98,6 +98,8 @@ export type StreamAction =
   | { type: 'fail'; code: string; message: string; retryable: boolean }
   /** 用户对挂起的工具调用做了决定（本地先把按钮收起来）。 */
   | { type: 'toolDecided'; callId: string; decision: 'approve' | 'deny' | 'always' }
+  /** 把「这一轮较早的那一段」并到当前状态前面（回到前台时后台补齐完成后用）。 */
+  | { type: 'mergeHead'; head: StreamState }
   /** 清空。 */
   | { type: 'reset' }
 
@@ -118,6 +120,27 @@ function toText(value: unknown): string {
   } catch {
     return String(value)
   }
+}
+
+/**
+ * 前半段的工具卡接在前面；同一个 call_id 横跨前后两段时以后半段为准合并。
+ *
+ * 横跨是常态：一次工具调用的参数分片在补齐区间里，`tool.start` / `tool_result`
+ * 落在最近那一段里。两段各有一张卡，直接拼会渲染成两张。
+ */
+function mergeHeadTools(head: ToolCallState[], tail: ToolCallState[]): ToolCallState[] {
+  const out = head.map((tool) => ({ ...tool }))
+  const index = new Map(out.map((tool, at) => [tool.call_id, at]))
+  for (const tool of tail) {
+    const at = index.get(tool.call_id)
+    if (at === undefined) {
+      index.set(tool.call_id, out.length)
+      out.push({ ...tool })
+    } else {
+      out[at] = { ...out[at], ...tool }
+    }
+  }
+  return out
 }
 
 /** 流式状态 reducer。 */
@@ -166,6 +189,25 @@ export function streamReducer(state: StreamState, action: StreamAction): StreamS
         status: 'error',
         error: { code: action.code, message: action.message, retryable: action.retryable },
       }
+
+    case 'mergeHead': {
+      // 后台补齐回来的前半段：正文与推理按顺序接在前面，工具卡按 call_id 合并。
+      // 身份字段（会话/消息/模型）只在实时状态还没有时用前半段的补上——后半段更新。
+      const head = action.head
+      return {
+        ...state,
+        sessionId: state.sessionId ?? head.sessionId,
+        messageId: state.messageId ?? head.messageId,
+        alias: state.alias ?? head.alias,
+        provider: state.provider ?? head.provider,
+        model: state.model ?? head.model,
+        generationId: state.generationId ?? head.generationId,
+        text: head.text + state.text,
+        reasoning: head.reasoning + state.reasoning,
+        tools: mergeHeadTools(head.tools, state.tools),
+        citations: [...head.citations, ...state.citations],
+      }
+    }
 
     case 'reset':
       return initialStreamState

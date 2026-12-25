@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { applyEvent, initialStreamState, streamReducer } from './streamReducer'
+import { applyEvent, initialStreamState, streamReducer, type StreamState } from './streamReducer'
 
 describe('streamReducer', () => {
   it('累积正文增量', () => {
@@ -301,4 +301,65 @@ it('tool_result 带结构化错误：界面按 code 判别失败原因（判据 
   })
   expect(state.tools[0].status).toBe('error')
   expect(state.tools[0].error).toEqual({ name: 'bash', code: 'TOOL_FAILED', reason: '炸了' })
+})
+
+it('mergeHead：前半段的正文、推理、工具卡按顺序接在实时状态前面', () => {
+  const tail: StreamState = {
+    ...initialStreamState,
+    status: 'streaming',
+    text: '后半段正文',
+    reasoning: '后半段推理',
+    tools: [{ call_id: 'c2', name: 'read', arguments: '{}', requires_approval: false }],
+  }
+  const head: StreamState = {
+    ...initialStreamState,
+    text: '前半段正文',
+    reasoning: '前半段推理',
+    tools: [
+      { call_id: 'c1', name: 'bash', arguments: '{"command":"ls"}', requires_approval: false },
+    ],
+  }
+  const merged = streamReducer(tail, { type: 'mergeHead', head })
+  expect(merged.text).toBe('前半段正文后半段正文')
+  expect(merged.reasoning).toBe('前半段推理后半段推理')
+  expect(merged.tools.map((tool) => tool.call_id)).toEqual(['c1', 'c2'])
+  expect(merged.status).toBe('streaming')
+})
+
+it('mergeHead：横跨前后两段的同一个工具调用只留一张卡，以后半段为准', () => {
+  const tail: StreamState = {
+    ...initialStreamState,
+    status: 'streaming',
+    tools: [
+      {
+        call_id: 'c1',
+        name: 'bash',
+        arguments: '{"command":"ls"}',
+        requires_approval: false,
+        output: 'ok',
+        status: 'ok',
+      },
+    ],
+  }
+  const head: StreamState = {
+    ...initialStreamState,
+    tools: [{ call_id: 'c1', name: 'bash', arguments: '{"command"', requires_approval: false }],
+  }
+  const merged = streamReducer(tail, { type: 'mergeHead', head })
+  expect(merged.tools).toHaveLength(1)
+  expect(merged.tools[0]).toMatchObject({ call_id: 'c1', output: 'ok', status: 'ok' })
+})
+
+it('mergeHead：身份字段只在实时状态还没有时用前半段补上', () => {
+  const tail: StreamState = { ...initialStreamState, status: 'streaming', model: '新模型' }
+  const head: StreamState = {
+    ...initialStreamState,
+    model: '旧模型',
+    alias: '别名',
+    messageId: 'msg_1',
+  }
+  const merged = streamReducer(tail, { type: 'mergeHead', head })
+  expect(merged.model).toBe('新模型')
+  expect(merged.alias).toBe('别名')
+  expect(merged.messageId).toBe('msg_1')
 })

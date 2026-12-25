@@ -515,9 +515,71 @@ class ChatPipeline:
             kwargs["previous"] = previous
         if "observed_tokens" in params and observed_tokens:
             kwargs["observed_tokens"] = int(observed_tokens)
+        # 压缩是一段可能失败的过程（摘要调用会打上游、可能被取消）。用一对
+        # start/end 事件把它夹住：崩在中间时事件流里会留下一条没有 end 的 start，
+        # 复盘能区分「压到一半」与「压完了」——这是 DSH 的事务语义里最便宜的一段。
+        await self._k.events.publish(
+            "context.compaction.start",
+            {
+                "request_id": req.id,
+                "trace_id": req.trace_id,
+                "conversation_id": req.conversation_id,
+                "trigger": trigger,
+                "previous": previous is not None,
+            },
+        )
+        started = time.monotonic()
         # 兼容不认 previous / observed_tokens 的第三方压缩插件。
-        result = await compact(req, **kwargs)
-        return result if isinstance(result, CompactionResult) else None
+        try:
+            result = await compact(req, **kwargs)
+        except BaseException as exc:
+            # 失败/取消也要落一条 end（status=failed），但不让它盖住原始异常。
+            with contextlib.suppress(Exception):
+                await self._publish_compaction_end(req, trigger, None, started, error=exc)
+            raise
+        if not isinstance(result, CompactionResult):
+            result = None
+        await self._publish_compaction_end(req, trigger, result, started)
+        return result
+
+    async def _publish_compaction_end(
+        self,
+        req: CanonicalRequest,
+        trigger: CompactionTrigger,
+        result: CompactionResult | None,
+        started: float,
+        *,
+        error: BaseException | None = None,
+    ) -> None:
+        """压缩结束（或失败）留痕：只留判断「压了没、压了多久、压到多少」的字段。"""
+        if error is not None:
+            status = "failed"
+        elif result is not None and result.compacted:
+            status = "ok"
+        else:
+            status = "skipped"
+        payload: dict[str, Any] = {
+            "request_id": req.id,
+            "trace_id": req.trace_id,
+            "conversation_id": req.conversation_id,
+            "trigger": trigger,
+            "status": status,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+        }
+        if result is not None:
+            payload.update(
+                {
+                    "compacted": result.compacted,
+                    "dropped_count": len(result.dropped),
+                    "kept_items": result.kept_items,
+                    "estimated_tokens_before": result.estimated_tokens_before,
+                    "estimated_tokens_after": result.estimated_tokens_after,
+                    "context_window": result.context_window,
+                }
+            )
+        if error is not None:
+            payload["error"] = f"{type(error).__name__}: {str(error)[:160]}"
+        await self._k.events.publish("context.compaction.end", payload)
 
     # ---------- 单轮预算 ----------
 
