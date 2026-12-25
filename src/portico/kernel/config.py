@@ -183,6 +183,14 @@ class AgentConfig(BaseModel):
     #: 收尾时 todo 里还有未完成项（实际可能早已做完、只是没勾）就在本轮结束前
     #: 提醒模型一次「做完的调用 todo_write 勾掉」。只提醒一次，不强制续跑。
     todo_close_reminder: bool = True
+    #: 正文以问号收尾（模型在等用户回答）时是否仍发收尾提醒。开了之后提醒会
+    #: 换一套说法：不催模型继续动手，只要求把其实已经做完的项标成 completed。
+    #: 关掉即回退到「问号结尾就完全不提醒」。线上真实漏账：sess_ebc226ac28b04bac
+    #: 一轮里 tag 推了、CI 全绿、镜像推了，最后一句「需要我后续跟进吗？」把提醒整个
+    #: 挡掉，任务树停在 3/4 = 75% 再没结过。
+    #: 注意：UI 保存 agent 段是整体重写（未提交字段按默认值写回），所以把它关掉之后
+    #: 别再从 UI 保存 agent 段，否则会被写回 true。
+    todo_close_reminder_on_question: bool = True
     #: 用户直接发起的轮次里，todo 还有多个未完成项（或指令像长任务）时，
     #: 自动创建并 arm 一个 goal，让 goal round driver 接管后续续行。
     auto_goal: bool = True

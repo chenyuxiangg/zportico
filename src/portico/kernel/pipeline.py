@@ -1080,6 +1080,11 @@ class ChatPipeline:
         agent = getattr(self._k.config, "agent", None)
         return bool(getattr(agent, "todo_close_reminder", True))
 
+    def _todo_close_on_question_enabled(self) -> bool:
+        """正文以问号收尾时是否仍发收尾提醒（换一套「只勾状态、不动手」的说法）。"""
+        agent = getattr(self._k.config, "agent", None)
+        return bool(getattr(agent, "todo_close_reminder_on_question", True))
+
     def _todo_close_nudge(
         self, turn: _Turn, req: CanonicalRequest, text: str
     ) -> Item | None:
@@ -1093,14 +1098,20 @@ class ChatPipeline:
         触发条件刻意收窄，避免把「模型正在等用户回答」当成没做完：
 
         - 这一轮确实动过手（写过文件，或至少两次工具调用）；
-        - 正文不是在向用户提问（以问号收尾就跳过）；
         - 每轮只提醒一次：模型不理它就直接收尾，不会循环。
+
+        正文以问号收尾（模型在等用户回答）时**不再整个跳过**，只换一套说法：
+        不催它继续动手，只要求把其实已经做完的项标成 completed。线上真实漏账
+        （sess_ebc226ac28b04bac「费用计算」）：一轮里 tag 推了、CI 全绿、镜像推了，
+        最后一句「需要我后续跟进吗？」把提醒整个挡掉，任务树停在 3/4 = 75%，
+        账面再没结过。`agent.todo_close_reminder_on_question=false` 可回退旧行为。
         """
         if not self._todo_close_enabled() or turn.todo_reminded:
             return None
         if not (turn.written_files or turn.created_files or turn.tool_calls >= 2):
             return None
-        if (text or "").rstrip().endswith(("？", "?")):
+        asking = (text or "").rstrip().endswith(("？", "?"))
+        if asking and not self._todo_close_on_question_enabled():
             return None
         state = self._k.capabilities.get("agent_state")
         session_id = req.conversation_id or ""
@@ -1125,20 +1136,26 @@ class ChatPipeline:
             for todo in pending[:5]
         )
         tail = f"，共 {len(pending)} 项" if len(pending) > 5 else ""
+        if asking:
+            # 模型在等用户回答：只勾状态，不催它继续动手，也不许它改口或重复问题。
+            body = (
+                f"[收尾提醒] 你正在等用户回答：不要因为这条提醒继续动手，也不要改动你要问的问题。"
+                f"但这一轮你动过手，todo 里还有未完成项：{shown}{tail}。"
+                "如果其中有些其实已经做完（代码改了、测试过了、tag 推了），请只调用一次 "
+                "todo_write 把这些项标成 completed，然后不要再重复一遍你的问题，直接收尾；"
+                "如果确实没做完，就保持原样、直接收尾。"
+            )
+        else:
+            body = (
+                f"[收尾提醒] 这一轮你动过手，但 todo 里还有未完成项：{shown}{tail}。"
+                "如果它们其实已经做完（代码改了、测试过了），请立刻调用 todo_write "
+                "把这些项标成 completed，再给结论；如果确实没做完，直接继续做，"
+                "不要只给结论。"
+            )
         return Item(
             type="message",
             role="system",
-            content=[
-                ContentPart(
-                    type="text",
-                    text=(
-                        f"[收尾提醒] 这一轮你动过手，但 todo 里还有未完成项：{shown}{tail}。"
-                        "如果它们其实已经做完（代码改了、测试过了），请立刻调用 todo_write "
-                        "把这些项标成 completed，再给结论；如果确实没做完，直接继续做，"
-                        "不要只给结论。"
-                    ),
-                )
-            ],
+            content=[ContentPart(type="text", text=body)],
         )
 
     # ---------- 工具运行时 ----------

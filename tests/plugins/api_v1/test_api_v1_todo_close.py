@@ -4,12 +4,16 @@
 todo 里还挂着 3 条 pending / in_progress（模型只在开头写过一次 todo，之后没再更新）。
 这些陈旧项会被「续行决策」当成还没做完——goal 被重新 arm、可疑收尾续行再开 4 轮。
 
-这里固定三条契约：
+这里固定四条契约：
 
-- 一轮动过手、todo 还有未完成项、正文不是在向用户提问 → 收尾前注入一条
-  `[收尾提醒]`，点名未完成项，让模型调 `todo_write` 勾掉；
+- 一轮动过手、todo 还有未完成项 → 收尾前注入一条 `[收尾提醒]`，点名未完成项，
+  让模型调 `todo_write` 勾掉；
+- 正文以问号收尾（模型在等用户回答）时**仍然提醒**，但换一套说法：只要求把已经
+  做完的项标成 completed，不催它继续动手（线上漏账 `sess_ebc226ac28b04bac`：一轮里
+  tag 推了、CI 全绿、镜像推了，最后一句反问把提醒整个挡掉，任务树停在 3/4 = 75%）；
 - 每轮只提醒一次：模型不理它就直接收尾，不会循环；
-- 提醒可以关（`agent.todo_close_reminder=false`），关掉后行为回退到改动前。
+- 提醒可以关（`agent.todo_close_reminder=false`），提问收尾这一支也能单独关
+  （`agent.todo_close_reminder_on_question=false`），关掉后行为回退到改动前。
 """
 
 from __future__ import annotations
@@ -106,6 +110,16 @@ def has_todo_reminder(req: Any) -> bool:
     return any(item.role == "system" and "[收尾提醒]" in item.text() for item in req.items)
 
 
+def todo_reminder_text(req: Any) -> str:
+    """这一轮请求里 `[收尾提醒]` 的正文（没有则空串）。"""
+    return "".join(item.text() for item in req.items if item.role == "system" and "[收尾提醒]" in item.text())
+
+
+def count_todo_reminders(req: Any) -> int:
+    """这一轮请求里 `[收尾提醒]` 出现了几条（提醒注入一次，之后会随历史带到后续请求）。"""
+    return sum(1 for item in req.items if item.role == "system" and "[收尾提醒]" in item.text())
+
+
 @pytest.fixture
 async def client(make_harness):
     harness = make_harness()
@@ -151,8 +165,10 @@ async def test_finished_todos_are_closed_before_the_turn_ends(client):
     assert llm.rounds == 5
     assert any(has_todo_reminder(req) for req in llm.requests)
     reminder = next(req for req in llm.requests if has_todo_reminder(req))
-    text = "".join(item.text() for item in reminder.items if item.role == "system")
+    text = todo_reminder_text(reminder)
     assert "改 fs.py" in text and "补测试" in text
+    # 普通收尾用的仍是「没做完就继续做」那一套说法（与提问收尾那一支可判别）。
+    assert "直接继续做" in text
 
     todos = state.list_todos(session["id"])
     assert todos and all(todo.status == "completed" for todo in todos)
@@ -194,9 +210,50 @@ async def test_todo_reminder_can_be_disabled(client):
     assert not any(has_todo_reminder(req) for req in llm.requests)
 
 
-async def test_todo_reminder_skips_when_the_model_asks_the_user(client):
-    """正文以问号收尾 = 在等用户回答，不该被当成「没做完」。"""
+async def test_todo_reminder_on_question_only_asks_to_tick(client):
+    """正文以问号收尾 = 在等用户回答：仍提醒，但只要求勾状态、不催它继续动手。
+
+    线上漏账（`sess_ebc226ac28b04bac`）：一轮里 tag 推了、CI 全绿、镜像推了，
+    最后一句「需要我后续跟进吗？」把提醒整个挡掉，任务树停在 3/4 = 75% 再没结过。
+    """
     http, harness, llm = client
+    state = harness.kernel.capabilities.require("agent_state")
+    llm.scripts = [
+        todo_script([("改 fs.py", "in_progress")]),
+        tool_script("c1"),
+        text_script("改完了，要我现在提交吗？"),
+        # 被提醒之后：模型只勾状态，不再动手。
+        todo_script([("改 fs.py", "completed")], call_id="t2"),
+        text_script("收尾。"),
+    ]
+
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    frames = await _ask(http, session["id"])
+
+    assert llm.rounds == 5
+    # 提醒只注入一次（第 4 次请求起随历史带到第 5 次），没有任何一次请求里出现两条。
+    assert sum(1 for req in llm.requests if has_todo_reminder(req)) == 2
+    assert all(count_todo_reminders(req) <= 1 for req in llm.requests)
+    text = todo_reminder_text(next(req for req in llm.requests if has_todo_reminder(req)))
+    # 只勾状态：点名未完成项、要求 todo_write，并且明确不许继续动手 / 不许改问题。
+    assert "改 fs.py" in text and "todo_write" in text
+    assert "不要因为这条提醒继续动手" in text
+    assert "不要改动你要问的问题" in text
+    # 绝不出现催它「继续做」的那套说法——那会把用户的决策点冲掉。
+    assert "直接继续做" not in text
+    assert "不要只给结论" not in text
+
+    todos = state.list_todos(session["id"])
+    assert todos and all(todo.status == "completed" for todo in todos)
+
+    done = [frame["data"] for frame in frames if frame.get("event") == "done"]
+    assert done[-1]["finish_reason"] == "stop"
+
+
+async def test_todo_reminder_on_question_can_be_disabled(client):
+    """`agent.todo_close_reminder_on_question=false` → 回退到「问号结尾就不提醒」。"""
+    http, harness, llm = client
+    harness.kernel.config.agent.todo_close_reminder_on_question = False
     llm.scripts = [
         todo_script([("改 fs.py", "in_progress")]),
         tool_script("c1"),

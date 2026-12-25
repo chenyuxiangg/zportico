@@ -619,7 +619,11 @@ class AgentStateProvider:
                     "Replace this session's task tree. Before substantive multi-step work, group "
                     "work by deliverable and split large steps into checkable child tasks; set "
                     "parent_id to the parent task id. Keep one leaf in_progress at a time, and "
-                    "mark completed only after verification."
+                    "mark completed only after verification. One item = one outcome you can "
+                    "decide done: never bundle an already-done part with a part that waits on the "
+                    "user — anything awaiting user confirmation is its own item, so it can be "
+                    "closed as soon as the user answers. Close items as soon as they are done, "
+                    "including in the round that finishes the work."
                 ),
                 parameters={
                     "type": "object",
