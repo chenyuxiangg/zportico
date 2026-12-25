@@ -1,7 +1,7 @@
 """会话搜索：`GET /sessions?q=` 命中标题或任意消息正文。
 
 搜索框里的 `%` / `_` 是普通字符（SQL LIKE 已转义），且必须与
-`created_at` 游标分页兼容。
+`updated_at`（最后对话时间）游标分页兼容。
 """
 
 from __future__ import annotations
@@ -90,7 +90,7 @@ async def test_search_escapes_like_wildcards(client):
     assert await _search(http, "100_") == []
 
 
-async def test_search_keeps_created_at_cursor_pagination(client):
+async def test_search_keeps_updated_at_cursor_pagination(client):
     http, _ = client
     created = [await _create(http, f"共同关键词 {index}") for index in range(3)]
     await _create(http, "干扰会话")

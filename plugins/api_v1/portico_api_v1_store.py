@@ -49,9 +49,13 @@ def utcnow_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def encode_cursor(created_at: str, ident: str) -> str:
-    """把 (created_at, id) 编码成不透明的游标。"""
-    raw = json.dumps({"t": created_at, "i": ident}, separators=(",", ":")).encode("utf-8")
+def encode_cursor(moment: str, ident: str) -> str:
+    """把 (排序时间, id) 编码成不透明的游标。
+
+    会话列表的排序键是 `updated_at`（最后对话时间）；字段名沿用 `t`，
+    所以旧游标（当时存的是 `created_at`）也能解开，不会被当成非法游标。
+    """
+    raw = json.dumps({"t": moment, "i": ident}, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
@@ -160,6 +164,24 @@ def _session_dict(row: sqlite3.Row) -> dict[str, Any]:
         "base_ref": row["base_ref"] if "base_ref" in keys else None,
         "worktree_status": row["worktree_status"] if "worktree_status" in keys else "none",
         "project_id": row["project_id"] if "project_id" in keys else None,
+        # 归档：folder_id 指向系统建的周目录；两者都为空 = 活跃会话（迁移 017）。
+        "folder_id": row["folder_id"] if "folder_id" in keys else None,
+        "archived_at": row["archived_at"] if "archived_at" in keys else None,
+    }
+
+
+def _folder_dict(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
+    return {
+        "id": row["id"],
+        # 归属项目；'' = 不属于任何项目的普通对话（系统级周目录）。
+        "scope": row["scope"] or "",
+        "key": row["key"],
+        "label": row["label"],
+        "kind": row["kind"] if "kind" in keys else "archive",
+        "period_start": row["period_start"] if "period_start" in keys else None,
+        "created_at": row["created_at"],
+        "session_count": int(row["session_count"]) if "session_count" in keys else 0,
     }
 
 
@@ -366,12 +388,19 @@ class SessionStore:
         return _session_dict(row) if row is not None else None
 
     def list_sessions(
-        self, *, cursor: str | None = None, limit: int = 20, q: str | None = None
+        self,
+        *,
+        cursor: str | None = None,
+        limit: int = 20,
+        q: str | None = None,
+        folder_id: str | None = None,
+        archived: bool = False,
     ) -> tuple[list[dict[str, Any]], str | None]:
-        """按创建时间倒序返回会话（最新在前），游标分页。
+        """按最后对话时间倒序返回会话（最新在前），游标分页。
 
-        给了 `q` 时只返回命中的会话：标题包含，或该会话任意一条消息的
-        正文（`content_json`）包含。去空白后为空视为不传。
+        缺省只返回**活跃**会话（`archived_at IS NULL`），归档的进周目录、
+        由 `folder_id` 单独取。给了 `q` 时只返回命中的会话：标题包含，或该
+        会话任意一条消息的正文（`content_json`）包含。去空白后为空视为不传。
         """
         query = (q or "").strip()
         sql = (
@@ -380,10 +409,19 @@ class SessionStore:
         )
         params: list[Any] = []
         conditions: list[str] = []
+        if folder_id:
+            conditions.append("s.folder_id = ?")
+            params.append(folder_id)
+        elif archived:
+            conditions.append("s.archived_at IS NOT NULL")
+        else:
+            conditions.append("s.archived_at IS NULL")
         if cursor:
-            created_at, ident = decode_cursor(cursor)
-            conditions.append("(s.created_at < ? OR (s.created_at = ? AND s.id < ?))")
-            params += [created_at, created_at, ident]
+            # 游标里的 t 是排序键（最后对话时间）——旧游标是 created_at，
+            # 升级那一刻最多让「继续翻页」定位偏一次，不会丢会话。
+            updated_at, ident = decode_cursor(cursor)
+            conditions.append("(s.updated_at < ? OR (s.updated_at = ? AND s.id < ?))")
+            params += [updated_at, updated_at, ident]
         if query:
             pattern = _like_contains(query)
             conditions.append(
@@ -394,14 +432,14 @@ class SessionStore:
             params += [pattern, pattern]
         if conditions:
             sql += " WHERE " + " AND ".join(conditions)
-        sql += " ORDER BY s.created_at DESC, s.id DESC LIMIT ?"
+        sql += " ORDER BY s.updated_at DESC, s.id DESC LIMIT ?"
         params.append(limit + 1)
         rows = self._conn.execute(sql, params).fetchall()
         items = [_session_dict(row) for row in rows[:limit]]
         next_cursor = None
         if len(rows) > limit and items:
             last = items[-1]
-            next_cursor = encode_cursor(last["created_at"], last["id"])
+            next_cursor = encode_cursor(last["updated_at"], last["id"])
         return items, next_cursor
 
     def update_session(
@@ -485,6 +523,124 @@ class SessionStore:
                 (utcnow_iso(), session_id),
             )
 
+    # ---------- 目录（归档） ----------
+
+    def create_folder(
+        self,
+        *,
+        scope: str,
+        key: str,
+        label: str,
+        kind: str = "archive",
+        period_start: str | None = None,
+    ) -> dict[str, Any]:
+        """建一个目录（**只给系统归档用**：没有对外的新建目录接口）。
+
+        `scope` 是归属项目 id；'' 表示不属于任何项目的普通对话。
+        同一 (scope, key) 重复调用是幂等的：已存在就直接返回那一行，
+        所以每周的归档任务重跑、补跑都不会造出重复目录。
+        """
+        now = utcnow_iso()
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO session_folders"
+                " (id, scope, key, label, kind, period_start, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(scope, key) DO NOTHING",
+                (new_id("fold"), scope, key, label, kind, period_start, now),
+            )
+        row = self._conn.execute(
+            "SELECT f.*, (SELECT COUNT(*) FROM sessions s WHERE s.folder_id = f.id)"
+            " AS session_count FROM session_folders f WHERE f.scope = ? AND f.key = ?",
+            (scope, key),
+        ).fetchone()
+        if row is None:  # pragma: no cover - 插入后立刻查不到只可能是库被删了
+            raise RuntimeError(f"目录写入失败：{scope}/{key}")
+        return _folder_dict(row)
+
+    def get_folder(self, folder_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT f.*, (SELECT COUNT(*) FROM sessions s WHERE s.folder_id = f.id)"
+            " AS session_count FROM session_folders f WHERE f.id = ?",
+            (folder_id,),
+        ).fetchone()
+        return _folder_dict(row) if row is not None else None
+
+    def list_folders(self, *, scope: str | None = None) -> list[dict[str, Any]]:
+        """列出目录（含会话数），新的在前。`scope` 为空表示不按项目过滤。"""
+        sql = (
+            "SELECT f.*, (SELECT COUNT(*) FROM sessions s WHERE s.folder_id = f.id)"
+            " AS session_count FROM session_folders f"
+        )
+        params: list[Any] = []
+        if scope is not None:
+            sql += " WHERE f.scope = ?"
+            params.append(scope)
+        sql += " ORDER BY f.period_start DESC, f.created_at DESC, f.id DESC"
+        return [_folder_dict(row) for row in self._conn.execute(sql, params).fetchall()]
+
+    def list_unarchived_sessions(self) -> list[dict[str, Any]]:
+        """还没归档的会话（id / project_id / updated_at），给每周归档任务分工。"""
+        rows = self._conn.execute(
+            "SELECT id, project_id, updated_at FROM sessions WHERE archived_at IS NULL"
+            " ORDER BY updated_at ASC, id ASC"
+        ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "project_id": row["project_id"],
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ]
+
+    def archive_session(self, session_id: str, folder_id: str, *, archived_at: str) -> bool:
+        """把一个会话放进目录（幂等：重复归档只更新目录与时间）。"""
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE sessions SET folder_id = ?, archived_at = ? WHERE id = ?",
+                (folder_id, archived_at, session_id),
+            )
+        return cur.rowcount > 0
+
+    def archive_sessions(
+        self, folder_id: str, session_ids: list[str], *, archived_at: str
+    ) -> int:
+        """一次把一批会话放进同一个目录（每周归档按「项目 + 周」分组后调用）。"""
+        if not session_ids:
+            return 0
+        count = 0
+        with self._conn:
+            for session_id in session_ids:
+                cur = self._conn.execute(
+                    "UPDATE sessions SET folder_id = ?, archived_at = ? WHERE id = ?",
+                    (folder_id, archived_at, session_id),
+                )
+                count += cur.rowcount
+        return count
+
+    def unarchive_session(self, session_id: str) -> bool:
+        """把会话移出归档、变回活跃会话（用户重新对话时调用）。
+
+        返回是否真的从归档里移出来过：调用方据此决定要不要刷新列表。
+        """
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE sessions SET folder_id = NULL, archived_at = NULL, updated_at = ?"
+                " WHERE id = ? AND (folder_id IS NOT NULL OR archived_at IS NOT NULL)",
+                (utcnow_iso(), session_id),
+            )
+        return cur.rowcount > 0
+
+    def prune_empty_folders(self) -> int:
+        """删掉没有会话的归档目录（会话被移出归档/删除后，空周目录不再占位）。"""
+        with self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM session_folders WHERE kind = 'archive'"
+                " AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.folder_id = session_folders.id)"
+            )
+        return cur.rowcount
+
     # ---------- 项目 ----------
 
     def create_project(self, *, name: str, workspace: str, repo_url: str) -> dict[str, Any]:
@@ -499,9 +655,11 @@ class SessionStore:
         return self.get_project(project_id)  # type: ignore[return-value]
 
     def get_project(self, project_id: str) -> dict[str, Any] | None:
+        # 只数活跃会话：侧栏项目行显示的数字要和它下面列出来的行数一致，
+        # 归档进周目录的会话已经不在这个列表里了。
         row = self._conn.execute(
-            "SELECT p.*, (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id)"
-            " AS session_count FROM projects p WHERE p.id = ?",
+            "SELECT p.*, (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id"
+            " AND s.archived_at IS NULL) AS session_count FROM projects p WHERE p.id = ?",
             (project_id,),
         ).fetchone()
         return _project_dict(row) if row is not None else None
@@ -514,8 +672,9 @@ class SessionStore:
 
     def list_projects(self) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT p.*, (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id)"
-            " AS session_count FROM projects p ORDER BY p.created_at DESC, p.id DESC"
+            "SELECT p.*, (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id"
+            " AND s.archived_at IS NULL) AS session_count FROM projects p"
+            " ORDER BY p.created_at DESC, p.id DESC"
         ).fetchall()
         return [_project_dict(row) for row in rows]
 

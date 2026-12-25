@@ -35,6 +35,7 @@ from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
+from portico_api_v1_archive import SessionArchiveService
 from portico_api_v1_attachments import (
     INLINE_IMAGE_MIMES,
     AttachmentStore,
@@ -1690,6 +1691,10 @@ class SessionOut(BaseModel):
     base_ref: str | None = None
     worktree_status: str = "none"
     project_id: str | None = None
+    #: 归档目录（系统按周自动创建）；为空 = 活跃会话。
+    folder_id: str | None = None
+    #: 归档时间（UTC ISO）；为空 = 活跃会话。用户重新对话时清空，会话回到活跃列表。
+    archived_at: str | None = None
 
 
 class WorkspaceChild(BaseModel):
@@ -1869,6 +1874,29 @@ class SessionListOut(BaseModel):
     next_cursor: str | None = None
 
 
+class SessionFolderOut(BaseModel):
+    """归档目录：**只有系统建**（每周日 23:00 北京时间自动归档）。
+
+    没有对应的新建/改名/删除接口——目录是归档过程的产物，用户不能建。
+    """
+
+    id: str
+    #: 归属项目；'' = 不属于任何项目的普通对话（系统级周目录）。
+    scope: str = ""
+    #: 目录标识，同一 scope 内唯一（按周归档时是 `2026-W52`）。
+    key: str
+    label: str
+    kind: str = "archive"
+    #: 这一周的开始（周一，北京时间日期 `YYYY-MM-DD`），用于排序。
+    period_start: str | None = None
+    created_at: str
+    session_count: int = 0
+
+
+class SessionFoldersOut(BaseModel):
+    items: list[SessionFolderOut] = Field(default_factory=list)
+
+
 class MessageOut(BaseModel):
     id: str
     session_id: str
@@ -2046,6 +2074,12 @@ class Config(BaseModel):
     attachment_text_total_kb: int = 512
     #: 非文本非图片附件（PDF 等）随请求上传的上限。
     attachment_file_mb: int = 8
+    #: 每周自动归档：会话按「最后对话所在的周」进项目下的周目录，用户重新对话即移出。
+    #: 默认开；关掉后目录/归档字段仍可读，只是不再有新目录产生。
+    archive_enabled: bool = True
+    #: 归档时刻（北京时间）：周日 23:00。写成配置项是为了能改（也便于测试）。
+    archive_weekday: int = 6
+    archive_hour: int = 23
 
 
 class SessionRunner:
@@ -2272,6 +2306,8 @@ class Plugin(PluginBase):
         self._runner = SessionRunner(self)
         #: 重启恢复：marker + settle + 恢复卡。
         self._auto_resume = AutoResumeService(self)
+        #: 每周自动归档（周日 23:00 北京时间）：会话按最后对话所在周进项目下的周目录。
+        self._archive: SessionArchiveService | None = None
         #: 人工 /chat/stop 的 request_id：turn.end 时据此删掉 marker。
         self._user_stops: set[str] = set()
         #: 会话 → 已经因为「只回计划就收尾」自动续过几次：防止空转烧钱。
@@ -2398,9 +2434,20 @@ class Plugin(PluginBase):
         self._reconcile_interrupted()
         # 重启恢复：marker 扫描 + 恢复卡/自动续跑
         await self._auto_resume.startup()
+        # 每周自动归档：周日 23:00（北京时间）；停机期间漏掉的那次启动时补跑。
+        self._archive = SessionArchiveService(
+            self,
+            weekday=int(getattr(ctx.config, "archive_weekday", 6)),
+            hour=int(getattr(ctx.config, "archive_hour", 23)),
+            enabled=bool(getattr(ctx.config, "archive_enabled", True)),
+        )
+        await self._archive.startup()
 
     async def teardown(self) -> None:
         self._stopping = True
+        if self._archive is not None:
+            await self._archive.stop()
+            self._archive = None
         await self._auto_resume.stop()
         # 先收口再取消：任务一取消，生成就再也不会自己写 turn.end（线上 2026-12-24
         # 的会话就是这样留下一轮永远「还在跑」的生成，重启对账也没兜住）。
@@ -3601,10 +3648,33 @@ class Plugin(PluginBase):
             q: str | None = Query(
                 default=None, description="搜索会话标题或消息正文（去空白后为空视为不传）"
             ),
+            folder_id: str | None = Query(
+                default=None, description="只看某个归档目录里的会话（系统按周建的目录）"
+            ),
+            archived: bool = Query(
+                default=False, description="只看归档会话（不带 folder_id 时按时间跨目录）"
+            ),
         ) -> SessionListOut:
             del request
-            items, next_cursor = self.store.list_sessions(cursor=cursor, limit=limit, q=q)
+            items, next_cursor = self.store.list_sessions(
+                cursor=cursor, limit=limit, q=q, folder_id=folder_id, archived=archived
+            )
             return SessionListOut(items=items, next_cursor=next_cursor)
+
+        @router.get(
+            "/session-folders",
+            response_model=SessionFoldersOut,
+            summary="归档目录列表（系统创建，只读）",
+        )
+        async def list_session_folders(
+            request: Request,
+            scope: str | None = Query(
+                default=None, description="只看某个项目的目录；'' = 普通对话的系统级目录"
+            ),
+        ) -> SessionFoldersOut:
+            del request
+            folders = self.store.list_folders(scope=scope)
+            return SessionFoldersOut(items=[SessionFolderOut(**item) for item in folders])
 
         @router.post(
             "/sessions",
@@ -4156,6 +4226,9 @@ class Plugin(PluginBase):
                     )
             if not self.store.delete_session(session_id):
                 raise NotFound(f"未知会话：{session_id}")
+            # 删掉的可能是归档会话：它那一周的目录空了就一起清掉，别留空壳。
+            with contextlib.suppress(Exception):
+                self.store.prune_empty_folders()
             access = self._access_control()
             if access is not None:
                 with contextlib.suppress(Exception):
@@ -5890,6 +5963,15 @@ class Plugin(PluginBase):
                     rpc_id=rpc_id,
                 )
                 parent_id = message["id"]
+        if first_user is not None:
+            # 用户重新对话 ⇒ 会话移出归档、回到活跃列表（需求：重新对话后不再算归档）。
+            # 放在消息落库之后：写失败就不该把会话从归档里放出来。
+            with contextlib.suppress(Exception):
+                if self.store.unarchive_session(session_id):
+                    # 搬走后就地清空目录：那一周没有别的会话了，别留一个空壳到下次归档。
+                    self.store.prune_empty_folders()
+                    session = self.store.get_session(session_id) or session
+                    self._notify_session(session_id)
         if first_user is not None and not session.get("title"):
             text = first_user.text().strip()
             if not text:
