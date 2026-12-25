@@ -84,3 +84,59 @@ test('工作令牌：绑定会话后查看生效权限', async ({ page }) => {
   await expect(authz.getByText(/工具：.*\bread\b/)).toBeVisible()
   await expect(authz.getByText(/工具：.*\bwrite\b/)).toBeVisible()
 })
+
+/**
+ * 手机：令牌卡片上的操作按钮必须真的能点到。
+ *
+ * 线上反馈「手机端都无法显示编辑等按钮」：五列表格在 390px 宽下把「操作」列
+ * 挤到屏幕外，按钮在 DOM 里但那部分不在视口内 —— toBeVisible 抓不到这种，
+ * 必须比对元素矩形与视口右边界。桌面走表格、手机走卡片，两套布局只渲染一份，
+ * 所以这里顺便钉住「同一个令牌名在页面里只出现一次」。
+ */
+test('工作令牌：手机上操作按钮在视口内且可点击', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await login(page)
+  await page.getByRole('complementary').getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('combobox', { name: '设置分区' }).selectOption('tokens')
+
+  await page.getByRole('button', { name: '新建令牌' }).click()
+  const dialog = page.getByRole('dialog', { name: '编辑工作令牌' })
+  const name = `E2E 手机令牌 ${Date.now()}`
+  await dialog.getByLabel('名称').fill(name)
+  await dialog.getByLabel('启用').check()
+  await dialog.getByRole('button', { name: '保存', exact: true }).click()
+
+  // 只渲染一份：表格与卡片不会同时在 DOM 里（否则 strict mode 与读屏都会撞车）
+  await expect(page.getByText(name, { exact: true })).toHaveCount(1)
+
+  // 卡片 = 包含这个令牌名的 li（而不是整个列表）
+  const card = page.locator('li').filter({ hasText: name })
+  await expect(card).toHaveCount(1)
+
+  for (const label of ['编辑', '复制', '删除']) {
+    const button = card.getByRole('button', { name: label, exact: true })
+    await expect(button).toBeVisible()
+    const box = await button.boundingBox()
+    expect(box, `${label} 按钮应有可测的矩形`).not.toBeNull()
+    if (!box) continue
+    // 整颗按钮都要在视口内：不能露出屏幕右边，也不能被挤到负坐标
+    expect(box.x, `${label} 按钮左边越界`).toBeGreaterThanOrEqual(0)
+    expect(box.x + box.width, `${label} 按钮右边越界`).toBeLessThanOrEqual(390)
+  }
+
+  // 真的能点：点编辑打开的就是这张令牌
+  await card.getByRole('button', { name: '编辑', exact: true }).click()
+  await expect(dialog.getByLabel('名称')).toHaveValue(name)
+  await dialog.getByLabel('名称').fill(`${name} 改`)
+  await dialog.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(page.getByText(`${name} 改`, { exact: true })).toHaveCount(1)
+
+  // 收尾：别把测试令牌留在共用的 E2E 数据目录里（删除走 window.confirm，要点确定）
+  page.once('dialog', (box) => void box.accept())
+  await page
+    .locator('li')
+    .filter({ hasText: `${name} 改` })
+    .getByRole('button', { name: '删除', exact: true })
+    .click()
+  await expect(page.getByText(`${name} 改`, { exact: true })).toHaveCount(0)
+})
