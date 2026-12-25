@@ -564,7 +564,7 @@
       <span class="chip accent">方案 v1（P0 + P1 + P2 已实现）</span>
       <span class="chip">参照 docs/token-cost.md、设计文档 §07</span>
     </div>
-    <p class="note">「现状」一节的每条结论都按当前代码核对，行号为核对时的实际位置；价目表数字按厂商官方定价页于 2026-12-23 逐条核对。P0 实现记录见 §10.1，P1 见 §10.2，P2（设置页可维护 + 对账界面）见 §10.3。</p>
+    <p class="note">「现状」一节的每条结论都按当前代码核对，行号为核对时的实际位置；价目表数字按厂商官方定价页于 2026-12-23 逐条核对，火山方舟于 2026-12-25 补充核对。P0 实现记录见 §10.1，P1 见 §10.2，P2（设置页可维护 + 对账界面）见 §10.3，方舟价目补充见 §10.4。</p>
   </header>
 
   <nav class="toc" aria-label="目录">
@@ -820,7 +820,7 @@ plugins.meter.sqlite.config.pricing                ← 单点覆盖/临时试验
   <section id="s9">
     <h2 class="sec"><span class="n">9</span>第一版价目表（元 / 1M tokens）</h2>
 
-    <p>来源：智谱开放平台 API 定价页、platform.kimi.com/pricing、MiniMax 开放平台定价、DeepSeek 定价页，均于 <strong>2026-12-23</strong> 核对。<code>—</code> 表示官方页面上没查到，需人工确认后才准许填。</p>
+    <p>来源：智谱开放平台 API 定价页、platform.kimi.com/pricing、MiniMax 开放平台定价、DeepSeek 定价页，均于 <strong>2026-12-23</strong> 核对；火山方舟（<code>ark.volcengine.com</code> 模型价格页）于 <strong>2026-12-25</strong> 补充核对。<code>—</code> 表示官方页面上没查到，需人工确认后才准许填。</p>
     <h3><span class="n3">9.1</span>已核对（可直接落表）</h3>
     <div class="table-wrap">
       <table>
@@ -832,6 +832,7 @@ plugins.meter.sqlite.config.pricing                ← 单点覆盖/临时试验
           <tr><td><code>minimax/MiniMax-M3.1-Flash</code></td><td>1</td><td>4</td><td>0.10</td><td>0</td><td></td></tr>
           <tr><td><code>minimax/MiniMax-M3</code></td><td>2.10</td><td>8.40</td><td>0.42</td><td>0</td><td>≤512K 五折价；&gt;512K 翻倍</td></tr>
           <tr><td><code>deepseek/deepseek-v4-pro</code></td><td>4.5</td><td>13.5</td><td>0.15</td><td>0</td><td>闲时；高峰 ×2</td></tr>
+          <tr><td><code>volcengine/deepseek-v4-1-flash-261017</code></td><td>1</td><td>4</td><td>0.02</td><td>0</td><td>方舟「DeepSeek-V4.1-Flash」空闲价；高峰 ×2（2 / 8 / 0.04），同 <code>deepseek-flash</code></td></tr>
           <tr><td><code>kimi/kimi-k3</code></td><td>20</td><td>100</td><td>2.00</td><td>20.00</td><td>缓存写按 TTL 分档</td></tr>
           <tr><td><code>zhipu/glm-5.4</code></td><td>8</td><td>28</td><td>2.0</td><td>0</td><td></td></tr>
           <tr><td><code>zhipu/glm-5.3</code></td><td>8</td><td>28</td><td>2.0</td><td>0</td><td></td></tr>
@@ -857,6 +858,20 @@ plugins.meter.sqlite.config.pricing                ← 单点覆盖/临时试验
         </tbody>
       </table>
     </div>
+    <p><strong>火山方舟那张表的坑（2026-12-25 补）</strong>：方舟「在线推理（常规）」表里有两行都能叫 「DeepSeek-V4-Flash」，数字差三倍，抄错一行账单就偏 3×：</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>方舟表里的行名</th><th>输入</th><th>缓存命中</th><th>输出</th><th>时段</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>DeepSeek-V4.1-Flash</code></td><td>1.00</td><td>0.02</td><td>4.00</td><td>空闲；高峰 ×2（2.00 / 0.04 / 8.00）</td></tr>
+          <tr><td><code>DeepSeek-V4-Flash正式版</code></td><td>3.00</td><td>0.10</td><td>9.00</td><td>无时段差</td></tr>
+          <tr><td><code>DeepSeek-V4.1-Flash经济版</code></td><td>0.80</td><td>0.016</td><td>3.20</td><td>空闲；高峰 ×2</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>线上用的是 <code>volcengine/deepseek-v4-1-flash-261017</code>（方舟 V4.1-Flash 的 261017 版本）， 所以落表的是第一行，且它与 DeepSeek 官方 <code>deepseek-flash</code> 的空闲价完全一致——两边 对账时数字应当能对上。高峰窗口与 <code>deepseek/deepseek-v4-pro</code> 完全同一条规则（北京时间 工作日 9:00–12:00、14:00–18:00，法定节假日除外），因此两条 peak 各写一份、不含糊。 经济版本账号未开通，不落表（真开通了再补 0.80 / 0.016 / 3.20 那一行，它是另一档价， 不能拿 261017 的行顶）。</p>
     <h3><span class="n3">9.2</span>官方页面没查到 / 型号别名，待确认</h3>
     <div class="table-wrap">
       <table>
@@ -1029,6 +1044,22 @@ plugins.meter.sqlite.config.pricing                ← 单点覆盖/临时试验
       <li><code>tests/plugins/api_v1/test_api_v1_pricing.py</code>（新增 12 条）：合并读、未计价、<code>budgets</code> 覆盖层、 写盘后<strong>真的按新价算钱</strong>（<code>apply_settings</code> 生效）、同版本 400 且文件不变、坏形状 400、 跨站 403、清空覆盖、dry-run 不落快照、落库并排、四个接口无 meter 时 501；</li>
       <li><code>web</code>：<code>vitest run</code> 47 文件 / 430 passed（新增 <code>pricingDraft.test.ts</code> 20 条、 <code>PricingSettings.test.tsx</code> 4 条、<code>client.test.ts</code> +5 条契约）；<code>tsc --noEmit</code> 与 <code>vite build</code> 通过；</li>
       <li><code>ruff check src plugins tests</code>：All checks passed。</li>
+    </ul>
+    <h3><span class="n3">10.4</span>P2 增补：火山方舟价目（2026-12-25）——已完成</h3>
+    <p><strong>问题</strong>：线上走的是方舟 <code>volcengine/deepseek-v4-1-flash-261017</code>，内置价目表里没有这一行， 于是这批会话的费用<strong>永远是 <code>NULL</code></strong>（<code>price_version=unknown</code>，界面显示 <code>—</code>）， <code>docs/postmortem-2026-12-24-fee-session-readonly-loop.md</code> §「顺手记一笔」记的就是它。</p>
+    <p><strong>改动</strong>（<code>src/portico/kernel/pricing_book.yaml</code>）：</p>
+    <ul class="plain">
+      <li>新增一行 <code>volcengine/deepseek-v4-1-flash-261017</code>：<code>1 / 4 / 0.02 / 0</code>（输入 / 输出 / 缓存读 / 缓存写），带 <code>peak</code>（倍率 2.0、<code>Asia/Shanghai</code>、工作日 9:00–12:00 与 14:00–18:00）， 也就是方舟「DeepSeek-V4.1-Flash」的空闲/高峰两段价（2 / 8 / 0.04 为高峰）；</li>
+      <li><code>version</code> → <code>2026-12-25</code>，<code>tier_version</code> → <code>2</code>（带 peak 的型号集合变了，规则版本也换）；</li>
+      <li>抄错的坑写进注释与 §9.1 那张小表：方舟表里另有「DeepSeek-V4-Flash正式版」3 / 0.10 / 9.00， 与我们这行差 3×，不是同一个型号。</li>
+    </ul>
+    <p><strong>两处必须一致的口径</strong>：这行的数字与 <code>deepseek/deepseek-chat</code>（<code>deepseek-flash</code> 价） 完全相同——同一份模型在官方与方舟两处挂牌价相同，把两边对齐后对账时不用再记「哪边是 谁的价格」；<code>tests/plugins/meter_sqlite/test_meter_sqlite.py:: test_builtin_book_prices_volcengine_ark_flash</code> 直接断言两组数字相等，改一侧不改另一侧会失败。</p>
+    <p><strong>验证</strong>：</p>
+    <ul class="plain">
+      <li><code>tests/plugins/meter_sqlite</code>（+2 条）：那行价与 <code>deepseek-flash</code> 逐字段相等、北京 10:00 翻倍为 2 / 8 / 0.04、22:00 落回 1 / 4 / 0.02；记账侧同一份用量在高峰正好是闲时的两倍 （<code>test_peak_hours_double_the_recorded_cost</code>）；</li>
+      <li>既有断言 <code>book.version == "2026-12-24"</code> 改成跟内置表比（不再硬编码日期），否则每次改价 都要顺手改测试；</li>
+      <li><strong>线上已生效</strong>（2026-12-25）：<code>PUT /api/v1/pricing</code> 把这一行写进 <code>budgets.yaml</code> （<code>pricing_version=2026-12-25</code>、<code>pricing_tier_version=2</code>）→ <code>apply_settings()</code> 重载 <code>meter.sqlite</code>（<code>reloaded</code> 里有它；<code>tools.code</code> 因被硬依赖而 <code>skipped</code>，与改价无关）→ <code>GET /api/v1/pricing</code> 变成 38 行、<code>price_version=2026-12-25+tier.2</code>，该型号 <code>origins</code> 全为 <code>budgets</code>，<code>unpriced</code> 只剩刻意留空的 4 个智谱型号；</li>
+      <li><strong>历史账已补</strong>：<code>POST /api/v1/usage/reprice</code> 先 <code>dry_run</code> 看到 380 条里 374 条可算、差额 ¥350.00（unknown 357 条 ¥299.37 / <code>2026-12-23</code> 20 条 ¥44.36 / <code>2026-12-24+tier.1</code> 3 条 ¥6.28），再落库写入 375 份快照、6 条仍无价；<code>usage_events</code> 原账未改 （落库前后 <code>cost_before</code> 只随新记账增加，旧行的 <code>cost_usd</code> 仍为 NULL，对账表按 <code>request_id</code> 并排显示「原账 — / 重算 ¥6.20」）。</li>
     </ul>
   </section>
 
