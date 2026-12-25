@@ -2385,6 +2385,9 @@ class Plugin(PluginBase):
     async def teardown(self) -> None:
         self._stopping = True
         await self._auto_resume.stop()
+        # 先收口再取消：任务一取消，生成就再也不会自己写 turn.end（线上 2026-12-24
+        # 的会话就是这样留下一轮永远「还在跑」的生成，重启对账也没兜住）。
+        self._close_running_turns(reason="service_shutdown")
         tasks = [
             entry["task"]
             for entry in list(self._running.values())
@@ -2416,6 +2419,34 @@ class Plugin(PluginBase):
         self._store = None
         self._router = None
 
+    def _close_running_turns(self, *, reason: str) -> None:
+        """停机前把还在跑的轮次在库里收口，并释放会话写租约。
+
+        `_running` 里的任务此刻还活着，写租约也在内存里（`log.current_owner` 非空），
+        所以 `add_message` 能正常落库；如果没有活跃租约就先取一把再写。
+        """
+        if self._store is None:
+            return
+        for session_id, entry in list(self._running.items()):
+            run = entry.get("run")
+            turn_id = str(getattr(run, "generation_id", "") or "")
+            if not turn_id:
+                request_id = str(entry.get("request_id") or "")
+                turn_id = f"{session_id}:{request_id}" if request_id else ""
+            if not turn_id:
+                continue
+            try:
+                if self._store.log.current_owner is None:
+                    with self._store.log.lease(session_id):
+                        self._close_open_turn(session_id, turn_id, reason=reason)
+                else:
+                    self._close_open_turn(session_id, turn_id, reason=reason)
+            except Exception as exc:  # noqa: BLE001 - 单个会话失败不能挡住停机
+                LOGGER.warning("停机收口失败 %s/%s：%s", session_id, turn_id, exc)
+            finally:
+                with contextlib.suppress(Exception):
+                    self._store.log.force_release(session_id)
+
     def _reconcile_interrupted(self) -> None:
         """启动对账：进程重启丢掉的内存轮次，在库里补成 `interrupted`。
 
@@ -2435,143 +2466,159 @@ class Plugin(PluginBase):
             if self.store.get_session(session_id) is None:
                 continue
             try:
-                request_id = turn_id.rsplit(":", 1)[-1]
-                items = [Item(**entry) for entry in self.store.turn_items(session_id, turn_id)]
-                dangling = pending_calls(items)
-                events = self.store.turn_events(session_id=session_id, turn_id=turn_id)
-                result_events = {
-                    str(event["payload"].get("call_id")): event
-                    for event in events
-                    if event["type"] == "tool_result" and event["payload"].get("call_id")
+                self._close_open_turn(session_id, turn_id, reason="startup_reconcile")
+            except Exception as exc:  # noqa: BLE001 - 单轮失败不影响其他轮
+                LOGGER.warning("启动对账写入失败 %s/%s：%s", session_id, turn_id, exc)
+
+    def _close_open_turn(self, session_id: str, turn_id: str, *, reason: str) -> None:
+        """把一轮没有正常收尾的生成补成 `interrupted`。
+
+        悬空的工具调用先回填结果（有 tool_result 就用真实结果、开始过但没结果用
+        `ABORTED`、没开始用 `ABORTED_BEFORE_DISPATCH`），再补一条助手说明，最后
+        写 `step.end` 与 `turn.end`（`synthesized=true`，并带上收口原因）。
+
+        两处调用：启动对账（上一进程崩溃/被杀）与**关机**（本进程要停了）。关机
+        不能等下次启动——那期间会话会一直显示「还在跑」，恢复卡也指向一轮永远
+        没有结论的生成。
+        """
+        request_id = turn_id.rsplit(":", 1)[-1]
+        events = self.store.turn_events(session_id=session_id, turn_id=turn_id)
+        if any(event["type"] == "turn.end" for event in events):
+            # 已经收口过（关机收口后 fixture 再 teardown 一次、或对账重跑）：幂等返回。
+            return
+        items = [Item(**entry) for entry in self.store.turn_items(session_id, turn_id)]
+        dangling = pending_calls(items)
+        result_events = {
+            str(event["payload"].get("call_id")): event
+            for event in events
+            if event["type"] == "tool_result" and event["payload"].get("call_id")
+        }
+        started = {
+            str(event["payload"].get("call_id"))
+            for event in events
+            if event["type"] in ("tool.start", "tool_result")
+            and event["payload"].get("call_id")
+        }
+        next_seq = self.store.turn_max_seq(session_id, turn_id) + 1
+        for call in dangling:
+            known = result_events.get(call.call_id)
+            if known is not None:
+                # 工具其实已经跑完，只是助手消息没来得及落库：用真实结果补齐。
+                output = str(known["payload"].get("output") or "")
+                status = str(known["payload"].get("status") or "ok")
+                meta = dict(known["payload"].get("meta") or {})
+                meta["synthesized"] = True
+                meta["reason"] = reason
+                vendor: dict[str, Any] = {"status": status, "meta": meta}
+                known_error = known["payload"].get("error")
+                if isinstance(known_error, dict):
+                    vendor["error"] = known_error
+            elif call.call_id in started:
+                output = (
+                    "工具已经开始执行，但服务进程中断，结果未知。"
+                    "请先检查工作区，再决定是否重试。"
+                )
+                status = "error"
+                meta = {"synthesized": True, "reason": "tool_outcome_unknown"}
+                # 结构化错误：已开始执行、结果未知（判据 11）。
+                # 以前这里没有 vendor，界面按 `vendor.status ?? 'ok'` 会把
+                # 这类条目显示成「已完成」。
+                vendor = {
+                    "status": status,
+                    "meta": meta,
+                    "error": {"name": call.name, "code": "ABORTED", "reason": output},
                 }
-                started = {
-                    str(event["payload"].get("call_id"))
-                    for event in events
-                    if event["type"] in ("tool.start", "tool_result")
-                    and event["payload"].get("call_id")
+            else:
+                output = "工具还没有开始执行，服务进程就中断了。需要的话请重新调用。"
+                status = "error"
+                meta = {"synthesized": True, "reason": "tool_not_started"}
+                vendor = {
+                    "status": status,
+                    "meta": meta,
+                    "error": {
+                        "name": call.name,
+                        "code": "ABORTED_BEFORE_DISPATCH",
+                        "reason": output,
+                    },
                 }
-                next_seq = self.store.turn_max_seq(session_id, turn_id) + 1
-                for call in dangling:
-                    known = result_events.get(call.call_id)
-                    if known is not None:
-                        # 工具其实已经跑完，只是助手消息没来得及落库：用真实结果补齐。
-                        output = str(known["payload"].get("output") or "")
-                        status = str(known["payload"].get("status") or "ok")
-                        meta = dict(known["payload"].get("meta") or {})
-                        meta["synthesized"] = True
-                        meta["reason"] = "startup_reconcile"
-                        vendor: dict[str, Any] = {"status": status, "meta": meta}
-                        known_error = known["payload"].get("error")
-                        if isinstance(known_error, dict):
-                            vendor["error"] = known_error
-                    elif call.call_id in started:
-                        output = (
-                            "工具已经开始执行，但服务进程中断，结果未知。"
-                            "请先检查工作区，再决定是否重试。"
-                        )
-                        status = "error"
-                        meta = {"synthesized": True, "reason": "tool_outcome_unknown"}
-                        # 结构化错误：已开始执行、结果未知（判据 11）。
-                        # 以前这里没有 vendor，界面按 `vendor.status ?? 'ok'` 会把
-                        # 这类条目显示成「已完成」。
-                        vendor = {
-                            "status": status,
-                            "meta": meta,
-                            "error": {"name": call.name, "code": "ABORTED", "reason": output},
-                        }
-                    else:
-                        output = "工具还没有开始执行，服务进程就中断了。需要的话请重新调用。"
-                        status = "error"
-                        meta = {"synthesized": True, "reason": "tool_not_started"}
-                        vendor = {
-                            "status": status,
-                            "meta": meta,
-                            "error": {
-                                "name": call.name,
-                                "code": "ABORTED_BEFORE_DISPATCH",
-                                "reason": output,
-                            },
-                        }
-                    extra = Item(
-                        type="function_call_output",
-                        call_id=call.call_id,
-                        name=call.name,
-                        content=[ContentPart(type="text", text=output)],
-                    )
-                    self.store.add_item(
-                        session_id=session_id,
-                        item_type="function_call_output",
-                        role="tool",
-                        content=[part.model_dump() for part in extra.content],
-                        meta={
-                            "call_id": call.call_id,
-                            "name": call.name,
-                            "arguments": call.arguments,
-                            "vendor": vendor,
-                            **meta,
-                        },
-                        parent_id=self.store.last_message_id(session_id),
-                        status="interrupted",
-                        turn_id=turn_id,
-                    )
-                    if known is None:
-                        self.store.append_event(
-                            session_id=session_id,
-                            turn_id=turn_id,
-                            seq=next_seq,
-                            type="tool_result",
-                            payload={
-                                "type": "tool_result",
-                                "seq": next_seq,
-                                "request_id": request_id,
-                                "call_id": call.call_id,
-                                "name": call.name,
-                                "output": output,
-                                "status": status,
-                                "meta": meta,
-                                "error": vendor.get("error"),
-                            },
-                        )
-                        next_seq += 1
-                if not self.store.turn_has_assistant(session_id, turn_id):
-                    self.store.add_message(
-                        session_id=session_id,
-                        role="assistant",
-                        content=[{"type": "text", "text": INTERRUPTED_NOTICE}],
-                        parent_id=self.store.last_message_id(session_id),
-                        status="interrupted",
-                        turn_id=turn_id,
-                    )
+            extra = Item(
+                type="function_call_output",
+                call_id=call.call_id,
+                name=call.name,
+                content=[ContentPart(type="text", text=output)],
+            )
+            self.store.add_item(
+                session_id=session_id,
+                item_type="function_call_output",
+                role="tool",
+                content=[part.model_dump() for part in extra.content],
+                meta={
+                    "call_id": call.call_id,
+                    "name": call.name,
+                    "arguments": call.arguments,
+                    "vendor": vendor,
+                    **meta,
+                },
+                parent_id=self.store.last_message_id(session_id),
+                status="interrupted",
+                turn_id=turn_id,
+            )
+            if known is None:
                 self.store.append_event(
                     session_id=session_id,
                     turn_id=turn_id,
                     seq=next_seq,
-                    type="step.end",
+                    type="tool_result",
                     payload={
-                        "session_id": session_id,
-                        "turn_id": turn_id,
-                        "status": "interrupted",
-                        "synthesized": True,
-                        "reason": "startup_reconcile",
+                        "type": "tool_result",
+                        "seq": next_seq,
+                        "request_id": request_id,
+                        "call_id": call.call_id,
+                        "name": call.name,
+                        "output": output,
+                        "status": status,
+                        "meta": meta,
+                        "error": vendor.get("error"),
                     },
                 )
                 next_seq += 1
-                self.store.append_event(
-                    session_id=session_id,
-                    turn_id=turn_id,
-                    seq=next_seq,
-                    type="turn.end",
-                    payload={
-                        "session_id": session_id,
-                        "turn_id": turn_id,
-                        "status": "interrupted",
-                        "synthesized": True,
-                        "reason": "startup_reconcile",
-                    },
-                )
-                LOGGER.info("启动对账：%s/%s 标记为 interrupted", session_id, turn_id)
-            except Exception as exc:  # noqa: BLE001 - 单轮失败不影响其他轮
-                LOGGER.warning("启动对账写入失败 %s/%s：%s", session_id, turn_id, exc)
+        if not self.store.turn_has_assistant(session_id, turn_id):
+            self.store.add_message(
+                session_id=session_id,
+                role="assistant",
+                content=[{"type": "text", "text": INTERRUPTED_NOTICE}],
+                parent_id=self.store.last_message_id(session_id),
+                status="interrupted",
+                turn_id=turn_id,
+            )
+        self.store.append_event(
+            session_id=session_id,
+            turn_id=turn_id,
+            seq=next_seq,
+            type="step.end",
+            payload={
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "status": "interrupted",
+                "synthesized": True,
+                "reason": reason,
+            },
+        )
+        next_seq += 1
+        self.store.append_event(
+            session_id=session_id,
+            turn_id=turn_id,
+            seq=next_seq,
+            type="turn.end",
+            payload={
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "status": "interrupted",
+                "synthesized": True,
+                "reason": reason,
+            },
+        )
+        LOGGER.info("轮次收口：%s/%s（%s）", session_id, turn_id, reason)
 
     def routes(self) -> list[tuple[str, Any]]:
         """endpoint 能力的接口：返回 [(prefix, router)]。"""
@@ -3126,7 +3173,10 @@ class Plugin(PluginBase):
                 )
             self.store.touch_session(pending["session_id"])
         except Exception as exc:  # noqa: BLE001
-            LOGGER.warning("写入助手条目失败：%s", exc)
+            # 以前这里是 WARNING 且不落任何标记：条目写不进去时这一轮照样「完成」，
+            # 线上表现为「执行继续、消息全丢」（2026-12-24 的那一轮）。
+            LOGGER.exception("写入助手条目失败（session=%s）：%s", pending["session_id"], exc)
+            pending["write_failed"] = str(exc)
 
     # ---------- 路由 ----------
 
@@ -5800,7 +5850,13 @@ class Plugin(PluginBase):
         alias = body.model or session.get("model") or self._default_model()
         model = alias or ""
         self._check_reasoning_effort(model, body.params.reasoning_effort)
-        items = history if resuming else self._close_dangling(session_id, history)
+        # 同一 rpcId 的重放（幂等）不重新收口：那条历史属于原来那一轮，收口会写重；
+        # 而且它还会以原 turn_id 重新生成（见 chat_stream 的 duplicate 短路）。
+        items = (
+            history
+            if resuming or duplicate_of is not None
+            else self._close_dangling(session_id, history)
+        )
         items.extend(body.items)
 
         metadata = dict(body.metadata)
@@ -6117,6 +6173,15 @@ class Plugin(PluginBase):
             path=request.url.path,
             resuming=resuming,
         )
+        duplicate = context.get("duplicate_of")
+        if duplicate is not None:
+            # 同一 rpcId 的重放：不再生成一轮，直接回「已受理」的原结果。继续跑会拿
+            # 原 turn_id 从 seq 1 重新写事件，撞 (session_id, turn_id, seq) 唯一索引。
+            return self._duplicate_response(
+                session_id=session_id,
+                request_id=request_id,
+                duplicate=duplicate,
+            )
         runtime = self._ctx.runtime
         # 记下「这个 rpcId 已提交」，重试时据此判重（幂等）。只在首次受理时记，
         # 重试直接沿用原来的 turn_id 与结果。
@@ -6239,9 +6304,32 @@ class Plugin(PluginBase):
         # 终止状态：轨迹事件缺席（取消/异常打断）时用它补一条 turn.end
         last_finish: str | None = None
         saw_error = False
+        #: 事件落库失败：本轮必须失败，不能「执行继续、轨迹没了」。
+        write_failed: Exception | None = None
         #: 一次模型尝试的 delta 打包成 compact records（对齐 DSH 的
         #: AssistantStreamAccumulator：dt[] + texts[]/args[]，无损）。
         packer = StreamPacker()
+
+        def write_event(*, seq: int, event_type: str, payload: dict[str, Any]) -> None:
+            """落一条事件；失败必须显式报错（线上出现过「执行继续、事件静默丢失」）。"""
+            try:
+                store.append_event(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    seq=seq,
+                    type=event_type,
+                    payload=payload,
+                )
+            except Exception as exc:
+                LOGGER.error(
+                    "轮次事件落库失败（session=%s turn=%s seq=%s type=%s）：%s",
+                    session_id,
+                    turn_id,
+                    seq,
+                    event_type,
+                    exc,
+                )
+                raise
 
         def flush_stream() -> None:
             records = packer.snapshot()
@@ -6249,11 +6337,9 @@ class Plugin(PluginBase):
                 return
             seq = packer.first_seq or 0
             packer.clear()
-            store.append_event(
-                session_id=session_id,
-                turn_id=turn_id,
+            write_event(
                 seq=seq,
-                type="assistant.stream",
+                event_type="assistant.stream",
                 payload={
                     "type": "assistant.stream",
                     "request_id": request_id,
@@ -6275,9 +6361,19 @@ class Plugin(PluginBase):
                 "request": bounds[0] if bounds else None,
                 "compactions": list(pending.get("compactions") or []),
             }
-            row = store.append_event(
-                session_id=session_id, turn_id=turn_id, seq=0, type="turn.context", payload=payload
-            )
+            try:
+                row = store.append_event(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    seq=0,
+                    type="turn.context",
+                    payload=payload,
+                )
+            except Exception as exc:
+                LOGGER.error(
+                    "轮次上下文落库失败（session=%s turn=%s）：%s", session_id, turn_id, exc
+                )
+                raise
             self._trace_note(session_id, bounds[0] if bounds else None, row)
             self._record_model_selection(
                 session_id=session_id,
@@ -6293,7 +6389,13 @@ class Plugin(PluginBase):
             async for ev in events:
                 if not wrote_context:
                     wrote_context = True
-                    write_context()
+                    try:
+                        write_context()
+                    except Exception as exc:
+                        # 第一行都写不进去，这一轮没有可回放的锚点：立刻失败。
+                        write_failed = exc
+                        yield self._storage_error_event(request_id, 1)
+                        raise
                     # 请求真的被接住了：把这一轮的模型选择从 pending 挪到
                     # lastUsed（对齐 DSH 的「匹配请求头清 pending」）。
                     self._settle_model_selection(session_id)
@@ -6313,13 +6415,18 @@ class Plugin(PluginBase):
                     last_finish = ev.finish_reason
                 elif ev.type == "error":
                     saw_error = True
-                store.append_event(
-                    session_id=session_id,
-                    turn_id=turn_id,
-                    seq=int(getattr(ev, "seq", 0) or 0),
-                    type=str(getattr(ev, "type", "unknown")),
-                    payload=ev.model_dump(exclude_none=True),
-                )
+                try:
+                    write_event(
+                        seq=int(getattr(ev, "seq", 0) or 0),
+                        event_type=str(getattr(ev, "type", "unknown")),
+                        payload=ev.model_dump(exclude_none=True),
+                    )
+                except Exception as exc:
+                    write_failed = exc
+                    yield self._storage_error_event(
+                        request_id, int(getattr(ev, "seq", 0) or 0)
+                    )
+                    raise
                 yield ev
         finally:
             if not wrote_context:
@@ -6332,22 +6439,27 @@ class Plugin(PluginBase):
             if not pending.get("turn_end_written") and not any(
                 item["type"] == "turn.end" for item in trajectory
             ):
+                storage_failed = write_failed is not None or bool(pending.get("write_failed"))
                 status = (
                     "failed"
-                    if saw_error
+                    if saw_error or storage_failed
                     else ("cancelled" if last_finish == "cancelled" else "completed")
                 )
-                pending.setdefault("trajectory_pending", []).append(
-                    {
-                        "type": "turn.end",
-                        "payload": {
-                            "session_id": session_id,
-                            "turn_id": turn_id,
-                            "request_id": request_id,
-                            "status": status,
-                            "synthesized": True,
-                        },
+                turn_end_payload: dict[str, Any] = {
+                    "session_id": session_id,
+                    "turn_id": turn_id,
+                    "request_id": request_id,
+                    "status": status,
+                    "synthesized": True,
+                }
+                if storage_failed:
+                    # 落库失败的一轮不算成功：把原因写进 turn.end，界面与对账都看得见。
+                    turn_end_payload["error"] = {
+                        "code": "storage_error",
+                        "message": "事件或条目落库失败，本轮已判定失败；详情见服务端日志。",
                     }
+                pending.setdefault("trajectory_pending", []).append(
+                    {"type": "turn.end", "payload": turn_end_payload}
                 )
                 self._flush_trajectory(pending)
                 trajectory = list(pending.get("trajectory_pending") or [])
@@ -6359,6 +6471,54 @@ class Plugin(PluginBase):
             if close is not None:
                 with contextlib.suppress(BaseException):
                     await close()
+
+    @staticmethod
+    def _storage_error_event(request_id: str, seq: int) -> StreamEvent:
+        """落库失败时补一帧 error：本轮必须失败，不能「执行继续、轨迹没了」。"""
+        return StreamEvent(
+            type="error",
+            seq=max(1, seq),
+            request_id=request_id,
+            code="storage_error",
+            message="本轮事件落库失败，生成已中止；详情见服务端日志。",
+            retryable=False,
+        )
+
+    def _duplicate_response(
+        self,
+        *,
+        session_id: str,
+        request_id: str,
+        duplicate: dict[str, Any],
+    ) -> StreamingResponse:
+        """同一 rpcId 的重放：不重新生成，只回原来的受理结果。
+
+        重放继续跑会沿用原 `turn_id` 而从 `seq 1` 重新发事件，`(session_id,
+        turn_id, seq)` 唯一索引当场冲突（注入复现见 `test_api_v1_rpc_idempotency`）。
+        这里回一帧 `duplicate` + `done{finish_reason=duplicate}`，客户端按原轮次
+        读历史即可。
+        """
+        original = str(duplicate.get("turn_id") or "") or None
+        accepted = dict(duplicate.get("accepted") or {})
+
+        async def body() -> AsyncIterator[bytes]:
+            yield _sse_frame(
+                "session.started",
+                {"session_id": session_id, "generation_id": original},
+            )
+            yield _sse_frame(
+                "duplicate",
+                {
+                    "session_id": session_id,
+                    "generation_id": original,
+                    "accepted": accepted,
+                },
+            )
+            yield _sse_frame("done", {"finish_reason": "duplicate", "session_id": session_id})
+
+        return StreamingResponse(
+            body(), status_code=200, headers=_sse_headers(request_id, original)
+        )
 
     def _on_approval_event(self, name: str, payload: Any) -> None:
         """审批状态变化 → 会话日志（判据 9：`approval/asked` 与 `approval/decided` 成对）。
@@ -6473,6 +6633,17 @@ class Plugin(PluginBase):
                 title=str((session or {}).get("title") or ""),
             )
         elif event_type == "turn.end":
+            if pending.get("write_failed"):
+                # 条目没落库（失败原因在 _on_llm_completed 记过）：这一轮不算成功，
+                # 在 turn.end 上也标成 failed，别让界面/对账把它当正常收尾。
+                payload = {
+                    **payload,
+                    "status": "failed",
+                    "error": {
+                        "code": "storage_error",
+                        "message": "条目落库失败，本轮判定失败；详情见服务端日志。",
+                    },
+                }
             status = str(payload.get("status") or "")
             request_id = str(payload.get("request_id") or turn_id.rsplit(":", 1)[-1])
             suspended = bool(payload.get("suspended"))
@@ -6520,7 +6691,14 @@ class Plugin(PluginBase):
                     payload=item["payload"],
                 )
             except Exception as exc:  # noqa: BLE001 - 留给 finally 再试
-                LOGGER.warning("写入轨迹事件失败（%s）：%s", item["type"], exc)
+                LOGGER.warning(
+                    "写入轨迹事件失败（session=%s turn=%s type=%s seq=%s）：%s",
+                    pending.get("session_id"),
+                    pending.get("turn_id"),
+                    item["type"],
+                    TRAJECTORY_SEQ_BASE + index,
+                    exc,
+                )
                 pending["trajectory_pending"] = queued[position:]
                 return
             pending["trajectory_index"] = index + 1
