@@ -230,7 +230,24 @@ async def prepare() -> tuple[PluginHarness, object]:
         "  allowed_roots:\n    - {code}\n"
         "  default_workspace: {code}\n"
         "  deliverable_extensions: [.txt, .md, .html]\n"
-        "".format(root=root, dist=REPO / "web" / "dist", models=models, code=code),
+        # 插件配置必须落盘（不能只塞内存）：apply_settings() 会用磁盘上的 plugins 段
+        # 整体替换内存里的，只在内存里给的话，别的用例保存一次设置就会把这两项冲掉，
+        # 之后 MCP 重载读到默认注册表路径、技能插件写进真实 ~/.ade。
+        "plugins:\n"
+        "  skills.ade:\n"
+        "    config:\n"
+        "      user_dir: {skills}\n"
+        "  mcp.runtime:\n"
+        "    config:\n"
+        "      registry_path: {mcp_registry}\n"
+        "".format(
+            root=root,
+            dist=REPO / "web" / "dist",
+            models=models,
+            code=code,
+            skills=root / "skills",
+            mcp_registry=root / "mcp_servers.json",
+        ),
         encoding="utf-8",
     )
     os.environ["PORTICO_AUTH_PASSWORD"] = PASSWORD

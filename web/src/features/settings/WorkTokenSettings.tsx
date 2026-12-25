@@ -4,6 +4,7 @@ import { api } from '../../api/client'
 import type { WorkTokenDetail, WorkTokenOptions, WorkTokenSummary } from '../../api/types'
 import { Button } from '../../components/Button'
 import { Modal } from '../../components/Modal'
+import { MOBILE_QUERY, useMediaQuery } from '../../lib/useMediaQuery'
 import { WorkTokenCredentialDialog } from './WorkTokenCredentialDialog'
 import { WorkTokenFormBody } from './WorkTokenForm'
 import {
@@ -141,6 +142,9 @@ export function WorkTokenSettings({ onDirtyChange }: { onDirtyChange?: (dirty: b
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  // 手机放不下五列（表格会把「操作」挤出屏幕），窄屏换卡片；两套布局只渲染一份，
+  // 不是 CSS 隐藏两份——否则同一个令牌名在 DOM 里出现两次，读屏与 E2E 定位都会撞车。
+  const isMobile = useMediaQuery(MOBILE_QUERY)
 
   useEffect(() => {
     // 令牌编辑器是独立草稿；打开就算未保存（关闭编辑器会丢）。
@@ -442,103 +446,105 @@ export function WorkTokenSettings({ onDirtyChange }: { onDirtyChange?: (dirty: b
       {/* 令牌列表：桌面用表格（权限与操作不换行，窄列不再把「网络 any」这种
           词拆成两行）；手机放不下五列，表格会把「操作」挤出屏幕，改为卡片。 */}
       <div className="overflow-hidden rounded-[var(--radius-card)] border border-line">
-        <table className="hidden w-full text-13 md:table">
-          <thead className="bg-surface-2 text-left text-13 text-ink-3">
-            <tr>
-              <th className="px-3 py-2">名称</th>
-              <th className="px-3 py-2">权限</th>
-              <th className="whitespace-nowrap px-3 py-2">绑定</th>
-              <th className="whitespace-nowrap px-3 py-2">状态</th>
-              <th className="whitespace-nowrap px-3 py-2 text-right">操作</th>
-            </tr>
-          </thead>
-          <tbody>
+        {isMobile ? (
+          <ul className="divide-y divide-line">
             {items.length === 0 ? (
-              <tr>
-                <td className="px-3 py-4 text-ink-3" colSpan={5}>
-                  还没有工作令牌。先建一张「只读代码审查」或「本地开发」。
-                </td>
-              </tr>
+              <li className="px-3 py-4 text-13 text-ink-3">
+                还没有工作令牌。先建一张「只读代码审查」或「本地开发」。
+              </li>
             ) : null}
             {items.map((token) => (
-              <tr key={token.id} className="border-t border-line align-top">
-                <td className="px-3 py-2">
-                  <div className="font-medium text-ink [overflow-wrap:anywhere]">{token.name}</div>
-                  <div
-                    className="text-13 text-ink-3 [overflow-wrap:anywhere]"
-                    title={token.description || token.id}
-                  >
-                    {token.description || token.id}
+              <li key={token.id} className="flex flex-col gap-1.5 px-3 py-2.5">
+                <div className="flex items-start gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-13 font-medium text-ink [overflow-wrap:anywhere]">{token.name}</div>
+                    <div className="text-12 text-ink-3 [overflow-wrap:anywhere]">
+                      {token.description || token.id}
+                    </div>
                   </div>
-                </td>
-                <td className="px-3 py-2 text-13 text-ink-2">
-                  <div className="flex flex-wrap gap-x-2 gap-y-0.5">
-                    {badges(token).map((badge) => (
-                      <span key={badge} className="whitespace-nowrap">
-                        {badge}
-                      </span>
-                    ))}
-                  </div>
-                </td>
-                <td className="whitespace-nowrap px-3 py-2 text-13 text-ink-2">
-                  {token.bound.projects} 项目 / {token.bound.sessions} 会话
-                </td>
-                <td className="whitespace-nowrap px-3 py-2 text-13">
-                  <TokenStatus token={token} />
-                </td>
-                <td className="px-3 py-2">
-                  <TokenActions
-                    token={token}
-                    onEdit={() => void openEdit(token.id)}
-                    onDuplicate={() => void duplicate(token)}
-                    onToggle={() => void toggle(token)}
-                    onRemove={() => void remove(token)}
-                  />
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-
-        <ul className="divide-y divide-line md:hidden">
-          {items.length === 0 ? (
-            <li className="px-3 py-4 text-13 text-ink-3">
-              还没有工作令牌。先建一张「只读代码审查」或「本地开发」。
-            </li>
-          ) : null}
-          {items.map((token) => (
-            <li key={token.id} className="flex flex-col gap-1.5 px-3 py-2.5">
-              <div className="flex items-start gap-2">
-                <div className="min-w-0 flex-1">
-                  <div className="text-13 font-medium text-ink [overflow-wrap:anywhere]">{token.name}</div>
-                  <div className="text-12 text-ink-3 [overflow-wrap:anywhere]">
-                    {token.description || token.id}
-                  </div>
-                </div>
-                <span className="shrink-0 text-12">
-                  <TokenStatus token={token} />
-                </span>
-              </div>
-              <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-12 text-ink-2">
-                {badges(token).map((badge) => (
-                  <span key={badge} className="whitespace-nowrap">
-                    {badge}
+                  <span className="shrink-0 text-12">
+                    <TokenStatus token={token} />
                   </span>
-                ))}
-                <span className="whitespace-nowrap text-ink-3">
-                  {token.bound.projects} 项目 / {token.bound.sessions} 会话
-                </span>
-              </div>
-              <TokenActions
-                token={token}
-                onEdit={() => void openEdit(token.id)}
-                onDuplicate={() => void duplicate(token)}
-                onToggle={() => void toggle(token)}
-                onRemove={() => void remove(token)}
-              />
-            </li>
-          ))}
-        </ul>
+                </div>
+                <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-12 text-ink-2">
+                  {badges(token).map((badge) => (
+                    <span key={badge} className="whitespace-nowrap">
+                      {badge}
+                    </span>
+                  ))}
+                  <span className="whitespace-nowrap text-ink-3">
+                    {token.bound.projects} 项目 / {token.bound.sessions} 会话
+                  </span>
+                </div>
+                <TokenActions
+                  token={token}
+                  onEdit={() => void openEdit(token.id)}
+                  onDuplicate={() => void duplicate(token)}
+                  onToggle={() => void toggle(token)}
+                  onRemove={() => void remove(token)}
+                />
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <table className="w-full text-13">
+            <thead className="bg-surface-2 text-left text-13 text-ink-3">
+              <tr>
+                <th className="px-3 py-2">名称</th>
+                <th className="px-3 py-2">权限</th>
+                <th className="whitespace-nowrap px-3 py-2">绑定</th>
+                <th className="whitespace-nowrap px-3 py-2">状态</th>
+                <th className="whitespace-nowrap px-3 py-2 text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.length === 0 ? (
+                <tr>
+                  <td className="px-3 py-4 text-ink-3" colSpan={5}>
+                    还没有工作令牌。先建一张「只读代码审查」或「本地开发」。
+                  </td>
+                </tr>
+              ) : null}
+              {items.map((token) => (
+                <tr key={token.id} className="border-t border-line align-top">
+                  <td className="px-3 py-2">
+                    <div className="font-medium text-ink [overflow-wrap:anywhere]">{token.name}</div>
+                    <div
+                      className="text-13 text-ink-3 [overflow-wrap:anywhere]"
+                      title={token.description || token.id}
+                    >
+                      {token.description || token.id}
+                    </div>
+                  </td>
+                  <td className="px-3 py-2 text-13 text-ink-2">
+                    <div className="flex flex-wrap gap-x-2 gap-y-0.5">
+                      {badges(token).map((badge) => (
+                        <span key={badge} className="whitespace-nowrap">
+                          {badge}
+                        </span>
+                      ))}
+                    </div>
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2 text-13 text-ink-2">
+                    {token.bound.projects} 项目 / {token.bound.sessions} 会话
+                  </td>
+                  <td className="whitespace-nowrap px-3 py-2 text-13">
+                    <TokenStatus token={token} />
+                  </td>
+                  <td className="px-3 py-2">
+                    <TokenActions
+                      token={token}
+                      onEdit={() => void openEdit(token.id)}
+                      onDuplicate={() => void duplicate(token)}
+                      onToggle={() => void toggle(token)}
+                      onRemove={() => void remove(token)}
+                    />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
       </div>
 
       {draft ? (
