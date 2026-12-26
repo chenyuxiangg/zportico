@@ -2200,6 +2200,53 @@ class ReleaseToolProvider:
     def tools(self) -> list[ToolSpec]:
         return [
             ToolSpec(
+                name="git_merge",
+                description=(
+                    "Merge this session's branch into the project main branch with --no-ff. "
+                    "Does not push or tag; the main checkout must be clean. Only use it when "
+                    "the user explicitly asks to merge or publish."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                },
+                requires_approval=True,
+                timeout_s=600.0,
+                provider=PLUGIN_ID,
+            ),
+            ToolSpec(
+                name="git_push_main",
+                description=(
+                    "Push the project main branch to origin. Only valid after git_merge; "
+                    "does not merge or tag. Only use it when the user explicitly asks to publish."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                },
+                requires_approval=True,
+                timeout_s=300.0,
+                provider=PLUGIN_ID,
+            ),
+            ToolSpec(
+                name="git_tag",
+                description=(
+                    "Create and push the next vX.Y.Z annotated tag on main HEAD. Only valid "
+                    "after git_push_main, and it triggers the image build. Only use it when the "
+                    "user explicitly asks to release."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                },
+                requires_approval=True,
+                timeout_s=600.0,
+                provider=PLUGIN_ID,
+            ),
+            ToolSpec(
                 name="ship",
                 description=(
                     "Release this session: merge the session branch into the main branch with "
@@ -2225,7 +2272,24 @@ class ReleaseToolProvider:
     async def execute(self, name: str, arguments: dict[str, Any], *, context: Any = None) -> Any:
         session_id = str((context or {}).get("session_id") or "")
         if not session_id:
-            raise ValueError("ship 工具需要 session_id")
+            raise ValueError("发布工具需要 session_id")
+        if name == "git_merge":
+            merge = await self._plugin._git_merge(session_id)
+            lines = [f"已合并到 {merge.target}（{merge.branch}）"]
+            lines.extend(merge.warnings)
+            return ToolResult(value="\n".join(lines), meta=merge.model_dump())
+        if name == "git_push_main":
+            pushed = await self._plugin._git_push_main(session_id)
+            value = f"已推送 origin/{pushed['target']}"
+            if pushed.get("output"):
+                value += f"\n{pushed['output']}"
+            return ToolResult(value=value, meta=pushed)
+        if name == "git_tag":
+            tagged = await self._plugin._git_tag(session_id)
+            return ToolResult(
+                value=f"已创建并推送 tag {tagged['tag']}（CI 会构建镜像）",
+                meta=tagged,
+            )
         if name != "ship":
             raise KeyError(f"未知 api 工具：{name}")
         result = await self._plugin._ship_session(
@@ -2970,6 +3034,92 @@ class Plugin(PluginBase):
         if any(path.startswith("web/") for path in changed):
             warnings.append("改动包含前端源码：需要 npm run build 重新生成产物。")
         return result, reloaded, warnings
+
+    def _release_target(self, repo: Path) -> str:
+        """发布工具只允许在 main/master 上落合并与 tag。"""
+        target = self.worktrees.current_branch(repo)
+        if target in ("", "HEAD"):
+            raise Conflict("主仓库处于 detached HEAD，无法发布。")
+        if target not in {"main", "master"}:
+            raise Conflict(f"主仓库当前分支是 {target}，发布只允许 main/master。")
+        return target
+
+    def _require_release_repo(self, session_id: str) -> tuple[dict[str, Any], Path, str]:
+        """push/tag 的前置条件：会话分支已合并、主仓库干净、当前分支是 main/master。"""
+        session = self._require_worktree_session(session_id, allow_merged=True)
+        state = str(session.get("worktree_status") or "")
+        if state != "merged":
+            raise Conflict(
+                f"会话分支还没有合并到主分支（状态：{state}）；先调用 git_merge。"
+            )
+        repo = Path(session["repo"])
+        target = self._release_target(repo)
+        if not self.worktrees.repo_is_clean(repo):
+            raise Conflict(f"主仓库有未提交的改动（{target}），先提交或暂存再发布。")
+        return session, repo, target
+
+    async def _git_merge(self, session_id: str) -> MergeOut:
+        """只做本地合并：--no-ff 合进主仓库，不推送、不打 tag。"""
+        session = self._require_worktree_session(session_id)
+        repo = Path(session["repo"])
+        self._release_target(repo)
+        result, reloaded, warnings = await self._merge_and_reload(session, repo)
+        return MergeOut(
+            session_id=session_id,
+            target=str(result["target"]),
+            branch=str(result["branch"]),
+            summary=str(result["summary"]),
+            reloaded=reloaded,
+            warnings=warnings,
+        )
+
+    async def _git_push_main(self, session_id: str) -> dict[str, Any]:
+        """只推送主仓库当前分支；合并与打 tag 由其它工具负责。"""
+        _, repo, target = self._require_release_repo(session_id)
+        pushed = await asyncio.to_thread(
+            self.worktrees.push, repo=repo, refspec=f"HEAD:refs/heads/{target}"
+        )
+        return {
+            "session_id": session_id,
+            "target": target,
+            "pushed": True,
+            "output": str(pushed.get("output") or ""),
+        }
+
+    async def _git_tag(self, session_id: str) -> dict[str, Any]:
+        """只在已推送的 main HEAD 上打下一个 patch tag 并推送。"""
+        _, repo, target = self._require_release_repo(session_id)
+        head = self.worktrees.rev_parse(repo=repo, ref="HEAD")
+        remote = self.worktrees.rev_parse(repo=repo, ref=f"refs/remotes/origin/{target}")
+        if not head:
+            raise Conflict("主仓库 HEAD 读不出来，无法打 tag。")
+        if not remote:
+            raise Conflict(f"还没有 origin/{target} 的远端记录；先调用 git_push_main。")
+        if remote != head:
+            raise Conflict(f"主仓库 HEAD 与 origin/{target} 不一致；先调用 git_push_main。")
+        tag_name = await asyncio.to_thread(self.worktrees.next_release_tag, repo=repo)
+        await asyncio.to_thread(
+            self.worktrees.create_tag,
+            repo=repo,
+            tag=tag_name,
+            message=f"ZPortico {tag_name}",
+        )
+        try:
+            await asyncio.to_thread(
+                self.worktrees.push, repo=repo, refspec=f"refs/tags/{tag_name}"
+            )
+        except Exception:
+            # tag 推不上去时删掉本地 tag：否则下次调用会把它当成“已存在的版本”
+            # 再 +1，直接跳过这个版本。
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(self.worktrees.delete_tag, repo=repo, tag=tag_name)
+            raise
+        return {
+            "session_id": session_id,
+            "target": target,
+            "head": head,
+            "tag": tag_name,
+        }
 
     async def _ship_session(self, session_id: str, *, push: bool, tag: bool) -> ShipOut:
         """发布闭环：合并 main → 推送远端 → 打 tag 并推送。

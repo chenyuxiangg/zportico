@@ -240,6 +240,9 @@ async def test_end_to_end_tool_is_executed_and_fed_back(gateway):
     assert [t["name"] for t in tools] == [
         "ask_user",
         "echo",
+        "git_merge",
+        "git_push_main",
+        "git_tag",
         "now",
         "read_text_file",
         "ship",

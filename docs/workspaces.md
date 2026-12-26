@@ -125,6 +125,18 @@ PORTICO_GIT_TOKEN=github_pat_xxx
 
 工具失败时会返回 git stderr，便于判断是权限、分支还是网络问题。
 
+### 发布：一键或分步
+
+发布仍然全部在宿主侧执行，凭据与 `git_push` 同源（SSH origin 用宿主 `~/.ssh`，
+HTTPS origin 用部署端 `PORTICO_GIT_TOKEN`）：
+
+- 一键：`ship`（合并 `--no-ff` → push main → 打下一个 `vX.Y.Z` tag 并推送）；
+- 分步：`git_merge` → `git_push_main` → `git_tag`。三个工具都单独审批，
+  `git_push_main` 只接受已合并的会话分支，`git_tag` 只接受已推送的 main HEAD。
+
+`ship` 和分步工具都不会跑发布前检查，也不会 bump `version.py`；pytest/ruff/构建与
+版本号仍按项目根 `AGENTS.md` 的约定由 agent 先做。
+
 
 ## 同步项目代码（服务端）
 

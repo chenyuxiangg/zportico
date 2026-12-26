@@ -122,6 +122,9 @@ async def test_tools_endpoint_lists_registered_tools(client):
     assert [t["name"] for t in body["items"]] == [
         "ask_user",
         "echo",
+        "git_merge",
+        "git_push_main",
+        "git_tag",
         "now",
         "read_text_file",
         "ship",

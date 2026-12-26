@@ -371,6 +371,14 @@ class WorktreeService:
     def current_branch(self, repo: Path) -> str:
         return self._run("rev-parse", "--abbrev-ref", "HEAD", cwd=repo).strip()
 
+    def rev_parse(self, *, repo: Path, ref: str) -> str:
+        """读一个 ref 的 commit sha；不存在或解析失败返回空串。
+
+        发布工具用它核对「main HEAD 是否已经推到 origin」——不抛异常，
+        由调用方决定缺 ref 时该报什么错。
+        """
+        return self._run("rev-parse", "--verify", "--quiet", ref, cwd=repo, check=False).strip()
+
     def repo_is_clean(self, repo: Path) -> bool:
         return not self._run("status", "--porcelain", cwd=repo, check=False).strip()
 
@@ -478,6 +486,10 @@ class WorktreeService:
         """
         identity = git_identity_args(cwd=str(repo), git_bin=self._git, base_env=dict(os.environ))
         self._run(*identity, "tag", "-a", tag, "-m", message, "HEAD", cwd=repo)
+
+    def delete_tag(self, *, repo: Path, tag: str) -> None:
+        """删除本地 tag；tag 推送失败时用于回滚，下次重试仍打同一个版本号。"""
+        self._run("tag", "-d", tag, cwd=repo)
 
 
 #: 统计新文件行数时最多读这么多字节；更大的文件只按已读部分计。

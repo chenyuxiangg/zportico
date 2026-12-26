@@ -56,6 +56,9 @@ APPROVAL_REQUIRED_TOOLS = (
     "git_commit",
     "git_sync",
     "git_push",
+    "git_merge",
+    "git_push_main",
+    "git_tag",
     "ship",
 )
 
@@ -92,6 +95,19 @@ TOOL_GUIDANCE: dict[str, str] = {
     "git_sync": "## git_sync\nSync the worktree from the project's main branch before making changes when the branch is stale.",
     "git_commit": "## git_commit\nCommit the current workspace changes on the host side after reviewing the diff; write a concise message.",
     "git_push": "## git_push\nPush after local changes are verified; explain the target branch and any risks first.",
+    "git_merge": (
+        "## git_merge\n"
+        "Merge the session branch into main with --no-ff only when the user explicitly asks "
+        "to merge or publish; it does not push or tag."
+    ),
+    "git_push_main": (
+        "## git_push_main\n"
+        "Push main to origin only after git_merge; it does not merge or tag."
+    ),
+    "git_tag": (
+        "## git_tag\n"
+        "Create and push the next version tag only after git_push_main; it triggers CI."
+    ),
     "ship": (
         "## ship\n"
         "Release only when the user explicitly asks to ship/publish: it merges the session "

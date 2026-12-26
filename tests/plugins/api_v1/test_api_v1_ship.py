@@ -15,6 +15,8 @@ import httpx
 import pytest
 
 from portico.kernel.app import create_app
+from portico.kernel.errors import Conflict
+from portico.kernel.worktree import WorktreeError
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PLUGIN_DIR = REPO_ROOT / "plugins" / "api_v1"
@@ -56,6 +58,14 @@ def _make_repo(root: Path, name: str) -> Path:
     git("add", ".", cwd=repo)
     git("commit", "-qm", "init", cwd=repo)
     return repo
+
+
+def _provider(harness):
+    return next(
+        item.impl
+        for item in harness.kernel.capabilities.providers("tool_provider")
+        if item.plugin_id == "api.v1"
+    )
 
 
 async def _session_with_commit(http, root: Path, name: str) -> tuple[dict, Path, Path]:
@@ -114,11 +124,90 @@ async def test_ship_push_failure_is_reported(client):
 
 async def test_ship_tool_is_registered_and_requires_approval(client):
     _, _, harness = client
-    providers = harness.kernel.capabilities.providers("tool_provider")
-    provider = next(item.impl for item in providers if item.plugin_id == "api.v1")
+    provider = _provider(harness)
     specs = {spec.name: spec for spec in provider.tools()}
-    assert "ship" in specs
-    assert specs["ship"].requires_approval is True
+    for name in ("git_merge", "git_push_main", "git_tag", "ship"):
+        assert name in specs
+        assert specs[name].requires_approval is True
+    assert specs["git_merge"].parameters["properties"] == {}
+
+
+async def test_release_split_merge_push_tag_flow(client, tmp_path: Path):
+    """拆开后的三步：合并 → 推 main → 打 tag。"""
+    http, code_root, harness = client
+    repo = _make_repo(code_root, "release-split")
+    origin = tmp_path / "origin-split.git"
+    git("init", "-q", "--bare", str(origin))
+    git("remote", "add", "origin", str(origin), cwd=repo)
+    git("push", "-q", "origin", "main", cwd=repo)
+
+    session = (await http.post("/api/v1/sessions", json={"workspace": str(repo)})).json()
+    worktree = Path(session["workspace"])
+    (worktree / "feature.txt").write_text("feat\n", encoding="utf-8")
+    git("add", ".", cwd=worktree)
+    git("commit", "-qm", "feature", cwd=worktree)
+
+    provider = _provider(harness)
+    context = {"session_id": session["id"]}
+
+    merged = await provider.execute("git_merge", {}, context=context)
+    assert "已合并到 main" in merged.value
+    assert merged.meta["target"] == "main"
+    # 只合并不推送：本地 main 有，远端还没有。
+    assert "feature" in git("log", "--oneline", "main", cwd=repo)
+    assert "feature" not in git("log", "--oneline", "main", cwd=origin)
+
+    pushed = await provider.execute("git_push_main", {}, context=context)
+    assert "已推送 origin/main" in pushed.value
+    assert "feature" in git("log", "--oneline", "main", cwd=origin)
+
+    tagged = await provider.execute("git_tag", {}, context=context)
+    assert "v0.0.1" in tagged.value
+    assert git("tag", "--list", cwd=origin).split() == ["v0.0.1"]
+
+
+async def test_git_push_main_requires_merge(client):
+    http, code_root, harness = client
+    session, _, _ = await _session_with_commit(http, code_root, "split-push-first")
+    provider = _provider(harness)
+    with pytest.raises(Conflict) as exc:
+        await provider.execute("git_push_main", {}, context={"session_id": session["id"]})
+    assert "先调用 git_merge" in str(exc.value)
+
+
+async def test_git_tag_requires_pushed_main(client):
+    http, code_root, harness = client
+    session, _, _ = await _session_with_commit(http, code_root, "split-tag-first")
+    provider = _provider(harness)
+    await provider.execute("git_merge", {}, context={"session_id": session["id"]})
+    with pytest.raises(Conflict) as exc:
+        await provider.execute("git_tag", {}, context={"session_id": session["id"]})
+    assert "先调用 git_push_main" in str(exc.value)
+
+
+async def test_git_tag_cleans_local_tag_when_push_fails(client, tmp_path: Path):
+    """tag 推送失败不能留下本地 tag，否则下次会跳过这个版本号。"""
+    http, code_root, harness = client
+    repo = _make_repo(code_root, "split-tag-fail")
+    origin = tmp_path / "origin-tag-fail.git"
+    git("init", "-q", "--bare", str(origin))
+    git("remote", "add", "origin", str(origin), cwd=repo)
+    git("push", "-q", "origin", "main", cwd=repo)
+    session = (await http.post("/api/v1/sessions", json={"workspace": str(repo)})).json()
+    worktree = Path(session["workspace"])
+    (worktree / "feature.txt").write_text("feat\n", encoding="utf-8")
+    git("add", ".", cwd=worktree)
+    git("commit", "-qm", "feature", cwd=worktree)
+
+    provider = _provider(harness)
+    context = {"session_id": session["id"]}
+    await provider.execute("git_merge", {}, context=context)
+    await provider.execute("git_push_main", {}, context=context)
+    # 保留 origin/main 的远端跟踪引用，只让 tag 推送失败。
+    git("remote", "set-url", "origin", str(tmp_path / "missing.git"), cwd=repo)
+    with pytest.raises(WorktreeError):
+        await provider.execute("git_tag", {}, context=context)
+    assert git("tag", "--list", cwd=repo).split() == []
 
 
 async def test_ship_tool_executes_release(client, tmp_path: Path):
