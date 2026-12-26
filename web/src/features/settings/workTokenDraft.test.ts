@@ -158,6 +158,9 @@ describe('defaultToolsAllow', () => {
       'git_commit',
       'git_sync',
       'git_push',
+      'git_merge',
+      'git_push_main',
+      'git_tag',
       'web_search',
       'web_fetch',
     ])
@@ -450,6 +453,17 @@ describe('groupTools', () => {
   it('服务端没给清单时返回内置兜底分组', () => {
     const groups = groupTools([], OPTIONS)
     expect(groups.map((group) => group.id)).toEqual(['files', 'shell', 'git', 'web'])
+  })
+
+  it('发布三件套归到 Git 组，不再落进「其他」', () => {
+    const groups = groupTools(
+      ['git_commit', 'git_merge', 'git_push_main', 'git_tag', 'ship'],
+      OPTIONS,
+    )
+    const git = groups.find((group) => group.id === 'git')
+    expect(git?.tools).toEqual(['git_commit', 'git_merge', 'git_push_main', 'git_tag'])
+    const other = groups.find((group) => group.id === 'other')
+    expect(other?.tools).toEqual(['ship'])
   })
 })
 
