@@ -1738,7 +1738,7 @@ class ReloadItemOut(BaseModel):
 
 
 class MergeOut(BaseModel):
-    """一次本地合并的结果（ship 用）。"""
+    """一次本地合并的结果（发布工具用）。"""
 
     session_id: str
     target: str
@@ -1749,7 +1749,7 @@ class MergeOut(BaseModel):
 
 
 class ShipRequest(BaseModel):
-    """发布选项：默认合并后推送 main 并打/推 tag。"""
+    """REST 一键发布选项：默认合并后推送 main 并打/推 tag。"""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -2190,7 +2190,7 @@ class SessionInboxService:
 
 
 class ReleaseToolProvider:
-    """agent 侧发布工具：人工审批后走「合并 main → push → tag」。"""
+    """agent 侧发布工具：`git_merge` → `git_push_main` → `git_tag` 分步执行。"""
 
     plugin_id = PLUGIN_ID
 
@@ -2246,27 +2246,6 @@ class ReleaseToolProvider:
                 timeout_s=600.0,
                 provider=PLUGIN_ID,
             ),
-            ToolSpec(
-                name="ship",
-                description=(
-                    "Release this session: merge the session branch into the main branch with "
-                    "--no-ff, push main to origin, then create and push the next vX.Y.Z tag "
-                    "(which triggers the image build). Run the release checks from AGENTS.md "
-                    "first. Only use it when the user explicitly asks to ship or publish; it "
-                    "always needs approval."
-                ),
-                parameters={
-                    "type": "object",
-                    "properties": {
-                        "push": {"type": "boolean"},
-                        "tag": {"type": "boolean"},
-                    },
-                    "additionalProperties": False,
-                },
-                requires_approval=True,
-                timeout_s=1800.0,
-                provider=PLUGIN_ID,
-            )
         ]
 
     async def execute(self, name: str, arguments: dict[str, Any], *, context: Any = None) -> Any:
@@ -2290,23 +2269,7 @@ class ReleaseToolProvider:
                 value=f"已创建并推送 tag {tagged['tag']}（CI 会构建镜像）",
                 meta=tagged,
             )
-        if name != "ship":
-            raise KeyError(f"未知 api 工具：{name}")
-        result = await self._plugin._ship_session(
-            session_id,
-            push=bool(arguments.get("push", True)),
-            tag=bool(arguments.get("tag", True)),
-        )
-        lines = [f"已合并到 {result.merge.target}"]
-        lines.append(
-            f"已推送 origin/{result.merge.target}" if result.pushed else "未推送（push 关闭或失败）"
-        )
-        if result.tag:
-            lines.append(f"已推送 tag {result.tag}（CI 会构建镜像）")
-        if result.push_error:
-            lines.append(f"错误：{result.push_error}")
-        lines.extend(result.merge.warnings)
-        return ToolResult(value="\n".join(lines), meta=result.model_dump())
+        raise KeyError(f"未知 api 工具：{name}")
 
 
 class Plugin(PluginBase):
@@ -3122,7 +3085,10 @@ class Plugin(PluginBase):
         }
 
     async def _ship_session(self, session_id: str, *, push: bool, tag: bool) -> ShipOut:
-        """发布闭环：合并 main → 推送远端 → 打 tag 并推送。
+        """REST 兼容的一键发布：合并 main → 推送远端 → 打 tag 并推送。
+
+        agent 侧已经拆成 `git_merge` / `git_push_main` / `git_tag`，这里只保留给
+        人工或脚本的旧接口，内部语义不变。
 
         发布前检查不再由网关内置：项目根 AGENTS.md 约定让 agent 自己跑
         pytest/tsc/vitest/build（或部署方在 AGENTS.md 里写清单）。

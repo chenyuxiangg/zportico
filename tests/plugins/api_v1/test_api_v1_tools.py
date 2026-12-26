@@ -127,7 +127,6 @@ async def test_tools_endpoint_lists_registered_tools(client):
         "git_tag",
         "now",
         "read_text_file",
-        "ship",
     ]
     gated = next(t for t in body["items"] if t["name"] == "read_text_file")
     assert gated["requires_approval"] is True

@@ -91,7 +91,7 @@ _REMOVED_AGENT_FIELDS = {
     "max_rounds": "改用单轮预算与 goal 轮次上限",
     "quality_gate_commands": "质量门已移除，发布前检查改由 AGENTS.md 指导 agent 自己执行",
     "quality_gate_timeout_s": "质量门已移除",
-    "self_dev": "自开发模式已移除（发布只由 ship 工具执行）",
+    "self_dev": "自开发模式已移除（发布只由 git_merge / git_push_main / git_tag 执行）",
     "self_dev_repo": "自开发模式已移除",
     "stall_reminder_rounds": "停滞看门狗已移除，不再限制只读回合",
     "stall_stop_rounds": "停滞看门狗已移除，不再限制只读回合",
