@@ -2,7 +2,7 @@
 
 ## 提交与分支
 
-- 一特性一分支，合入 main 用 `git merge --no-ff`。
+- 一特性一分支，合入 main 用 `git merge --no-ff`（用户在当轮明确要求「直接推 main」时可省略分支）。
 - 提交信息用单行长消息：`类型：Feature|Fix 本次修改详细说明：… 测试用例说明：… 测试报告：… 遗留问题：…`。
 - 提交一定要使用 chenyuxiangg 身份
 
@@ -72,4 +72,5 @@ E2E 一律走部署机上的便携 Chrome：
 - `ship` 打的 tag 号来自现有 tag 序列，**不会**自动改 `src/portico/version.py`：发布前先
   `python3 scripts/bump-version.py` 把版本改到与将要打的 tag 一致，否则 CI 校验不通过。
 - 打完 tag 后 CI 构建镜像；部署由部署方执行 `update-rollback.sh <版本>`，不要自动重启线上。
-- 不要用 `git_push` 直接推 main（工具本身也禁止受保护分支）。
+- 用户明确授权时可以用 `git_push` 直接推 main，但默认仍走「特性分支 + `merge --no-ff`」，
+  推 main 前必须确认本地 `main` 已包含要发布的提交、工作区干净、发布前检查全绿。
