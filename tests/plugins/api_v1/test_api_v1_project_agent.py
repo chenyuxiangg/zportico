@@ -302,10 +302,10 @@ async def test_policy_service_reads_overrides_from_database(client):
 
 
 async def test_derived_sessions_inherit_parent_project_policy(client):
-    """子 Agent / workflow 的派生会话沿用父会话的项目边界。
+    """子 Agent / 图节点的派生会话沿用父会话的项目边界。
 
-    `tools_subagent` 与 `tools_workflow` 用 `sess_x/subagent/<id>`、
-    `sess_x/workflow/<id>` 这种派生 id 发起模型调用，它们在 `sessions` 表里
+    `tools_subagent` 与 `agent_graph` 用 `sess_x/subagent/<id>`、
+    `sess_x/node/<node>/...` 这种派生 id 发起模型调用，它们在 `sessions` 表里
     没有行。如果解析只看原样的 id，派生上下文就会拿到空覆盖 = 全继承全局，
     于是在「离线 + 强沙箱」的项目里派个子 Agent 反而能联网、能不上沙箱——
     这正是项目级边界要防的事。
@@ -322,7 +322,7 @@ async def test_derived_sessions_inherit_parent_project_policy(client):
     expected = {"bash_sandbox": "bwrap", "sandbox_network": False}
     for derived in (
         f"{session['id']}/subagent/child_1",
-        f"{session['id']}/workflow/node_1",
+        f"{session['id']}/node/node_1",
         # 子 Agent 里再派生子 Agent：要能一路回溯下去。
         f"{session['id']}/subagent/child_1/subagent/child_2",
     ):

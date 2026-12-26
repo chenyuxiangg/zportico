@@ -140,7 +140,7 @@ agent:
 没设的字段一律继承全局，读取时现算——所以之后收紧全局会立刻对所有项目生效，
 库里那些「已经比全局更松」的旧覆盖会自动退化成继承，而不是继续放宽。
 
-子 Agent（`tools.subagent`）与 workflow 用的是派生会话 id（`<会话>/subagent/<id>`），
+子 Agent（`tools.subagent`）与图节点用的是派生会话 id（`<会话>/subagent/<id>`、`<会话>/node/...`），
 解析时沿 `/` 回溯到真实会话，因此派生上下文不会绕开项目边界——受限项目里派出去的
 子 Agent 一样离线、一样套沙箱。
 
@@ -526,7 +526,7 @@ URL 或进程参数里）；这台机器上没有可用密钥时，才退回 HTT
 上动手」，界面上的确认选择框也不会再出现。安装脚本会检查并纠正这一项；内核启动时
 若仍是 `auto`/`never` 也会打一条告警日志（见 `src/portico/kernel/kernel.py`）。
 
-**秘密遮蔽**：`tools.code` / `tools.jobs` / `tools.workflow` 的 bwrap 遮蔽清单从运行期配置推导
+**秘密遮蔽**：`tools.code` / `tools.jobs` 的 bwrap 遮蔽清单从运行期配置推导
 （数据目录 + 配置文件目录为必须遮蔽，缺失即报沙箱不可用），不再写死 `/data`、`/app/config`；
 部署方可用 `agent.secret_masks` 追加必须遮蔽的路径。
 

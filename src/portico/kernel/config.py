@@ -312,7 +312,6 @@ class KernelConfig(BaseModel):
     catalog: CatalogConfig = Field(default_factory=CatalogConfig)
     models_file: Path | None = None
     budgets_file: Path | None = None
-    workflows_dir: Path | None = None
     plugins_dirs: list[Path] = Field(default_factory=list)
     plugins: dict[str, PluginConfig] = Field(default_factory=dict)
     vendors: list[VendorConfig] = Field(default_factory=list)
