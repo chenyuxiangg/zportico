@@ -7,6 +7,7 @@ import { formatTime } from '../../lib/format'
 import { APP_VERSION } from '../../lib/version'
 import { ProjectMenu } from './ProjectMenu'
 import { SessionMenu } from './SessionMenu'
+import { archiveSummary, type ArchiveGroup } from './archiveGroups'
 import { hasWorktree } from './worktreeState'
 
 interface SessionSidebarProps {
@@ -39,6 +40,12 @@ interface SessionSidebarProps {
   hasMore?: boolean
   loadingMore?: boolean
   onLoadMore?: () => void
+  /**
+   * 归档（系统按周建的目录）：归档会话不在 `sessions` 里，
+   * 由 ChatPage 单独拉取后按目录分好组传进来。
+   */
+  archiveGroups?: ArchiveGroup[]
+  archiveLoading?: boolean
 }
 
 function SessionRow({
@@ -165,6 +172,8 @@ export function SessionSidebar({
   hasMore = false,
   loadingMore = false,
   onLoadMore,
+  archiveGroups = [],
+  archiveLoading = false,
 }: SessionSidebarProps) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
   const [syncingProject, setSyncingProject] = useState<string | null>(null)
@@ -209,8 +218,14 @@ export function SessionSidebar({
 
   const toggle = (projectId: string) =>
     setCollapsed((current) => ({ ...current, [projectId]: !current[projectId] }))
+  // 归档默认收起：活跃会话是主视图，归档只是「翻旧账」的入口。
+  const [archiveOpen, setArchiveOpen] = useState(false)
 
-  const empty = !loading && plain.length === 0 && visibleProjects.length === 0
+  const empty =
+    !loading &&
+    plain.length === 0 &&
+    visibleProjects.length === 0 &&
+    archiveGroups.length === 0
 
   return (
     <aside
@@ -370,6 +385,67 @@ export function SessionSidebar({
                 />
               ))}
             </ul>
+          </div>
+        ) : null}
+        {archiveGroups.length > 0 || archiveLoading ? (
+          <div className="mt-2 border-t border-line pt-1">
+            <button
+              type="button"
+              onClick={() => setArchiveOpen((open) => !open)}
+              aria-expanded={archiveOpen}
+              title={archiveSummary(archiveGroups)}
+              className="group flex h-8 w-full items-center gap-1 rounded-[7px] px-2 text-left hover:bg-surface"
+            >
+              <ChevronIcon
+                className={`h-3 w-3 shrink-0 text-ink-3 transition-transform duration-150 ${
+                  archiveOpen ? 'rotate-90' : ''
+                }`}
+              />
+              <span className="min-w-0 flex-1 truncate text-13 font-medium text-ink-2">
+                归档
+              </span>
+              <span className="tnum shrink-0 text-11 text-ink-3">
+                {archiveLoading ? '…' : archiveGroups.length}
+              </span>
+            </button>
+            {archiveOpen ? (
+              <div className="mt-0.5 space-y-0.5">
+                {archiveGroups.map(({ folder, sessions: items }) => {
+                  // 目录挂在项目下：给归档区标出归属，免得「2026 年第 10 周」重复出现时分不清。
+                  const scopeName =
+                    folder.scope && projects.find((item) => item.id === folder.scope)?.name
+                  return (
+                    <div key={folder.id}>
+                      <p
+                        className="flex items-center gap-1.5 px-2 py-1 text-11 text-ink-3"
+                        title="每周日 23:00（北京时间）自动归档；重新对话后回到活跃列表"
+                      >
+                        <span className="truncate">
+                          {scopeName ? `${scopeName} · ${folder.label}` : folder.label}
+                        </span>
+                        <span className="tnum shrink-0">{items.length}</span>
+                      </p>
+                      <ul className="space-y-0.5 border-l border-line pl-1.5">
+                        {items.map((session) => (
+                          <SessionRow
+                            key={session.id}
+                            session={session}
+                            indented
+                            active={session.id === activeId}
+                            onSelect={onSelect}
+                            onDelete={onDelete}
+                            onRename={onRename}
+                          />
+                        ))}
+                      </ul>
+                    </div>
+                  )
+                })}
+                {archiveGroups.length === 0 && !archiveLoading ? (
+                  <p className="px-2 py-1 text-12 text-ink-3">暂无归档会话</p>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         ) : null}
         {hasMore ? (

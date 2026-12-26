@@ -66,6 +66,29 @@ export interface Session {
   worktree_status?: string
   /** 归属项目；普通对话为空。 */
   project_id?: string | null
+  /** 归档目录（系统按周自动创建）；为空 = 活跃会话。 */
+  folder_id?: string | null
+  /** 归档时间（UTC ISO）；为空 = 活跃会话。用户重新对话后清空。 */
+  archived_at?: string | null
+}
+
+/**
+ * 归档目录：**只由系统创建**（每周日 23:00 北京时间自动归档），
+ * 界面上没有新建/改名/删除入口。
+ */
+export interface SessionFolder {
+  id: string
+  /** 归属项目；'' = 不属于任何项目的普通对话（系统级周目录）。 */
+  scope: string
+  /** 同一 scope 内唯一，按周归档时是 `2026-W52`。 */
+  key: string
+  /** 显示名，如 `2026 年第 52 周`。 */
+  label: string
+  kind: string
+  /** 这一周的开始（周一，北京时间日期），用于排序。 */
+  period_start?: string | null
+  created_at: string
+  session_count: number
 }
 
 /** 项目：一组共享工作区/代码仓的对话。 */

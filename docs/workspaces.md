@@ -101,6 +101,29 @@ agent:
   留空 = 不按后缀过滤。设置页「沙箱与 agent」里可以逐行编辑（写 `md` 或 `.md`
   都行，服务端补前导点并去重）；通配符（`*.md`）与路径分隔符会被 400 拒绝。
 
+## 每周自动归档
+
+会话列表按**最后对话时间**（`updated_at`）倒序；每周日 23:00（北京时间
+`Asia/Shanghai`）系统把还没归档的会话按「最后对话所在的 ISO 周」放进周目录：
+
+```bash
+GET /api/v1/session-folders          # 只读：系统建的目录，没有新建/改名/删除接口
+GET /api/v1/sessions?archived=true   # 归档会话（活跃列表 GET /sessions 默认不含它们）
+GET /api/v1/sessions?folder_id=fold_xxx
+```
+
+- 目录**只能由系统创建**：用户既没有 API 也没有界面入口；同一「项目 + 周」只有一个
+  目录，归档重跑、停机补跑都幂等（`UNIQUE(scope, key)`）。
+- 目录挂在项目下（`scope` = 项目 id）；不属于任何项目的普通对话进 `scope = ''`
+  的系统级周目录。
+- 归档**不是删除**：只写 `folder_id` + `archived_at`，会话内容、worktree、项目归属都不变。
+- 用户重新对话（新的用户消息落库后）会话自动移出归档，回到活跃列表；搬空了周目录
+  会被顺手清掉，不留空壳。正在生成的会话本轮跳过，下一次归档再处理。
+- 停机错过的那一次在启动时补跑（marker 存在 `auto_resume_meta` 的
+  `session_archive.last_run`；首次启动无 marker 不补跑）。
+- 可配（插件配置）：`archive_enabled`（默认 true）、`archive_weekday`（默认 6 = 周日）、
+  `archive_hour`（默认 23）。
+
 
 ## Agent 提交与推送
 
