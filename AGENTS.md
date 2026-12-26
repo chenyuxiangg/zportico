@@ -4,6 +4,7 @@
 
 - 一特性一分支，合入 main 用 `git merge --no-ff`。
 - 提交信息用单行长消息：`类型：Feature|Fix 本次修改详细说明：… 测试用例说明：… 测试报告：… 遗留问题：…`。
+- 提交一定要使用 chenyuxiangg 身份
 
 ## 发布前检查（必须自己跑，不要跳过）
 
@@ -17,18 +18,41 @@
 # 前端（改了 web/ 才需要）
 cd web && npx tsc --noEmit && npx vitest run && npm run build
 
-# 改了对话/审批/文件树等 UI 时再跑 E2E
-cd web && npx playwright test
+# 改了对话/审批/文件树等 UI 时再跑 E2E（必须带 PLAYWRIGHT_CHROMIUM，见下）
+cd web && PLAYWRIGHT_CHROMIUM=/workspaces/toolchain/browsers/chrome npx playwright test
 ```
 
 - 先在本地跑，失败先修；不要把同一个失败命令反复重跑刷屏。
-- 报告里写清通过数量与仍未跑的项目（例如没有浏览器时的 E2E）。
+- 报告里写清通过数量与仍未跑的项目（例如没装 `web/node_modules` 时的 E2E）。
 - **不用手动加 `PYTHONPATH=src`**：`pyproject.toml` 的 `[tool.pytest.ini_options]`
   已配 `pythonpath = ["src"]`，`python -m pytest` 一定测这份 checkout 的源码。
   曾经缺这一行时，`import portico` 会落到 site-packages 里的安装副本上，改完代码
   跑的是旧包（表现：改动没生效、version 断言报「0.1.83 != 0.1.82」）。
   守卫用例 `tests/kernel/test_version.py::test_imports_come_from_this_checkout`
   会在这一行被删掉时立刻失败。
+
+### E2E 用哪只浏览器
+
+E2E 一律走部署机上的便携 Chrome：
+
+```bash
+/workspaces/toolchain/browsers/chrome --version
+# Google Chrome for Testing 161.0.8219.4
+```
+
+- 跑 E2E 时**必须**带 `PLAYWRIGHT_CHROMIUM=/workspaces/toolchain/browsers/chrome`。
+  `web/playwright.config.ts` 按「`PLAYWRIGHT_CHROMIUM` → `/usr/bin/chromium` 等 → Playwright `chrome` 通道」
+  解析浏览器，前两条不满足时它会去用本机 Chrome 通道，然后直接失败。
+- 版本：部署机上装的是 **161.0.8219.4**（Playwright chromium revision 1260，即 `@playwright/test@1.66.1` 的配套版本）。
+  `web/package-lock.json` 目前钉的是 **1.66.0**（revision 1259 / 160.0.8195.19），实测 1.66.0 驱动 161.0.8219.4 正常
+  （启动、`setContent`、截图、真实 HTTP 页面都过），所以不必强制对齐；但升 `@playwright/test` 时要顺手核对
+  `playwright-core/browsers.json` 里的 `browserVersion`，跨大版本可能 CDP 协议不匹配。
+- 装在哪：`/workspaces/toolchain/browsers/`
+  目录里带 `sysroot/` 补齐缺失的运行库和字体、中文用文泉驿。
+  丢失或升级时照 `/workspaces/toolchain/browsers/README.md` 重建，不要用 `npx playwright install`——
+  `cdn.playwright.dev` 会 302 到不可达域名。
+- 兜底路径：系统真的没有 `/workspaces/toolchain/browsers/chrome` 时，先按那份 README 重装（约 5 分钟），
+  不要跳过 E2E 直接报「没有浏览器」。
 
 ## 版本号
 
