@@ -81,6 +81,40 @@ MCP 的三种传输都支持，`transport` 决定走哪条：
 - 工具白名单仍在图节点侧：`mcp: { servers: [...], allow: ["mcp__jira__*"] }`；
   主对话里的 MCP 工具按 `agent.approval_mode` + `agent.auto_approve` 走审批。
 
+### 原始字节上传：`upload_image_file`
+
+有些 MCP server 除了 JSON 工具，还提供裸字节上传端点（rsim 的 `POST /images`）。
+把这类文件塞进 `mcp__<server>__upload_image(b64)` 会让 base64 经过模型输出，
+长载荷会提前停/多写/写错长度；`upload_image_file` 把这一段搬到 Portico：
+
+```json
+{
+  "path": "output/image/osz.elf",
+  "name": "osz.elf",
+  "board": "qemu-virt"
+}
+```
+
+- `path` 必须是**会话工作区内**的文件，Portico 读原始字节；
+- 用注册表里该 server 的 `url` 和 `headers`（含 `Authorization`）发 `POST /images`，
+  token 不进沙箱、不进模型上下文；
+- 第一次遇到 `E_MCP-02`（没有会话）会自动调该 server 的 `boot`，再重试一次；
+- 默认 server 是 `riscv_sim`，默认端点是 `/images`；server 不存在或没有 `url`
+  时这个工具不会注册。
+- 文件上限默认 16 MiB（与 rsim 的 `MAX_UPLOAD` 对齐），只接受 `.elf` / `.bin`。
+
+配置项（`plugins.mcp.runtime.config`）：
+
+```yaml
+image_upload_server: riscv_sim
+image_upload_path: /images
+image_upload_max_bytes: 16777216
+image_upload_timeout_s: 120
+```
+
+工作令牌如果用了显式 `tools.allow` 白名单，需要把 `upload_image_file` 加进去；
+空 allowlist 的令牌默认全放行。
+
 ## 技能上传
 
 ### 放哪

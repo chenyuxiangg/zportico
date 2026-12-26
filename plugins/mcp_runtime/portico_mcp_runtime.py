@@ -17,9 +17,12 @@ import json
 import logging
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
+import httpx
 from portico_mcp_transports import (
     _HttpSession,
     _Session,
@@ -28,8 +31,10 @@ from portico_mcp_transports import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
+from portico.kernel.access import ACCESS_CONTROL_CAPABILITY
+from portico.kernel.fs import is_sensitive_path
 from portico.kernel.graph.capabilities import MCP_RUNTIME_CAPABILITY
-from portico.kernel.tooling import TOOL_PROVIDER_CAPABILITY, ToolSpec
+from portico.kernel.tooling import TOOL_PROVIDER_CAPABILITY, ToolResult, ToolSpec
 from portico.sdk import PluginBase
 
 LOGGER = logging.getLogger("portico.plugin.mcp.runtime")
@@ -47,6 +52,23 @@ KEEP_SECRET = "***"
 
 #: 传输方式：auto 按 command/url 推断。
 TRANSPORTS = ("auto", "stdio", "http", "sse")
+
+#: 原始字节上传工具：把工作区文件直接 POST 到 MCP server 的 `/images`，
+#: 不让 base64 经过模型上下文。和 `mcp__<server>__upload_image(b64)` 的区别
+#: 只在字节怎么到 server：这里由 Portico 读文件，模型只给一个路径。
+UPLOAD_TOOL = "upload_image_file"
+
+#: 默认上传到哪个 MCP server；server 不存在或没有 url 时不注册这个工具。
+DEFAULT_UPLOAD_SERVER = "riscv_sim"
+
+#: 默认上传端点；server.url 以 `/mcp`、`/sse` 结尾时替换掉最后一段。
+DEFAULT_UPLOAD_PATH = "/images"
+
+#: 与 rsim MCP 的 `MAX_UPLOAD` 对齐；实际以服务端为准，这里只是提前挡住。
+DEFAULT_UPLOAD_MAX_BYTES = 16 * 1024 * 1024
+
+#: 上传是原始字节，超时给得比普通工具宽松。
+DEFAULT_UPLOAD_TIMEOUT_S = 120.0
 
 
 def _merge_secrets(incoming: dict[str, str], previous: dict[str, str]) -> dict[str, str]:
@@ -105,9 +127,26 @@ class McpRuntime:
 
     plugin_id = PLUGIN_ID
 
-    def __init__(self, servers: dict[str, McpServerConfig], *, registry_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        servers: dict[str, McpServerConfig],
+        *,
+        registry_path: Path | None = None,
+        upload_server: str = DEFAULT_UPLOAD_SERVER,
+        upload_path: str = DEFAULT_UPLOAD_PATH,
+        upload_max_bytes: int = DEFAULT_UPLOAD_MAX_BYTES,
+        upload_timeout_s: float = DEFAULT_UPLOAD_TIMEOUT_S,
+        access: Callable[[], Any] | None = None,
+        http_client_factory: Callable[[], httpx.AsyncClient] | None = None,
+    ) -> None:
         self._servers = dict(servers)
         self._registry_path = registry_path
+        self._upload_server = upload_server
+        self._upload_path = "/" + upload_path.strip("/")
+        self._upload_max_bytes = max(0, int(upload_max_bytes))
+        self._upload_timeout_s = max(1.0, float(upload_timeout_s))
+        self._access = access
+        self._http_client_factory = http_client_factory
 
     # ---- 目录 ----
 
@@ -161,17 +200,271 @@ class McpRuntime:
                         provider=PLUGIN_ID,
                     )
                 )
+        if self._upload_target() is not None:
+            specs.append(self._upload_tool_spec())
         # 按名排序：注册表顺序会随编辑变动，稳定顺序让提示词 diff 安静。
         return sorted(specs, key=lambda spec: spec.name)
 
     def resolve(self, servers: list[str], allow: list[str]) -> list[ToolSpec]:
         """按节点 `mcp: {servers, allow}` 解析可用工具（allow 为空 = 该 server 全部）。"""
         wanted = set(servers)
-        specs = [spec for spec in self.tools() if spec.name.split("__")[1] in wanted]
+        specs = []
+        for spec in self.tools():
+            parts = spec.name.split("__")
+            if len(parts) == 3 and parts[0] == "mcp" and parts[1] in wanted:
+                specs.append(spec)
         if allow:
             allowed = set(allow)
             specs = [spec for spec in specs if spec.name in allowed]
         return specs
+
+    # ---- 原始字节上传（POST /images，不经过模型 base64） ----
+
+    def _upload_target(self) -> tuple[str, McpServerConfig] | None:
+        """配置的上传 server 是否存在且是 HTTP/SSE（必须有 url）。"""
+        if not self._upload_server:
+            return None
+        server = self._servers.get(self._upload_server)
+        if server is None or not (server.url or "").strip():
+            return None
+        return self._upload_server, server
+
+    def _upload_tool_spec(self) -> ToolSpec:
+        return ToolSpec(
+            name=UPLOAD_TOOL,
+            description=(
+                "Upload a workspace file as raw bytes to the configured MCP server's "
+                f"`{self._upload_path}` endpoint (same as POST /images; no base64 in the "
+                "model context). Use this for ELF/bin firmware instead of "
+                "`mcp__..._upload_image(b64)`. `path` is relative to the session "
+                "workspace; the sim is booted automatically if it has no session."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "workspace-relative file path，例如 output/image/osz.elf",
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "镜像名（默认取文件名）；.elf=ELF，.bin=RawHex",
+                    },
+                    "board": {
+                        "type": "string",
+                        "description": "自动 boot 时的板模板，默认 qemu-virt",
+                    },
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+            requires_approval=False,
+            timeout_s=self._upload_timeout_s + 10.0,
+            provider=PLUGIN_ID,
+        )
+
+    def _upload_url(self, server: McpServerConfig) -> str:
+        """把 `.../mcp` 或 `.../sse` 换成上传端点；没有已知后缀就拼在 base 后面。"""
+        parts = urlsplit((server.url or "").strip())
+        path = parts.path.rstrip("/")
+        for suffix in ("/mcp", "/sse"):
+            if path.endswith(suffix):
+                path = path[: -len(suffix)]
+                break
+        path = (path + self._upload_path) if path else self._upload_path
+        return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+
+    @staticmethod
+    def _server_headers(server: McpServerConfig) -> dict[str, str]:
+        return {
+            key: value
+            for key, value in server.headers.items()
+            if value and value != KEEP_SECRET
+        }
+
+    def _new_http_client(self) -> httpx.AsyncClient:
+        if self._http_client_factory is not None:
+            return self._http_client_factory()
+        return httpx.AsyncClient(timeout=self._upload_timeout_s, follow_redirects=False)
+
+    async def _boot_upload_target(
+        self, client: httpx.AsyncClient, server: McpServerConfig, board: str
+    ) -> None:
+        headers = {
+            **self._server_headers(server),
+            "content-type": "application/json",
+            "accept": "application/json, text/event-stream",
+        }
+        payload = {
+            "jsonrpc": "2.0",
+            "id": "upload-boot",
+            "method": "tools/call",
+            "params": {"name": "boot", "arguments": {"board": board}},
+        }
+        response = await client.post(server.url or "", headers=headers, json=payload)
+        if response.status_code >= 400:
+            raise ValueError(
+                f"[upload_boot_{response.status_code}] 会话不存在，自动 boot 失败："
+                f"{response.text[:300]}"
+            )
+
+    async def _post_upload(
+        self,
+        client: httpx.AsyncClient,
+        server: McpServerConfig,
+        blob: bytes,
+        name: str,
+    ) -> httpx.Response:
+        headers = {
+            **self._server_headers(server),
+            "content-type": "application/octet-stream",
+            "x-image-name": name,
+        }
+        return await client.post(self._upload_url(server), headers=headers, content=blob)
+
+    @staticmethod
+    def _upload_payload(response: httpx.Response) -> dict[str, Any]:
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        if response.status_code >= 400:
+            code = ""
+            detail = ""
+            if isinstance(payload, dict):
+                code = str(payload.get("code") or "")
+                detail = str(payload.get("detail") or "")
+            if not detail:
+                detail = response.text[:300]
+            suffix = f" {code}:" if code else ""
+            raise ValueError(
+                f"[upload_http_{response.status_code}]{suffix} {detail}".rstrip()
+            )
+        if not isinstance(payload, dict):
+            raise ValueError("[upload_bad_response] 上传接口没有返回 JSON")
+        if payload.get("ok") is False:
+            code = str(payload.get("code") or "upload_failed")
+            detail = str(payload.get("detail") or "")
+            raise ValueError(f"[{code}] {detail}".rstrip())
+        return payload
+
+    def _resolve_upload_file(
+        self, arguments: dict[str, Any], context: Any
+    ) -> tuple[bytes, str, str]:
+        ctx = context or {}
+        workspace = str(ctx.get("workspace") or "").strip()
+        if not workspace:
+            raise ValueError("[upload_no_workspace] upload_image_file 需要会话工作区")
+        root = Path(workspace).resolve()
+        raw = str(arguments.get("path") or "").strip()
+        if not raw:
+            raise ValueError("[upload_path_invalid] path 不能为空")
+        target = (root / raw).resolve()
+        if target != root and root not in target.parents:
+            raise ValueError("[upload_path_invalid] path 越出工作区")
+        if not target.is_file():
+            raise ValueError(f"[upload_path_invalid] 不是工作区文件：{raw}")
+        rel = target.relative_to(root)
+        if is_sensitive_path(rel):
+            raise ValueError("[upload_path_invalid] 不能上传敏感文件")
+        access = self._access() if self._access is not None else None
+        session_id = str(ctx.get("session_id") or "")
+        if access is not None and session_id:
+            try:
+                decision = access.check_path(
+                    session_id, target, "read", workspace=workspace
+                )
+            except Exception as exc:  # noqa: BLE001 - 授权失败 fail-closed
+                raise ValueError(f"[permission_denied] 授权服务不可用：{exc}") from exc
+            if not decision.allowed:
+                raise ValueError(f"[permission_denied] {decision.reason}")
+        name = str(arguments.get("name") or target.name).strip() or target.name
+        if name != Path(name).name or "\r" in name or "\n" in name:
+            raise ValueError("[upload_name_invalid] name 只能是文件名")
+        if not name.lower().endswith((".elf", ".bin")):
+            raise ValueError("[upload_name_invalid] name 必须以 .elf 或 .bin 结尾")
+        size = target.stat().st_size
+        if size <= 0:
+            raise ValueError("[upload_empty] 文件为空")
+        if self._upload_max_bytes and size > self._upload_max_bytes:
+            raise ValueError(
+                f"[upload_too_large] 文件 {size} B 超过上限 {self._upload_max_bytes} B"
+            )
+        blob = target.read_bytes()
+        if self._upload_max_bytes and len(blob) > self._upload_max_bytes:
+            raise ValueError(
+                f"[upload_too_large] 文件 {len(blob)} B 超过上限 {self._upload_max_bytes} B"
+            )
+        return blob, str(rel), name
+
+    async def _upload_image_file(
+        self, arguments: dict[str, Any], *, context: Any = None
+    ) -> ToolResult:
+        target = self._upload_target()
+        if target is None:
+            raise ValueError(
+                "[upload_unavailable] 没有可用的上传 server："
+                f"{self._upload_server or '(未配置)'}"
+            )
+        server_name, server = target
+        blob, rel, name = self._resolve_upload_file(arguments, context)
+        client = self._new_http_client()
+        try:
+            response = await self._post_upload(client, server, blob, name)
+            if response.status_code == 409:
+                # `/images` 要求这个 token 已有会话；boot 是幂等的。
+                try:
+                    body = response.json()
+                except ValueError:
+                    body = {}
+                if isinstance(body, dict) and (
+                    body.get("code") == "E_MCP-02"
+                    or "没有会话" in str(body.get("detail") or "")
+                ):
+                    await self._boot_upload_target(
+                        client, server, str(arguments.get("board") or "qemu-virt")
+                    )
+                    response = await self._post_upload(client, server, blob, name)
+            payload = self._upload_payload(response)
+        finally:
+            await client.aclose()
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        bytes_sent = int(data.get("bytes") or len(blob))
+        kind = str(data.get("kind") or "?")
+        segments = data.get("segments") or []
+        seg = ""
+        if isinstance(segments, list) and segments:
+            parts = []
+            for item in segments:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    base = int(item.get("base") or 0)
+                    size = int(item.get("size") or 0)
+                except (TypeError, ValueError):
+                    continue
+                parts.append(f"[{base:#x}+{size}]")
+            if parts:
+                seg = "，段 " + ", ".join(parts)
+        entry = data.get("entry")
+        entry_text = f"，entry={entry:#x}" if isinstance(entry, int) else ""
+        session_id = str(data.get("session_id") or "")
+        text = f"已上传 {name}：{bytes_sent} B，{kind}{entry_text}{seg}"
+        if session_id:
+            text += f" → {session_id}"
+        return ToolResult(
+            value=text,
+            meta={
+                "upload": {
+                    "server": server_name,
+                    "path": rel,
+                    "name": name,
+                    "bytes": bytes_sent,
+                    "kind": kind,
+                    "session_id": session_id,
+                }
+            },
+        )
 
     # ---- 注册表维护（设置页） ----
 
@@ -332,6 +625,8 @@ class McpRuntime:
         return "stdio"
 
     async def execute(self, name: str, arguments: dict[str, Any], *, context: Any = None) -> Any:
+        if name == UPLOAD_TOOL:
+            return await self._upload_image_file(arguments, context=context)
         del context
         parts = name.split("__")
         if len(parts) != 3:
@@ -383,6 +678,14 @@ class Config(BaseModel):
 
     #: 注册表路径；留空取 `<data_dir>/mcp_servers.json`。
     registry_path: str = ""
+    #: 允许 agent 用原始字节上传到的 MCP server 名；空 = 不注册 `upload_image_file`。
+    image_upload_server: str = DEFAULT_UPLOAD_SERVER
+    #: 上传端点；server.url 以 `/mcp`、`/sse` 结尾时替换掉最后一段。
+    image_upload_path: str = DEFAULT_UPLOAD_PATH
+    #: 单文件上限（字节），与 rsim 的 MAX_UPLOAD 对齐。
+    image_upload_max_bytes: int = DEFAULT_UPLOAD_MAX_BYTES
+    #: 上传超时（秒）。
+    image_upload_timeout_s: float = DEFAULT_UPLOAD_TIMEOUT_S
 
 
 class Plugin(PluginBase):
@@ -402,7 +705,15 @@ class Plugin(PluginBase):
         except Exception as exc:  # noqa: BLE001 - 注册表坏不拖垮插件启动
             LOGGER.warning("MCP 注册表加载失败 %s：%s", path, exc)
             servers = {}
-        runtime = McpRuntime(servers, registry_path=path)
+        runtime = McpRuntime(
+            servers,
+            registry_path=path,
+            upload_server=ctx.config.image_upload_server,
+            upload_path=ctx.config.image_upload_path,
+            upload_max_bytes=ctx.config.image_upload_max_bytes,
+            upload_timeout_s=ctx.config.image_upload_timeout_s,
+            access=lambda: ctx.capabilities.get(ACCESS_CONTROL_CAPABILITY),
+        )
         self._runtime = runtime
         ctx.capabilities.provide(MCP_RUNTIME_CAPABILITY, runtime, priority=10)
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, runtime, priority=20)
