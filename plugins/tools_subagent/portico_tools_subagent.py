@@ -39,6 +39,17 @@ class SubagentProvider:
         self._cfg = config
         self._runtime = runtime
 
+    def _default_model(self) -> str:
+        """`agent.subagent_model`：调用参数缺省时子代理使用的模型。
+
+        读运行时配置而不是插件配置，设置页改完不需要重载本插件（下一轮
+        `execute` 就会读到新值）。拿不到配置时退回空串，仍由模型注册表的
+        `routing.default` 兜底。
+        """
+        config = getattr(self._runtime, "config", None)
+        agent = getattr(config, "agent", None)
+        return str(getattr(agent, "subagent_model", "") or "").strip()
+
     def tools(self) -> list[ToolSpec]:
         return [
             ToolSpec(
@@ -51,7 +62,13 @@ class SubagentProvider:
                     "type": "object",
                     "properties": {
                         "prompt": {"type": "string"},
-                        "model": {"type": "string"},
+                        "model": {
+                            "type": "string",
+                            "description": (
+                                "LLM alias (e.g. `smart`), `provider/model`, or a bare model id. "
+                                "Omit it to use the configured subagent default."
+                            ),
+                        },
                         "allow_write": {"type": "boolean"},
                     },
                     "required": ["prompt"],
@@ -111,7 +128,7 @@ class SubagentProvider:
             id=child_id,
             trace_id=child_id,
             conversation_id=f"{ctx.get('session_id', '')}/subagent/{child_id}",
-            model=str(arguments.get("model") or ""),
+            model=str(arguments.get("model") or "").strip() or self._default_model(),
             items=items,
             tools=tool_defs,
             params=SamplingParams(),

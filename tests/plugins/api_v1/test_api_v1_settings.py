@@ -293,6 +293,7 @@ async def test_agent_settings_are_readable_and_read_only(client):
     harness.kernel.config.agent.allow_bash_sandbox = False
     harness.kernel.config.agent.bash_sandbox = "bwrap"
     harness.kernel.config.agent.worktrees_root = ".worktrees"
+    harness.kernel.config.agent.subagent_model = "reasoning"
     data = (await http.get("/api/v1/settings/agent")).json()
     assert data["allowed_roots"] == ["/tmp/code"]
     assert data["default_workspace"] == "/tmp/code"
@@ -301,9 +302,36 @@ async def test_agent_settings_are_readable_and_read_only(client):
     assert data["sandbox_network"] is True
     assert data["worktrees_root"] == ".worktrees"
     assert data["max_turn_input_tokens"] == 0
+    assert data["subagent_model"] == "reasoning"
     # 停滞看门狗已移除：接口不再暴露这两个阈值。
     assert "stall_reminder_rounds" not in data
     assert "stall_stop_rounds" not in data
+
+
+async def test_put_agent_persists_subagent_model(client, tmp_path: Path):
+    """子代理默认模型：设置页写的值落盘、去空白，并立刻被运行时读到。"""
+    http, harness, config_path = client
+    payload = {
+        "allowed_roots": [str(tmp_path)],
+        "default_workspace": str(tmp_path),
+        "subagent_model": "  zhipu/glm-5.3  ",
+    }
+    resp = await http.put("/api/v1/settings/agent", json={"agent": payload})
+    assert resp.status_code == 200, resp.text
+    assert harness.kernel.config.agent.subagent_model == "zhipu/glm-5.3"
+
+    data = (await http.get("/api/v1/settings/agent")).json()
+    assert data["subagent_model"] == "zhipu/glm-5.3"
+    assert "subagent_model: zhipu/glm-5.3" in config_path.read_text(encoding="utf-8")
+
+    # 留空是合法值：回到「跟随 routing.default」。
+    resp = await http.put(
+        "/api/v1/settings/agent",
+        json={"agent": {**payload, "subagent_model": "   "}},
+    )
+    assert resp.status_code == 200, resp.text
+    assert harness.kernel.config.agent.subagent_model == ""
+    assert (await http.get("/api/v1/settings/agent")).json()["subagent_model"] == ""
 
 
 async def test_put_agent_writes_and_applies(client, tmp_path: Path):

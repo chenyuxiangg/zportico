@@ -734,6 +734,8 @@ export interface AgentSettingsResponse {
   auto_resume_selection_limit: number
   command_timeout_s: number
   max_output_chars: number
+  /** `subagent` 工具的默认模型（别名 / provider/model / 裸模型名）；空 = 跟随 routing.default。 */
+  subagent_model: string
   allow_bash_sandbox: boolean
   bash_sandbox: 'auto' | 'bwrap' | 'none'
   sandbox_network: boolean
