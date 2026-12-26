@@ -138,6 +138,9 @@ HTTPS origin 用部署端 `PORTICO_GIT_TOKEN`）。agent 侧只提供三个分�
 版本号仍按项目根 `AGENTS.md` 的约定由 agent 先做。旧的 `POST /sessions/{id}/ship`
 保留为人工/脚本的一键兼容接口。
 
+升级到拆分版本时，数据库迁移 `003_default_release_tools` 会把这三个工具补进名为
+`default` 的令牌，并从它的 `tools.allow` 里移除已删除的 `ship`；其它令牌不受影响。
+
 
 ## 同步项目代码（服务端）
 
