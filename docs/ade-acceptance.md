@@ -13,9 +13,9 @@
 | 4 | 轨迹：任意任务可按 turn/step 回放，工具耗时与 token 可查 | 通过 | 事件 `turn.start/step.start/step.end/tool.call/tool.result/turn.end`（`tests/plugins/api_v1/test_api_v1_trajectory.py` 7 例）；轨迹页截图 `docs/assets/ade-ui-trajectory.png` |
 | 5 | token：每 turn 与会话总量可核对 | 通过 | `GET /sessions/{id}/usage/turns`（按 turn 聚合 + step 数 + 总计）；用量页截图 `docs/assets/ade-ui-usage-turns.png` |
 | 6 | 设置：增删厂商/改别名/密钥，保存即生效、不回显 | 通过 | H-4 配置写入器与 `/settings` 系列端点；agent 段（允许目录/默认工作区/worktree 根/轮数/bash 开关）可在界面编辑，走 `PUT /settings/agent` 与唯一写入器（语义校验 + `.bak` + 原子写 + 插件重读），密钥仍只写不回显；测试见 `test_api_v1_settings.py` / `test_settings.py` |
-| 7 | worktree：每会话一分支，发布/删除可用，主分支可运行 | 通过 | `tests/plugins/api_v1/test_api_v1_worktree.py` 13 例；发布闭环 `POST /ship` 与分步发布工具（`test_api_v1_ship.py` 13 例） |
+| 7 | worktree：每会话一分支，发布/删除可用，主分支可运行 | 通过 | `tests/plugins/api_v1/test_api_v1_worktree.py` 13 例；发布闭环 `POST /ship` 与分步发布工具（`test_api_v1_ship.py` 12 例） |
 | 8 | 手机：iPhone 15 Safari 完成提问→审批→看 diff→查轨迹/用量 | 部分 | 393×852 DPR2 mobile 仿真下无横向溢出、抽屉/右栏/审批可用（`docs/assets/ade-ui-mobile-*.png`）；真机 Safari 与键盘弹起未手测 |
-| 9 | 自闭环：用 ADE 在 zportico 仓库里新增小功能，改代码→测试→构建→合并→推送→打 tag→热重载 | 部分 | agent 工具 `ship`（`merge --no-ff` + push origin + patch tag）+ 插件热重载已接线；发布前检查由项目根 AGENTS.md 约定，真实模型驱动的一整轮待 API Key（演示脚本见 §2） |
+| 9 | 自闭环：用 ADE 在 zportico 仓库里新增小功能，改代码→测试→构建→合并→推送→打 tag→热重载 | 部分 | agent 分步工具 `git_merge` / `git_push_main` / `git_tag` + 插件热重载已接线；发布前检查由项目根 AGENTS.md 约定，真实模型驱动的一整轮待 API Key（演示脚本见 §2） |
 
 ## 2. 自闭环演示脚本（需要可用模型密钥）
 
@@ -26,7 +26,7 @@
 5. 观察：模型先 `skill` 加载 `ade-ui`（轨迹里能看到 tool.call/result），然后 `grep`/`read`；`write`/`edit` 弹审批（允许一次 / 本会话始终允许 / 拒绝），批准后在工具卡展开看 diff。项目名旁的文件图标可编辑项目根 `AGENTS.md`，保存后下一轮立即生效（无需重启）。
 6. `bash` 跑 `pytest -q` 与 `npx vitest run`（弹审批）；轨迹页核对每步耗时、TTFT、token。
 7. 让 agent 按项目根 `AGENTS.md` 的发布清单跑检查（pytest / ruff / tsc / vitest / build）；不绿就继续修。
-8. 让 agent 调 `ship`（会弹审批）：`merge --no-ff` → push origin → 打下一个 `vX.Y.Z` tag 并推送（触发 CI）；返回里列出重载的插件与需要重启/构建的提示。
+8. 让 agent 依次调 `git_merge`、`git_push_main`、`git_tag`（都会弹审批）：`merge --no-ff` → push origin → 打下一个 `vX.Y.Z` tag 并推送（触发 CI）；返回里列出重载的插件与需要重启/构建的提示。
 9. 前端改动执行 `cd web && npm run build`（或按提示重启网关），刷新页面看到新的深色模式开关。
 10. 会话删除：有未合并提交时要求 `confirm=true`；确认后移除 worktree、保留分支。
 
@@ -34,7 +34,7 @@
 
 - 三栏壳（浅色）：`docs/assets/ade-ui-shell-light.png`
 - 对话 + 工具卡 + 审批：`docs/assets/ade-ui-chat-tools.png`
-- Worktree 变更与 diff：`docs/assets/ade-ui-worktree.png`（质量门/合并按钮已移除，发布由 agent 的 ship 工具完成）；变更文件按目录分层、列表独立滚动：`docs/assets/ade-ui-worktree-grouped.png`
+- Worktree 变更与 diff：`docs/assets/ade-ui-worktree.png`（质量门/合并按钮已移除，发布由 agent 的分步工具完成）；变更文件按目录分层、列表独立滚动：`docs/assets/ade-ui-worktree-grouped.png`
 - 轨迹：`docs/assets/ade-ui-trajectory.png`；用量：`docs/assets/ade-ui-usage-turns.png`
 - 文件树 / Worktree / 设置（含技能）：`docs/assets/ade-ui-files.png`、`ade-ui-worktree.png`、`ade-ui-settings-skills.png`
 - 文件内容查看器（行号、折行开关、复制/下载）与文件树选中态：`docs/assets/ade-ui-file-viewer.png`、`ade-ui-files-selected.png`
@@ -59,8 +59,8 @@ cd web && npx tsc --noEmit && npx vitest run && npm run build
 ## 5. 已知限制（诚实清单）
 
 - zgraph `zgraph-tool-exec` 已构建（v0.5.0，随包 macOS arm64 二进制），文件工具与 jail 已用真实二进制验证；bash 的 Seatbelt 需要在**非沙箱宿主**上启动网关验证（嵌套 Seatbelt 下 bash 不可用，helper 会明确报 `sandbox_unavailable`）。
-- 发布前检查不再由网关内置：项目根 `AGENTS.md` 写清 pytest/ruff/tsc/vitest/build 清单，agent 自己执行；网关保留 `ship` 一键合并/推送/打 tag，也提供 `git_merge` / `git_push_main` / `git_tag` 三个分步工具。
-- `ship` 在本地 `merge --no-ff` 后 push origin main 并推送 patch tag；分步流程是 `git_merge` → `git_push_main` → `git_tag`。内核改动需要重启进程，前端改动需要重新构建。分支推送仍由 `git_push` 工具负责（不允许直接推 main）。
+- 发布前检查不再由网关内置：项目根 `AGENTS.md` 写清 pytest/ruff/tsc/vitest/build 清单，agent 自己执行；网关只暴露 `git_merge` / `git_push_main` / `git_tag` 三个分步工具，旧的 `POST /sessions/{id}/ship` 作为人工/脚本兼容接口保留。
+- 分步流程是 `git_merge`（本地 `merge --no-ff`）→ `git_push_main`（push origin main）→ `git_tag`（打下一个 patch tag 并推送）。内核改动需要重启进程，前端改动需要重新构建。分支推送仍由 `git_push` 工具负责（不允许直接推 main）。
 - 技能目录每次请求重新扫描（没有文件监听/热更新）；技能正文截断到 32 KiB。
 - 移动端审批仍是卡片内嵌，不是设计稿的底部抽屉；真机 Safari 未手测。
 - 请求级覆盖面板已于 2026-12-15 从界面上移除（见 §14）；网关侧的 `overrides` 协议仍在，前端不再设置。

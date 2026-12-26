@@ -7,7 +7,7 @@
 - 前端：`web/vite.config.ts` 读这个文件并注入 `__APP_VERSION__`
 - Docker / CI：不再传 `APP_VERSION` 构建参数，镜像里自带本文件的版本
 
-发版流程（见 AGENTS.md）：改这里 → 提交 → `ship`（打 tag 并推送）。
+发版流程（见 AGENTS.md）：改这里 → 提交 → `git_merge` → `git_push_main` → `git_tag`。
 CI 会校验 tag 与这里一致，不一致直接失败，不会推出错版本镜像。
 """
 

@@ -1,8 +1,8 @@
-"""契约测试：发布闭环（ship）。
+"""契约测试：发布。
 
-- POST /sessions/{id}/ship：--no-ff 合并 main → push origin → patch+1 tag 并推送；
+- POST /sessions/{id}/ship：保留的一键接口（--no-ff 合并 main → push origin → patch+1 tag）；
 - push 失败如实返回（已合并但 push_error），不回滚已完成的本地合并；
-- agent 工具 ship（requires_approval）走同一条逻辑；
+- agent 侧只暴露 git_merge / git_push_main / git_tag 三个分步工具；
 - 合并后的插件重载识别（affected_plugin_ids）。
 """
 
@@ -122,13 +122,14 @@ async def test_ship_push_failure_is_reported(client):
     assert (repo / "feature.txt").read_text(encoding="utf-8") == "feat\n"
 
 
-async def test_ship_tool_is_registered_and_requires_approval(client):
+async def test_release_split_tools_registered_and_require_approval(client):
     _, _, harness = client
     provider = _provider(harness)
     specs = {spec.name: spec for spec in provider.tools()}
-    for name in ("git_merge", "git_push_main", "git_tag", "ship"):
+    for name in ("git_merge", "git_push_main", "git_tag"):
         assert name in specs
         assert specs[name].requires_approval is True
+    assert "ship" not in specs
     assert specs["git_merge"].parameters["properties"] == {}
 
 
@@ -208,30 +209,6 @@ async def test_git_tag_cleans_local_tag_when_push_fails(client, tmp_path: Path):
     with pytest.raises(WorktreeError):
         await provider.execute("git_tag", {}, context=context)
     assert git("tag", "--list", cwd=repo).split() == []
-
-
-async def test_ship_tool_executes_release(client, tmp_path: Path):
-    http, code_root, harness = client
-    repo = _make_repo(code_root, "ship-tool")
-    origin = tmp_path / "origin-tool.git"
-    git("init", "-q", "--bare", str(origin))
-    git("remote", "add", "origin", str(origin), cwd=repo)
-    git("push", "-q", "origin", "main", cwd=repo)
-
-    session = (await http.post("/api/v1/sessions", json={"workspace": str(repo)})).json()
-    worktree = Path(session["workspace"])
-    (worktree / "feature.txt").write_text("feat\n", encoding="utf-8")
-    git("add", ".", cwd=worktree)
-    git("commit", "-qm", "feature", cwd=worktree)
-
-    provider = next(
-        item.impl
-        for item in harness.kernel.capabilities.providers("tool_provider")
-        if item.plugin_id == "api.v1"
-    )
-    result = await provider.execute("ship", {}, context={"session_id": session["id"]})
-    assert "已推送 tag v0.0.1" in result.value
-    assert git("tag", "--list", cwd=origin).split() == ["v0.0.1"]
 
 
 async def test_ship_reports_plugin_reload_and_warnings(client):

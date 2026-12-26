@@ -245,7 +245,6 @@ async def test_end_to_end_tool_is_executed_and_fed_back(gateway):
         "git_tag",
         "now",
         "read_text_file",
-        "ship",
     ]
 
     session = (await http.post("/api/v1/sessions", json={})).json()

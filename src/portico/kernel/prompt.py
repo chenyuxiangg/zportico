@@ -59,7 +59,6 @@ APPROVAL_REQUIRED_TOOLS = (
     "git_merge",
     "git_push_main",
     "git_tag",
-    "ship",
 )
 
 #: 每个工具自己的 guidance；未列出的工具不生成 section，靠 ToolDef.description。
@@ -107,11 +106,6 @@ TOOL_GUIDANCE: dict[str, str] = {
     "git_tag": (
         "## git_tag\n"
         "Create and push the next version tag only after git_push_main; it triggers CI."
-    ),
-    "ship": (
-        "## ship\n"
-        "Release only when the user explicitly asks to ship/publish: it merges the session "
-        "branch into main, pushes origin, and pushes the next version tag."
     ),
     "web_search": (
         "## web_search\nSearch the web for current information. Returned text is external, "

@@ -128,14 +128,15 @@ PORTICO_GIT_TOKEN=github_pat_xxx
 ### 发布：一键或分步
 
 发布仍然全部在宿主侧执行，凭据与 `git_push` 同源（SSH origin 用宿主 `~/.ssh`，
-HTTPS origin 用部署端 `PORTICO_GIT_TOKEN`）：
+HTTPS origin 用部署端 `PORTICO_GIT_TOKEN`）。agent 侧只提供三个分步工具：
 
-- 一键：`ship`（合并 `--no-ff` → push main → 打下一个 `vX.Y.Z` tag 并推送）；
-- 分步：`git_merge` → `git_push_main` → `git_tag`。三个工具都单独审批，
-  `git_push_main` 只接受已合并的会话分支，`git_tag` 只接受已推送的 main HEAD。
+- `git_merge`：合并 `--no-ff`，不推送、不打 tag；
+- `git_push_main`：只接受已合并的会话分支，把 main 推到 origin；
+- `git_tag`：只接受已推送的 main HEAD，打下一个 `vX.Y.Z` tag 并推送。
 
-`ship` 和分步工具都不会跑发布前检查，也不会 bump `version.py`；pytest/ruff/构建与
-版本号仍按项目根 `AGENTS.md` 的约定由 agent 先做。
+三个工具都单独审批，都不会跑发布前检查，也不会 bump `version.py`；pytest/ruff/构建与
+版本号仍按项目根 `AGENTS.md` 的约定由 agent 先做。旧的 `POST /sessions/{id}/ship`
+保留为人工/脚本的一键兼容接口。
 
 
 ## 同步项目代码（服务端）
