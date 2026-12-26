@@ -66,7 +66,7 @@ PUT  /api/v1/projects/{id}/agent   # {"agent": {...}}；{} = 清除覆盖
 - 没设的字段继承全局，读取时现算：之后收紧全局会对所有项目立即生效，
   库里「已经比全局更松」的旧覆盖自动退化成继承；
 - 生效范围是**这个项目下的所有会话**（含已有会话），下一轮工具调用即生效；
-  子 Agent 与 workflow 的派生上下文（`sess_x/subagent/...`、`sess_x/workflow/...`）
+  子 Agent 与图节点的派生上下文（`sess_x/subagent/...`、`sess_x/node/...`）
   沿 `/` 回溯到父会话，用的是同一份边界——在受限项目里派子 Agent 不会变宽松；
   详情见 [docker.md](docker.md#按项目收紧沙箱)。
 - 需要读工作区之外的共享目录（或往固定缓存写产物）时，用 `extra_read_roots` /

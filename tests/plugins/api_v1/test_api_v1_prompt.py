@@ -113,7 +113,7 @@ def test_behavior_fragments_follow_tool_set():
 def test_behavior_does_not_name_missing_tools():
     tools = ["read", "bash", "edit", "git_commit", "git_sync", "glob", "grep", "write", "ask_user"]
     text = "\n".join(b.text for b in build_system_blocks(tools=tools))
-    for name in ("todo_write", "present", "create_goal", "update_goal", "subagent", "workflow"):
+    for name in ("todo_write", "present", "create_goal", "update_goal", "subagent"):
         assert name not in text
 
 

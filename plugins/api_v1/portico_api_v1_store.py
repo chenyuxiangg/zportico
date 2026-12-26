@@ -710,8 +710,8 @@ class SessionStore:
         每次工具调用都要问一次，所以只走一条 join 而不是 `get_project` 的
         计数子查询——审批判定在热路径上。
 
-        **派生会话要回溯到根会话**：子 Agent 与 workflow 的子上下文用
-        `sess_x/subagent/<id>`、`sess_x/workflow/<id>` 这种派生 id，它们在
+        **派生会话要回溯到根会话**：子 Agent 与图节点的子上下文用
+        `sess_x/subagent/<id>`、`sess_x/node/<node>/...` 这种派生 id，它们在
         `sessions` 表里没有行。只按原样查会让它们拿到空覆盖 = 完全继承全局，
         于是在受限项目里派生的子 Agent 反而比父会话更宽松——那正是沙箱要防的事。
         这里沿 `/` 逐级回退，直到找到真实会话为止（子 Agent 里再派生子 Agent

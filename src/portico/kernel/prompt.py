@@ -185,7 +185,6 @@ BEHAVIOR_JOBS = (
 )
 
 BEHAVIOR_SUBAGENT = "Use subagent for independent read-only research."
-BEHAVIOR_WORKFLOW = "Use workflow for independent read-only research."
 BEHAVIOR_DELIVERABLES = (
     "When you produce a file the user should open, summarize it inline and link it with a "
     "Markdown link to its absolute path, e.g. [report.md](/abs/path/report.md); use "
@@ -246,13 +245,6 @@ BEHAVIOR_RULES: tuple[BehaviorRule, ...] = (
         BEHAVIOR_SUBAGENT,
         requires_all=("subagent",),
         advertises=("subagent",),
-    ),
-    BehaviorRule(
-        "behavior:workflow",
-        ORDER_BEHAVIOR + 4,
-        BEHAVIOR_WORKFLOW,
-        requires_all=("workflow",),
-        advertises=("workflow",),
     ),
     BehaviorRule(
         "behavior:deliverables",

@@ -28,7 +28,6 @@ ADVERTISED = (
     "job_output",
     "job_kill",
     "subagent",
-    "workflow",
     "present",
     "create_goal",
     "update_goal",
