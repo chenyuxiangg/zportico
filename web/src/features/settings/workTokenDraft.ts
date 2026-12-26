@@ -82,7 +82,16 @@ export const FALLBACK_TOOL_GROUPS: ToolGroup[] = [
   {
     id: 'git',
     label: 'Git',
-    tools: ['git_commit', 'git_sync', 'git_push'],
+    // git_merge / git_push_main / git_tag 是发布三件套（api.v1 提供，tools.code 不再有
+    // ship），和 git_commit/git_sync/git_push 同属 Git 操作，别让它们掉进「其他」。
+    tools: [
+      'git_commit',
+      'git_sync',
+      'git_push',
+      'git_merge',
+      'git_push_main',
+      'git_tag',
+    ],
   },
   {
     id: 'web',
