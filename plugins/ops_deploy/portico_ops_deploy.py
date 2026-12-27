@@ -271,9 +271,20 @@ class DeployTools:
             raise DeployError(f"部署脚本超过 {timeout:g} 秒未返回，已中止（线上可能仍在执行，先用 deploy_status 确认）") from exc
         stdout = out_b.decode("utf-8", "replace")
         stderr = err_b.decode("utf-8", "replace")
+        if proc.returncode != 0:
+            # 退出码非 0 时先看脚本的 JSON error；没有 JSON 就把 stderr 带出来
+            # （例如 sudo 被 NoNewPrivileges 拒掉——以前这里只会报「没有输出」）。
+            detail = ""
+            try:
+                payload = self._parse(stdout)
+                detail = str(payload.get("error") or "")
+            except DeployError:
+                pass
+            detail = detail or _tail(stderr or stdout, 1500) or f"退出码 {proc.returncode}"
+            raise DeployError(f"{action} {target_name} 失败：{detail}")
         payload = self._parse(stdout)
-        if proc.returncode != 0 or not payload.get("ok"):
-            detail = payload.get("error") or _tail(stderr or stdout, 1500) or f"退出码 {proc.returncode}"
+        if not payload.get("ok"):
+            detail = payload.get("error") or _tail(stderr, 1500) or "脚本报告失败"
             raise DeployError(f"{action} {target_name} 失败：{detail}")
         return ToolResult(value=self._render(action, target_name, tag, payload), meta=payload)
 
@@ -313,6 +324,8 @@ class DeployTools:
                 lines.append(f"容器：{payload['container']}（{payload.get('container_status', '?')}）")
             if payload.get("health"):
                 lines.append(f"健康检查：{payload['health']}")
+            if payload.get("note"):
+                lines.append(payload["note"])
             if payload.get("previous"):
                 lines.append(f"回滚点：{payload['previous']}")
             if payload.get("rollback_hint"):
