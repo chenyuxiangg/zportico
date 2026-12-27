@@ -89,3 +89,64 @@ sudo /opt/zportico/scripts/portico-deploy rollback riscv_sim
 ```
 
 状态文件：`/opt/zportico/artifacts/deploy/<target>.json`。
+
+## 两个容易踩的权限前提（实测踩过）
+
+### 1) systemd 硬化会挡住 sudo
+
+端口服务如果按仓库里的 `zportico.service` 跑，`NoNewPrivileges=true` 会让
+`sudo` 直接报 "The no new privileges flag is set"。另外 **`RestrictSUIDSGID=true`
+会隐式把进程的 `NoNewPrivs` 置 1**——只关 `NoNewPrivileges` 不够。用 drop-in：
+
+```ini
+# /etc/systemd/system/zportico.service.d/10-deploy-sudo.conf
+[Service]
+NoNewPrivileges=false
+RestrictSUIDSGID=false
+```
+
+```bash
+systemctl daemon-reload && systemctl restart zportico
+grep NoNewPrivs /proc/$(systemctl show -p MainPID --value zportico)/status   # 应为 0
+```
+
+其余硬化（`ProtectSystem=strict` / `ProtectHome=read-only` / `PrivateTmp` /
+只读根）保持不变。注意 `ProtectSystem=strict` 下 `/run/lock` 也是只读的，所以脚本
+的锁文件放在 `/opt/zportico/artifacts/deploy/locks/`（`ReadWritePaths` 已覆盖）。
+
+### 2) 工作令牌的工具白名单会过滤掉 deploy_*
+
+会话绑定工作令牌时（`auth.worktoken`），`filter_tools` 只放行令牌
+`grants.tools.allow` 里的工具。新装的 `deploy_release / deploy_status /
+deploy_rollback` 默认不在旧令牌里，表现为「模型说没有部署工具」。
+
+在令牌编辑里把三个工具加进 allow（API：`PUT /api/v1/work-tokens/{id}`，body
+带完整 `grants` 和 `expected_version`），或直接给该项目的令牌补上。授权是显式的：
+不要为了省事把 `deploy_*` 塞进全局 `enforced_allowlist`。
+
+## release_dir（zportico 自己）示例
+
+```json
+"zportico": {
+  "project_id": "proj_949ca41f9b884650",
+  "kind": "release_dir",
+  "releases": "/opt/zportico/releases",
+  "current": "/opt/zportico/current",
+  "service": "zportico",
+  "health": "http://127.0.0.1:8787/api/v1/health",
+  "expect_version": true,
+  "detach": true,
+  "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+}
+```
+
+`detach: true` 时工具只负责 `systemd-run` 排一个 2 秒后的 oneshot；真正的切软链 +
+restart 在 portico 重启后由 transient unit 完成（`_switch` 子命令），所以调用方不会
+被自己重启掐断。部署完用 `deploy_status` 看 `state.status`（`deployed` / `failed`）。
+
+## 已知边界
+
+- `approval_mode: auto` 时 `requires_approval` 自动放行：审批是操作提示与审计，
+  不是硬边界；硬边界是 root 白名单脚本 + 工作令牌授权。
+- 部署超时不会自动重试：先用 `deploy_status` 确认线上状态，避免重复重建容器。
+- `deploy_docker` 的「已是当前版本」会跳过重建（只做健康检查），要强制重建就换一个 tag。

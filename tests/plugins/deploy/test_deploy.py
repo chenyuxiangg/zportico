@@ -207,3 +207,20 @@ def test_script_dry_run_does_not_touch_docker(tmp_path, monkeypatch):
     result = module.deploy("demo", "v0.1.2", dry_run=True)
     assert result["dry_run"] is True
     assert result["plan"]["image"] == "registry/demo:v0.1.2"
+
+async def test_deploy_failure_uses_stderr_when_no_json(plugin, tmp_path):
+    """脚本没吐 JSON 时不能只报「没有输出」：stderr 才是线索（如 sudo 被 NNP 拒掉）。"""
+    targets = _write_targets(tmp_path)
+    script = _write_script(
+        tmp_path,
+        "import sys\n"
+        "sys.stderr.write('sudo: The \"no new privileges\" flag is set\n')\n"
+        "sys.exit(1)",
+    )
+    cfg = plugin.Config(
+        enabled=True, targets_file=str(targets), script=str(script), use_sudo=False, timeout_s=30
+    )
+    with pytest.raises(plugin.DeployError, match="no new privileges"):
+        await plugin.DeployTools(cfg).execute(
+            "deploy_release", {"tag": "v0.1.2"}, context={"project_id": "proj_demo"}
+        )

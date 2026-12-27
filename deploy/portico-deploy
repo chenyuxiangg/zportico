@@ -31,7 +31,8 @@ from typing import Any
 
 CONFIG_PATH = os.environ.get("PORTICO_DEPLOY_CONFIG", "/etc/portico-deploy.json")
 STATE_DIR = Path(os.environ.get("PORTICO_DEPLOY_STATE", "/opt/zportico/artifacts/deploy"))
-LOCK_DIR = Path(os.environ.get("PORTICO_DEPLOY_LOCK_DIR", "/run/lock"))
+# 锁放在 artifacts 下：服务进程被 ProtectSystem=strict 收成只读根后，/run/lock 不可写。
+LOCK_DIR = Path(os.environ.get("PORTICO_DEPLOY_LOCK_DIR", "/opt/zportico/artifacts/deploy/locks"))
 DEFAULT_TAG_PATTERN = r"^v[0-9]+\.[0-9]+\.[0-9]+$"
 
 
@@ -210,6 +211,19 @@ class TargetLock:
             self._fh.close()
 
 
+
+def wait_container_status(name: str, timeout: float = 20.0) -> str:
+    """刚重建的容器会先是 running/starting；等到 healthy/running 再回报，别让调用方误判。"""
+    deadline = time.monotonic() + timeout
+    status = container_status(name)
+    while time.monotonic() < deadline:
+        if status == "running" or status.endswith("/healthy") or status == "missing":
+            return status
+        time.sleep(1)
+        status = container_status(name)
+    return status
+
+
 def docker_run_argv(target: dict[str, Any], image: str) -> list[str]:
     container = str(target.get("container") or "").strip()
     if not container:
@@ -272,15 +286,35 @@ def deploy_docker(name: str, target: dict[str, Any], tag: str, *, dry_run: bool)
     if current and previous == image:
         ok, detail = health_check(target)
         if ok:
+            # 已经是目标版本：不重建，但把「最近一次部署」记进状态文件，
+            # 这样 deploy_status 不会看起来像「从没部署过」。
+            state = read_state(name) or {}
+            state.update(
+                {
+                    "target": name,
+                    "kind": "docker",
+                    "tag": tag,
+                    "image": image,
+                    "digest": digest,
+                    "container": container,
+                    "deployed_at": now(),
+                    "status": "deployed",
+                    "health": "ok",
+                }
+            )
+            write_state(name, state)
+            status_now = wait_container_status(container)
             return {
                 "ok": True,
                 "target": name,
                 "tag": tag,
                 "kind": "docker",
                 "image": image,
+                "digest": digest,
                 "container": container,
-                "container_status": container_status(container),
-                "health": f"已是当前版本，未重建（{detail}）",
+                "container_status": status_now,
+                "health": "ok",
+                "note": "已是当前版本，未重建",
                 "already": True,
                 "duration_s": round(time.monotonic() - started, 1),
             }
@@ -327,7 +361,8 @@ def deploy_docker(name: str, target: dict[str, Any], tag: str, *, dry_run: bool)
             )
         raise DeployFailure(f"部署 {tag} 健康检查失败：{detail}（无旧版本可回滚）")
 
-    state.update({"status": "deployed", "health": detail, "container_status": container_status(container)})
+    status_now = wait_container_status(container)
+    state.update({"status": "deployed", "health": "ok", "health_body": detail[:300], "container_status": status_now})
     write_state(name, state)
     return {
         "ok": True,
@@ -337,8 +372,9 @@ def deploy_docker(name: str, target: dict[str, Any], tag: str, *, dry_run: bool)
         "image": image,
         "digest": digest,
         "container": container,
-        "container_status": container_status(container),
-        "health": detail,
+        "container_status": status_now,
+        "health": "ok",
+        "health_body": detail[:300],
         "previous": previous or None,
         "rollback_hint": f"sudo {os.path.abspath(__file__)} rollback {name}",
         "duration_s": round(time.monotonic() - started, 1),
@@ -436,7 +472,8 @@ def switch_release(name: str, target: dict[str, Any], tag: str) -> dict[str, Any
             "previous": previous,
             "deployed_at": now(),
             "status": "deployed",
-            "health": detail,
+            "health": "ok",
+            "health_body": detail[:300],
         },
     )
     return {
@@ -445,7 +482,7 @@ def switch_release(name: str, target: dict[str, Any], tag: str) -> dict[str, Any
         "tag": tag,
         "kind": "release_dir",
         "release": str(release),
-        "health": detail,
+        "health": "ok",
         "previous": previous,
         "rollback_hint": f"sudo {os.path.abspath(__file__)} rollback {name}",
         "duration_s": round(time.monotonic() - started, 1),
@@ -471,7 +508,7 @@ def rollback_release(name: str, target: dict[str, Any]) -> dict[str, Any]:
         raise DeployFailure(f"回滚后健康检查失败：{detail}")
     write_state(
         name,
-        {**state, "tag": f"v{version}", "release": previous, "deployed_at": now(), "status": "rolled_back", "health": detail},
+        {**state, "tag": f"v{version}", "release": previous, "deployed_at": now(), "status": "rolled_back", "health": "ok"},
     )
     return {
         "ok": True,
@@ -479,7 +516,7 @@ def rollback_release(name: str, target: dict[str, Any]) -> dict[str, Any]:
         "tag": f"v{version}",
         "kind": "release_dir",
         "release": previous,
-        "health": detail,
+        "health": "ok",
     }
 
 
@@ -553,7 +590,7 @@ def status(name: str, target: dict[str, Any]) -> dict[str, Any]:
     else:
         payload["container_status"] = f"current -> {os.path.realpath(str(target.get('current') or ''))}"
     ok, detail = health_check({**target, "health_timeout_s": 5})
-    payload["health"] = ("ok: " + detail) if ok else ("fail: " + detail)
+    payload["health"] = "ok" if ok else ("fail: " + detail[:200])
     return payload
 
 
