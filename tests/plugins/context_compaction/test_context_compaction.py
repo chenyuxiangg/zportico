@@ -1594,3 +1594,53 @@ async def test_checkpoint_ledger_reads_durable_state(tmp_path):
         assert "加 tiers 选档" in checkpoint, "计划应当来自持久 todo"
     finally:
         await harness.stop()
+
+
+def _edit_pair(call_id: str, path: str) -> list[Item]:
+    return [
+        Item(type="function_call", call_id=call_id, name="edit",
+             arguments={"path": path, "old_string": "x", "new_string": "y"}),
+        Item(type="function_call_output", call_id=call_id,
+             content=[ContentPart(type="text", text=f"编辑 {path}")]),
+    ]
+
+
+async def test_edit_dense_turn_raises_pin_budget(tmp_path):
+    """编辑密集的一轮：钉住预算 25% → 40%，近端窗口相应收窄，总和不超 85%。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = VALID_SUMMARY
+        items = [_msg("user", "把三处调用点都改掉")]
+        for index in range(3):
+            items += _edit_pair(f"e{index}", f"src/caller_{index}.py")
+        items += [_msg("assistant", "噪音" * 300) for _ in range(10)]
+        items += _read_pair("hot", "src/caller_0.py", "热区原文" * 10)
+        req = make_request(items=items, model="small", conversation_id="s1")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.layers.get("edit_dense") is True
+        assert result.layers.get("pin_ratio") == 0.40
+        assert result.layers.get("budget_ratio") <= 0.45
+    finally:
+        await harness.stop()
+
+
+async def test_read_only_turn_keeps_default_pin_budget(tmp_path):
+    """只读的一轮：钉住预算保持默认 25%。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = VALID_SUMMARY
+        items = [_msg("user", "先看看实现")]
+        items += [_msg("assistant", "噪音" * 300) for _ in range(10)]
+        items += _read_pair("hot", "src/portico/kernel/pricing.py", "热区原文" * 10)
+        req = make_request(items=items, model="small", conversation_id="s1")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.layers.get("edit_dense") is False
+        assert result.layers.get("pin_ratio") == 0.25
+    finally:
+        await harness.stop()

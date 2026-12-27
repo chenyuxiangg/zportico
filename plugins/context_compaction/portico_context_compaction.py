@@ -595,11 +595,30 @@ class ContextCompactor:
         # - 按窗口算的预算（窗口可能本来就填错了，但通常是上界）；
         # - 当前请求估算值的一半（按实际量收敛，不信可能失真的窗口）。
         # 两者取严，才能既救得回来又不至于比正常触发还松。
+        # 编辑密集（这一请求里已经有不少 edit/write 结果）：把预算挪给钉住集，
+        # 正在改的那几个文件整段留下比「近端窗口宽一点」更值钱；两者之和仍受
+        # recompact_ratio 约束，避免压完还在阈值之上。
+        edits = sum(
+            1
+            for entry in entries.values()
+            if "edit" in entry.signals or "write" in entry.signals
+        )
+        edit_dense = bool(
+            heat_cfg.enabled
+            and heat_cfg.edit_dense_pin_ratio > heat_cfg.pin_budget_ratio
+            and edits >= heat_cfg.edit_dense_min_edits
+        )
+        pin_ratio = (
+            heat_cfg.edit_dense_pin_ratio if edit_dense else heat_cfg.pin_budget_ratio
+        )
+        budget_ratio = self._cfg.target_ratio
+        if edit_dense:
+            budget_ratio = max(0.30, self._cfg.recompact_ratio - pin_ratio)
         budget = policy.budget_for(window)
         if trigger == "pressure":
             # 压到 target_ratio 而不是「窗口减输出预留」：后者（默认 85%）高于压力线
             # （默认 75%），压完立刻又触发，等于每轮重写前缀。
-            budget = max(1, int(window * self._cfg.target_ratio))
+            budget = max(1, int(window * budget_ratio))
         keep_recent = self._cfg.keep_recent_items
         min_kept = self._cfg.min_kept_items
         if trigger == "context-overflow":
@@ -626,7 +645,7 @@ class ContextCompactor:
             )
 
         # ---- HLCC：近端窗口 + 钉住集 ----
-        pin_budget = max(1, int(window * heat_cfg.pin_budget_ratio)) if heat_cfg.enabled else 0
+        pin_budget = max(1, int(window * pin_ratio)) if heat_cfg.enabled else 0
         if calibration > 1.0:
             pin_budget = max(1, int(pin_budget / calibration))
         pins = (
@@ -854,6 +873,9 @@ class ContextCompactor:
         layers = {
             "pins": len(pins),
             "pin_tokens": sum(estimate_item_tokens(items[index]) for index in sorted(pins)),
+            "pin_ratio": pin_ratio,
+            "budget_ratio": budget_ratio,
+            "edit_dense": edit_dense,
             "handles": len(handles),
             "dedup": len(dedup_records),
             "dropped": len(dropped_indexes),

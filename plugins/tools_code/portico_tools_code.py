@@ -67,9 +67,18 @@ TOOL_PROMPTS: dict[str, str] = {
         "Do not create or modify workspace files with redirection/heredoc; use write/edit "
         "so the change is reviewable and tracked by the harness."
     ),
-    "read": "## read\nRead files before editing. Use offset/limit for long files; never assume file contents.",
+    "read": (
+        "## read\nRead files before editing. Start with 30–60 lines (offset/limit) instead of "
+        "reading a whole long file; expand only where needed. Never assume file contents."
+    ),
     "write": "## write\nUse write for new files. For existing files prefer edit to preserve surrounding content.",
     "edit": "## edit\nUse edit for precise replacements. old_string must match exactly and be unique; set replace_all only when intentional.",
+    "apply_patch": (
+        "## apply_patch\nUse apply_patch for edits across files or separated regions, and when "
+        "you only remember a few surrounding lines (e.g. right after context compaction). "
+        "Give every hunk enough context lines to match one place; the whole patch is checked "
+        "first, and a rejected patch changes nothing."
+    ),
     "glob": "## glob\nUse glob to discover files by path pattern before reading or editing.",
     "grep": "## grep\nUse grep to search file contents; follow matches with read when context matters.",
     "read_text_file": "## read_text_file\nRead a UTF-8 text file; use read for large files.",
@@ -369,6 +378,213 @@ def _edit(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
         f"编辑 {rel_path}：替换 {meta['replacements']} 处（+{meta['added']} −{meta['removed']}）"
     )
     return ToolResult(value=summary, meta=meta)
+
+
+# ---------- apply_patch（需审批） ----------
+
+PATCH_BEGIN = "*** Begin Patch"
+PATCH_END = "*** End Patch"
+
+
+def _parse_patch(raw: str) -> list[dict[str, Any]]:
+    """解析 Codex 式补丁：Add / Update / Delete / Move + `@@` 上下文段。"""
+    lines = raw.splitlines()
+    try:
+        start = next(index for index, line in enumerate(lines) if line.strip() == PATCH_BEGIN)
+    except StopIteration:
+        raise ToolError("invalid_patch", f"补丁必须以「{PATCH_BEGIN}」开头") from None
+    ops: list[dict[str, Any]] = []
+    index = start + 1
+    while index < len(lines):
+        line = lines[index]
+        if line.strip() == PATCH_END:
+            return ops
+        if not line.strip():
+            index += 1
+            continue
+        if line.startswith("*** Add File: "):
+            path = line[len("*** Add File: ") :].strip()
+            index += 1
+            body: list[str] = []
+            while index < len(lines) and lines[index].startswith("+"):
+                body.append(lines[index][1:])
+                index += 1
+            if not body:
+                raise ToolError("invalid_patch", f"新增文件 {path} 没有任何 + 内容行")
+            ops.append({"op": "add", "path": path, "content": "\n".join(body) + "\n"})
+            continue
+        if line.startswith("*** Delete File: "):
+            ops.append({"op": "delete", "path": line[len("*** Delete File: ") :].strip()})
+            index += 1
+            continue
+        if line.startswith("*** Update File: "):
+            path = line[len("*** Update File: ") :].strip()
+            index += 1
+            move: str | None = None
+            if index < len(lines) and lines[index].startswith("*** Move to: "):
+                move = lines[index][len("*** Move to: ") :].strip()
+                index += 1
+            hunks: list[dict[str, Any]] = []
+            while index < len(lines) and lines[index].startswith("@@"):
+                header = lines[index][2:].strip()
+                index += 1
+                body = []
+                while index < len(lines) and lines[index][:1] in (" ", "+", "-"):
+                    body.append(lines[index])
+                    index += 1
+                if not body:
+                    raise ToolError("invalid_patch", f"{path}: @@ 段里没有内容行")
+                hunks.append({"header": header, "body": body})
+            if not hunks:
+                raise ToolError("invalid_patch", f"{path}: 更新文件至少要有一个 @@ 段")
+            ops.append({"op": "update", "path": path, "move": move, "hunks": hunks})
+            continue
+        raise ToolError("invalid_patch", f"无法识别的补丁行：{line[:120]}")
+    raise ToolError("invalid_patch", f"补丁缺少「{PATCH_END}」")
+
+
+def _find_lines(lines: list[str], wanted: list[str], start: int) -> int | None:
+    """从 `start` 起找一段完全相同的连续行，返回下标。"""
+    if not wanted:
+        return start
+    last = len(lines) - len(wanted)
+    for at in range(max(0, start), last + 1):
+        if lines[at : at + len(wanted)] == wanted:
+            return at
+    return None
+
+
+def _apply_hunks(text: str, hunks: list[dict[str, Any]], rel: str) -> str:
+    """把一段 hunk 应用到文本：按 `@@` 定位，再从光标往后找原文。"""
+    lines = text.splitlines()
+    cursor = 0
+    for number, hunk in enumerate(hunks, start=1):
+        header = str(hunk["header"] or "")
+        if header:
+            found = next(
+                (at for at in range(cursor, len(lines)) if header in lines[at]), None
+            )
+            if found is None:
+                raise ToolError(
+                    "patch_no_match",
+                    f"{rel}: 第 {number} 段找不到 @@ 定位行「{header}」",
+                )
+            cursor = found
+        body: list[str] = hunk["body"]
+        old = [line[1:] for line in body if line[0] in (" ", "-")]
+        new = [line[1:] for line in body if line[0] in (" ", "+")]
+        if old:
+            at = _find_lines(lines, old, cursor)
+            if at is None:
+                raise ToolError(
+                    "patch_no_match",
+                    f"{rel}: 第 {number} 段原文对不上（从第 {cursor + 1} 行起找不到这 {len(old)} 行）",
+                )
+            lines[at : at + len(old)] = new
+            cursor = at + len(new)
+        else:
+            lines[cursor:cursor] = new
+            cursor += len(new)
+    return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+
+def _apply_patch(arguments: dict[str, Any], fs: WorkspaceFS) -> ToolResult:
+    """整包预检后再落盘：任一 hunk 对不上就零改动（对齐 DSH 的 apply_patch 语义）。"""
+    raw = str(arguments.get("input") or "")
+    if not raw.strip():
+        raise ToolError("invalid_args", "input 不能为空")
+    ops = _parse_patch(raw)
+    if not ops:
+        raise ToolError("invalid_patch", "补丁里没有任何操作")
+    root = fs.root
+    writing: dict[str, str] = {}
+    deleting: list[str] = []
+    summary: list[str] = []
+    files: list[str] = []
+    total_added = 0
+    total_removed = 0
+
+    def _check_size(rel: str, content: str) -> None:
+        if len(content.encode("utf-8")) > WRITE_MAX_BYTES:
+            raise ToolError(
+                "content_too_large",
+                f"{rel} 超过 {WRITE_MAX_BYTES // 1024} KiB 上限，请拆成多次补丁。",
+            )
+
+    for number, op in enumerate(ops, start=1):
+        raw_path = str(op.get("path") or "").strip()
+        if not raw_path:
+            raise ToolError("invalid_patch", f"第 {number} 个操作没有路径")
+        target = fs.resolve(raw_path, write=True)
+        rel = _rel(root, target)
+        kind = str(op["op"])
+        if kind == "add":
+            if target.exists():
+                raise ToolError("patch_exists", f"{rel} 已存在；改已有文件请用 Update")
+            content = str(op["content"])
+            _check_size(rel, content)
+            writing[rel] = content
+            files.append(rel)
+            summary.append(f"新建 {rel}（{len(content.splitlines())} 行）")
+            total_added += len(content.splitlines())
+            continue
+        if kind == "delete":
+            if not target.is_file():
+                raise ToolError("patch_missing", f"{rel} 不存在，无法删除")
+            current = fs.read_text(rel)
+            deleting.append(rel)
+            files.append(rel)
+            summary.append(f"删除 {rel}")
+            total_removed += len(current.splitlines())
+            continue
+        # update
+        current = writing.get(rel)
+        if current is None:
+            if not target.is_file():
+                raise ToolError("patch_missing", f"{rel} 不存在，无法更新")
+            current = fs.read_text(rel)
+        updated = _apply_hunks(current, op["hunks"], rel)
+        _check_size(rel, updated)
+        stats = _meta_diff(current, updated, rel)
+        total_added += stats["added"]
+        total_removed += stats["removed"]
+        move = op.get("move")
+        if move:
+            dest = fs.resolve(str(move), write=True)
+            dest_rel = _rel(root, dest)
+            if dest.exists():
+                raise ToolError("patch_exists", f"移动目标 {dest_rel} 已存在")
+            writing.pop(rel, None)
+            writing[dest_rel] = updated
+            deleting.append(rel)
+            files.extend([rel, dest_rel])
+            summary.append(
+                f"移动并更新 {rel} → {dest_rel}"
+                f"（{len(op['hunks'])} 段，+{stats['added']} −{stats['removed']}）"
+            )
+        else:
+            writing[rel] = updated
+            files.append(rel)
+            summary.append(
+                f"更新 {rel}（{len(op['hunks'])} 段，+{stats['added']} −{stats['removed']}）"
+            )
+
+    # 预检全过才开始动盘：先写后删，移动时目标已写好再删源文件。
+    for rel, content in writing.items():
+        fs.write_text(rel, content)
+    for rel in dict.fromkeys(deleting):
+        if rel in writing:
+            continue
+        fs.resolve(rel, write=True).unlink()
+    return ToolResult(
+        value="\n".join(summary),
+        meta={
+            "files": list(dict.fromkeys(files)),
+            "operations": len(ops),
+            "added": total_added,
+            "removed": total_removed,
+        },
+    )
 
 
 # ---------- bash（需审批） ----------
@@ -1103,6 +1319,29 @@ def _specs(cfg: Config, *, allow_bash: bool) -> list[ToolSpec]:
             "requires_approval": True,
             "timeout_s": 30.0,
         },
+        "apply_patch": {
+            "description": (
+                "用一个补丁一次改多处/多个文件（Codex 式：*** Begin Patch / *** End Patch，"
+                "Add / Update / Delete / Move + @@ 上下文段）。只需要改动处周围几行做定位，"
+                "不必复述整段原文；整包先预检，任一 hunk 对不上就零改动。需要人工确认。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "input": {
+                        "type": "string",
+                        "description": (
+                            "补丁全文。示例：*** Begin Patch / *** Update File: a.py / "
+                            "@@ / 上下文行 / -旧行 / +新行 / *** End Patch"
+                        ),
+                    }
+                },
+                "required": ["input"],
+                "additionalProperties": False,
+            },
+            "requires_approval": True,
+            "timeout_s": 30.0,
+        },
         "bash": {
             "description": "在工作区根目录执行一条 bash 命令（≤8 KiB，≤600s），stdout/stderr 各保留 16 KiB head+tail。需要人工确认。",
             "parameters": {
@@ -1195,6 +1434,7 @@ class Config(BaseModel):
             "grep",
             "write",
             "edit",
+            "apply_patch",
             "bash",
             "git_commit",
             "git_push",
@@ -1279,7 +1519,7 @@ class CodeTools:
             return result
         path = str(arguments.get("path") or "")
         meta = result.meta or {}
-        offset = int(meta.get("offset") or 0)
+        offset = int(arguments.get("offset") or meta.get("offset") or 0)
         limit = int(arguments.get("limit") or READ_MAX_LINES)
         key = (session_id, path, offset, limit)
         text = str(result.value or "")
@@ -1448,11 +1688,24 @@ class CodeTools:
         workspace = _ctx_workspace(ctx)
         if name == "bash":
             self._require_workspace_write(ctx, workspace)
+        if name == "apply_patch":
+            # 补丁在内存里预检、整包落盘；zgraph 后端没有多文件补丁语义，
+            # 所以这里走 Python 执行器（围栏仍是 WorkspaceFS，敏感路径照旧拒绝）。
+            try:
+                return _apply_patch(arguments, self._workspace_fs(ctx, workspace))
+            except ToolError as exc:
+                raise ValueError(f"[{exc.code}] {exc.message}") from exc
+            except GatewayError as exc:
+                raise ValueError(f"[{exc.code}] {exc.message}") from exc
         if self._backend is not None:
             try:
-                return await self._execute_via_backend(
+                result = await self._execute_via_backend(
                     name, arguments, workspace, context=ctx
                 )
+                # 读去重在后端路径上同样生效：事故里的重复读不分走哪条执行器。
+                if name == "read":
+                    return self._dedupe_read(ctx, arguments, result)
+                return result
             except ToolError as exc:
                 raise ValueError(f"[{exc.code}] {exc.message}") from exc
             except GatewayError as exc:

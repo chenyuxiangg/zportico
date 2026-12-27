@@ -66,6 +66,7 @@ def test_registers_tools(tools: CodeTools):
         "grep",
         "write",
         "edit",
+        "apply_patch",
         "bash",
         "git_commit",
         "git_push",
@@ -348,6 +349,7 @@ async def test_runtime_approval_flow(rt_client, tmp_path: Path):
     assert {spec.name for spec in provider.tools() if spec.requires_approval} <= {
         "write",
         "edit",
+        "apply_patch",
         "bash",
         "git_commit",
         "git_push",
@@ -482,3 +484,89 @@ async def test_read_dedup_cache_resets(tools: CodeTools, ws: Path):
     )
     assert "def divide" in result.value
     assert not (result.meta or {}).get("deduped")
+
+
+# ---------- apply_patch ----------
+
+
+def _patch(body: str) -> dict[str, str]:
+    return {"input": "*** Begin Patch\n" + body + "\n*** End Patch"}
+
+
+async def test_apply_patch_updates_with_context_only(tools: CodeTools, ws: Path):
+    """改一处只需要几行上下文，不必复述整段原文。"""
+    result = await tools.execute(
+        "apply_patch",
+        _patch(
+            "*** Update File: src/calc.py\n"
+            "@@\n"
+            " def divide(a, b):\n"
+            "-    return a / b\n"
+            "+    if b == 0:\n"
+            "+        raise ValueError('b must not be zero')\n"
+            "+    return a / b\n"
+        ),
+        context=ctx(ws),
+    )
+    text = (ws / "src" / "calc.py").read_text(encoding="utf-8")
+    assert "b must not be zero" in text
+    assert "def twice" in text, "其它部分原样保留"
+    assert "更新 src/calc.py" in result.value
+
+
+async def test_apply_patch_add_delete_and_move(tools: CodeTools, ws: Path):
+    """一次补丁可以新建、删除、移动并更新，多个操作按顺序生效。"""
+    (ws / "src" / "old.py").write_text("OLD = True\n", encoding="utf-8")
+    result = await tools.execute(
+        "apply_patch",
+        _patch(
+            "*** Add File: src/new.py\n"
+            "+VALUE = 1\n"
+            "+\n"
+            "*** Update File: src/calc.py\n"
+            "*** Move to: src/math2.py\n"
+            "@@ def twice\n"
+            " def twice(x):\n"
+            "-    return x * 2\n"
+            "+    return x << 1\n"
+            "*** Delete File: src/old.py\n"
+        ),
+        context=ctx(ws),
+    )
+    assert (ws / "src" / "new.py").read_text(encoding="utf-8") == "VALUE = 1\n\n"
+    assert not (ws / "src" / "calc.py").exists(), "移动后源文件不在了"
+    assert "x << 1" in (ws / "src" / "math2.py").read_text(encoding="utf-8")
+    assert not (ws / "src" / "old.py").exists()
+    assert "新建 src/new.py" in result.value and "删除 src/old.py" in result.value
+    assert "移动并更新" in result.value
+
+
+async def test_apply_patch_rejection_changes_nothing(tools: CodeTools, ws: Path):
+    """任一 hunk 对不上：整包拒绝，一个字节都不改。"""
+    before = (ws / "src" / "calc.py").read_text(encoding="utf-8")
+    with pytest.raises(ValueError) as excinfo:
+        await tools.execute(
+            "apply_patch",
+            _patch(
+                "*** Update File: src/calc.py\n"
+                "@@\n"
+                "-这段原文根本不存在\n"
+                "+替换\n"
+                "*** Add File: src/should_not_exist.py\n"
+                "+x = 1\n"
+            ),
+            context=ctx(ws),
+        )
+    assert "patch_no_match" in str(excinfo.value)
+    assert (ws / "src" / "calc.py").read_text(encoding="utf-8") == before
+    assert not (ws / "src" / "should_not_exist.py").exists(), "预检失败不能留下新文件"
+
+
+async def test_apply_patch_rejects_bad_syntax(tools: CodeTools, ws: Path):
+    with pytest.raises(ValueError) as excinfo:
+        await tools.execute("apply_patch", {"input": "*** Update File: src/calc.py"}, context=ctx(ws))
+    assert "invalid_patch" in str(excinfo.value)
+
+
+async def test_apply_patch_requires_approval(tools: CodeTools):
+    assert approval_map(tools)["apply_patch"] is True

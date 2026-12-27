@@ -397,16 +397,16 @@
           <p class="small muted">四条都在后端，已由 17 条新增/更新的测试覆盖。</p>
         </div>
       </div>
-      <div class="phase">
-        <div class="tag">第 3 步</div>
+      <div class="phase done">
+        <div class="tag">第 3 步 · 已完成</div>
         <div>
           <b>把“改文件”这层接上</b>
           <ul>
-            <li>S6 apply_patch + 引导</li>
-            <li>S3 钉住预算自适应</li>
-            <li>S5 小窗口取证引导</li>
+            <li>S6 <code>apply_patch</code>：Codex 式补丁，整包预检、失败零改动，写进工具引导</li>
+            <li>S3 编辑密集时钉住预算 25% → 40%，近端窗口相应收窄（总和不超 85%）</li>
+            <li>S5 小窗口取证引导：先读 30–60 行，按需扩</li>
           </ul>
-          <p class="small muted">要动工具注册、沙箱和提示词，单独一版做。</p>
+          <p class="small muted">已知限制：<code>apply_patch</code> 走 Python 执行器（zgraph 后端没有多文件补丁语义），围栏仍是 WorkspaceFS。</p>
         </div>
       </div>
     </div>
