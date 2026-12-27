@@ -1641,6 +1641,8 @@ class AgentSettingsOut(BaseModel):
     auto_resume_selection_limit: int = 10
     command_timeout_s: int = 120
     max_output_chars: int = 20000
+    #: `subagent` 工具的默认模型；空 = 跟随模型注册表的 routing.default。
+    subagent_model: str = ""
     allow_bash_sandbox: bool = True
     bash_sandbox: Literal["auto", "bwrap", "none"] = "auto"
     #: 沙箱内 bash 是否允许出网；默认 true（对齐 DSH：沙箱只管文件效果）。
@@ -4993,6 +4995,7 @@ class Plugin(PluginBase):
                 auto_resume_selection_limit=agent.auto_resume_selection_limit,
                 command_timeout_s=agent.command_timeout_s,
                 max_output_chars=agent.max_output_chars,
+                subagent_model=agent.subagent_model,
                 allow_bash_sandbox=agent.allow_bash_sandbox,
                 bash_sandbox=agent.bash_sandbox,
                 sandbox_network=agent.sandbox_network,

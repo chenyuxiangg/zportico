@@ -52,6 +52,7 @@ function savedAgent(overrides: Partial<AgentSettingsResponse> = {}): AgentSettin
     approval_mode: 'manual',
     auto_approve: ['read_text_file', 'mcp__jira__*'],
     allow_project_relax: false,
+    subagent_model: '',
     deliverable_extensions: ['.html', '.md'],
     ...overrides,
   }
@@ -81,6 +82,7 @@ function draftFromSaved(saved: AgentSettingsResponse): AgentDraft {
     autoResumeSelectionLimit: String(saved.auto_resume_selection_limit ?? 10),
     autoApproveText: saved.auto_approve.join('\n'),
     allowProjectRelax: saved.allow_project_relax ?? false,
+    subagentModel: saved.subagent_model ?? '',
     extensionsText: (saved.deliverable_extensions ?? []).join('\n'),
   }
 }
@@ -165,6 +167,20 @@ describe('agentDraftDirty', () => {
     ).toBe(true)
     expect(
       agentDraftDirty({ ...draftFromSaved(saved), approvalMode: 'auto' }, saved),
+    ).toBe(true)
+  })
+
+  it('子代理模型改了就脏，首尾空白不算脏', () => {
+    const saved = savedAgent({ subagent_model: 'reasoning' })
+    expect(agentDraftDirty(draftFromSaved(saved), saved)).toBe(false)
+    expect(
+      agentDraftDirty({ ...draftFromSaved(saved), subagentModel: '  reasoning ' }, saved),
+    ).toBe(false)
+    expect(
+      agentDraftDirty({ ...draftFromSaved(saved), subagentModel: 'cheap' }, saved),
+    ).toBe(true)
+    expect(
+      agentDraftDirty({ ...draftFromSaved(saved), subagentModel: '' }, saved),
     ).toBe(true)
   })
 

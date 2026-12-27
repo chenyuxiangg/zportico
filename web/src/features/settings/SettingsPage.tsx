@@ -279,6 +279,25 @@ export function SettingsPage({
     [settingsQuery.data],
   )
 
+  /**
+   * 子代理模型的下拉候选：别名在前，`provider/model` 与裸模型名在后。
+   * 只是建议，不做白名单——注册表也能按目录里发现的型号直接路由。
+   */
+  const subagentModelOptions = useMemo(() => {
+    const models = settingsQuery.data?.models ?? {}
+    const aliases = Object.keys(models).sort()
+    const deployments = Object.values(models).flat()
+    const keys = deployments.map((item) => `${item.provider}/${item.model}`)
+    const bare = deployments.map((item) => item.model)
+    return [...new Set([...aliases, ...keys, ...bare])]
+  }, [settingsQuery.data])
+
+  /** 路由表里没有的写法仍然允许（目录发现的型号能直接路由），只做提示。 */
+  const subagentModelUnknown =
+    (agentDraft?.subagentModel.trim() ?? '') !== '' &&
+    settingsQuery.data !== undefined &&
+    !subagentModelOptions.includes(agentDraft?.subagentModel.trim() ?? '')
+
   // 快照第一次到达时把草稿填上；之后以用户编辑为准，不被轮询覆盖
   useEffect(() => {
     if (!settingsQuery.data || vendors !== null) return
@@ -310,6 +329,7 @@ export function SettingsPage({
       autoResumeSelectionLimit: String(agent.auto_resume_selection_limit ?? 10),
       autoApproveText: agent.auto_approve.join('\n'),
       allowProjectRelax: agent.allow_project_relax ?? false,
+      subagentModel: agent.subagent_model ?? '',
       extensionsText: (agent.deliverable_extensions ?? []).join('\n'),
     })
   }, [agentQuery.data, agentDraft])
@@ -997,6 +1017,7 @@ export function SettingsPage({
                           auto_resume_selection_limit: selectionLimit,
                           auto_approve: lines(agentDraft.autoApproveText),
                           allow_project_relax: agentDraft.allowProjectRelax,
+                          subagent_model: agentDraft.subagentModel.trim(),
                           // 后缀是白名单不是 glob：只按行拆、去空白，服务端补前导点并去重。
                           deliverable_extensions: lines(agentDraft.extensionsText),
                         })
@@ -1012,6 +1033,42 @@ export function SettingsPage({
                   <p className="text-13 text-bad">读取 agent 配置失败：{agentQuery.error.message}</p>
                 ) : agentDraft && agentQuery.data ? (
                   <div className="flex flex-col gap-3 rounded-[var(--radius-card)] border border-line bg-surface p-3">
+                    <div className="rounded-md border border-line bg-surface-2 p-2.5">
+                      <div className="grid grid-cols-1 items-end gap-2 sm:grid-cols-2">
+                        <Field
+                          label="子代理模型"
+                          list="subagent-model-options"
+                          value={agentDraft.subagentModel}
+                          placeholder={
+                            settingsQuery.data?.routing?.default
+                              ? `留空 = 跟随路由默认（${settingsQuery.data.routing.default}）`
+                              : '留空 = 跟随路由默认'
+                          }
+                          onChange={(value) =>
+                            setAgentDraft({ ...agentDraft, subagentModel: value })
+                          }
+                        />
+                        <p className="text-11 leading-5 text-ink-3">
+                          主 Agent 调用 <code>subagent</code> 且没有显式传 <code>model</code> 时使用。
+                          可以填别名、<code>provider/model</code> 或裸模型名；留空 = 跟随模型路由默认
+                          {settingsQuery.data?.routing?.default
+                            ? `（${settingsQuery.data.routing.default}）`
+                            : ''}
+                          。单次调用显式传的 <code>model</code> 仍然优先。
+                        </p>
+                      </div>
+                      <datalist id="subagent-model-options">
+                        {subagentModelOptions.map((option) => (
+                          <option key={option} value={option} />
+                        ))}
+                      </datalist>
+                      {subagentModelUnknown ? (
+                        <p className="mt-1 text-11 text-warn">
+                          这个标识不在当前模型注册表里；调用子代理时会按路由失败。请从候选里选，
+                          或确认这是目录里能直接路由的型号。
+                        </p>
+                      ) : null}
+                    </div>
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <label className="flex flex-col gap-1 text-12 text-ink-3">
                         允许的目录

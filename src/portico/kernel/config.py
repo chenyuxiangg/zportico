@@ -214,6 +214,10 @@ class AgentConfig(BaseModel):
     auto_resume_selection_limit: int = 10
     command_timeout_s: int = 120
     max_output_chars: int = 20000
+    #: `tools.subagent` 的默认模型：别名（如 `smart`）、`provider/model` 或裸模型名。
+    #: 留空 = 跟随模型注册表的 `routing.default`；单次调用显式传 `model` 仍然优先。
+    #: 只影响 `subagent` 工具；图节点自己的 `model` 与 workflow 子步骤不受它影响。
+    subagent_model: str = ""
     #: zgraph-tool-exec 辅助二进制路径；留空走 PATH，找不到则 fail-closed。
     zgraph_tool_bin: str = ""
     #: False 时不注册 bash（Linux / 沙箱不可用时的兜底）。
@@ -255,6 +259,12 @@ class AgentConfig(BaseModel):
             return normalize_extensions(value)
         except ValueError as exc:
             raise ValueError(str(exc)) from exc
+
+    @field_validator("subagent_model", mode="after")
+    @classmethod
+    def _strip_subagent_model(cls, value: str) -> str:
+        """模型标识不接受首尾空白：界面输入、YAML 手写都统一到一个口径。"""
+        return value.strip()
 
     @model_validator(mode="before")
     @classmethod

@@ -40,6 +40,8 @@ export interface AgentDraft {
   autoResumeSelectionLimit: string
   autoApproveText: string
   allowProjectRelax: boolean
+  /** `subagent` 工具的默认模型；留空 = 跟随模型路由默认。 */
+  subagentModel: string
   /** 产出卡片收的后缀，界面上是逐行文本（`.md` / `md` 都认）。 */
   extensionsText: string
 }
@@ -186,6 +188,7 @@ export function agentDraftDirty(
     !sameNumber(draft.autoResumeSelectionLimit, saved.auto_resume_selection_limit, 10) ||
     !sameLines(draft.autoApproveText, saved.auto_approve) ||
     !sameBool(draft.allowProjectRelax, saved.allow_project_relax) ||
+    !sameText(draft.subagentModel, saved.subagent_model) ||
     !sameExtensions(draft.extensionsText, saved.deliverable_extensions)
   )
 }

@@ -82,3 +82,48 @@ async def test_subagent_write_approval_scope(tmp_path: Path):
         assert child.conversation_id.startswith("s1/subagent/")
     finally:
         await harness.stop()
+
+
+async def test_subagent_model_default_and_explicit_override(tmp_path: Path):
+    """`agent.subagent_model` 是缺省值，调用参数里的 model 仍然优先。"""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    models = tmp_path / "models.yaml"
+    models.write_text(
+        "models:\n"
+        "  smart:\n    - {provider: fake, model: fake-smart, priority: 1}\n"
+        "  cheap:\n    - {provider: fake, model: fake-cheap, priority: 1}\n"
+        "routing:\n  default: smart\n",
+        encoding="utf-8",
+    )
+    harness = PluginHarness(root=tmp_path)
+    harness.kernel.config.models_file = models
+    harness.kernel.config.agent.subagent_model = "cheap"
+    await harness.start()
+    try:
+        await harness.load(TOOL_RUNTIME_DIR)
+        await harness.load(TOOLS_CODE_DIR)
+        await harness.load(SUBAGENT_DIR)
+        runtime = harness.kernel.capabilities.require("tool_runtime")
+        context = {"session_id": "s1", "workspace": str(workspace)}
+
+        await runtime.execute(
+            ToolCall(call_id="c3", name="subagent", arguments={"prompt": "research"}),
+            session_id="s1",
+            context=context,
+        )
+        # 管线把别名解析成部署键后才交给适配器，所以这里断言解析结果。
+        assert harness.fake_llm.requests[-1].model.endswith("/fake-cheap")
+
+        await runtime.execute(
+            ToolCall(
+                call_id="c4",
+                name="subagent",
+                arguments={"prompt": "research", "model": "smart"},
+            ),
+            session_id="s1",
+            context=context,
+        )
+        assert harness.fake_llm.requests[-1].model.endswith("/fake-smart")
+    finally:
+        await harness.stop()
