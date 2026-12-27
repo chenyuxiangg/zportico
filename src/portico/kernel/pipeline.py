@@ -263,6 +263,10 @@ class _Turn:
     last_input_tokens: int = 0
     #: 为「只回计划、不调工具」追加过几次催促。
     dangling_nudges: int = 0
+    #: 连续多少轮「没有正文、没有文件改动、没有 todo/goal 更新」（无进展熔断用）。
+    no_progress_rounds: int = 0
+    #: 无进展熔断的第一级催办是否已经发过（每轮最多一次）。
+    no_progress_nudged: bool = False
     #: 为「todo 里有做完没勾的项」提醒过没有（每轮最多一次）。
     todo_reminded: bool = False
     #: 这一轮是不是以「悬空计划」收尾（正文停在「：」后面、没有任何工具调用）。
@@ -287,6 +291,9 @@ class _ToolPhase:
 
 #: DSH 风格的重复工具调用提醒阈值（仅提醒，不阻断）。
 _REPEAT_REMINDER_THRESHOLDS = (3, 5, 8)
+
+#: 改动会话状态、算「有进展」的工具（正文与文件改动另算；见 _round_counts_as_progress）。
+_PROGRESS_TOOLS = frozenset({"todo_write", "create_goal", "update_goal", "ask_user", "present"})
 
 
 def _tool_call_key(call: ToolCall) -> str:
@@ -1042,6 +1049,122 @@ class ChatPipeline:
         turn.written_files.update(phase.touched_files)
         turn.created_files += phase.created_files
 
+    # ---------- 单轮无进展熔断（对齐 DSH 的 agent/turn-stopping） ----------
+
+    def _no_progress_limits(self) -> tuple[int, int]:
+        """返回（催办阈值, 收口阈值）；任一为 0 表示该级关闭。
+
+        DSH 核心明确不设单轮预算（`dsh-agent-loop` 的 Known Limitations：失控轮次
+        必须由策略插件在 `agent/turn-stopping` 上取消）。这里实现的就是那条策略：
+        轮次跑得久不是问题，**原地空转**才是。
+        """
+        agent = getattr(self._k.config, "agent", None)
+        nudge = max(0, int(getattr(agent, "no_progress_nudge_rounds", 0) or 0))
+        stop = max(0, int(getattr(agent, "no_progress_stop_rounds", 0) or 0))
+        return nudge, stop
+
+    def _round_counts_as_progress(
+        self,
+        *,
+        text_chars: int,
+        calls: list[ToolCall],
+        phase: _ToolPhase,
+    ) -> bool:
+        """这一轮算不算「有进展」。
+
+        三类都算：给用户写了正文；改了工作区里的文件（bash 也走工作区快照，
+        heredoc/脚本写文件一样逃不掉）；动了 todo / goal 这类状态。
+        只是反复 grep / git log / curl 取证，一条都不占。
+        """
+        if text_chars > 0:
+            return True
+        if phase.touched_files or phase.created_files:
+            return True
+        return any(call.name in _PROGRESS_TOOLS for call in calls)
+
+    def _no_progress_decision(
+        self,
+        turn: _Turn,
+        *,
+        text_chars: int,
+        calls: list[ToolCall],
+        phase: _ToolPhase,
+    ) -> tuple[str, Item | None] | None:
+        """每轮结束时判一次：还空转吗？返回（动作, 催办条目）或 None。
+
+        - `nudge`：到达第一级阈值，注入一次催办（每 turn 只发一次）；
+        - `stop`：到达第二级阈值，由调用方收口并给用户账单。
+        """
+        nudge_at, stop_at = self._no_progress_limits()
+        if nudge_at <= 0 and stop_at <= 0:
+            return None
+        if self._round_counts_as_progress(text_chars=text_chars, calls=calls, phase=phase):
+            turn.no_progress_rounds = 0
+            return None
+        turn.no_progress_rounds += 1
+        if stop_at > 0 and turn.no_progress_rounds >= stop_at:
+            return ("stop", None)
+        if (
+            nudge_at > 0
+            and turn.no_progress_rounds >= nudge_at
+            and not turn.no_progress_nudged
+        ):
+            turn.no_progress_nudged = True
+            return ("nudge", self._no_progress_nudge(turn, stop_at))
+        return None
+
+    def _no_progress_nudge(self, turn: _Turn, stop_at: int) -> Item:
+        """第一级：给模型一条系统催办，要求给结论或明确报阻塞。"""
+        tail = (
+            f"再连续 {stop_at} 轮没有进展，我会强制收口这一轮。"
+            if stop_at > 0
+            else "如果你判断这是死路，直接给用户结论或说明缺什么。"
+        )
+        return Item(
+            type="message",
+            role="system",
+            content=[
+                ContentPart(
+                    type="text",
+                    text=(
+                        f"[无进展提醒] 这一轮已经连续 {turn.no_progress_rounds} 轮既没有写正文、"
+                        "也没有改动任何文件、也没有更新 todo/goal，只是在反复取证。"
+                        "先停下来判断：现有证据是否已经足够？够就直接给用户结论并收尾；"
+                        "不够就说明缺什么、打算怎么拿到；如果同一个阻塞已经跨多轮不变，"
+                        "按 goal 的 blocked 规则报阻塞（写清具体条件），不要继续重复取证。"
+                        + tail
+                    ),
+                )
+            ],
+        )
+
+    def _no_progress_report(
+        self, turn: _Turn, started: float, limit: int
+    ) -> str:
+        """收口时给用户的账单：为什么停、跑了多少、最后在干什么。"""
+        elapsed_s = max(0, int(time.monotonic() - started))
+        steps = self._budget_steps(turn)
+        lines = ["## 这一轮没有进展，先停在这里", ""]
+        lines.append(
+            f"连续 **{turn.no_progress_rounds}** 轮模型调用既没有产出正文，也没有改动文件，"
+            "也没有更新 todo/goal——只有反复的读取与检索，所以按无进展熔断收口（不是失败）。"
+        )
+        lines.append("")
+        lines.append(
+            f"**这一轮花了**：{turn.rounds} 轮模型调用 / {elapsed_s // 60} 分 {elapsed_s % 60} 秒；"
+            f"输入 {turn.usage.input_tokens:,} token（其中缓存命中 {turn.usage.cached_tokens:,}）、"
+            f"输出 {turn.usage.output_tokens:,} token；熔断阈值：连续 {limit} 轮无进展。"
+        )
+        if steps:
+            lines.append("")
+            lines.append(f"**最后几步**：{' → '.join(steps)}")
+        lines.append("")
+        lines.append("怎么继续（回复其中一条即可）：")
+        lines.append("1. `继续` —— 带上新的信息/方向，我会重新开一轮")
+        lines.append("2. `按现有结论收尾` —— 我只整理当前结论与遗留项，不再取证")
+        lines.append("3. 如果确实卡在外部条件上（权限、凭据、别人没给的东西），直接说明，我按阻塞收口")
+        return "\n".join(lines)
+
     def _dangling_limits(self) -> int:
         """本轮最多为「只回计划」催几次；0 = 关闭。"""
         agent = getattr(self._k.config, "agent", None)
@@ -1668,6 +1791,61 @@ class ChatPipeline:
             if not phase.outputs:
                 return
             self._merge_round_files(turn, phase)
+            # 无进展熔断：跑得久不是问题，原地空转才是。两级动作见 _no_progress_limits。
+            decision = self._no_progress_decision(
+                turn, text_chars=text_chars, calls=calls, phase=phase
+            )
+            nudge_item = (
+                decision[1] if decision is not None and decision[0] == "nudge" else None
+            )
+            if decision is not None and decision[0] == "stop":
+                _nudge_at, stop_at = self._no_progress_limits()
+                report = self._no_progress_report(turn, started, stop_at)
+                agent_state = self._k.capabilities.get("agent_state")
+                block = getattr(agent_state, "block_for_stall", None)
+                if req.conversation_id and callable(block):
+                    try:
+                        block(
+                            req.conversation_id,
+                            reason=(
+                                f"连续 {turn.no_progress_rounds} 轮模型调用没有正文、"
+                                "没有文件改动、也没有 todo/goal 更新"
+                            ),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 记录失败别盖住收口
+                        self._k.logger.warning("无进展熔断时 block goal 失败：%s", exc)
+                await self._k.events.publish(
+                    "turn.stalled",
+                    {
+                        "request_id": req.id,
+                        "conversation_id": req.conversation_id,
+                        "round": round_no,
+                        "rounds": turn.rounds,
+                        "no_progress_rounds": turn.no_progress_rounds,
+                        "threshold": stop_at,
+                        "usage": turn.usage.model_dump(),
+                        "steps": self._budget_steps(turn),
+                        "report": report,
+                    },
+                )
+                turn.items.append(
+                    Item(
+                        type="message",
+                        role="assistant",
+                        content=[ContentPart(type="text", text=report)],
+                    )
+                )
+                state.finish_reason = "no-progress"
+                yield StreamEvent(
+                    type="text.delta", index=0, text=report, seq=next(seq), request_id=req.id
+                )
+                yield StreamEvent(
+                    type="end",
+                    seq=next(seq),
+                    request_id=req.id,
+                    finish_reason="no-progress",
+                )
+                return
             await self._k.events.publish(
                 "turn.progress",
                 {
@@ -1684,7 +1862,12 @@ class ChatPipeline:
             )
             # 下一轮模型要看到「助手这轮的正文与工具调用 + 工具结果」，用新请求承载，
             # 不就地改已经交给厂商的那个对象。重复调用只在下一请求里提醒，不落用户消息。
-            bound = _append_items(bound, [*round_items, *phase.outputs])
+            round_tail = [*round_items, *phase.outputs]
+            if nudge_item is not None:
+                # 无进展催办是系统消息：插话（steering）与重复调用提醒照常处理，
+                # 不能因为它 continue 掉后面的步骤边界逻辑。
+                round_tail.append(nudge_item)
+            bound = _append_items(bound, round_tail)
             steering = self._take_steering(req)
             if steering is not None:
                 turn.items.extend(steering.items)
