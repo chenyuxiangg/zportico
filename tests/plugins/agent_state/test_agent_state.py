@@ -513,3 +513,55 @@ async def test_create_goal_rejects_negative_max_rounds(tmp_path: Path):
         assert state.get_goal("s1") is None
     finally:
         await harness.stop()
+
+
+async def test_record_decision_persists_and_renders(tmp_path: Path):
+    """已定决策：持久化、带上文件、每轮渲染成一块，空内容拒绝。"""
+    harness = await _boot(tmp_path)
+    try:
+        runtime = harness.kernel.capabilities.require("tool_runtime")
+        call = ToolCall(
+            call_id="d1",
+            name="record_decision",
+            arguments={
+                "content": "tiers 按 input 长度选档，不用 min_input 字段",
+                "files": ["src/price.py"],
+            },
+        )
+        result = await runtime.execute(call, session_id="s1", context={"session_id": "s1"})
+        assert result.status == "ok"
+        payload = json.loads(result.output)
+        assert payload["decision"]["content"].startswith("tiers")
+        assert payload["count"] == 1
+
+        state = harness.kernel.capabilities.require("agent_state")
+        decisions = state.list_decisions("s1")
+        assert len(decisions) == 1
+        assert decisions[0].files == ["src/price.py"]
+        rendered = state.render_decisions("s1")
+        assert "已定决策" in rendered
+        assert "tiers 按 input 长度选档" in rendered
+        assert "src/price.py" in rendered
+
+        empty = ToolCall(call_id="d2", name="record_decision", arguments={"content": "  "})
+        assert (
+            await runtime.execute(empty, session_id="s1", context={"session_id": "s1"})
+        ).status == "error"
+    finally:
+        await harness.stop()
+
+
+async def test_decisions_are_capped_and_render_keeps_latest(tmp_path: Path):
+    """决策只留最近一批；渲染只给最后 6 条，避免自己变成需要被压的东西。"""
+    harness = await _boot(tmp_path)
+    try:
+        state = harness.kernel.capabilities.require("agent_state")
+        for index in range(25):
+            state.add_decision("s1", content=f"决定 {index:02d}", files=[])
+        kept = state.list_decisions("s1")
+        assert len(kept) == 20
+        assert kept[-1].content == "决定 24"
+        rendered = state.render_decisions("s1")
+        assert "决定 24" in rendered and "决定 18" not in rendered
+    finally:
+        await harness.stop()

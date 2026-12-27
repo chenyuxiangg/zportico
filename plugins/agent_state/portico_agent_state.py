@@ -37,6 +37,11 @@ GoalPhase = Literal["active", "paused", "complete", "blocked"]
 DEFAULT_MAX_GOAL_ROUNDS = 0
 #: DSH `dsh-tool-goal` 的 blocker 连续轮数默认值。
 DEFAULT_BLOCKED_AFTER_ROUNDS = 3
+#: 账本里最多保留多少条已定决策（压缩后常驻，太多会自己变成负担）。
+DECISION_KEEP = 20
+#: 每轮注入给模型的决策条数与字符上限。
+DECISION_RENDER_LIMIT = 6
+DECISION_RENDER_CHARS = 600
 
 #: 上游因输出长度截断时的 finish_reason：对齐 DSH，这种情况直接停用续行。
 _MAX_TOKEN_REASONS = frozenset({"length", "max_tokens", "max-tokens", "max_output_tokens"})
@@ -69,6 +74,16 @@ class Goal(BaseModel):
     blocked_last_round: int = 0
 
 
+class Decision(BaseModel):
+    """一条已拍板的结论：压缩后仍随决策账本常驻（不参与摘要）。"""
+
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    content: str
+    #: 这条决策涉及的文件（相对路径）；只用来给模型定位，不做校验。
+    files: list[str] = []
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
     db_name: str = "agent_state.db"
@@ -81,6 +96,57 @@ class Config(BaseModel):
 class AgentStateStore:
     def __init__(self, conn: Any) -> None:
         self._conn = conn
+
+    # ---------- decisions ----------
+
+    def add_decision(
+        self, session_id: str, *, content: str, files: list[str] | None = None
+    ) -> Decision:
+        decision = Decision(
+            id=f"dec_{uuid4().hex[:12]}",
+            content=content,
+            files=[str(path) for path in (files or []) if str(path).strip()],
+        )
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO decisions (session_id, id, content, files_json)"
+                " VALUES (?, ?, ?, ?)",
+                (
+                    session_id,
+                    decision.id,
+                    decision.content,
+                    json.dumps(decision.files, ensure_ascii=False),
+                ),
+            )
+            # 账本只留最近 N 条：决策太多就自己变成需要被压的东西了。
+            self._conn.execute(
+                "DELETE FROM decisions WHERE session_id = ? AND id NOT IN ("
+                " SELECT id FROM decisions WHERE session_id = ? ORDER BY created_at DESC, rowid DESC"
+                " LIMIT ?)",
+                (session_id, session_id, DECISION_KEEP),
+            )
+        return decision
+
+    def list_decisions(self, session_id: str) -> list[Decision]:
+        rows = self._conn.execute(
+            "SELECT id, content, files_json FROM decisions"
+            " WHERE session_id = ? ORDER BY created_at ASC, rowid ASC",
+            (session_id,),
+        ).fetchall()
+        decisions: list[Decision] = []
+        for row in rows:
+            try:
+                files = json.loads(row["files_json"] or "[]")
+            except (TypeError, ValueError):
+                files = []
+            decisions.append(
+                Decision(
+                    id=str(row["id"]),
+                    content=str(row["content"]),
+                    files=[str(path) for path in files] if isinstance(files, list) else [],
+                )
+            )
+        return decisions
 
     def replace_todos(self, session_id: str, todos: list[TodoItem]) -> list[TodoItem]:
         with self._conn:
@@ -227,6 +293,33 @@ class AgentState:
     def write_todos(self, session_id: str, todos: list[TodoItem]) -> list[TodoItem]:
         self._validate_todo_tree(todos)
         return self._store.replace_todos(session_id, todos)
+
+    # ---------- decisions ----------
+
+    def add_decision(
+        self, session_id: str, *, content: str, files: list[str] | None = None
+    ) -> Decision:
+        text = " ".join(str(content).split()).strip()
+        if not text:
+            raise ValueError("决策内容不能为空")
+        return self._store.add_decision(session_id, content=text, files=files)
+
+    def list_decisions(self, session_id: str) -> list[Decision]:
+        return self._store.list_decisions(session_id)
+
+    def render_decisions(self, session_id: str) -> str:
+        """每轮注入的决策块：只给最近的几条，太长就截断。"""
+        decisions = self.list_decisions(session_id)
+        if not decisions:
+            return ""
+        lines = ["## 已定决策（定过的结论；除非用户改口，不要再推翻重来）"]
+        for decision in decisions[-DECISION_RENDER_LIMIT:]:
+            suffix = f"（{', '.join(decision.files[:3])}）" if decision.files else ""
+            lines.append(f"- {decision.content}{suffix}")
+        text = "\n".join(lines)
+        if len(text) <= DECISION_RENDER_CHARS:
+            return text
+        return text[: DECISION_RENDER_CHARS - 1] + "…"
 
     @staticmethod
     def _validate_todo_tree(todos: list[TodoItem]) -> None:
@@ -613,6 +706,35 @@ class AgentStateProvider:
         no_args = {"type": "object", "properties": {}, "additionalProperties": False}
         return [
             ToolSpec(
+                name="record_decision",
+                description=(
+                    "Record one conclusion that has been decided, so it survives context "
+                    "compaction. Use it only after a decision is actually settled (approach, "
+                    "schema, boundary, trade-off), one sentence, and name the files it "
+                    "touches. Do not record guesses or work in progress. If the user changes "
+                    "a decision, record the new one; the latest wins."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "content": {
+                            "type": "string",
+                            "description": "One-line conclusion, e.g. 'tiers picks by input length; no min_input field'.",
+                        },
+                        "files": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Files this decision touches (workspace-relative), optional.",
+                        },
+                    },
+                    "required": ["content"],
+                    "additionalProperties": False,
+                },
+                requires_approval=False,
+                timeout_s=10.0,
+                provider=PLUGIN_ID,
+            ),
+            ToolSpec(
                 name="todo_write",
                 description=(
                     "Replace this session's task tree. Before substantive multi-step work, group "
@@ -750,6 +872,22 @@ class AgentStateProvider:
                 value=json.dumps([t.model_dump() for t in saved], ensure_ascii=False),
                 meta={"todos": [t.model_dump() for t in saved], "count": len(saved)},
             )
+        if name == "record_decision":
+            files = arguments.get("files")
+            if files is not None and not isinstance(files, list):
+                raise ValueError("files 必须是数组")
+            decision = self._state.add_decision(
+                session_id,
+                content=str(arguments.get("content") or ""),
+                files=[str(path) for path in (files or [])],
+            )
+            return ToolResult(
+                value=json.dumps(
+                    {"decision": decision.model_dump(), "count": len(self._state.list_decisions(session_id))},
+                    ensure_ascii=False,
+                ),
+                meta={"decision": decision.model_dump()},
+            )
         if name == "create_goal":
             if not human:
                 raise ValueError("create_goal 只能在用户直接发起的轮次里调用")
@@ -837,6 +975,7 @@ __all__ = [
     "AgentStateProvider",
     "AgentStateStore",
     "Config",
+    "Decision",
     "Goal",
     "Plugin",
     "TodoItem",

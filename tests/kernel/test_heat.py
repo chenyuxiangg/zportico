@@ -14,6 +14,7 @@ from portico.kernel.heat import (
     build_ledger,
     compute_heat,
     dedup_repeated_reads,
+    extract_ledger,
     heat_by_path,
     paths_in_text,
     pin_indexes,
@@ -319,3 +320,60 @@ def test_single_read_does_not_reach_pin_threshold():
     items.append(_out("r0", "一段实现"))
     entries = compute_heat(items, HeatConfig())
     assert max(entry.heat for entry in entries.values()) < HeatConfig().pin_threshold
+
+
+# ---------- 账本：数据源与跨压缩累积 ----------
+
+
+class _Todo:
+    def __init__(self, content: str, status: str) -> None:
+        self.content = content
+        self.status = status
+
+
+def test_ledger_prefers_durable_state_over_history():
+    """持久状态优先：items 里没有 todo_write，也要有任务/计划/决策。"""
+    items = [_msg("user", "继续做分档价")]
+    ledger = build_ledger(
+        items,
+        goal_objective="把 P2 的价目表分档做完",
+        todos=[_Todo("加 tiers 选档", "in_progress"), _Todo("补迁移", "pending")],
+        decisions=["tiers 按 input 长度选档，不用 min_input 字段"],
+    )
+    assert "把 P2 的价目表分档做完" in ledger
+    assert "## 已定决策" in ledger
+    assert "tiers 按 input 长度选档" in ledger
+    assert "## 已定计划（未完成）" in ledger
+    assert "加 tiers 选档" in ledger
+    assert "## 下一步" in ledger
+
+
+def test_ledger_accumulates_decisions_and_files_across_compactions():
+    """上一版账本的决策与已改文件要留下来，不能每次从零重建。"""
+    previous = (
+        "## 任务\n把 P2 做完\n\n"
+        "## 已定决策\n- 已定：价格用 Decimal，不用 float\n\n"
+        "## 已改文件\n- src/portico/kernel/pricing.py"
+    )
+    ledger = build_ledger(
+        [_msg("user", "继续")],
+        previous=previous,
+        decisions=["tiers 按 input 长度选档"],
+    )
+    assert "已定：价格用 Decimal" in ledger, "旧决策不能丢"
+    assert "tiers 按 input 长度选档" in ledger, "新决策要合并进来"
+    assert "src/portico/kernel/pricing.py" in ledger, "已改文件要累积"
+    assert "把 P2 做完" in ledger, "任务要沿用旧账本"
+
+
+def test_ledger_extracts_previous_from_checkpoint():
+    """从 checkpoint 正文里能把上一版账本原样取回来。"""
+    checkpoint = (
+        "前面的对话已压缩。\n\n"
+        "<compacted-summary>\n摘要\n</compacted-summary>\n\n"
+        "<decision-ledger>\n## 任务\n把 P2 做完\n\n## 已定决策\n- 用 Decimal\n</decision-ledger>"
+    )
+    ledger = extract_ledger(checkpoint)
+    assert ledger.startswith("## 任务")
+    assert "用 Decimal" in ledger
+    assert extract_ledger("没有标签") == ""

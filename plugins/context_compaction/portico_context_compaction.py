@@ -42,6 +42,7 @@ from portico.kernel.heat import (
     build_ledger,
     compute_heat,
     dedup_repeated_reads,
+    extract_ledger,
     pin_indexes,
     render_handles,
 )
@@ -171,6 +172,39 @@ class ContextCompactor:
         self._cfg = config
         self._catalog = catalog
         self._ctx = ctx
+
+    def _ledger_state(
+        self, req: CanonicalRequest
+    ) -> tuple[str | None, list[Any], list[str]]:
+        """账本素材：goal 目标、持久 todo、已定决策。
+
+        优先用这些持久状态，而不是从 `items` 里翻 `todo_write` 参数——那条调用
+        可能早被上一次压缩裁掉了，这正是旧版账本「越压越薄」的原因。
+        """
+        state = self._ctx.capabilities.get("agent_state") if self._ctx is not None else None
+        session_id = str(getattr(req, "conversation_id", "") or "")
+        if state is None or not session_id:
+            return None, [], []
+        objective: str | None = None
+        todos: list[Any] = []
+        decisions: list[str] = []
+        try:
+            goal = state.get_goal(session_id)
+            if goal is not None:
+                objective = str(goal.objective or "").strip() or None
+        except Exception:  # noqa: BLE001 - 状态读不出来就退回历史兜底
+            objective = None
+        try:
+            todos = list(state.list_todos(session_id))
+        except Exception:  # noqa: BLE001
+            todos = []
+        list_decisions = getattr(state, "list_decisions", None)
+        if callable(list_decisions):
+            try:
+                decisions = [str(item.content) for item in list_decisions(session_id)]
+            except Exception:  # noqa: BLE001
+                decisions = []
+        return objective, todos, decisions
 
     # ---------- 上下文窗口 ----------
 
@@ -700,8 +734,24 @@ class ContextCompactor:
                 for index, item in enumerate(items)
                 if index not in checkpoint_indexes
             ]
+            # 数据源优先用持久状态（goal / todo / 决策）；历史只做兜底。
+            objective, durable_todos, decisions = self._ledger_state(req)
+            previous_ledger = next(
+                (
+                    extract_ledger(item.text())
+                    for item in items
+                    if is_checkpoint_item(item) and extract_ledger(item.text())
+                ),
+                "",
+            )
             ledger = build_ledger(
-                ledger_items, max_chars=self._cfg.ledger.max_chars, changed_paths=changed
+                ledger_items,
+                max_chars=self._cfg.ledger.max_chars,
+                changed_paths=changed,
+                goal_objective=objective,
+                todos=durable_todos,
+                decisions=decisions,
+                previous=previous_ledger,
             )
 
         summary: str | None = None

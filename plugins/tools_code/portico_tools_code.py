@@ -21,6 +21,7 @@ import base64
 import contextlib
 import difflib
 import fnmatch
+import hashlib
 import logging
 import os
 import pwd
@@ -1014,7 +1015,10 @@ async def _git_sync(
 def _specs(cfg: Config, *, allow_bash: bool) -> list[ToolSpec]:
     defs: dict[str, dict[str, Any]] = {
         "read": {
-            "description": "读取工作区里的一个文本文件，返回带行号的内容。文件 ≤1 MiB / 10k 行，结果 ≤32 KiB。",
+            "description": (
+                "读取工作区里的一个文本文件，返回带行号的内容。文件 ≤1 MiB / 10k 行，结果 ≤32 KiB。"
+                "同一次请求里重复读同一段只回引用（传 force=true 可强制重读）。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1025,6 +1029,10 @@ def _specs(cfg: Config, *, allow_bash: bool) -> list[ToolSpec]:
                         "minimum": 1,
                         "maximum": READ_MAX_LINES,
                         "description": "最多读多少行",
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "强制重读已经给过你的同一段内容（默认折叠成引用）",
                     },
                 },
                 "required": ["path"],
@@ -1248,6 +1256,48 @@ class CodeTools:
         self._optional_mask_paths = list(optional_mask_paths)
         self._specs = _specs(cfg, allow_bash=allow_bash)
         self._timeouts = {spec.name: spec.timeout_s for spec in self._specs}
+        #: 本次请求里读过的区间：key → 内容摘要。命中说明「这段上文已经给过」。
+        #: 新请求 / 压缩之后清空（压缩会把上文换掉，再说「已经给过」就是骗人）。
+        self._read_seen: dict[tuple[str, str, int, int], str] = {}
+
+    def reset_read_cache(self) -> None:
+        """新的一轮开始或压缩发生后调用：之前读过的内容不能再算「已经在上下文里」。"""
+        self._read_seen.clear()
+
+    def _dedupe_read(
+        self, ctx: dict[str, Any], arguments: dict[str, Any], result: ToolResult
+    ) -> ToolResult:
+        """同一次请求里重复读同一段：只回引用，不搬第二份正文。
+
+        事故里 68/98 次 read 是纯重复（同一文件同一区间），每一份都进上下文，
+        直接把窗口顶满、逼出下一次压缩。`force=true` 可以强制重读。
+        """
+        if bool(arguments.get("force")):
+            return result
+        session_id = str((ctx or {}).get("session_id") or "")
+        if not session_id:
+            return result
+        path = str(arguments.get("path") or "")
+        meta = result.meta or {}
+        offset = int(meta.get("offset") or 0)
+        limit = int(arguments.get("limit") or READ_MAX_LINES)
+        key = (session_id, path, offset, limit)
+        text = str(result.value or "")
+        digest = hashlib.blake2b(
+            text.encode("utf-8", "replace"), digest_size=8
+        ).hexdigest()
+        previous = self._read_seen.get(key)
+        self._read_seen[key] = digest
+        if previous != digest:
+            return result
+        lines = len(text.splitlines())
+        return ToolResult(
+            value=(
+                f"（这段内容本次请求里已经给过你：{path} 第 {offset + 1}-{offset + lines} 行，"
+                "内容没有变化，上文已有原文。需要原样重看请传 force=true。）"
+            ),
+            meta={"path": path, "deduped": True, "offset": offset, "lines": lines},
+        )
 
     def _project_executor_policy(self, session_id: str) -> dict[str, Any]:
         """会话所属项目对沙箱的收紧项；拿不到能力 / 出错都当作「没有覆盖」。"""
@@ -1414,7 +1464,7 @@ class CodeTools:
         access = self._access() if self._access is not None else None
         try:
             if name == "read":
-                return _read(arguments, fs)
+                return self._dedupe_read(ctx, arguments, _read(arguments, fs))
             if name == "glob":
                 return _glob(arguments, fs)
             if name == "grep":
@@ -1608,7 +1658,19 @@ class Plugin(PluginBase):
             access=lambda: ctx.capabilities.get(ACCESS_CONTROL_CAPABILITY),
         )
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, self._provider, priority=20)
+        # 读去重的边界：新的一轮开始、或压缩把上文换掉之后，旧内容不能再算
+        # 「已经在上下文里」——否则会拿一句引用骗模型。
+        events = getattr(ctx, "events", None)
+        if events is not None:
 
+            def _reset_read_cache(name: str, payload: dict[str, Any]) -> None:
+                del name, payload
+                if self._provider is not None:
+                    self._provider.reset_read_cache()
+
+            for event in ("request.started", "context.compaction.end"):
+                with contextlib.suppress(Exception):
+                    events.subscribe(event, _reset_read_cache)
 
     async def teardown(self) -> None:
         self._provider = None
