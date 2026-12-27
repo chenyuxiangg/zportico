@@ -1,11 +1,12 @@
-"""每周自动归档：把会话按「最后一次对话所在的周」放进项目下的周目录。
+"""每周自动归档：把会话按「最后一次对话所在的周」放进两级目录。
 
 规则（产品口径）：
 
 - 归档是**系统行为**：目录只由这里的代码创建，没有新建目录的接口，界面也没有入口；
+- 目录分两层：**周（第一层）→ 项目（第二层）**，会话挂在第二层；
 - 每周日 23:00（北京时间 `Asia/Shanghai`）跑一次，把「还没归档」的会话按
-  `updated_at` 落在哪一周，放进那一周的目录；同一周 + 同一个项目（或「无项目」）
-  只有一个目录，重跑/补跑都不会造出重复目录；
+  `updated_at` 落在哪一周，放进那一周里对应项目的子目录；同一周只有一个周目录、
+  同一周 + 同一个项目（或「普通对话」）只有一个子目录，重跑/补跑都不会造出重复目录；
 - 用户重新对话（新的一轮用户消息）时，会话由 `_prepare_turn` 移出归档、回到活跃列表。
 
 时间计算单独提成纯函数（`week_period` / `next_run_at` / `last_run_at`），
@@ -177,14 +178,18 @@ class SessionArchiveService:
     def run(self, *, now: datetime | None = None) -> dict[str, Any]:
         """按「最后对话所在周」把未归档会话放进目录，返回统计信息。
 
+        目录是两层的：先建这一周的周目录（第一层），再在它下面按项目建子目录
+        （第二层，无项目的会话进「普通对话」），会话挂在子目录上。
+
         幂等：同一周重复执行只会把会话重新写进同一个目录。
         """
         store = self._store
         if store is None:
-            return {"folders": 0, "sessions": 0, "pruned": 0}
+            return {"folders": 0, "weeks": 0, "sessions": 0, "pruned": 0}
         moment = now or datetime.now(UTC)
         archived_at = moment.astimezone(UTC).isoformat()
-        groups: dict[tuple[str, str], dict[str, Any]] = {}
+        # key（周）→ {label, period_start, projects: {scope: [session_id]}}
+        weeks: dict[str, dict[str, Any]] = {}
         busy = self._busy_sessions()
         for row in store.list_unarchived_sessions():
             session_id = str(row["id"])
@@ -192,32 +197,53 @@ class SessionArchiveService:
                 continue
             key, label, period_start = week_period(parse_moment(str(row["updated_at"])))
             scope = str(row["project_id"] or "")
-            group = groups.setdefault(
-                (scope, key),
-                {"label": label, "period_start": period_start, "sessions": []},
+            week = weeks.setdefault(
+                key, {"label": label, "period_start": period_start, "projects": {}}
             )
-            group["sessions"].append(session_id)
+            week["projects"].setdefault(scope, []).append(session_id)
+        project_names = {str(item["id"]): str(item["name"] or "") for item in store.list_projects()}
         archived = 0
-        for (scope, key), group in groups.items():
-            folder = store.create_folder(
-                scope=scope,
+        project_folders = 0
+        for key in sorted(weeks):
+            week = weeks[key]
+            parent = store.create_folder(
+                scope="",
                 key=key,
-                label=group["label"],
-                period_start=group["period_start"],
+                label=week["label"],
+                period_start=week["period_start"],
             )
-            archived += store.archive_sessions(
-                folder["id"], group["sessions"], archived_at=archived_at
-            )
+            for scope in sorted(week["projects"]):
+                # 项目名做子目录名；项目被删了/查不到就退回 id，至少能认出来源。
+                label = "普通对话" if not scope else (project_names.get(scope) or scope)
+                child = store.create_folder(
+                    parent_id=parent["id"],
+                    scope=scope,
+                    key=key,
+                    label=label,
+                    period_start=week["period_start"],
+                )
+                project_folders += 1
+                archived += store.archive_sessions(
+                    child["id"], week["projects"][scope], archived_at=archived_at
+                )
         pruned = store.prune_empty_folders()
         store.set_meta(LAST_RUN_META_KEY, archived_at)
-        if groups:
+        if weeks:
             LOGGER.info(
-                "自动归档完成：%s 个目录 / %s 个会话（清理空目录 %s 个）",
-                len(groups),
+                "自动归档完成：%s 个周 / %s 个项目目录 / %s 个会话（清理空目录 %s 个）",
+                len(weeks),
+                project_folders,
                 archived,
                 pruned,
             )
-        return {"folders": len(groups), "sessions": archived, "pruned": pruned}
+        # `folders` 只数第二层（项目目录），`weeks` 单独给周目录数：
+        # 前者是「这轮往几个格子里放了会话」，后者是「跨了几周」。
+        return {
+            "folders": project_folders,
+            "weeks": len(weeks),
+            "sessions": archived,
+            "pruned": pruned,
+        }
 
     def _busy_sessions(self) -> set[str]:
         """正在生成（或排队等生成）的会话：这一轮跳过，别把用户正看着的对话挪走。

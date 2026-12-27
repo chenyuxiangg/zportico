@@ -194,9 +194,20 @@ export const api = {
       })}`,
     ),
 
-  /** 归档目录（系统按周建；只读，没有新建/删除接口）。 */
-  listSessionFolders: (opts: { scope?: string } = {}) =>
-    request<{ items: SessionFolder[] }>(`/session-folders${query({ scope: opts.scope })}`),
+  /**
+   * 归档目录（系统按周建；只读，没有新建/删除接口）。
+   *
+   * 不分层时一次返回**两层全量**（周目录 + 项目目录），前端自己按 `parent_id` 拼树；
+   * 传 `level: 'week'` 只要第一层，传 `parentId` 只要某一周下的项目目录。
+   */
+  listSessionFolders: (opts: { scope?: string; parentId?: string; level?: 'week' } = {}) =>
+    request<{ items: SessionFolder[] }>(
+      `/session-folders${query({
+        scope: opts.scope,
+        parent_id: opts.parentId,
+        level: opts.level,
+      })}`,
+    ),
 
   createSession: (body: {
     title?: string

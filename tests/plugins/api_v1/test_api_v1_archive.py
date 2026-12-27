@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import shutil
 import sqlite3
 import sys
 from datetime import UTC, datetime, timedelta
@@ -115,23 +116,99 @@ def test_next_run_is_sunday_2300_beijing():
 
 
 def test_create_folder_is_idempotent(store: SessionStore):
-    """同一 (scope, key) 反复调用只返回同一个目录：归档重跑/补跑安全。"""
-    first = store.create_folder(scope="", key="2026-W10", label="2026 年第 10 周")
-    second = store.create_folder(scope="", key="2026-W10", label="2026 年第 10 周（改过名）")
-    assert first["id"] == second["id"]
+    """两层各自幂等：同一周的周目录唯一，同一周里同一项目只有一个子目录。"""
+    week = store.create_folder(scope="", key="2026-W10", label="2026 年第 10 周")
+    same_week = store.create_folder(
+        scope="", key="2026-W10", label="2026 年第 10 周（改过名）"
+    )
+    assert week["id"] == same_week["id"]
+    assert week["parent_id"] is None
     # 已存在时不覆盖：名字保持第一次写入的（界面文案不跳变）
-    assert second["label"] == "2026 年第 10 周"
-    assert len(store.list_folders()) == 1
+    assert same_week["label"] == "2026 年第 10 周"
 
-    # 不同项目各自有自己的同名周目录
-    other = store.create_folder(scope="proj-1", key="2026-W10", label="2026 年第 10 周")
-    assert other["id"] != first["id"]
-    assert [item["id"] for item in store.list_folders(scope="proj-1")] == [other["id"]]
+    plain = store.create_folder(
+        parent_id=week["id"], scope="", key="2026-W10", label="普通对话"
+    )
+    again = store.create_folder(
+        parent_id=week["id"], scope="", key="2026-W10", label="普通对话（改过名）"
+    )
+    assert plain["id"] == again["id"]
+    assert plain["parent_id"] == week["id"]
+    assert again["label"] == "普通对话"
+
+    project = store.create_folder(
+        parent_id=week["id"], scope="proj-1", key="2026-W10", label="ZPortico"
+    )
+    assert project["id"] != plain["id"]
+    assert {item["id"] for item in store.list_folders(parent_id=week["id"])} == {
+        plain["id"],
+        project["id"],
+    }
+    # 第一层只列周目录；不带 parent_id 是全量（前端拼树用）
+    assert [item["id"] for item in store.list_folders(parent_id=None)] == [week["id"]]
+    assert {item["id"] for item in store.list_folders()} == {
+        week["id"],
+        plain["id"],
+        project["id"],
+    }
+
+
+def test_week_folder_rejects_project_scope(store: SessionStore):
+    """周目录不属于项目：把项目 id 传进第一层是调用方写错了，直接报出来。"""
+    with pytest.raises(ValueError):
+        store.create_folder(scope="proj-1", key="2026-W10", label="2026 年第 10 周")
+
+
+def test_migration_018_turns_flat_folders_into_tree(tmp_path: Path):
+    """老库（017 的一层目录）升上来：旧的「周 × 项目」目录变成周下的项目子目录。
+
+    迁移前已经归档的会话不能丢：它们的 folder_id 仍指向同一个子目录 id。
+    """
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    for path in (PLUGIN_DIR / "migrations").glob("*.sql"):
+        if path.stem >= "018":
+            continue
+        shutil.copy(path, legacy / path.name)
+    connection = sqlite3.connect(tmp_path / "legacy.db")
+    connection.row_factory = sqlite3.Row
+    migrate(connection, "api.v1", legacy)
+
+    legacy_store = SessionStore(connection)
+    project = legacy_store.create_project(name="ZPortico", workspace="/tmp/z", repo_url="")
+    session = legacy_store.create_session(title="老会话", project_id=project["id"])
+    with connection:
+        connection.execute(
+            "INSERT INTO session_folders"
+            " (id, scope, key, label, kind, period_start, created_at)"
+            " VALUES ('fold_old', ?, '2026-W10', '2026 年第 10 周', 'archive',"
+            " '2026-03-02', '2026-03-08T15:00:00+00:00')",
+            (project["id"],),
+        )
+        connection.execute(
+            "UPDATE sessions SET folder_id = 'fold_old', archived_at = '2026-03-08T15:00:00+00:00'"
+            " WHERE id = ?",
+            (session["id"],),
+        )
+
+    migrate(connection, "api.v1", PLUGIN_DIR / "migrations")
+    store = SessionStore(connection)
+    weeks = store.list_folders(parent_id=None)
+    assert [item["key"] for item in weeks] == ["2026-W10"]
+    children = store.list_folders(parent_id=weeks[0]["id"])
+    assert [(item["id"], item["scope"], item["label"]) for item in children] == [
+        ("fold_old", project["id"], "ZPortico")
+    ]
+    # 会话还挂在原来那个目录 id 上（迁移重建表时保留了 id）
+    assert store.get_session(session["id"])["folder_id"] == "fold_old"
 
 
 def test_archive_and_unarchive_moves_session_between_lists(store: SessionStore):
     session = store.create_session(title="老对话")
-    folder = store.create_folder(scope="", key="2026-W10", label="2026 年第 10 周")
+    week = store.create_folder(scope="", key="2026-W10", label="2026 年第 10 周")
+    folder = store.create_folder(
+        parent_id=week["id"], scope="", key="2026-W10", label="普通对话"
+    )
     assert store.archive_session(
         session["id"], folder["id"], archived_at="2026-03-08T15:00:00+00:00"
     )
@@ -175,39 +252,92 @@ def test_list_sessions_sorted_by_last_message_time(store: SessionStore):
 
 def test_prune_empty_folders(store: SessionStore):
     session = store.create_session(title="老对话")
-    folder = store.create_folder(scope="", key="2026-W10", label="2026 年第 10 周")
+    week = store.create_folder(scope="", key="2026-W10", label="2026 年第 10 周")
+    folder = store.create_folder(
+        parent_id=week["id"], scope="", key="2026-W10", label="普通对话"
+    )
     store.archive_session(session["id"], folder["id"], archived_at="2026-03-08T15:00:00+00:00")
     assert store.prune_empty_folders() == 0
 
+    # 自底向上：先掉空的项目目录，再掉因此变空的周目录
     store.unarchive_session(session["id"])
-    assert store.prune_empty_folders() == 1
+    assert store.prune_empty_folders() == 2
     assert store.list_folders() == []
+
+
+def test_prune_keeps_week_with_other_projects(store: SessionStore):
+    """一周里还有一个项目有会话时，周目录不能跟着被清掉。"""
+    keep = store.create_session(title="还在归档里")
+    week = store.create_folder(scope="", key="2026-W10", label="2026 年第 10 周")
+    kept = store.create_folder(parent_id=week["id"], scope="proj-1", key="2026-W10", label="A")
+    empty = store.create_folder(parent_id=week["id"], scope="proj-2", key="2026-W10", label="B")
+    store.archive_session(keep["id"], kept["id"], archived_at="2026-03-08T15:00:00+00:00")
+
+    assert store.prune_empty_folders() == 1
+    assert store.get_folder(empty["id"]) is None
+    assert store.get_folder(kept["id"]) is not None
+    assert store.get_folder(week["id"]) is not None
 
 
 # ---------- 归档服务（纯逻辑，不碰调度时钟） ----------
 
 
 def test_archive_run_groups_by_week_and_project(store: SessionStore):
+    """两级归档：一周一个周目录，周下按项目分子目录（无项目 → 普通对话）。"""
+    store.create_project(name="ZPortico", workspace="/tmp/zportico", repo_url="")
+    project_id = store.list_projects()[0]["id"]
     plain = store.create_session(title="普通对话")
-    in_project = store.create_session(title="项目对话", project_id="proj-1")
+    in_project = store.create_session(title="项目对话", project_id=project_id)
     _at(store, plain["id"], datetime(2026, 3, 2, 2, 0, tzinfo=UTC))  # 第 10 周
     _at(store, in_project["id"], datetime(2026, 3, 3, 2, 0, tzinfo=UTC))  # 第 10 周
 
     result = SessionArchiveService(_Holder(store)).run(now=datetime(2026, 3, 8, 15, 0, tzinfo=UTC))
+    assert result["weeks"] == 1
     assert result["folders"] == 2
     assert result["sessions"] == 2
 
-    folders = {(item["scope"], item["key"]): item for item in store.list_folders()}
-    assert set(folders) == {("", "2026-W10"), ("proj-1", "2026-W10")}
-    assert folders[("", "2026-W10")]["period_start"] == "2026-03-02"
+    weeks = store.list_folders(parent_id=None)
+    assert [item["label"] for item in weeks] == ["2026 年第 10 周"]
+    assert weeks[0]["period_start"] == "2026-03-02"
+
+    children = {item["scope"]: item for item in store.list_folders(parent_id=weeks[0]["id"])}
+    assert set(children) == {"", project_id}
+    assert children[""]["label"] == "普通对话"
+    # 子目录名用项目名，不是周标签
+    assert children[project_id]["label"] == "ZPortico"
 
     archived, _ = store.list_sessions(archived=True)
     assert {item["id"] for item in archived} == {plain["id"], in_project["id"]}
+    assert {item["folder_id"] for item in archived} == {item["id"] for item in children.values()}
 
     # 再跑一次：不新建目录、不重复计数（幂等）
     again = SessionArchiveService(_Holder(store)).run(now=datetime(2026, 3, 8, 15, 0, tzinfo=UTC))
-    assert again == {"folders": 0, "sessions": 0, "pruned": 0}
-    assert len(store.list_folders()) == 2
+    assert again == {"folders": 0, "weeks": 0, "sessions": 0, "pruned": 0}
+    assert len(store.list_folders()) == 3
+
+
+def test_archive_run_across_two_weeks_and_projects(store: SessionStore):
+    """两周 × 两个项目 = 2 个周目录 + 4 个项目目录，会话各归各的格子。"""
+    store.create_project(name="甲", workspace="/tmp/a", repo_url="")
+    store.create_project(name="乙", workspace="/tmp/b", repo_url="")
+    by_name = {item["name"]: item["id"] for item in store.list_projects()}
+    first, second = by_name["甲"], by_name["乙"]
+    w10_a = store.create_session(title="w10-a", project_id=first)
+    w10_b = store.create_session(title="w10-b", project_id=second)
+    w11_a = store.create_session(title="w11-a", project_id=first)
+    _at(store, w10_a["id"], datetime(2026, 3, 2, 2, 0, tzinfo=UTC))
+    _at(store, w10_b["id"], datetime(2026, 3, 4, 2, 0, tzinfo=UTC))
+    _at(store, w11_a["id"], datetime(2026, 3, 10, 2, 0, tzinfo=UTC))
+
+    result = SessionArchiveService(_Holder(store)).run(now=datetime(2026, 3, 15, 15, 0, tzinfo=UTC))
+    assert result == {"folders": 3, "weeks": 2, "sessions": 3, "pruned": 0}
+
+    weeks = {item["key"]: item for item in store.list_folders(parent_id=None)}
+    assert set(weeks) == {"2026-W10", "2026-W11"}
+    w10 = store.list_folders(parent_id=weeks["2026-W10"]["id"])
+    assert {item["label"] for item in w10} == {"甲", "乙"}
+    w11 = store.list_folders(parent_id=weeks["2026-W11"]["id"])
+    assert [item["label"] for item in w11] == ["甲"]
 
 
 def test_archive_run_skips_running_sessions(store: SessionStore):
@@ -251,7 +381,10 @@ async def test_chat_unarchives_session(client):
     http, harness = client
     session = await _create(http, "老对话")
     store = harness.kernel.plugins.get("api.v1").instance.store
-    folder = store.create_folder(scope="", key="2026-W10", label="2026 年第 10 周")
+    week = store.create_folder(scope="", key="2026-W10", label="2026 年第 10 周")
+    folder = store.create_folder(
+        parent_id=week["id"], scope="", key="2026-W10", label="普通对话"
+    )
     store.archive_session(session["id"], folder["id"], archived_at="2026-03-08T15:00:00+00:00")
     assert (await http.get("/api/v1/sessions")).json()["items"] == []
 
@@ -270,17 +403,31 @@ async def test_archived_filter_and_folder_param(client):
     http, harness = client
     session = await _create(http, "老对话")
     store = harness.kernel.plugins.get("api.v1").instance.store
-    folder = store.create_folder(scope="", key="2026-W10", label="2026 年第 10 周")
+    week = store.create_folder(scope="", key="2026-W10", label="2026 年第 10 周")
+    folder = store.create_folder(
+        parent_id=week["id"], scope="", key="2026-W10", label="普通对话"
+    )
     store.archive_session(session["id"], folder["id"], archived_at="2026-03-08T15:00:00+00:00")
 
     body = (await http.get("/api/v1/sessions", params={"folder_id": folder["id"]})).json()
     assert [item["id"] for item in body["items"]] == [session["id"]]
 
     folders = (await http.get("/api/v1/session-folders")).json()["items"]
-    assert len(folders) == 1
-    assert folders[0]["key"] == "2026-W10"
-    assert folders[0]["session_count"] == 1
-    assert folders[0]["kind"] == "archive"
+    assert len(folders) == 2
+    by_id = {item["id"]: item for item in folders}
+    assert by_id[week["id"]]["parent_id"] is None
+    assert by_id[folder["id"]]["parent_id"] == week["id"]
+    assert by_id[folder["id"]]["key"] == "2026-W10"
+    assert by_id[folder["id"]]["session_count"] == 1
+    assert by_id[folder["id"]]["kind"] == "archive"
+
+    # 只要周目录 / 只要某一周的项目目录，两种分层取法都给
+    weeks = (await http.get("/api/v1/session-folders", params={"level": "week"})).json()["items"]
+    assert [item["id"] for item in weeks] == [week["id"]]
+    children = (
+        await http.get("/api/v1/session-folders", params={"parent_id": week["id"]})
+    ).json()["items"]
+    assert [item["id"] for item in children] == [folder["id"]]
 
     # 删掉归档会话 → 空周目录跟着消失，不留一个点不开的空壳
     assert (await http.delete(f"/api/v1/sessions/{session['id']}")).status_code == 204
@@ -302,8 +449,12 @@ def test_archive_moves_session_to_new_week_folder(store: SessionStore):
     service.run(now=datetime(2026, 3, 15, 15, 0, tzinfo=UTC))
 
     folders = {item["key"]: item for item in store.list_folders()}
-    assert set(folders) == {"2026-W11"}
-    assert store.get_session(session["id"])["folder_id"] == folders["2026-W11"]["id"]
+    weeks = {item["key"]: item for item in store.list_folders(parent_id=None)}
+    assert set(weeks) == {"2026-W11"}
+    assert set(folders) == {"2026-W11"}  # 旧周的周目录 + 子目录都被清掉
+    children = store.list_folders(parent_id=weeks["2026-W11"]["id"])
+    assert [item["label"] for item in children] == ["普通对话"]
+    assert store.get_session(session["id"])["folder_id"] == children[0]["id"]
     # 旧的周目录在会话搬走后被清掉（prune），不会留一个空壳
     assert store.get_folder(folder_id) is None
 

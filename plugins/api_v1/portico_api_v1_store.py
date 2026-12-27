@@ -40,6 +40,9 @@ _DERIVATION_STATE_EVENTS = frozenset({"turn.rewound"})
 
 LOGGER = logging.getLogger("portico.api_v1.store")
 
+#: `list_folders(parent_id=...)` 的哨兵：区分「不看层级」和「只看周目录（parent_id is None）」。
+_ANY_PARENT = object()
+
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:16]}"
@@ -174,7 +177,9 @@ def _folder_dict(row: sqlite3.Row) -> dict[str, Any]:
     keys = row.keys()
     return {
         "id": row["id"],
-        # 归属项目；'' = 不属于任何项目的普通对话（系统级周目录）。
+        # 父目录：None = 周目录（第一层）；否则是某周下的项目目录（第二层）。
+        "parent_id": row["parent_id"] if "parent_id" in keys else None,
+        # 归属项目；'' = 不属于任何项目的普通对话（周目录这一列恒为 ''）。
         "scope": row["scope"] or "",
         "key": row["key"],
         "label": row["label"],
@@ -533,26 +538,50 @@ class SessionStore:
         label: str,
         kind: str = "archive",
         period_start: str | None = None,
+        parent_id: str | None = None,
     ) -> dict[str, Any]:
         """建一个目录（**只给系统归档用**：没有对外的新建目录接口）。
 
-        `scope` 是归属项目 id；'' 表示不属于任何项目的普通对话。
-        同一 (scope, key) 重复调用是幂等的：已存在就直接返回那一行，
-        所以每周的归档任务重跑、补跑都不会造出重复目录。
+        两层结构：`parent_id=None` 建周目录（第一层），给了 `parent_id` 建某周下的
+        项目目录（第二层）。`scope` 是归属项目 id；'' 表示不属于任何项目的普通对话
+        （子目录里显示成「普通对话」，周目录这一列恒为 ''）。
+
+        重复调用是幂等的：周目录按 key 唯一，项目目录按 (parent_id, scope) 唯一，
+        已存在就直接返回那一行。所以每周的归档任务重跑、补跑都不会造出重复目录。
+
+        周目录不属于任何项目（`scope` 必须是 ''）：传了项目 id 说明调用方把它当成了
+        项目目录，直接报错，免得悄悄丢项目归属。
         """
+        if parent_id is None and scope:
+            raise ValueError(f"周目录不属于项目，不能带 scope={scope!r}：{key}")
         now = utcnow_iso()
         with self._conn:
-            self._conn.execute(
-                "INSERT INTO session_folders"
-                " (id, scope, key, label, kind, period_start, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)"
-                " ON CONFLICT(scope, key) DO NOTHING",
-                (new_id("fold"), scope, key, label, kind, period_start, now),
-            )
+            if parent_id is None:
+                self._conn.execute(
+                    "INSERT INTO session_folders"
+                    " (id, parent_id, scope, key, label, kind, period_start, created_at)"
+                    " VALUES (?, NULL, '', ?, ?, ?, ?, ?)"
+                    " ON CONFLICT(key) WHERE parent_id IS NULL DO NOTHING",
+                    (new_id("fold"), key, label, kind, period_start, now),
+                )
+            else:
+                self._conn.execute(
+                    "INSERT INTO session_folders"
+                    " (id, parent_id, scope, key, label, kind, period_start, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT(parent_id, scope) WHERE parent_id IS NOT NULL DO NOTHING",
+                    (new_id("fold"), parent_id, scope, key, label, kind, period_start, now),
+                )
+        if parent_id is None:
+            sql = "FROM session_folders f WHERE f.parent_id IS NULL AND f.key = ?"
+            params: tuple[Any, ...] = (key,)
+        else:
+            sql = "FROM session_folders f WHERE f.parent_id = ? AND f.scope = ?"
+            params = (parent_id, scope)
         row = self._conn.execute(
             "SELECT f.*, (SELECT COUNT(*) FROM sessions s WHERE s.folder_id = f.id)"
-            " AS session_count FROM session_folders f WHERE f.scope = ? AND f.key = ?",
-            (scope, key),
+            " AS session_count " + sql,
+            params,
         ).fetchone()
         if row is None:  # pragma: no cover - 插入后立刻查不到只可能是库被删了
             raise RuntimeError(f"目录写入失败：{scope}/{key}")
@@ -566,16 +595,32 @@ class SessionStore:
         ).fetchone()
         return _folder_dict(row) if row is not None else None
 
-    def list_folders(self, *, scope: str | None = None) -> list[dict[str, Any]]:
-        """列出目录（含会话数），新的在前。`scope` 为空表示不按项目过滤。"""
+    def list_folders(
+        self, *, scope: str | None = None, parent_id: Any = _ANY_PARENT
+    ) -> list[dict[str, Any]]:
+        """列出目录（含会话数），新的在前。
+
+        两层结构：`parent_id=None` 只列**周目录**（第一层），传某个周目录 id 只列它
+        下面的**项目目录**（第二层），不传则列全部（前端一次拿完自己拼树）。
+        `scope` 给了就再按项目过滤。
+        """
         sql = (
             "SELECT f.*, (SELECT COUNT(*) FROM sessions s WHERE s.folder_id = f.id)"
             " AS session_count FROM session_folders f"
         )
         params: list[Any] = []
+        conditions: list[str] = []
+        if parent_id is not _ANY_PARENT:
+            if parent_id is None:
+                conditions.append("f.parent_id IS NULL")
+            else:
+                conditions.append("f.parent_id = ?")
+                params.append(parent_id)
         if scope is not None:
-            sql += " WHERE f.scope = ?"
+            conditions.append("f.scope = ?")
             params.append(scope)
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
         sql += " ORDER BY f.period_start DESC, f.created_at DESC, f.id DESC"
         return [_folder_dict(row) for row in self._conn.execute(sql, params).fetchall()]
 
@@ -633,13 +678,31 @@ class SessionStore:
         return cur.rowcount > 0
 
     def prune_empty_folders(self) -> int:
-        """删掉没有会话的归档目录（会话被移出归档/删除后，空周目录不再占位）。"""
+        """删掉空的归档目录，返回删掉的个数。
+
+        两级结构要**自底向上**清：先把没有会话的项目目录删掉，再把因此变空的周目录
+        删掉（否则周目录里还挂着刚删完子目录，看起来永远不空）。只用一条 SQL 也能写
+        （子目录先没会话、父目录再没子目录），但分两步读起来更直白。
+        """
+        removed = 0
         with self._conn:
             cur = self._conn.execute(
-                "DELETE FROM session_folders WHERE kind = 'archive'"
-                " AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.folder_id = session_folders.id)"
+                "DELETE FROM session_folders"
+                " WHERE kind = 'archive' AND parent_id IS NOT NULL"
+                " AND NOT EXISTS"
+                " (SELECT 1 FROM sessions s WHERE s.folder_id = session_folders.id)"
             )
-        return cur.rowcount
+            removed += cur.rowcount
+            cur = self._conn.execute(
+                "DELETE FROM session_folders"
+                " WHERE kind = 'archive' AND parent_id IS NULL"
+                " AND NOT EXISTS"
+                " (SELECT 1 FROM session_folders c WHERE c.parent_id = session_folders.id)"
+                " AND NOT EXISTS"
+                " (SELECT 1 FROM sessions s WHERE s.folder_id = session_folders.id)"
+            )
+            removed += cur.rowcount
+        return removed
 
     # ---------- 项目 ----------
 

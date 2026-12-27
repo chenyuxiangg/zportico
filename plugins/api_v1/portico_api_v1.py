@@ -1888,16 +1888,22 @@ class SessionFolderOut(BaseModel):
     """归档目录：**只有系统建**（每周日 23:00 北京时间自动归档）。
 
     没有对应的新建/改名/删除接口——目录是归档过程的产物，用户不能建。
+
+    两级结构：`parent_id` 为空的是**周目录**（第一层，如 `2026 年第 10 周`），
+    非空的是该周下的**项目目录**（第二层，会话挂在它上面）。
     """
 
     id: str
-    #: 归属项目；'' = 不属于任何项目的普通对话（系统级周目录）。
+    #: 父目录：空 = 周目录（第一层）；否则是该周下的项目目录（第二层）。
+    parent_id: str | None = None
+    #: 归属项目；'' = 不属于任何项目的普通对话（子目录显示为「普通对话」）。
     scope: str = ""
-    #: 目录标识，同一 scope 内唯一（按周归档时是 `2026-W52`）。
+    #: 周标识（`2026-W52`）：周目录全局唯一，项目目录在父目录内唯一。
     key: str
+    #: 显示名：周目录是 `2026 年第 52 周`，项目目录是项目名 / `普通对话`。
     label: str
     kind: str = "archive"
-    #: 这一周的开始（周一，北京时间日期 `YYYY-MM-DD`），用于排序。
+    #: 这一周的开始（周一，北京时间日期 `YYYY-MM-DD`），用于排序；两层都有。
     period_start: str | None = None
     created_at: str
     session_count: int = 0
@@ -3797,9 +3803,27 @@ class Plugin(PluginBase):
             scope: str | None = Query(
                 default=None, description="只看某个项目的目录；'' = 普通对话的系统级目录"
             ),
+            parent_id: str | None = Query(
+                default=None,
+                description=(
+                    "按层级取：不传 = 周目录 + 项目目录全给（前端自己拼树）；"
+                    "传周目录 id = 只给这一周下的项目目录"
+                ),
+            ),
+            level: str | None = Query(
+                default=None,
+                description="`week` = 只要周目录（第一层）；与 parent_id 二选一",
+                pattern="^(week)?$",
+            ),
         ) -> SessionFoldersOut:
             del request
-            folders = self.store.list_folders(scope=scope)
+            if level == "week":
+                folders = self.store.list_folders(scope=scope, parent_id=None)
+            elif parent_id is None:
+                # 不分层 = 周目录 + 项目目录一起给：侧栏一次拉完自己拼树，省一轮请求。
+                folders = self.store.list_folders(scope=scope)
+            else:
+                folders = self.store.list_folders(scope=scope, parent_id=parent_id)
             return SessionFoldersOut(items=[SessionFolderOut(**item) for item in folders])
 
         @router.post(
