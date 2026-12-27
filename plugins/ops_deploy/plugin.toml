@@ -1,0 +1,13 @@
+[plugin]
+id = "ops.deploy"
+name = "Deploy Tools"
+version = "0.1.0"
+api = "1"
+entry = "portico_ops_deploy:Plugin"
+provides = ["tool_provider"]
+requires = []
+depends = ["tool.runtime"]
+optional = []
+isolation = "inproc"
+# 部署动作走宿主侧白名单脚本（sudo 单脚本）；插件本身不直接碰 docker。
+permissions = ["process:spawn"]

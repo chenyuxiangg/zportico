@@ -1,0 +1,209 @@
+"""ops.deploy：白名单解析、tag 校验、工具调用与失败语义。"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+from portico.kernel.plugins import load_manifest
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+PLUGIN_DIR = REPO_ROOT / "plugins" / "ops_deploy"
+SCRIPT = REPO_ROOT / "deploy" / "portico-deploy"
+
+
+def _load_plugin_module():
+    spec = importlib.util.spec_from_file_location(
+        "portico_ops_deploy", PLUGIN_DIR / "portico_ops_deploy.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_script_module():
+    loader = importlib.machinery.SourceFileLoader("portico_deploy_script", str(SCRIPT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+@pytest.fixture()
+def plugin():
+    return _load_plugin_module()
+
+
+def _write_targets(tmp_path: Path, **target) -> Path:
+    payload = {
+        "targets": {
+            "demo": {
+                "project_id": "proj_demo",
+                "kind": "docker",
+                "image": "registry.example/demo",
+                "container": "demo",
+                "health": "",
+                **target,
+            }
+        }
+    }
+    path = tmp_path / "targets.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _write_script(tmp_path: Path, body: str) -> Path:
+    path = tmp_path / "fake-deploy"
+    path.write_text(f"#!/usr/bin/env python3\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def test_manifest_is_valid():
+    manifest = load_manifest(PLUGIN_DIR / "plugin.toml")
+    assert manifest.id == "ops.deploy"
+    assert manifest.entry == "portico_ops_deploy:Plugin"
+    assert "tool_provider" in manifest.provides
+
+
+def test_tools_require_approval(plugin):
+    cfg = plugin.Config(enabled=True, targets_file="/nonexistent")
+    tools = {tool.name: tool for tool in plugin.DeployTools(cfg).tools()}
+    assert set(tools) == {"deploy_release", "deploy_status", "deploy_rollback"}
+    assert all(tool.requires_approval for tool in tools.values())
+    assert "tag" in tools["deploy_release"].parameters["properties"]
+
+
+def test_resolve_target_by_project(plugin, tmp_path):
+    path = _write_targets(tmp_path)
+    targets = plugin.load_targets(path)
+    name, target = plugin.resolve_target(targets, "proj_demo")
+    assert name == "demo"
+    assert target["container"] == "demo"
+    with pytest.raises(plugin.DeployError):
+        plugin.resolve_target(targets, "")
+    with pytest.raises(plugin.DeployError):
+        plugin.resolve_target(targets, "proj_other")
+
+
+def test_tag_pattern_enforced(plugin, tmp_path):
+    path = _write_targets(tmp_path, tag_pattern=r"^v\d+\.\d+\.\d+$")
+    targets = plugin.load_targets(path)
+    name, target = plugin.resolve_target(targets, "proj_demo")
+    assert plugin.check_tag(name, target, " v0.1.24 ") == "v0.1.24"
+    for bad in ("0.1.24", "v1.2", "v1.2.3-rc1; rm -rf /", "-v1.2.3"):
+        with pytest.raises(plugin.DeployError):
+            plugin.check_tag(name, target, bad)
+
+
+async def test_deploy_release_parses_json(plugin, tmp_path):
+    targets = _write_targets(tmp_path)
+    script = _write_script(
+        tmp_path,
+        "import json\n"
+        "print(json.dumps({'ok': True, 'target': 'demo', 'tag': 'v0.1.2', 'kind': 'docker',"
+        " 'container': 'demo', 'health': 'ok', 'duration_s': 1.2}))",
+    )
+    cfg = plugin.Config(
+        enabled=True, targets_file=str(targets), script=str(script), use_sudo=False, timeout_s=30
+    )
+    result = await plugin.DeployTools(cfg).execute(
+        "deploy_release", {"tag": "v0.1.2"}, context={"project_id": "proj_demo"}
+    )
+    assert result.meta["tag"] == "v0.1.2"
+    assert "已部署 demo v0.1.2" in result.value
+
+
+async def test_deploy_release_reports_failure(plugin, tmp_path):
+    targets = _write_targets(tmp_path)
+    script = _write_script(
+        tmp_path,
+        "import json,sys\n"
+        "print(json.dumps({'ok': False, 'error': '健康检查 120s 未通过'}))\n"
+        "sys.exit(1)",
+    )
+    cfg = plugin.Config(
+        enabled=True, targets_file=str(targets), script=str(script), use_sudo=False, timeout_s=30
+    )
+    with pytest.raises(plugin.DeployError, match="健康检查"):
+        await plugin.DeployTools(cfg).execute(
+            "deploy_release", {"tag": "v0.1.2"}, context={"project_id": "proj_demo"}
+        )
+
+
+async def test_project_not_configured(plugin, tmp_path):
+    targets = _write_targets(tmp_path)
+    cfg = plugin.Config(
+        enabled=True, targets_file=str(targets), script=str(tmp_path / "nope"), use_sudo=False
+    )
+    with pytest.raises(plugin.DeployError, match="没有配置部署 target"):
+        await plugin.DeployTools(cfg).execute(
+            "deploy_release", {"tag": "v0.1.2"}, context={"project_id": "proj_other"}
+        )
+
+
+async def test_disabled_tools_refuse(plugin):
+    cfg = plugin.Config(enabled=False)
+    with pytest.raises(plugin.DeployError, match="未启用"):
+        await plugin.DeployTools(cfg).execute(
+            "deploy_status", {}, context={"project_id": "proj_demo"}
+        )
+
+
+def test_script_tag_and_version_helpers():
+    module = _load_script_module()
+    assert module._version_of("v0.1.24") == "0.1.24"
+    assert module._version_of("0.1.24") == "0.1.24"
+    assert module._tag_from_image("registry/demo:v0.1.24") == "v0.1.24"
+    assert module._tag_from_image("registry/demo") == ""
+    target = {"tag_pattern": r"^v\d+\.\d+\.\d+$"}
+    assert module.check_tag("demo", target, "v1.2.3") == "v1.2.3"
+    with pytest.raises(module.DeployFailure):
+        module.check_tag("demo", target, "1.2.3")
+
+
+def test_script_docker_run_argv():
+    module = _load_script_module()
+    argv = module.docker_run_argv(
+        {
+            "container": "riscv-sim",
+            "ports": ["8876:9876"],
+            "volumes": ["data:/data"],
+            "env_file": "/etc/sim.env",
+            "env": {"A": "1"},
+        },
+        "registry/riscv_sim:v0.1.24",
+    )
+    assert argv[:3] == ["docker", "run", "-d"]
+    assert "--name" in argv and "riscv-sim" in argv
+    assert "--env-file" in argv and "/etc/sim.env" in argv
+    assert "-p" in argv and "8876:9876" in argv
+    assert "-v" in argv and "data:/data" in argv
+    assert argv[-1] == "registry/riscv_sim:v0.1.24"
+
+
+def test_script_dry_run_does_not_touch_docker(tmp_path, monkeypatch):
+    module = _load_script_module()
+    target = {
+        "kind": "docker",
+        "image": "registry/demo",
+        "container": "demo",
+        "health": "",
+        "tag_pattern": r"^v\d+\.\d+\.\d+$",
+    }
+    config = tmp_path / "deploy.json"
+    config.write_text(json.dumps({"targets": {"demo": target}}), encoding="utf-8")
+    monkeypatch.setattr(module, "CONFIG_PATH", str(config))
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("dry-run 不允许调用 docker")
+
+    monkeypatch.setattr(module, "run", _boom)
+    result = module.deploy("demo", "v0.1.2", dry_run=True)
+    assert result["dry_run"] is True
+    assert result["plan"]["image"] == "registry/demo:v0.1.2"

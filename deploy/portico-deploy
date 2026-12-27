@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""portico-deploy：宿主侧受控部署器（白名单 + 锁 + 健康检查 + 自动回滚）。
+
+由 `ops.deploy` 插件通过 `sudo -n` 调用，也可以人工在部署机执行。约定：
+
+- 配置文件 root 所有：`/etc/portico-deploy.json`（默认，可用环境变量覆盖）。
+- **stdout 只打一条 JSON**；日志走 stderr。插件按 JSON 判断成败。
+- 只认两种 target：
+  - `docker`：pull `image:tag` → 保留旧容器 → 重建 → 健康检查 → 失败自动回滚；
+  - `release_dir`：切 `current` 软链到 `releases/<version>` → restart → 健康检查
+    → 失败切回旧版本。默认用 `systemd-run` 异步执行，避免部署 portico 自己时
+    把调用方一起重启掉。
+- 同一 target 同时只允许一次部署（flock）；状态写在
+  `/opt/zportico/artifacts/deploy/<target>.json`，`status` / `rollback` 都读它。
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+CONFIG_PATH = os.environ.get("PORTICO_DEPLOY_CONFIG", "/etc/portico-deploy.json")
+STATE_DIR = Path(os.environ.get("PORTICO_DEPLOY_STATE", "/opt/zportico/artifacts/deploy"))
+LOCK_DIR = Path(os.environ.get("PORTICO_DEPLOY_LOCK_DIR", "/run/lock"))
+DEFAULT_TAG_PATTERN = r"^v[0-9]+\.[0-9]+\.[0-9]+$"
+
+
+def log(message: str) -> None:
+    print(f"[portico-deploy] {message}", file=sys.stderr, flush=True)
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")  # noqa: UP017 - 宿主 python3 是 3.10
+
+
+def load_config() -> dict[str, Any]:
+    try:
+        data = json.loads(Path(CONFIG_PATH).read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise DeployFailure(f"读不到配置 {CONFIG_PATH}：{exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise DeployFailure(f"配置 {CONFIG_PATH} 不是合法 JSON：{exc}") from exc
+    targets = data.get("targets")
+    if not isinstance(targets, dict) or not targets:
+        raise DeployFailure(f"配置 {CONFIG_PATH} 里没有 targets")
+    return targets
+
+
+class DeployFailure(Exception):
+    """可预期失败：回给插件的是人话。"""
+
+
+def target_config(name: str) -> dict[str, Any]:
+    targets = load_config()
+    target = targets.get(name)
+    if not isinstance(target, dict):
+        names = "、".join(sorted(targets))
+        raise DeployFailure(f"未知 target：{name}（可用：{names}）")
+    return target
+
+
+def check_tag(name: str, target: dict[str, Any], tag: str) -> str:
+    value = str(tag or "").strip()
+    pattern = str(target.get("tag_pattern") or DEFAULT_TAG_PATTERN)
+    if not value:
+        raise DeployFailure("tag 不能为空")
+    if re.fullmatch(pattern, value) is None:
+        raise DeployFailure(f"tag {value!r} 不符合 target {name} 的规则 {pattern}")
+    return value
+
+
+def run(
+    argv: list[str],
+    *,
+    timeout: float = 600.0,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    log("$ " + " ".join(argv))
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env={
+                "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "LANG": "C.UTF-8",
+                "LC_ALL": "C.UTF-8",
+            },
+        )
+    except FileNotFoundError as exc:
+        raise DeployFailure(f"找不到命令 {argv[0]}：{exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise DeployFailure(f"命令超时（{timeout:g}s）：{' '.join(argv)}") from exc
+    if check and proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-1200:]
+        raise DeployFailure(f"命令失败（{proc.returncode}）：{' '.join(argv)}\n{detail}")
+    return proc
+
+
+def docker_inspect(name: str) -> dict[str, Any] | None:
+    proc = run(["docker", "inspect", name], check=False, timeout=30)
+    if proc.returncode != 0:
+        return None
+    try:
+        rows = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    return rows[0] if rows else None
+
+
+def container_status(name: str) -> str:
+    info = docker_inspect(name)
+    if info is None:
+        return "missing"
+    state = info.get("State") or {}
+    status = str(state.get("Status") or "unknown")
+    if state.get("Health"):
+        status += f"/{state['Health'].get('Status', '?')}"
+    return status
+
+
+def health_check(target: dict[str, Any], *, expect_version: str | None = None) -> tuple[bool, str]:
+    url = str(target.get("health") or "").strip()
+    if not url:
+        return True, "未配置健康检查"
+    timeout = float(target.get("health_timeout_s") or 120)
+    deadline = time.monotonic() + timeout
+    last = "未探测"
+    while True:
+        try:
+            with urllib.request.urlopen(url, timeout=3) as resp:  # noqa: S310 - 白名单里的地址
+                body = resp.read(65536).decode("utf-8", "replace")
+                if resp.status != 200:
+                    last = f"HTTP {resp.status}"
+                else:
+                    last = body.strip()[:200] or "200"
+                    if expect_version:
+                        try:
+                            version = str(json.loads(body).get("version") or "")
+                        except json.JSONDecodeError:
+                            version = ""
+                        if version != expect_version:
+                            last = f"版本不符：期望 {expect_version}，实际 {version or '空'}"
+                            if time.monotonic() >= deadline:
+                                return False, last
+                            time.sleep(2)
+                            continue
+                    return True, last
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            last = f"{type(exc).__name__}: {exc}"
+        if time.monotonic() >= deadline:
+            return False, f"{timeout:g}s 内未通过（{last}）"
+        time.sleep(2)
+
+
+def wait_health(target: dict[str, Any], *, expect_version: str | None = None) -> tuple[bool, str]:
+    return health_check(target, expect_version=expect_version)
+
+
+def state_path(name: str) -> Path:
+    return STATE_DIR / f"{name}.json"
+
+
+def read_state(name: str) -> dict[str, Any] | None:
+    try:
+        return json.loads(state_path(name).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def write_state(name: str, state: dict[str, Any]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    path = state_path(name)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class TargetLock:
+    """同一 target 串行；拿不到锁就明确失败，不排队。"""
+
+    def __init__(self, name: str) -> None:
+        self._path = LOCK_DIR / f"portico-deploy-{name}.lock"
+        self._fh: Any = None
+
+    def __enter__(self) -> TargetLock:
+        LOCK_DIR.mkdir(parents=True, exist_ok=True)
+        self._fh = open(self._path, "w")  # noqa: SIM115 - 生命周期由 with 管
+        try:
+            fcntl.flock(self._fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            self._fh.close()
+            raise DeployFailure("该 target 有另一次部署正在进行，稍后再试") from exc
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self._fh is not None:
+            fcntl.flock(self._fh, fcntl.LOCK_UN)
+            self._fh.close()
+
+
+def docker_run_argv(target: dict[str, Any], image: str) -> list[str]:
+    container = str(target.get("container") or "").strip()
+    if not container:
+        raise DeployFailure("docker target 缺少 container")
+    argv = [
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        container,
+        "--restart",
+        str(target.get("restart") or "unless-stopped"),
+    ]
+    if target.get("security_opt", True):
+        argv += ["--security-opt", "no-new-privileges:true"]
+    for port in target.get("ports") or []:
+        argv += ["-p", str(port)]
+    for volume in target.get("volumes") or []:
+        argv += ["-v", str(volume)]
+    for key, value in (target.get("env") or {}).items():
+        argv += ["-e", f"{key}={value}"]
+    if target.get("env_file"):
+        argv += ["--env-file", str(target["env_file"])]
+    argv += [image]
+    return argv
+
+
+def restore_previous(target: dict[str, Any], *, prev_name: str) -> tuple[bool, str]:
+    container = str(target["container"])
+    run(["docker", "rm", "-f", container], check=False, timeout=120)
+    run(["docker", "rename", prev_name, container], check=False, timeout=60)
+    run(["docker", "start", container], check=False, timeout=120)
+    return wait_health(target)
+
+
+def deploy_docker(name: str, target: dict[str, Any], tag: str, *, dry_run: bool) -> dict[str, Any]:
+    image = f"{target.get('image')}:{tag}"
+    container = str(target.get("container") or "")
+    prev_name = f"{container}-prev"
+    plan = {
+        "kind": "docker",
+        "image": image,
+        "container": container,
+        "run": docker_run_argv(target, image),
+        "health": target.get("health"),
+    }
+    if dry_run:
+        return {"ok": True, "dry_run": True, "target": name, "tag": tag, "kind": "docker", "plan": plan}
+
+    started = time.monotonic()
+    run(["docker", "pull", image], timeout=float(target.get("pull_timeout_s") or 900))
+    digest = run(
+        ["docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", image],
+        check=False,
+        timeout=30,
+    ).stdout.strip()
+
+    current = docker_inspect(container)
+    previous = (current or {}).get("Config", {}).get("Image") or ""
+    if current and previous == image:
+        ok, detail = health_check(target)
+        if ok:
+            return {
+                "ok": True,
+                "target": name,
+                "tag": tag,
+                "kind": "docker",
+                "image": image,
+                "container": container,
+                "container_status": container_status(container),
+                "health": f"已是当前版本，未重建（{detail}）",
+                "already": True,
+                "duration_s": round(time.monotonic() - started, 1),
+            }
+
+    if docker_inspect(prev_name) is not None:
+        run(["docker", "rm", "-f", prev_name], timeout=120)
+    if current is not None:
+        run(["docker", "stop", container], timeout=120)
+        run(["docker", "rename", container, prev_name], timeout=60)
+
+    state = {
+        "target": name,
+        "kind": "docker",
+        "tag": tag,
+        "image": image,
+        "digest": digest,
+        "container": container,
+        "previous": previous or None,
+        "previous_container": prev_name if current is not None else None,
+        "deployed_at": now(),
+        "status": "deploying",
+    }
+    write_state(name, state)
+    try:
+        run(docker_run_argv(target, image), timeout=120)
+        ok, detail = wait_health(target)
+    except DeployFailure as exc:
+        ok, detail = False, str(exc)
+    if not ok:
+        state.update({"status": "failed", "error": detail})
+        write_state(name, state)
+        if current is not None:
+            restored, restore_detail = restore_previous(target, prev_name=prev_name)
+            state.update(
+                {
+                    "status": "rolled_back" if restored else "failed",
+                    "error": f"{detail}；回滚{'成功' if restored else '失败'}：{restore_detail}",
+                }
+            )
+            write_state(name, state)
+            raise DeployFailure(
+                f"部署 {tag} 健康检查失败：{detail}；已回滚到 {previous or '上一版'}"
+                f"（{restore_detail}）"
+            )
+        raise DeployFailure(f"部署 {tag} 健康检查失败：{detail}（无旧版本可回滚）")
+
+    state.update({"status": "deployed", "health": detail, "container_status": container_status(container)})
+    write_state(name, state)
+    return {
+        "ok": True,
+        "target": name,
+        "tag": tag,
+        "kind": "docker",
+        "image": image,
+        "digest": digest,
+        "container": container,
+        "container_status": container_status(container),
+        "health": detail,
+        "previous": previous or None,
+        "rollback_hint": f"sudo {os.path.abspath(__file__)} rollback {name}",
+        "duration_s": round(time.monotonic() - started, 1),
+    }
+
+
+def rollback_docker(name: str, target: dict[str, Any]) -> dict[str, Any]:
+    state = read_state(name) or {}
+    container = str(target.get("container") or "")
+    prev_name = f"{container}-prev"
+    if docker_inspect(prev_name) is None:
+        raise DeployFailure("没有保留的旧容器，无法回滚（可改用 deploy 指定旧 tag）")
+    started = time.monotonic()
+    run(["docker", "rm", "-f", container], check=False, timeout=120)
+    run(["docker", "rename", prev_name, container], timeout=60)
+    run(["docker", "start", container], timeout=120)
+    ok, detail = wait_health(target)
+    if not ok:
+        raise DeployFailure(f"回滚后健康检查失败：{detail}")
+    previous_tag = _tag_from_image(str(state.get("previous") or ""))
+    write_state(
+        name,
+        {
+            **state,
+            "tag": previous_tag,
+            "status": "rolled_back",
+            "deployed_at": now(),
+            "health": detail,
+        },
+    )
+    return {
+        "ok": True,
+        "target": name,
+        "tag": previous_tag,
+        "kind": "docker",
+        "container": container,
+        "container_status": container_status(container),
+        "health": detail,
+        "duration_s": round(time.monotonic() - started, 1),
+    }
+
+
+def _tag_from_image(image: str) -> str:
+    """从 image 引用里取 tag；没有 tag（或只有 digest）就返回空串。"""
+    if not image:
+        return ""
+    name = image.split("@", 1)[0]
+    last = name.rsplit("/", 1)[-1]
+    return last.split(":", 1)[1] if ":" in last else ""
+
+
+def _version_of(tag: str) -> str:
+    return tag[1:] if tag.startswith("v") else tag
+
+
+def switch_release(name: str, target: dict[str, Any], tag: str) -> dict[str, Any]:
+    version = _version_of(tag)
+    releases = Path(str(target.get("releases") or "/opt/zportico/releases"))
+    current = Path(str(target.get("current") or "/opt/zportico/current"))
+    service = str(target.get("service") or "zportico")
+    release = releases / version
+    if not release.is_dir():
+        raise DeployFailure(f"版本目录不存在：{release}")
+    previous = os.path.realpath(current) if os.path.lexists(current) else None
+    state = read_state(name) or {}
+    started = time.monotonic()
+
+    def link(path: str) -> None:
+        tmp = Path(str(current) + ".deploy-tmp")
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        os.symlink(path, tmp)
+        os.replace(tmp, current)
+
+    link(str(release))
+    run(["systemctl", "restart", service], timeout=180)
+    ok, detail = wait_health(target, expect_version=version)
+    if not ok and previous:
+        log(f"{version} 健康检查失败（{detail}），切回 {previous}")
+        link(previous)
+        run(["systemctl", "restart", service], check=False, timeout=180)
+        wait_health(target)
+        raise DeployFailure(f"部署 {tag} 失败：{detail}；已切回 {os.path.basename(previous)}")
+    if not ok:
+        raise DeployFailure(f"部署 {tag} 失败：{detail}（没有可回滚的版本）")
+
+    write_state(
+        name,
+        {
+            **state,
+            "target": name,
+            "kind": "release_dir",
+            "tag": tag,
+            "release": str(release),
+            "previous": previous,
+            "deployed_at": now(),
+            "status": "deployed",
+            "health": detail,
+        },
+    )
+    return {
+        "ok": True,
+        "target": name,
+        "tag": tag,
+        "kind": "release_dir",
+        "release": str(release),
+        "health": detail,
+        "previous": previous,
+        "rollback_hint": f"sudo {os.path.abspath(__file__)} rollback {name}",
+        "duration_s": round(time.monotonic() - started, 1),
+    }
+
+
+def rollback_release(name: str, target: dict[str, Any]) -> dict[str, Any]:
+    state = read_state(name) or {}
+    previous = str(state.get("previous") or "")
+    if not previous or not Path(previous).is_dir():
+        raise DeployFailure("没有可回滚的旧版本目录")
+    current = Path(str(target.get("current") or "/opt/zportico/current"))
+    service = str(target.get("service") or "zportico")
+    tmp = Path(str(current) + ".deploy-tmp")
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    os.symlink(previous, tmp)
+    os.replace(tmp, current)
+    run(["systemctl", "restart", service], timeout=180)
+    version = Path(previous).name
+    ok, detail = wait_health(target, expect_version=version)
+    if not ok:
+        raise DeployFailure(f"回滚后健康检查失败：{detail}")
+    write_state(
+        name,
+        {**state, "tag": f"v{version}", "release": previous, "deployed_at": now(), "status": "rolled_back", "health": detail},
+    )
+    return {
+        "ok": True,
+        "target": name,
+        "tag": f"v{version}",
+        "kind": "release_dir",
+        "release": previous,
+        "health": detail,
+    }
+
+
+def deploy_release_dir(name: str, target: dict[str, Any], tag: str, *, dry_run: bool) -> dict[str, Any]:
+    version = _version_of(tag)
+    release = Path(str(target.get("releases") or "/opt/zportico/releases")) / version
+    plan = {
+        "kind": "release_dir",
+        "release": str(release),
+        "current": target.get("current"),
+        "service": target.get("service"),
+        "health": target.get("health"),
+        "detach": bool(target.get("detach", True)),
+    }
+    if not release.is_dir():
+        raise DeployFailure(f"版本目录不存在：{release}（产物还没构建好？）")
+    if dry_run:
+        return {"ok": True, "dry_run": True, "target": name, "tag": tag, "kind": "release_dir", "plan": plan}
+    if not target.get("detach", True):
+        return switch_release(name, target, tag)
+    unit = f"portico-deploy-{re.sub(r'[^a-z0-9]+', '-', name.lower())}-{int(time.time())}"
+    run(
+        [
+            "systemd-run",
+            "--unit",
+            unit,
+            "--collect",
+            "--on-active",
+            str(target.get("delay_s") or 2),
+            "--property=Type=oneshot",
+            "--setenv",
+            f"PORTICO_DEPLOY_CONFIG={CONFIG_PATH}",
+            sys.executable,
+            os.path.abspath(__file__),
+            "_switch",
+            name,
+            tag,
+        ],
+        timeout=60,
+    )
+    write_state(
+        name,
+        {
+            "target": name,
+            "kind": "release_dir",
+            "tag": tag,
+            "release": str(release),
+            "deployed_at": now(),
+            "status": "scheduled",
+            "unit": unit,
+        },
+    )
+    return {
+        "ok": True,
+        "scheduled": True,
+        "target": name,
+        "tag": tag,
+        "kind": "release_dir",
+        "release": str(release),
+        "unit": unit,
+        "health": "已排入 systemd transient unit，稍后用 status 确认",
+    }
+
+
+def status(name: str, target: dict[str, Any]) -> dict[str, Any]:
+    state = read_state(name) or {}
+    kind = str(target.get("kind") or "")
+    payload: dict[str, Any] = {"ok": True, "target": name, "state": state}
+    if kind == "docker":
+        payload["container_status"] = container_status(str(target.get("container") or ""))
+    else:
+        payload["container_status"] = f"current -> {os.path.realpath(str(target.get('current') or ''))}"
+    ok, detail = health_check({**target, "health_timeout_s": 5})
+    payload["health"] = ("ok: " + detail) if ok else ("fail: " + detail)
+    return payload
+
+
+def deploy(name: str, tag: str, *, dry_run: bool) -> dict[str, Any]:
+    target = target_config(name)
+    tag = check_tag(name, target, tag)
+    kind = str(target.get("kind") or "")
+    if kind == "docker":
+        if dry_run:
+            return deploy_docker(name, target, tag, dry_run=True)
+        with TargetLock(name):
+            return deploy_docker(name, target, tag, dry_run=False)
+    if kind == "release_dir":
+        return deploy_release_dir(name, target, tag, dry_run=dry_run)
+    raise DeployFailure(f"target {name} 的 kind 不支持：{kind!r}（支持 docker / release_dir）")
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        print(json.dumps({"ok": False, "error": "用法：portico-deploy deploy|status|rollback <target> [tag]"}))
+        return 2
+    action = argv[1]
+    try:
+        if action == "list":
+            print(json.dumps({"ok": True, "targets": sorted(load_config())}, ensure_ascii=False))
+            return 0
+        if action in ("deploy", "status", "rollback", "_switch") and len(argv) < 3:
+            raise DeployFailure("缺少 target 参数")
+        name = argv[2]
+        if action == "deploy":
+            if len(argv) < 4:
+                raise DeployFailure("缺少 tag 参数")
+            result = deploy(name, argv[3], dry_run="--dry-run" in argv[4:])
+        elif action == "status":
+            result = status(name, target_config(name))
+        elif action == "rollback":
+            target = target_config(name)
+            kind = str(target.get("kind") or "")
+            with TargetLock(name):
+                if kind == "docker":
+                    result = rollback_docker(name, target)
+                elif kind == "release_dir":
+                    result = rollback_release(name, target)
+                else:
+                    raise DeployFailure(f"不支持的 kind：{kind!r}")
+        elif action == "_switch":
+            if len(argv) < 4:
+                raise DeployFailure("缺少 tag 参数")
+            target = target_config(name)
+            with TargetLock(name):
+                result = switch_release(name, target, check_tag(name, target, argv[3]))
+        else:
+            raise DeployFailure(f"未知动作：{action}")
+    except DeployFailure as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        return 1
+    except Exception as exc:  # noqa: BLE001 - 兜底，保证 stdout 仍是 JSON
+        log(f"未预期错误：{exc!r}")
+        print(json.dumps({"ok": False, "error": f"未预期错误：{exc}"}, ensure_ascii=False))
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

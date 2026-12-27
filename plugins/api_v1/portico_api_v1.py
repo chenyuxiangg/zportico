@@ -6141,6 +6141,10 @@ class Plugin(PluginBase):
         metadata.pop("workspace", None)
         if session.get("workspace"):
             metadata["workspace"] = session["workspace"]
+        # 工具上下文要按项目解析能力（如 ops.deploy 的 target）：同样只认会话记录。
+        metadata.pop("project_id", None)
+        if session.get("project_id"):
+            metadata["project_id"] = session["project_id"]
 
         # DSH 式 prompt：system sections + runtime/instructions user context。
         default_blocks: list[SystemBlock] = []

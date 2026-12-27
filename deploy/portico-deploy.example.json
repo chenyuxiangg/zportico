@@ -1,0 +1,17 @@
+{
+  "_comment": "安装到 /etc/portico-deploy.json（root:root 0644）。这是部署白名单：ops.deploy 插件与 portico-deploy 脚本都只认这里的 target；agent 写不到这个文件。",
+  "targets": {
+    "riscv_sim": {
+      "project_id": "proj_820c367c36ed4fda",
+      "kind": "docker",
+      "image": "crpi-d990qy21vgojj2m7.cn-heyuan.personal.cr.aliyuncs.com/zyzs/riscv_sim",
+      "container": "riscv-sim",
+      "env_file": "/opt/zportico/config/sim.env",
+      "ports": ["8876:9876", "8877:8877"],
+      "volumes": ["riscv-sim-data:/data"],
+      "health": "http://127.0.0.1:8876/healthz",
+      "health_timeout_s": 120,
+      "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+    }
+  }
+}

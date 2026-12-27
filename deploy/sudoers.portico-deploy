@@ -1,0 +1,4 @@
+# 安装到 /etc/sudoers.d/portico-deploy（root:root 0440），然后 `visudo -c` 校验。
+# 只放行这一个 root 所有的部署脚本；脚本自己校验 target/tag 白名单，
+# 不把 docker socket 或 shell 交给 portico 服务账号。
+portico ALL=(root) NOPASSWD: /opt/zportico/scripts/portico-deploy
