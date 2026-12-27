@@ -5784,6 +5784,10 @@ class Plugin(PluginBase):
             str(getattr(todo, "content", "")).strip() for todo in pending[:8]
         ]
         objective = text.strip()
+        # 目标必须先是用户原话：没有用户原话就不自动建 goal——拿模型自己登记的
+        # 待办当目标，会让它对着自己的话反复自证（线上 sess_a5cb4b6ad9974fd9）。
+        if not objective:
+            return
         if objective_parts:
             tail = "；".join(part for part in objective_parts if part)
             # 待办是「模型自己登记的进度草稿」，不是用户需求：线上真实事故
@@ -5792,11 +5796,7 @@ class Plugin(PluginBase):
             # 事实反复自证。保留它帮模型对抗压缩失忆，但必须标明来源与权威性
             # （对齐 DSH：goal objective 只来自 direct human request）。
             note = "模型自登记、未经用户确认，可能过时或本身有误；冲突时以用户原始需求为准"
-            objective = (
-                f"{objective}\n\n待办（{note}）：{tail}"
-                if objective
-                else f"完成当前任务：{tail}\n\n（{note}）"
-            )
+            objective = f"{objective}\n\n待办（{note}）：{tail}"
         objective = objective.strip()[:4000]
         if not objective:
             return
@@ -5963,6 +5963,38 @@ class Plugin(PluginBase):
         self._runner.resume(session_id)
         self._runner.kick(session_id)
 
+    @staticmethod
+    def _row_text(row: dict[str, Any]) -> str:
+        """把一条消息行里的正文拼出来（content 已由 store 解析成 list）。"""
+        content = row.get("content") or []
+        if isinstance(content, str):
+            with contextlib.suppress(ValueError):
+                content = json.loads(content)
+        if not isinstance(content, list):
+            return ""
+        return "".join(
+            str(part.get("text") or "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        ).strip()
+
+    def _last_user_request(self, session_id: str, *, limit: int = 40) -> str:
+        """会话里最近一条用户原话（跳过 `<goal_round>` 这类系统派发的轮次）。"""
+        store = getattr(self, "store", None)
+        if store is None:
+            return ""
+        try:
+            page, _cursor = store.list_messages(session_id=session_id, limit=limit)
+        except Exception:  # noqa: BLE001 - 读不到就当作没有用户原话
+            return ""
+        for row in reversed(page):
+            if str(row.get("role") or "") != "user":
+                continue
+            text = self._row_text(row)
+            if text and not text.startswith("<goal_round>"):
+                return text
+        return ""
+
     def _continue_after_dangling(self, session_id: str, state: Any) -> dict[str, Any] | None:
         """「只回计划就收尾」且没有 armed goal 时，用 pending todo 兜一手续一轮。
 
@@ -5996,6 +6028,10 @@ class Plugin(PluginBase):
             for todo in todos
             if str(getattr(todo, "status", "")) in ("pending", "in_progress")
         ]
+        request = self._last_user_request(session_id)
+        if not request:
+            # 没有用户原话就不建目标：不能拿模型自己写的待办当「用户要的」。
+            return None
         tail = "；".join(
             str(getattr(todo, "content", "")).strip()
             for todo in pending[:8]
@@ -6003,10 +6039,11 @@ class Plugin(PluginBase):
         )
         if not tail:
             return None
+        note = "模型自登记、未经用户确认，可能过时或本身有误；冲突时以用户原始需求为准"
         try:
             created = state.create_goal(
                 session_id,
-                objective=f"继续把未完成的待办做完：{tail}",
+                objective=f"{request[:300]}\n\n待办（{note}）：{tail}",
                 max_rounds=rounds,
             )
         except Exception as exc:  # noqa: BLE001 - 建不出来就停在这里等用户
@@ -6252,6 +6289,17 @@ class Plugin(PluginBase):
                 context_items = prompt_plan.context_items
             state = self._ctx.capabilities.get("agent_state")
             if state is not None:
+                render_decisions = getattr(state, "render_decisions", None)
+                decision_text = render_decisions(session_id) if callable(render_decisions) else ""
+                if decision_text:
+                    default_blocks.append(
+                        SystemBlock(
+                            name="decision:state",
+                            order=9050,
+                            text=decision_text,
+                            source="agent.state",
+                        )
+                    )
                 todo_text = state.render_todos(session_id)
                 if todo_text:
                     default_blocks.append(

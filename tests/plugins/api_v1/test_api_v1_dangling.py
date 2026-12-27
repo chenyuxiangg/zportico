@@ -252,6 +252,9 @@ async def test_dangling_end_auto_continues_with_short_goal(client):
     assert goal.max_rounds == 1
     assert goal.phase == "blocked"
     assert goal.blocked_code == "round-limit"
+    # 目标必须以用户原话开头，模型自登记的待办只能跟在后面并标明来源。
+    assert goal.objective.startswith("改代码")
+    assert "未经用户确认" in goal.objective
 
     # 续行是以 `<goal_round>` 的新 user turn 排进去的（与 goal driver 同一条路）。
     prompts = [

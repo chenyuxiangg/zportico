@@ -626,41 +626,83 @@ def build_ledger(
     *,
     max_chars: int = 900,
     changed_paths: Iterable[str] = (),
+    goal_objective: str | None = None,
+    todos: Iterable[Any] = (),
+    decisions: Iterable[str] = (),
+    previous: str = "",
 ) -> str:
-    """决策账本：任务、已定决策、已改文件、未决问题、下一步。
+    """决策账本：任务、已定决策、未完成计划、已改文件、下一步。
 
-    由内核按规则生成（而不是让模型自己维护）：DSH/Anthropic 的「先落盘再压缩」
-    依赖模型自觉，本方案认为那不可靠——事故里 246 个回合重画同一份 schema，
-    就是因为「已定」只存在于上下文里。
+    由内核按规则生成（而不是让模型自己维护）：事故里 246 个回合重画同一份
+    schema，就是因为「已定」只存在于上下文里。
+
+    数据源优先用**持久状态**：`goal.objective` 当任务、agent_state 里的 todo
+    当计划、`decisions` 当已定结论。历史只做兜底——旧版从 `items` 里翻
+    `todo_write` 参数，那条调用被压缩裁掉之后「计划」就空了。`previous` 是
+    上一版账本正文，用它把决策和已改文件**跨压缩累积**下来。
     """
     user_messages = [
         item.text().strip()
         for item in items
         if item.type == "message" and item.role == "user" and item.text().strip()
     ]
-    task = user_messages[0] if user_messages else "(未记录)"
     latest = user_messages[-1] if len(user_messages) > 1 else ""
-    todos: list[dict[str, Any]] = []
-    for item in items:
-        if item.type == "function_call" and (item.name or "") == "todo_write":
-            raw = (item.arguments or {}).get("todos")
-            if isinstance(raw, list):
-                todos = [t for t in raw if isinstance(t, dict)]
 
-    decisions = [str(t.get("content") or "") for t in todos if t.get("status") in ("in_progress", "pending")]
-    done = [str(t.get("content") or "") for t in todos if t.get("status") == "completed"]
-    next_step = decisions[0] if decisions else ""
+    # 计划与完成：优先持久 todo，没有就退回历史里的 todo_write（兼容旧调用）。
+    durable_todos = [fields for fields in (_todo_fields(todo) for todo in todos) if fields[0]]
+    if durable_todos:
+        plan = [content for content, status in durable_todos if status in ("pending", "in_progress")]
+        done = [content for content, status in durable_todos if status == "completed"]
+    else:
+        legacy: list[dict[str, Any]] = []
+        for item in items:
+            if item.type == "function_call" and (item.name or "") == "todo_write":
+                raw = (item.arguments or {}).get("todos")
+                if isinstance(raw, list):
+                    legacy = [entry for entry in raw if isinstance(entry, dict)]
+        plan = [
+            str(entry.get("content") or "")
+            for entry in legacy
+            if entry.get("status") in ("in_progress", "pending")
+        ]
+        done = [
+            str(entry.get("content") or "")
+            for entry in legacy
+            if entry.get("status") == "completed"
+        ]
+
+    # 任务：goal 的 objective 是「用户目标」的唯一权威，其次沿用旧账本，最后退回历史。
+    task = (goal_objective or "").strip()
+    if not task:
+        task = _ledger_section(previous, "任务")
+    if not task:
+        task = user_messages[0] if user_messages else "(未记录)"
+
+    # 已定决策：上一版账本 + 这次持久状态里登记的，去重后只留前 N 条。
+    merged: list[str] = []
+    for entry in [*_ledger_list(previous, "已定决策"), *decisions]:
+        text = " ".join(str(entry).split())
+        if text and text not in merged:
+            merged.append(text)
+    merged = merged[:LEDGER_MAX_DECISIONS]
+
+    next_step = plan[0] if plan else ""
 
     lines = [f"## 任务\n{_clip(task, 300)}"]
     if latest and latest != task:
         lines.append(f"最近的用户指令：{_clip(latest, 200)}")
-    if decisions:
+    if merged:
+        lines.append("## 已定决策")
+        lines.extend(f"- {_clip(entry, 160)}" for entry in merged)
+    if plan:
         lines.append("## 已定计划（未完成）")
-        lines.extend(f"- {_clip(item, 120)}" for item in decisions[:6])
+        lines.extend(f"- {_clip(item, 120)}" for item in plan[:6])
     if done:
         lines.append("## 已完成")
         lines.extend(f"- {_clip(item, 100)}" for item in done[-4:])
     changed = [path for path in dict.fromkeys(changed_paths)]
+    if not changed:
+        changed = _ledger_list(previous, "已改文件")
     if changed:
         lines.append("## 已改文件")
         lines.extend(f"- {path}" for path in changed[:8])
@@ -668,6 +710,52 @@ def build_ledger(
         lines.append(f"## 下一步\n- {_clip(next_step, 160)}")
     text = "\n".join(lines)
     return _clip(text, max_chars)
+
+
+#: 账本在 checkpoint 里的标签：跨压缩累积时按它把上一版取回来。
+LEDGER_TAG = "decision-ledger"
+#: 账本里最多保留几条「已定决策」：再多就自己变成需要被压的东西了。
+LEDGER_MAX_DECISIONS = 6
+
+
+def extract_ledger(text: str) -> str:
+    """从 checkpoint 正文里取回上一次的账本（跨压缩累积用）。"""
+    if not text:
+        return ""
+    match = re.search(rf"<{LEDGER_TAG}>\s*(.*?)\s*</{LEDGER_TAG}>", text, re.S)
+    return match.group(1).strip() if match else ""
+
+
+def _ledger_section(ledger: str, title: str) -> str:
+    """取旧账本里某一节的正文（不限于 `- ` 条目）。"""
+    lines: list[str] = []
+    active = False
+    for line in (ledger or "").splitlines():
+        if line.startswith("## "):
+            active = line[3:].strip() == title
+            continue
+        if active:
+            lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def _ledger_list(ledger: str, title: str) -> list[str]:
+    """取旧账本里某一节的 `- ` 条目。"""
+    return [
+        line[2:].strip()
+        for line in _ledger_section(ledger, title).splitlines()
+        if line.startswith("- ")
+    ]
+
+
+def _todo_fields(todo: Any) -> tuple[str, str]:
+    """持久 todo（对象或 dict）→（内容, 状态）。"""
+    if isinstance(todo, dict):
+        return str(todo.get("content") or "").strip(), str(todo.get("status") or "")
+    return (
+        str(getattr(todo, "content", "") or "").strip(),
+        str(getattr(todo, "status", "") or ""),
+    )
 
 
 def _clip(text: str, limit: int) -> str:

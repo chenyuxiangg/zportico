@@ -430,3 +430,55 @@ def test_flat_import_exposes_in_container():
     }
     code = "import portico_tools_code as m; assert callable(m.in_container)"
     subprocess.run([sys.executable, "-c", code], cwd=repo, env=env, check=True)
+
+
+async def test_read_dedupes_same_range_within_one_request(tools: CodeTools, ws: Path):
+    """同一次请求里重复读同一段：第二次只回引用，force=true 才重读。"""
+    first = await tools.execute(
+        "read", {"path": "src/calc.py", "offset": 0, "limit": 6}, context=ctx(ws)
+    )
+    assert "def divide" in first.value
+    assert not (first.meta or {}).get("deduped")
+
+    second = await tools.execute(
+        "read", {"path": "src/calc.py", "offset": 0, "limit": 6}, context=ctx(ws)
+    )
+    assert second.meta.get("deduped") is True
+    assert "已经给过你" in second.value
+    assert "def divide" not in second.value, "不许把正文再搬一遍"
+    assert "force=true" in second.value
+
+    forced = await tools.execute(
+        "read", {"path": "src/calc.py", "offset": 0, "limit": 6, "force": True}, context=ctx(ws)
+    )
+    assert "def divide" in forced.value
+
+    # 换了区间 = 新内容，不该被折叠
+    other = await tools.execute(
+        "read", {"path": "src/calc.py", "offset": 3, "limit": 3}, context=ctx(ws)
+    )
+    assert "def twice" in other.value
+
+
+async def test_read_dedup_respects_content_change(tools: CodeTools, ws: Path):
+    """文件内容变了：同样的参数也要回新正文，不能拿旧引用糊弄。"""
+    await tools.execute("read", {"path": "src/calc.py", "offset": 0, "limit": 6}, context=ctx(ws))
+    (ws / "src" / "calc.py").write_text(
+        "def divide(a, b):\n    return a // b\n", encoding="utf-8"
+    )
+    result = await tools.execute(
+        "read", {"path": "src/calc.py", "offset": 0, "limit": 6}, context=ctx(ws)
+    )
+    assert result.meta.get("deduped") is None
+    assert "//" in result.value
+
+
+async def test_read_dedup_cache_resets(tools: CodeTools, ws: Path):
+    """新请求/压缩之后缓存清空：上次说过的「已经给过你」不再成立。"""
+    await tools.execute("read", {"path": "src/calc.py", "offset": 0, "limit": 6}, context=ctx(ws))
+    tools.reset_read_cache()
+    result = await tools.execute(
+        "read", {"path": "src/calc.py", "offset": 0, "limit": 6}, context=ctx(ws)
+    )
+    assert "def divide" in result.value
+    assert not (result.meta or {}).get("deduped")

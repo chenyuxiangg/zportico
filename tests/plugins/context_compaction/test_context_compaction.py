@@ -1545,3 +1545,52 @@ async def test_compaction_reaches_its_target_with_checkpoint_overhead(tmp_path):
         assert result.estimated_tokens_after <= int(10000 * 0.6)
     finally:
         await harness.stop()
+
+
+class _LedgerState:
+    """最小 agent_state：只提供账本要读的三样东西。"""
+
+    def __init__(self, objective, todos, decisions):
+        self.objective = objective
+        self.todos = todos
+        self.decisions = decisions
+
+    def get_goal(self, session_id):
+        return type("G", (), {"objective": self.objective, "phase": "active"})()
+
+    def list_todos(self, session_id):
+        return [type("T", (), {"content": c, "status": s})() for c, s in self.todos]
+
+    def list_decisions(self, session_id):
+        return [type("D", (), {"content": c})() for c in self.decisions]
+
+
+async def test_checkpoint_ledger_reads_durable_state(tmp_path):
+    """账本从持久状态折叠：items 里没有 todo_write，也要有任务/计划/决策。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = VALID_SUMMARY
+        harness.kernel.capabilities.provide(
+            "agent_state",
+            "test.state",
+            _LedgerState(
+                "把 P2 的价目表分档做完",
+                [("加 tiers 选档", "in_progress"), ("补迁移", "pending")],
+                ["tiers 按 input 长度选档，不用 min_input"],
+            ),
+            priority=10,
+        )
+        items = [_msg("user", "继续做分档价")]
+        items += [_msg("assistant", "噪音" * 300) for _ in range(10)]
+        items += _read_pair("hot", "src/portico/kernel/pricing.py", "热区原文" * 10)
+        req = make_request(items=items, model="small", conversation_id="s1")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        checkpoint = result.request.items[0].text()
+        assert "把 P2 的价目表分档做完" in checkpoint, "任务应当来自 goal objective"
+        assert "## 已定决策" in checkpoint and "tiers 按 input 长度选档" in checkpoint
+        assert "加 tiers 选档" in checkpoint, "计划应当来自持久 todo"
+    finally:
+        await harness.stop()

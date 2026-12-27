@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZPortico 上下文压缩：现状、问题、方案与折中</title>
+<style>
+  :root {
+    --bg: #f5f6f7;
+    --surface: #ffffff;
+    --surface-2: #fafbfc;
+    --line: rgb(0 0 0 / 0.08);
+    --ink: #1a1b1e;
+    --ink-2: #555b63;
+    --ink-3: #767c85;
+    --accent: #4176e6;
+    --accent-soft: #eef4ff;
+    --ok: #1a7f4b;
+    --ok-soft: #e9f6ee;
+    --warn: #9a5b00;
+    --warn-soft: #fdf3dd;
+    --bad: #b62f2f;
+    --bad-soft: #fdecec;
+    --violet: #6d4db3;
+    --violet-soft: #f1ecfb;
+    --teal: #0f766e;
+    --teal-soft: #e6f5f3;
+    --radius: 12px;
+    --shadow: 0 1px 2px rgb(16 24 40 / 0.04), 0 2px 10px rgb(16 24 40 / 0.03);
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; scroll-padding-top: 20px; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 400 15px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .page { max-width: 1040px; margin: 0 auto; padding: 40px 24px 96px; }
+  a { color: var(--accent); text-decoration: none; }
+  .eyebrow {
+    font: 600 11px/1 var(--mono); letter-spacing: .1em; text-transform: uppercase;
+    color: var(--accent);
+  }
+  h1 { font-size: clamp(26px, 3.4vw, 36px); line-height: 1.25; letter-spacing: -.015em; margin: 12px 0 12px; }
+  .lede { font-size: 16px; color: var(--ink-2); margin: 0 0 8px; max-width: 780px; }
+  .lede strong { color: var(--ink); }
+
+  nav.toc {
+    display: flex; flex-wrap: wrap; gap: 8px; margin: 24px 0 8px;
+  }
+  nav.toc a {
+    font-size: 13px; padding: 6px 11px; border-radius: 999px; background: var(--surface);
+    border: 1px solid var(--line); color: var(--ink-2); box-shadow: var(--shadow);
+  }
+  nav.toc a:hover { color: var(--accent); border-color: #c9d8f8; text-decoration: none; }
+
+  section { margin-top: 44px; }
+  h2 {
+    font-size: 22px; letter-spacing: -.01em; margin: 0 0 6px;
+    display: flex; align-items: baseline; gap: 10px;
+  }
+  h2 .num {
+    font: 600 12px/1 var(--mono); color: var(--accent); background: var(--accent-soft);
+    padding: 5px 7px; border-radius: 6px;
+  }
+  h3 { font-size: 16px; margin: 26px 0 8px; }
+  p { margin: 10px 0; }
+  .muted { color: var(--ink-3); }
+  .small { font-size: 13px; }
+
+  .callout {
+    background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+    border-radius: var(--radius); padding: 14px 16px; box-shadow: var(--shadow); margin: 18px 0;
+  }
+  .callout.warn { border-left-color: var(--warn); background: linear-gradient(0deg, var(--warn-soft), var(--warn-soft)) padding-box, var(--surface); }
+  .callout.bad { border-left-color: var(--bad); }
+  .callout p { margin: 6px 0; }
+  .callout .title { font-weight: 650; margin-bottom: 4px; }
+
+  table {
+    width: 100%; border-collapse: collapse; margin: 14px 0; background: var(--surface);
+    border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden;
+    box-shadow: var(--shadow); font-size: 14px;
+  }
+  th, td { padding: 10px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
+  th { background: var(--surface-2); font-weight: 600; font-size: 13px; color: var(--ink-2); }
+  tr:last-child td { border-bottom: none; }
+  td code, p code, li code { font: 12.5px/1.5 var(--mono); background: rgb(0 0 0 / .045); padding: 1px 5px; border-radius: 5px; }
+
+  .flow { display: grid; gap: 0; margin: 16px 0; }
+  .step {
+    display: grid; grid-template-columns: 34px 1fr; gap: 12px; padding: 12px 0;
+    border-bottom: 1px dashed var(--line);
+  }
+  .step:last-child { border-bottom: none; }
+  .step .n {
+    font: 600 13px/1 var(--mono); color: #fff; background: var(--accent);
+    width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; margin-top: 2px;
+  }
+  .step .h { font-weight: 650; }
+  .step .d { color: var(--ink-2); font-size: 14px; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; margin-top: 16px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 16px 16px 14px; box-shadow: var(--shadow);
+  }
+  .card .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+  .card h4 { font-size: 15px; margin: 0; }
+  .card p { margin: 6px 0; font-size: 13.5px; color: var(--ink-2); }
+  .card .ev { font-size: 12.5px; color: var(--ink-3); border-top: 1px solid var(--line); padding-top: 8px; margin-top: 10px; }
+  .badge {
+    font: 600 11px/1 var(--mono); padding: 4px 7px; border-radius: 999px; white-space: nowrap;
+  }
+  .badge.bad { color: var(--bad); background: var(--bad-soft); }
+  .badge.warn { color: var(--warn); background: var(--warn-soft); }
+  .badge.ok { color: var(--ok); background: var(--ok-soft); }
+  .badge.info { color: var(--accent); background: var(--accent-soft); }
+
+  .tradeoff { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 10px 0 4px; }
+  .tradeoff > div { border-radius: 10px; padding: 10px 12px; font-size: 13.5px; }
+  .tradeoff .gain { background: var(--ok-soft); }
+  .tradeoff .cost { background: var(--warn-soft); }
+  .tradeoff b { display: block; font-size: 12px; letter-spacing: .04em; margin-bottom: 4px; }
+
+  .solution { border-top: 1px solid var(--line); padding-top: 18px; margin-top: 22px; }
+  .solution .s-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .solution h3 { margin: 0; }
+
+  .timeline { display: grid; gap: 10px; margin: 14px 0; }
+  .phase {
+    display: grid; grid-template-columns: 96px 1fr; gap: 14px; background: var(--surface);
+    border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; box-shadow: var(--shadow);
+  }
+  .phase .tag { font: 600 12px/1.4 var(--mono); color: var(--ink-3); }
+  .phase.done .tag { color: var(--ok); }
+  .phase.now .tag { color: var(--accent); }
+  .phase ul { margin: 4px 0 0; padding-left: 18px; }
+  .phase li { margin: 3px 0; font-size: 14px; }
+
+  footer { margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--line); color: var(--ink-3); font-size: 12.5px; }
+
+  @media (max-width: 640px) {
+    .tradeoff { grid-template-columns: 1fr; }
+    .phase { grid-template-columns: 1fr; gap: 6px; }
+  }
+  @media print {
+    body { background: #fff; }
+    nav.toc { display: none; }
+    .card, table, .callout, .phase { box-shadow: none; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header>
+    <div class="eyebrow">ZPortico · 上下文压缩</div>
+    <h1>压缩方案：现状、问题、方案与折中</h1>
+    <p class="lede">
+      打个比方：一轮任务干得久了，模型像个<strong>记性不够的实习生</strong>。压缩就是
+      “按规矩把他手里的旧材料收走，换成一张小纸条”。我们的麻烦在于——
+      <strong>收走的恰好是他下一步要照着改的那段代码</strong>，而改文件的工具又要求他
+      <strong>把那段代码一字不差默写出来</strong>。
+    </p>
+  </header>
+
+  <nav class="toc">
+    <a href="#now">现状</a>
+    <a href="#problems">问题</a>
+    <a href="#solutions">方案与折中</a>
+    <a href="#plan">路线与验收</a>
+    <a href="#summary">一句话</a>
+  </nav>
+
+  <!-- ============================================================ -->
+  <section id="now">
+    <h2><span class="num">01</span>现在是怎么压的</h2>
+    <p class="muted">代码在 <code>src/portico/kernel/heat.py</code>、<code>src/portico/kernel/compaction.py</code>、<code>plugins/context_compaction</code>，就是设计稿里的 HLCC v1。</p>
+
+    <h3>什么时候压</h3>
+    <table>
+      <thead><tr><th style="width:26%">触发</th><th>规则</th><th style="width:34%">为什么这么定</th></tr></thead>
+      <tbody>
+        <tr><td>压力触发</td><td>估算 token ≥ 窗口 <b>75%</b></td><td>留出输出与系统块的空间；用上一轮厂商回报的真实输入 token 校准（中文按字数估会低估 20–40%）</td></tr>
+        <tr><td>压到什么程度</td><td>压到窗口 <b>60%</b></td><td>压完必须明显低于 75%，否则下一轮立刻又触发，prompt 前缀每轮都变、缓存全废</td></tr>
+        <tr><td>同一轮复用</td><td>没到窗口 <b>85%</b> 就复用上次结果</td><td>压缩会改写前缀，厂商的提示缓存会整个失效，能不复用就不复用</td></tr>
+        <tr><td>上游说装不下</td><td>压到当前量的 <b>50%</b>，且 ≤ 窗口 60%</td><td>已经报错了，这时不能手软</td></tr>
+        <tr><td>窗口未知</td><td>压力触发直接放弃</td><td>不拿猜出来的阈值去裁用户的内容，等真报溢出再压</td></tr>
+      </tbody>
+    </table>
+
+    <h3>压的时候，按五步走</h3>
+    <div class="flow">
+      <div class="step"><div class="n">1</div><div>
+        <div class="h">先剪超长的工具输出</div>
+        <div class="d">单条结果 &gt; 8k 字符 → 只留“头 4k + 尾 1k”，中间放标记。热的整段不动（剪掉正在照着改的原文，比留着它贵得多）。</div>
+      </div></div>
+      <div class="step"><div class="n">2</div><div>
+        <div class="h">给每份材料算“热度”</div>
+        <div class="d">按“文件 + 行区间”打分，只用确定性信号，不让模型自评。半衰期是 <b>8 次工具调用</b>：8 次调用前的内容，热度减半。</div>
+      </div></div>
+      <div class="step"><div class="n">3</div><div>
+        <div class="h">选“留下的”</div>
+        <div class="d">最近 <b>8 条</b>原文 + 热度 ≥ 60 的旧条目（额外预算 = 窗口 <b>25%</b>）+ 首条用户消息（逐字，永不摘要）+ 最后一条用户消息。工具调用与结果必须配对，同进同退。</div>
+      </div></div>
+      <div class="step"><div class="n">4</div><div>
+        <div class="h">折叠重复读</div>
+        <div class="d">同一文件、区间已被前文完整覆盖、内容还一致 → 换成一行“这段在哪读过”的引用。</div>
+      </div></div>
+      <div class="step"><div class="n">5</div><div>
+        <div class="h">冷材料变成三样东西</div>
+        <div class="d">
+          <b>句柄</b>：路径 + 行区间 + 校验值 + 字节数（最多 40 条），配 <code>recall(call_id)</code> 从会话日志把原文取回来；<br>
+          <b>决策账本</b>：一条常驻消息，≤ 900 字，记“任务 / 最近指令 / 未完成计划 / 已完成 / 已改文件 / 下一步”；<br>
+          <b>摘要</b>：模型写的 checkpoint，≤ 6000 字，超长按章节截断，但“用户原始请求”永远保留。
+        </div>
+      </div></div>
+    </div>
+
+    <h3>三块“白板”分别在哪</h3>
+    <table>
+      <thead><tr><th>白板</th><th>记什么</th><th>存在哪</th><th>模型什么时候看得到</th></tr></thead>
+      <tbody>
+        <tr><td>todo</td><td>一句话任务 + 状态（待办/进行中/已完成），可带父子层级</td><td>agent_state 持久化</td><td><b>每次请求</b>注入 system 块 <code>todo:state</code></td></tr>
+        <tr><td>goal</td><td>一句话目标 + 轮次上限/已走轮次 + 阻塞原因</td><td>agent_state 持久化</td><td>每轮 <code>&lt;goal_round&gt;</code> 消息里</td></tr>
+        <tr><td>决策账本</td><td>任务 / 计划 / 已改文件 / 下一步</td><td>压缩生成的 checkpoint 里</td><td><b>只在压缩之后</b>，随摘要一起出现</td></tr>
+      </tbody>
+    </table>
+
+    <div class="callout">
+      <p class="title">一句话总结现状</p>
+      <p>原文的保留靠“热度钉住”，丢了的靠“句柄 + recall 取回”，状态靠“todo / goal 每轮注入”。
+      三层都在，但各管一段，中间是断的。</p>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="problems">
+    <h2><span class="num">02</span>问题出在哪</h2>
+    <p class="muted">下面的数字来自线上事故：<code>sess_ebc226ac28b04bac</code>（342 轮、26 次压缩、16M 输入 token、0 行代码改动）和 <code>sess_a6156a5ecc34474e</code>（40 轮被误收口）。</p>
+
+    <div class="grid">
+      <div class="card">
+        <div class="head"><h4>P1 · 账本抄错了地方</h4><span class="badge bad">高</span></div>
+        <p>账本里的“计划”是从聊天记录里翻 <code>todo_write</code> 参数重建的，而 todo 的权威副本在 agent_state 里，它压根没读。</p>
+        <p>而且账本是<b>每次重建</b>：上一版藏在旧 checkpoint 里，下次压缩被当作“旧账”丢弃。</p>
+        <div class="ev">后果：历史被裁掉后，“计划”这一段就空了——越压越薄。</div>
+      </div>
+
+      <div class="card">
+        <div class="head"><h4>P2 · 账本只记“做什么”，不记“为什么”</h4><span class="badge bad">高</span></div>
+        <p>字段是“任务 / 计划 / 已改文件 / 下一步”，全都是从 todo 抄来的任务句。拍板过的方案（比如“tiers 按 input 长度选档，不用 min_input”）没有地方写。</p>
+        <div class="ev">后果：事故里同一份 schema 被重画 <b>246 次</b>——它不是忘了要做，是忘了已经定过什么。</div>
+      </div>
+
+      <div class="card">
+        <div class="head"><h4>P3 · 原文只是“概率保”，不是“保证保”</h4><span class="badge warn">中</span></div>
+        <p>钉住有预算上限（窗口 25%）。热条目一多，后到的会被挤掉；对 todo / 用户点名的路径，只保“最新一条结果”。</p>
+        <div class="ev">后果：越接近窗口上限、读得越多，越可能正好丢掉要改的那段。</div>
+      </div>
+
+      <div class="card">
+        <div class="head"><h4>P4 · 改文件要“整段默写”</h4><span class="badge bad">高</span></div>
+        <p><code>edit</code> 的实现是 <code>text.count(old_string)</code>：逐字匹配、还必须唯一。它不认行号、不做模糊匹配。</p>
+        <div class="ev">后果：压缩后凑不出整段原文 → 只能重读整段（100～900 行）→ 上下文又满 → 再压。</div>
+      </div>
+
+      <div class="card">
+        <div class="head"><h4>P5 · 取证粒度太粗</h4><span class="badge warn">中</span></div>
+        <p>事故那一轮工具结果中位 <b>2,899 字符</b>（同会话正常轮只有 251），大量 <code>sed -n</code> 大段倾倒，13 轮就顶到压缩线。</p>
+        <div class="ev">后果：压缩频率被放大 3.6 倍，环转得更快。</div>
+      </div>
+
+      <div class="card">
+        <div class="head"><h4>P6 · 目标可能是模型自己写的</h4><span class="badge warn">中</span></div>
+        <p>自动建 goal 时会把“模型自登记的待办”当成用户目标。</p>
+        <div class="ev">后果：模型对着自己的话反复自证——716 轮那次的直接原因。</div>
+      </div>
+
+      <div class="card">
+        <div class="head"><h4>P7 · 没有按数字说话的边界</h4><span class="badge ok">已修</span></div>
+        <p>以前预算默认 0（不限），唯一出口是用户手点停止。现在默认单轮 22M 输入 token（线上 p95），且“无进展熔断”已降级为只提醒。</p>
+        <div class="ev">说明：这条是第 1 步已经做完的，列在这里是为了看清全貌。</div>
+      </div>
+    </div>
+
+    <div class="callout bad">
+      <p class="title">根因链（一个环）</p>
+      <p>取证太粗 → 很快顶满 → 压缩收走原文 → <code>edit</code> 要整段 → 只能重读 → 又顶满 → 再压 → 收走更多……</p>
+      <p>环上的每个节点单看都“合理”，连起来就是 342 轮、16M token、0 行改动。</p>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="solutions">
+    <h2><span class="num">03</span>方案与折中</h2>
+    <p class="muted">每个方案都写清：对哪个问题、怎么做、<b>换来什么</b>、<b>付出什么</b>。没有免费的方案。</p>
+
+    <div class="solution">
+      <div class="s-head"><h3>S1 · 账本换数据源，并跨压缩累积</h3><span class="badge info">P1</span></div>
+      <p><b>怎么做：</b>不再从聊天记录翻 <code>todo_write</code>，改成从 agent_state 的 todo / goal 折叠；并且把“上一版账本”作为输入读进来，新账本 = 旧账本 + 本轮变化，而不是每次从零重建。</p>
+      <div class="tradeoff">
+        <div class="gain"><b>换来</b>计划不再随历史被裁而消失；账本第一次有了“记忆”。</div>
+        <div class="cost"><b>付出</b>账本会越长越长，必须硬性限长（900 字）；状态与历史冲突时要选一边——我们选“以状态为准”，历史只做补充。</div>
+      </div>
+    </div>
+
+    <div class="solution">
+      <div class="s-head"><h3>S2 · 新增“已定决策”这一层</h3><span class="badge info">P2</span></div>
+      <p><b>怎么做：</b>在 todo 旁边加一种持久条目：一句话结论 + 关联文件:行（如“已定：tiers 按 input 长度选档 — src/price.py:30-80”）。压缩后随账本常驻，永不进摘要。</p>
+      <div class="tradeoff">
+        <div class="gain"><b>换来</b>“为什么这么定”第一次有地方放；重设计同一份 schema 的情况会大幅减少。</div>
+        <div class="cost"><b>付出</b>要么多一次工具调用让模型显式登记（多花 token），要么从 todo 完成项推断（会不准）；还要防重复、设上限，否则它自己会变成需要被压的东西。</div>
+      </div>
+    </div>
+
+    <div class="solution">
+      <div class="s-head"><h3>S3 · 钉住预算按“编辑密集”自适应</h3><span class="badge info">P3</span></div>
+      <p><b>怎么做：</b>当最近若干步的 read/edit 集中在少数几个文件时，把钉住预算从窗口 25% 提到 40%；否则降回去。</p>
+      <div class="tradeoff">
+        <div class="gain"><b>换来</b>正在改的那几个文件更可能完整留下，而不是被挤掉。</div>
+        <div class="cost"><b>付出</b>挤占近端窗口和摘要空间；规则必须可解释、要写进压缩事件（留痕），否则出问题没法复盘。</div>
+      </div>
+    </div>
+
+    <div class="solution">
+      <div class="s-head"><h3>S4 · 工具层去重：同一段别再读一遍</h3><span class="badge info">P5</span></div>
+      <p><b>怎么做：</b>同一文件、同一行区间、内容没变（校验值一致）的第二次 <code>read</code>，直接回“这段在第 k 轮给过你，位置是 …”，不再搬正文。</p>
+      <div class="tradeoff">
+        <div class="gain"><b>换来</b>直接把环的转速降下来（事故里 68/98 次 read 是纯重复）。</div>
+        <div class="cost"><b>付出</b>文件可能已经变了，必须校验内容，否则会骗模型；还要留一个“强制重读”的开关，避免模型想看全文时被挡住。</div>
+      </div>
+    </div>
+
+    <div class="solution">
+      <div class="s-head"><h3>S5 · 小窗口取证（引导 + 默认上限）</h3><span class="badge info">P5</span></div>
+      <p><b>怎么做：</b>提示词里明确“先 read 30 行、需要再扩”，并给 <code>read</code> 更小的默认 limit；压缩日志里记“这一轮工具结果平均多大”，让问题可见。</p>
+      <div class="tradeoff">
+        <div class="gain"><b>换来</b>同样一轮任务，上下文增长速度明显变慢。</div>
+        <div class="cost"><b>付出</b>引导靠模型自觉，不是强制；强制小窗口会挡住合法的大读（比如检查生成的文件）。</div>
+      </div>
+    </div>
+
+    <div class="solution">
+      <div class="s-head"><h3>S6 · 加 apply_patch（打补丁）</h3><span class="badge info">P4</span></div>
+      <p><b>怎么做：</b>新增 Codex 式补丁工具：只要改动处上下几行做定位，整包先预检，任一 hunk 不匹配就零改动。写进工具引导，“跨文件/多段改动优先用补丁”。</p>
+      <div class="tradeoff">
+        <div class="gain"><b>换来</b>改一处从“重读 900 行”变成“重读 20 行”；整包预检避免改一半。</div>
+        <div class="cost"><b>付出</b>实现成本（注册、沙箱、预检、部分失败语义）；模型可能还是习惯用 <code>edit</code>；补丁仍需要几行上下文，压缩后不是“零重读”。</div>
+      </div>
+    </div>
+
+    <div class="solution">
+      <div class="s-head"><h3>S7 · goal 目标只认用户原话</h3><span class="badge info">P6</span></div>
+      <p><b>怎么做：</b>自动建 goal 时，objective 必须来自用户消息原文；模型可以“提议目标”，但要标注来源，冲突时以用户原话为准。</p>
+      <div class="tradeoff">
+        <div class="gain"><b>换来</b>切掉“对着自己的话自证”这条路。</div>
+        <div class="cost"><b>付出</b>用户有时只给一句话（“继续 P1 的开发”），真正目标需要模型整理——所以不能完全禁止模型写目标，只能让它“提议 + 可追溯”。</div>
+      </div>
+    </div>
+
+    <div class="callout">
+      <p class="title">对照 DSH：哪些是抄的，哪些是我们自己的</p>
+      <p>只有 <b>apply_patch</b>（S6）是 DSH 原样做法。DSH 有：持久 todo/goal 投影、近端 16% 原文、模型摘要、补丁工具。DSH <b>没有</b>：账本、热度钉住、读去重、目标来源限制——那几条是我们从自己的事故里长出来的，要拿自己的数据背书。</p>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="plan">
+    <h2><span class="num">04</span>路线与验收</h2>
+
+    <div class="timeline">
+      <div class="phase done">
+        <div class="tag">第 1 步 · 已完成</div>
+        <div>
+          <b>停掉“猜进展”</b>
+          <ul>
+            <li>无进展熔断整条链路删除，改成三条只提醒不收口的提醒（打转 / 压缩抖动 / 只读长跑）</li>
+            <li>单轮预算默认 22M 输入 token（线上 p95），到线才停</li>
+            <li>状态条显示“第 n 回合 · 工具 m 次 · 已改 x 文件 · 压缩 k 次 · 输入 t token”</li>
+          </ul>
+        </div>
+      </div>
+      <div class="phase done">
+        <div class="tag">第 2 步 · 已完成</div>
+        <div>
+          <b>把“状态”这层接上</b>
+          <ul>
+            <li>S1 账本换数据源（goal/todo 折叠）+ 跨压缩累积</li>
+            <li>S2 “已定决策”持久条目 + <code>record_decision</code> 工具 + 每轮注入</li>
+            <li>S4 工具层读去重（内容校验 + <code>force</code>）</li>
+            <li>S7 自动建 goal 的目标以用户原话开头</li>
+          </ul>
+          <p class="small muted">四条都在后端，已由 17 条新增/更新的测试覆盖。</p>
+        </div>
+      </div>
+      <div class="phase">
+        <div class="tag">第 3 步</div>
+        <div>
+          <b>把“改文件”这层接上</b>
+          <ul>
+            <li>S6 apply_patch + 引导</li>
+            <li>S3 钉住预算自适应</li>
+            <li>S5 小窗口取证引导</li>
+          </ul>
+          <p class="small muted">要动工具注册、沙箱和提示词，单独一版做。</p>
+        </div>
+      </div>
+    </div>
+
+    <h3>怎么算“修好了”</h3>
+    <table>
+      <thead><tr><th>指标</th><th>事故那一轮的实际值</th><th>目标</th></tr></thead>
+      <tbody>
+        <tr><td>一轮里的压缩次数</td><td>26 次</td><td>≤ 8 次</td></tr>
+        <tr><td>首次写文件发生在第几轮</td><td>从未发生（342 轮 0 写）</td><td>≤ 60 轮</td></tr>
+        <tr><td>“已定决策”能否在压缩后留下</td><td>无此数据</td><td>账本里始终 ≥ 1 条，且跨 3 次压缩不丢</td></tr>
+        <tr><td>同一区间重复读的比例</td><td>68 / 98 次 read 是纯重复</td><td>重复读被工具层拦住 ≥ 80%</td></tr>
+      </tbody>
+    </table>
+    <p class="small muted">验证方式：用离线回放器把事故那一轮的 691 条记录重新跑一遍（<code>scripts/replay-compaction.py</code>），对比压缩次数、首次写操作距离、热目标存活率。</p>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="summary">
+    <h2><span class="num">05</span>一句话收口</h2>
+    <div class="callout">
+      <p><b>压缩不是“把旧材料收走”这么简单——收走之后，得有人记得“定过什么”，还得有工具能“不靠原文也改得动”。</b></p>
+      <p>账本负责“记得”，apply_patch 负责“改得动”，读去重和小窗口负责“别把材料堆那么快”。三件事缺一个，环就还转。</p>
+    </div>
+  </section>
+
+  <footer>
+    ZPortico · 2026-12-27 · 依据：<code>src/portico/kernel/heat.py</code>、<code>plugins/context_compaction</code>、<code>docs/postmortem-2026-12-24-fee-session-readonly-loop.md</code>，以及线上 <code>sess_ebc226ac28b04bac</code> / <code>sess_a6156a5ecc34474e</code> 的会话数据。
+  </footer>
+</div>
+</body>
+</html>
