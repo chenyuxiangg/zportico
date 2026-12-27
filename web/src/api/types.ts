@@ -530,6 +530,8 @@ export interface SessionStatusResponse {
     tool_calls?: number
     written_files?: number
     created_files?: number
+    /** 本回合上下文压缩次数（压缩抖动时增长很快）。 */
+    compactions?: number
     elapsed_ms?: number
     input_tokens?: number
     output_tokens?: number

@@ -550,6 +550,21 @@ def test_agent_config_ignores_removed_stall_watchdog(tmp_path: Path) -> None:
         assert not hasattr(agent, field)
 
 
+def test_agent_config_ignores_removed_no_progress_stop(tmp_path: Path) -> None:
+    """无进展熔断已降级为提醒：旧配置里留着 stop 阈值时不能报错，也不能再生效。"""
+    from portico.kernel.config import AgentConfig
+
+    agent = AgentConfig.model_validate(
+        {
+            "allowed_roots": [str(tmp_path)],
+            "no_progress_stop_rounds": 40,
+        }
+    )
+    assert not hasattr(agent, "no_progress_stop_rounds")
+    # 同一段里其它提醒阈值照常生效。
+    assert agent.no_progress_nudge_rounds == 6
+
+
 # ---------- 价目表（budgets.yaml） ----------
 
 

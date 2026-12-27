@@ -1620,17 +1620,20 @@ class AgentSettingsOut(BaseModel):
     #: 拉取 GitHub 仓库时走的中转（镜像）前缀；留空 = 直连 GitHub。
     git_mirror: str = ""
     #: 单轮输入 token 预算；0 = 不限制。超限暂停并把账单/进度讲清楚。
-    max_turn_input_tokens: int = 0
+    #: 默认 22M 是线上 202 个 turn 的 p95，只拦极端长跑。
+    max_turn_input_tokens: int = 22_000_000
     #: 单轮费用预算（币种由 meter 的 pricing.currency 决定）；0 = 不限制。
     max_turn_cost: float = 0.0
     #: 掉线（页面挂起/断网、没有读者）后的输入 token 预算；0 = 不额外限制。
     detached_max_turn_input_tokens: int = 0
     #: 掉线后的费用预算；0 = 不额外限制。与全局预算取更严的那个。
     detached_max_turn_cost: float = 0.0
-    #: 单轮无进展熔断：连续这么多轮没有正文/文件改动/todo 更新就先催一次；0 = 关闭。
-    no_progress_nudge_rounds: int = 20
-    #: 催办后仍空转，连续这么多轮无进展就收口（finish_reason=no-progress）；0 = 不收口。
-    no_progress_stop_rounds: int = 40
+    #: 打转提醒：连续这么多轮既没取到新信息、也没改文件、也没写正文，就提醒一次；0 = 关闭。
+    no_progress_nudge_rounds: int = 6
+    #: 压缩抖动提醒：一轮内压缩达到这个次数就提醒一次（只提醒，不收口）；0 = 关闭。
+    no_progress_compaction_rounds: int = 6
+    #: 只读且没有可见输出连续这么多轮时提醒一次（不收口）；0 = 关闭。
+    no_progress_silence_rounds: int = 20
     #: 进程重启后的续跑策略：off / ask / resume。
     auto_resume: Literal["off", "ask", "resume"] = "ask"
     #: 只自动续跑最近这么多秒内开始的中断轮；0 = 不按时间过滤。
@@ -5909,9 +5912,8 @@ class Plugin(PluginBase):
             # 有人在等结论：审批/提问没处理就续行，等于替用户把它取消掉。
             return
         reason = (finish_reason or "").strip()
-        if reason in ("budget", "cancelled", "error", "degenerate", "no-progress"):
-            # no-progress：单轮无进展熔断已经把 goal 置 blocked 并给用户账单，
-            # 这里再排一轮 goal round 等于把刚收掉的空转重新点起来。
+        if reason in ("budget", "cancelled", "error", "degenerate"):
+            # budget：单轮预算到顶，账单已给用户；再排一轮 goal round 等于绕开预算。
             return
         if reason != "dangling":
             # 正常收尾：把「可疑收尾自动续行」的计数清零，下次退化重新给额度。
@@ -7000,6 +7002,7 @@ class Plugin(PluginBase):
                 "tool_calls",
                 "written_files",
                 "created_files",
+                "compactions",
                 "elapsed_ms",
                 "input_tokens",
                 "output_tokens",

@@ -1101,7 +1101,7 @@ export function SettingsPage({
                     </div>
                     <div className="grid grid-cols-1 items-end gap-3 sm:grid-cols-2 lg:grid-cols-3">
                       <Field
-                        label="单轮 token 预算（0 = 不限制）"
+                        label="单轮 token 预算（0 = 不限制；默认 22M）"
                         type="number"
                         min={0}
                         value={agentDraft.maxTurnTokens}

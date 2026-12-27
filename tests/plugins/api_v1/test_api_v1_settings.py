@@ -301,11 +301,14 @@ async def test_agent_settings_are_readable_and_read_only(client):
     assert data["bash_sandbox"] == "bwrap"
     assert data["sandbox_network"] is True
     assert data["worktrees_root"] == ".worktrees"
-    assert data["max_turn_input_tokens"] == 0
+    # 单轮预算默认 22M（线上 202 个 turn 的 p95），不是 0=不限。
+    assert data["max_turn_input_tokens"] == 22_000_000
     assert data["subagent_model"] == "reasoning"
     # 停滞看门狗已移除：接口不再暴露这两个阈值。
     assert "stall_reminder_rounds" not in data
     assert "stall_stop_rounds" not in data
+    # 无进展熔断已降级为提醒：stop 阈值不再暴露。
+    assert "no_progress_stop_rounds" not in data
 
 
 async def test_put_agent_persists_subagent_model(client, tmp_path: Path):
@@ -428,7 +431,7 @@ async def test_put_agent_rejects_negative_budget(client, tmp_path: Path):
     )
     assert resp.status_code == 400
     assert config_path.read_bytes() == before
-    assert harness.kernel.config.agent.max_turn_input_tokens == 0
+    assert harness.kernel.config.agent.max_turn_input_tokens == 22_000_000
 
 
 async def test_agent_deliverable_extensions_default_and_round_trip(client, tmp_path: Path):

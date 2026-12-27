@@ -95,6 +95,7 @@ _REMOVED_AGENT_FIELDS = {
     "self_dev_repo": "自开发模式已移除",
     "stall_reminder_rounds": "停滞看门狗已移除，不再限制只读回合",
     "stall_stop_rounds": "停滞看门狗已移除，不再限制只读回合",
+    "no_progress_stop_rounds": "无进展熔断已移除：改成只提醒，停不停由单轮预算与用户决定",
 }
 
 #: 「本轮产出」卡片默认收的后缀：文档类产物，含用户点名要的 9 种。
@@ -164,7 +165,10 @@ class AgentConfig(BaseModel):
     git_mirror: str = ""
     #: 单个 turn 的输入 token 预算（工具循环里每个模型回合累加）；0 = 不限制。
     #: 超限时管线停下来把账单与进度讲清楚，等用户回复怎么继续，不自动续跑。
-    max_turn_input_tokens: int = 0
+    #: 默认 22M 取线上 202 个 turn 的 p95（p50 1.6M / p90 13.9M / p99 34.8M）：
+    #: 只拦极端长跑，正常的大改不会撞线；嫌紧就在设置里调大或设 0。
+    #: 这条是「数字到了就停」的硬边界，语义确定、可复现，不猜模型动机。
+    max_turn_input_tokens: int = 22_000_000
     #: 单个 turn 的费用预算（币种跟 meter 的 pricing.currency / 价目表，默认 CNY）；0 = 不限制。
     #: 需要配好价目表才有意义（现在内置价目表已覆盖多数国内型号）；算不出费用时按 token 预算兜底。
     max_turn_cost: float = 0.0
@@ -180,16 +184,19 @@ class AgentConfig(BaseModel):
     #: 催促用尽后仍只回计划（finish_reason=dangling）：若没有 armed goal 但 todo
     #: 里还有未完成项，自动建一个最多这么多轮的 goal 把活接着做完；0 = 不自动续。
     dangling_auto_continue_rounds: int = 4
-    #: 单轮「无进展」熔断第一级：连续这么多轮模型既没写正文、也没改文件、
-    #: 也没动 todo/goal，就先注入一次催办，要求给结论或明确报阻塞；0 = 关闭。
-    #: 对齐 DSH 的 agent/turn-stopping 扩展点——DSH 核心不设单轮预算，限制失控
-    #: 轮次的策略由宿主在此实现。线上真实案例 sess_a5cb4b6ad9974fd9：一个 turn
-    #: 里 716 轮、0 条可见输出、0 行代码改动，全靠 grep/git log 反复自证。
-    no_progress_nudge_rounds: int = 20
-    #: 单轮「无进展」熔断第二级：催办后仍然空转，连续这么多轮无进展就收口
-    #: （finish_reason=no-progress，本会话 goal 置 blocked(code=no-progress)，
-    #: 并给用户一份可见账单）；0 = 只催办、不收口。
-    no_progress_stop_rounds: int = 40
+    #: 打转提醒：连续这么多轮「读到的都是已读内容、没改文件、没写正文」，就给模型
+    #: 注入一条提醒，点名重复读的地方，要求换角度或直接动手；0 = 关闭。
+    #: 只提醒、绝不收口——停不停由单轮预算与用户决定（对齐 DSH：DSH 核心不判进展，
+    #: 退化只由 dsh-repeat-tool-reminder 提醒；限制失控轮次是宿主/用户的显式策略）。
+    no_progress_nudge_rounds: int = 6
+    #: 压缩抖动提醒：一轮里上下文被压缩这么多次，就提醒一次「瓶颈是上下文装不住，
+    #: 先把结论落盘」；只提醒、不收口。0 = 关闭。真实案例 sess_ebc226ac28b04bac：
+    #: 342 轮、26 次压缩、16M 输入 token、0 行改动（根因是压缩抖动，靠第 2 步的
+    #: 压缩保热数据解决；这里只负责让模型/用户尽早看见）。
+    no_progress_compaction_rounds: int = 6
+    #: 只读长跑提醒：连续这么多轮没有可见正文、也还没动过文件，就提醒一次
+    #: 「先给一句判断或先落盘」；只提醒、不收口。0 = 关闭。
+    no_progress_silence_rounds: int = 20
     #: 收尾时 todo 里还有未完成项（实际可能早已做完、只是没勾）就在本轮结束前
     #: 提醒模型一次「做完的调用 todo_write 勾掉」。只提醒一次，不强制续跑。
     todo_close_reminder: bool = True
