@@ -339,8 +339,11 @@ async def test_compaction_trace_is_auditable(client):
     assert trace["dropped_count"] > 0
     assert trace["estimated_tokens_after"] < trace["estimated_tokens_before"]
     # 留痕要能说清裁掉了什么
-    assert trace["dropped"][0]["role"] == "user"
+    assert trace["dropped"][0]["role"] in ("user", "assistant")
     assert trace["dropped"][0]["estimated_tokens"] > 0
+    assert any(record["role"] == "user" for record in trace["dropped"]), (
+        "应当能看出哪条用户消息被裁了"
+    )
 
 
 async def test_hook_injected_context_is_auditable(client):

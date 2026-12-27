@@ -73,6 +73,7 @@ from portico.kernel.auth import (
     is_authenticated,
     issue_session,
 )
+from portico.kernel.compaction import CHECKPOINT_KIND
 from portico.kernel.config import normalize_extensions
 from portico.kernel.errors import (
     AuthError,
@@ -6052,6 +6053,9 @@ class Plugin(PluginBase):
             compaction_item = Item(
                 type="message",
                 role="user",
+                # 打上 checkpoint 标记：自动压缩会把它当“可替换的摘要”而不是
+                # 任务描述，也不会把它当锚点保留（否则两份 checkpoint 互相复读）。
+                vendor={"portico.kind": CHECKPOINT_KIND},
                 content=[
                     ContentPart(
                         type="text",

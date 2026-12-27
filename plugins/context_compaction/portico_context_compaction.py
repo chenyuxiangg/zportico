@@ -14,19 +14,26 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from portico.kernel.catalog import normalize_model_id
 from portico.kernel.compaction import (
+    CHECKPOINT_KIND,
+    OBJECTIVE_KIND,
     CompactionPolicy,
     CompactionResult,
     CompactionTrigger,
     dropped_records_for,
     estimate_item_tokens,
     estimate_request_tokens,
+    is_checkpoint_item,
+    is_objective_item,
     select_keep_set,
+    shrink_tool_result,
+    tag_item,
     truncate_oversized_items,
 )
 from portico.kernel.heat import (
@@ -134,6 +141,9 @@ class Config(BaseModel):
     summarize: bool = True
     #: 摘要输出上限（token）；0 表示用适配器默认。
     summary_max_tokens: int = 4096
+    #: checkpoint 长度上限（字符）。超长摘要按章节边界截断，**绝不切掉
+    #: Primary Request**；也避免 checkpoint 自己变成需要被压的大块。
+    checkpoint_max_chars: int = Field(default=6000, gt=0)
     #: 热度分层（HLCC）：让「下一步要改的原文」在压缩时逐字留下。
     heat: HeatConfig = Field(default_factory=HeatConfig)
     #: 决策账本：任务/计划/已改文件/下一步，压缩后仍常驻一条。
@@ -251,14 +261,59 @@ class ContextCompactor:
         return "\n".join(chunks).strip()
 
     @staticmethod
-    def _valid_summary(text: str) -> bool:
-        """只接受 DSH 结构的 checkpoint；避免把模型闲聊当摘要。"""
-        return (
-            len(text) >= 80
-            and "## Primary Request and Intent" in text
-            and "## Current Work" in text
-            and "## Next Step" in text
-        )
+    def _section_text(text: str, header: str) -> str:
+        """取一个 `## ` 章节的正文（到下一个 `## ` 为止）。"""
+        start = text.find(header)
+        if start < 0:
+            return ""
+        body = text[start + len(header) :]
+        end = body.find("\n## ")
+        return body if end < 0 else body[:end]
+
+    @classmethod
+    def _valid_summary(cls, text: str) -> bool:
+        """只接受 DSH 结构的 checkpoint；避免把模型闲聊当摘要。
+
+        线上事故补充的硬条件：摘要被截断后仍能通过原来的结构校验，结果
+        `Primary Request and Intent` 只剩 42 个字。这里要求该章节非空、
+        不是 `(none)`、且不含截断标记。
+        """
+        if len(text) < 80:
+            return False
+        if not all(
+            header in text
+            for header in ("## Primary Request and Intent", "## Current Work", "## Next Step")
+        ):
+            return False
+        intent = cls._section_text(text, "## Primary Request and Intent").strip().strip("-").strip()
+        if not intent or intent == "(none)":
+            return False
+        return "（内容已被压缩截断）" not in intent
+
+    @staticmethod
+    def _clip_summary(text: str, limit: int) -> str:
+        """按章节边界截断超长摘要；`Primary Request` 章节永远完整保留。
+
+        checkpoint 太长会让它自己变成需要被压的大块，但**不能**用 `_cut_tier`
+        那种前缀截断——那会把任务目标切掉。这里只丢靠后的章节，并在末尾留痕。
+        """
+        if len(text) <= limit:
+            return text
+        starts = [match.start() for match in re.finditer(r"(?m)^## ", text)]
+        if not starts:
+            return text
+        out = text[: starts[0]]
+        omitted = False
+        for position, start in enumerate(starts):
+            end = starts[position + 1] if position + 1 < len(starts) else len(text)
+            block = text[start:end]
+            if out and len(out) + len(block) > limit:
+                omitted = True
+                break
+            out += block
+        if omitted:
+            out += "\n\n…（其余章节因摘要长度上限被省略）\n"
+        return out
 
     @staticmethod
     def _summary_blocks(blocks: list[Any]) -> list[Any]:
@@ -280,19 +335,20 @@ class ContextCompactor:
             out.append(block)
         return out
 
-    async def _summarize(
+    async def _summarize_with_reason(
         self,
         req: CanonicalRequest,
         old_items: list[Item],
         deployment: Deployment | None,
         *,
         replay_prefix: bool | None = None,
-    ) -> str | None:
+    ) -> tuple[str | None, str | None]:
+        """生成摘要；返回 `(摘要, 失败原因)`。失败原因进压缩留痕，便于复盘。"""
         if not self._cfg.summarize or not old_items:
-            return None
+            return None, "summarize-disabled"
         provider = self._provider_for(deployment)
         if provider is None:
-            return None
+            return None, "provider-missing"
         replay = self._cfg.summary_replay_prefix if replay_prefix is None else replay_prefix
         instruction = Item(
             type="message",
@@ -325,16 +381,30 @@ class ContextCompactor:
             if replay:
                 # 有的路由不接受「带 tools 的纯文本调用」；退回冷前缀再试一次。
                 LOGGER.info("摘要请求带热前缀失败（%s），退回冷前缀重试一次", exc)
-                return await self._summarize(
+                return await self._summarize_with_reason(
                     req, old_items, deployment, replay_prefix=False
                 )
             LOGGER.warning("生成压缩摘要失败，回退裁剪：%s", exc)
-            return None
+            return None, f"request-failed: {type(exc).__name__}: {exc}"[:200]
         await self._record_summary_usage(req, deployment, response)
         text = self._response_text(response)
         if not self._valid_summary(text):
             LOGGER.warning("压缩摘要结构无效（chars=%d），回退裁剪", len(text))
-            return None
+            return None, f"invalid-structure ({len(text)} chars)"
+        return text, None
+
+    async def _summarize(
+        self,
+        req: CanonicalRequest,
+        old_items: list[Item],
+        deployment: Deployment | None,
+        *,
+        replay_prefix: bool | None = None,
+    ) -> str | None:
+        """兼容旧调用：只要摘要文本。"""
+        text, _reason = await self._summarize_with_reason(
+            req, old_items, deployment, replay_prefix=replay_prefix
+        )
         return text
 
     async def _record_summary_usage(
@@ -506,8 +576,8 @@ class ContextCompactor:
             min_kept = 1
         # 预算按厂商口径算，`select_keep_slice` 里的条目成本是估算口径：
         # 换成估算单位再切，切出来的实际大小才对得上预算。
-        if calibration > 1.0:
-            budget = max(1, int(budget / calibration))
+        # 注意：`budget` 保持厂商口径，给收敛判定用；`budget_est` 只给选择/截断用。
+        budget_est = max(1, int(budget / calibration)) if calibration > 1.0 else budget
 
         items = req.items
         if not items:
@@ -530,35 +600,57 @@ class ContextCompactor:
             if heat_cfg.enabled
             else set()
         )
-        kept, kept_tokens = select_keep_set(
+        kept, _kept_tokens = select_keep_set(
             items,
-            budget=budget,
+            budget=budget_est,
             keep_recent_items=keep_recent,
             min_kept_items=min_kept,
             pins=pins,
             pin_budget=pin_budget,
         )
 
-        # 任务锚点：压缩从最旧开始裁，而用户的任务描述通常就是最旧的一条。
-        # 丢掉它会让后续工具循环失去目标（线上第二轮曾因此只看到工具记录）。
-        # 首条用户消息是原始任务，最后一条用户消息是当前指令；二者都不裁。
-        user_indexes = [
-            index
-            for index, item in enumerate(items)
-            if item.type == "message" and item.role == "user" and item.text().strip()
-        ]
-        anchor_indexes: list[int] = []
-        if user_indexes:
-            anchor_indexes.append(user_indexes[0])
-            if user_indexes[-1] != user_indexes[0]:
-                anchor_indexes.append(user_indexes[-1])
-        anchor_indexes = [index for index in anchor_indexes if index not in kept]
-        if anchor_indexes:
-            # 如果被裁的全是用户锚点，加回去等于没有压缩；这种极端情况
-            # （例如连续多条纯用户消息）优先保证请求真的缩小。
-            non_anchor_dropped = [index for index in range(len(items)) if index not in kept and index not in anchor_indexes]
-            if non_anchor_dropped:
-                kept |= set(anchor_indexes)
+        # ---- 任务目标 / 旧 checkpoint ----
+        # checkpoint 是压缩的产物，不是任务描述：不能当锚点，也不能留下来占位。
+        checkpoint_indexes = {
+            index for index, item in enumerate(items) if is_checkpoint_item(item)
+        }
+        # 任务目标：首条用户消息。标上 vendor 标记后，后续压缩只认它，不会被
+        # checkpoint 或中间插话顶掉；它是**逐字保留、永不摘要**的那一份。
+        objective_index = next(
+            (index for index, item in enumerate(items) if is_objective_item(item)),
+            None,
+        )
+        if objective_index is None:
+            objective_index = next(
+                (
+                    index
+                    for index, item in enumerate(items)
+                    if index not in checkpoint_indexes
+                    and item.type == "message"
+                    and item.role == "user"
+                    and item.text().strip()
+                ),
+                None,
+            )
+        last_user_index = next(
+            (
+                index
+                for index in range(len(items) - 1, -1, -1)
+                if index not in checkpoint_indexes
+                and index != objective_index
+                and items[index].type == "message"
+                and items[index].role == "user"
+                and items[index].text().strip()
+            ),
+            None,
+        )
+        # 旧 checkpoint 一律重造：两份 checkpoint 会互相复读，越压越大。
+        kept -= checkpoint_indexes
+        pins -= checkpoint_indexes
+        if objective_index is not None:
+            kept.add(objective_index)
+        if last_user_index is not None:
+            kept.add(last_user_index)
 
         dropped_indexes = [index for index in range(len(items)) if index not in kept]
         dropped = [*pruned, *dropped_records_for(items, kept)]
@@ -572,13 +664,25 @@ class ContextCompactor:
         if dedup_records:
             dropped.extend(dedup_records)
 
-        kept_items = [deduped_items[index] for index in sorted(kept)]
+        kept_items: list[Item] = []
+        kept_pairs: list[tuple[int, Item]] = []
+        for index in sorted(kept):
+            item = deduped_items[index]
+            if index == objective_index:
+                item = tag_item(item, OBJECTIVE_KIND)
+            kept_items.append(item)
+            kept_pairs.append((index, item))
 
         # ---- L2 句柄 + L3 账本 + L4 摘要 ----
         # 摘要是最后一步：先给被淘汰的素材留句柄，再生成/刷新决策账本，
         # 最后才把「冷历史」交给模型摘要。热区与账本不进摘要，所以压完仍可编辑。
         handles = (
-            build_handles(items, dropped_indexes, entries, heat_cfg)
+            build_handles(
+                items,
+                [index for index in dropped_indexes if index not in checkpoint_indexes],
+                entries,
+                heat_cfg,
+            )
             if heat_cfg.enabled and dropped_indexes
             else []
         )
@@ -590,11 +694,18 @@ class ContextCompactor:
                 if entry.target is not None
                 and ("edit" in entry.signals or "write" in entry.signals)
             ]
+            # 账本里的「任务」必须是用户原文，不能拿 checkpoint 当任务。
+            ledger_items = [
+                item
+                for index, item in enumerate(items)
+                if index not in checkpoint_indexes
+            ]
             ledger = build_ledger(
-                items, max_chars=self._cfg.ledger.max_chars, changed_paths=changed
+                ledger_items, max_chars=self._cfg.ledger.max_chars, changed_paths=changed
             )
 
-        summary = None
+        summary: str | None = None
+        summary_error: str | None = None
         summary_items = 0
         if dropped_indexes and self._cfg.summarize:
             # 送「从会话开头到最后一个被裁条目」的连续前缀，而不是只送被裁条目：
@@ -602,7 +713,14 @@ class ContextCompactor:
             # 钉住/锚点条目也会出现在里面（多花一点缓存输入），换来的是整段前缀命中；
             # 摘要覆盖的是超集，钉住的原文照样逐字留在新上下文里。
             summary_items = max(dropped_indexes) + 1
-            summary = await self._summarize(req, items[:summary_items], deployment)
+            raw_summary, summary_error = await self._summarize_with_reason(
+                req, items[:summary_items], deployment
+            )
+            if raw_summary is not None:
+                # 超长摘要按章节边界截断；Primary Request 永远完整保留。
+                summary = self._clip_summary(
+                    raw_summary, self._cfg.checkpoint_max_chars
+                )
 
         parts: list[str] = []
         if summary:
@@ -613,6 +731,7 @@ class ContextCompactor:
         if handles_text:
             parts.append(handles_text)
 
+        checkpoint: Item | None = None
         if parts and dropped_indexes:
             checkpoint = Item(
                 type="message",
@@ -623,81 +742,11 @@ class ContextCompactor:
                         text=f"{SUMMARY_PREAMBLE}\n\n" + "\n\n".join(parts),
                     )
                 ],
+                vendor={"portico.kind": CHECKPOINT_KIND},
             )
-            summarized_items = [checkpoint, *kept_items]
-            summarized_req = req.model_copy(update={"items": summarized_items})
-            after = estimate_request_tokens(summarized_req)
-            if calibration > 1.0:
-                after = int(after * calibration)
-            # 摘要成功时 checkpoint 一定更小；摘要失败只剩账本/句柄时，
-            # 只有不把请求顶出预算才值得插——否则交给下面的截断兜底。
-            if after < before and (summary is not None or after <= budget):
-                pin_tokens = sum(
-                    estimate_item_tokens(items[index]) for index in sorted(pins)
-                )
-                layers = {
-                    "pins": len(pins),
-                    "pin_tokens": pin_tokens,
-                    "handles": len(handles),
-                    "dedup": len(dedup_records),
-                    "dropped": len(dropped_indexes),
-                    "kept_items": len(summarized_items),
-                    "summarized": bool(summary),
-                    "summary_items": summary_items,
-                    "summary_replay": bool(summary and self._cfg.summary_replay_prefix),
-                    "ledger_chars": len(ledger),
-                    "budget": budget,
-                }
-                LOGGER.info(
-                    "压缩历史：触发 %s，裁掉 %d 条，钉住 %d 条、句柄 %d 条、去重 %d 条，"
-                    "%d → %d token（窗口 %d，来源 %s）",
-                    trigger,
-                    len(dropped_indexes),
-                    len(pins),
-                    len(handles),
-                    len(dedup_records),
-                    before,
-                    after,
-                    window,
-                    window_source,
-                )
-                return CompactionResult(
-                    request=summarized_req,
-                    dropped=dropped,
-                    kept_items=len(summarized_items),
-                    estimated_tokens_before=before,
-                    estimated_tokens_after=after,
-                    context_window=window,
-                    context_window_source=window_source,
-                    trigger=trigger,
-                    summary_text=summary,
-                    layers=layers,
-                )
 
-        # 丢掉历史还是装不下（单条消息就比窗口还大）：截断过长消息的正文。
-        # 用户消息是任务锚点：整条先不裁（留着它当兜底），真到了装不下的
-        # 份上再动它——动的时候走分层规则，任务指令优先活下来，不会被截成
-        # 「内容已被压缩截断」那种只剩几个字的空壳。
-        protected_user_indexes = (
-            {
-                index
-                for index, item in enumerate(kept_items)
-                if item.type == "message" and item.role == "user" and item.text().strip()
-            }
-            if trigger == "pressure" and dropped_indexes
-            else set()
-        )
-        kept_items, truncated = truncate_oversized_items(
-            kept_items,
-            budget=budget,
-            keep_tail_items=min_kept,
-            protected_indexes=protected_user_indexes,
-        )
-        if truncated:
-            dropped.extend(truncated)
-
-        if not dropped:
-            # 没什么可裁的，保持原样。
+        if checkpoint is None and not kept_items:
+            # 没有 checkpoint 也没有可保留的条目（极少见）：不压。
             return CompactionResult(
                 request=req,
                 kept_items=len(items),
@@ -706,49 +755,264 @@ class ContextCompactor:
                 context_window=window,
                 context_window_source=window_source,
                 trigger=trigger,
+                layers={"converged": False, "stalled": True, "reason": "nothing-to-keep"},
             )
 
-        # 裁剪只动 items：system_blocks 与工具定义原样保留。
-        compacted = req.model_copy(update={"items": kept_items})
-        after = estimate_request_tokens(compacted)
-        if calibration > 1.0:
-            after = int(after * calibration)
+        # 固定开销（system 块 + 工具声明）只算一次：后面按条目做预算拟合。
+        fixed_tokens = estimate_request_tokens(req) - sum(
+            estimate_item_tokens(item) for item in items
+        )
+        anchors = {
+            index for index in (objective_index, last_user_index) if index is not None
+        }
+        result_items, fit_records, after_est = self._fit_to_budget(
+            checkpoint,
+            kept_pairs,
+            fixed_tokens=fixed_tokens,
+            target=budget_est,
+            pins=pins,
+            anchors=anchors,
+            keep_tail_items=min_kept,
+        )
+        dropped.extend(fit_records)
+        after = int(after_est * calibration) if calibration > 1.0 else after_est
+        converged = after_est <= budget_est
+
+        # 压完没变小：不提交（提交只会重写前缀、白丢缓存），并标记未收敛。
+        if after >= before:
+            return CompactionResult(
+                request=req,
+                kept_items=len(items),
+                estimated_tokens_before=before,
+                estimated_tokens_after=before,
+                context_window=window,
+                context_window_source=window_source,
+                trigger=trigger,
+                layers={
+                    "summarized": bool(summary),
+                    "summary_items": summary_items,
+                    "budget": budget,
+                    "checkpoint_chars": len(checkpoint.text()) if checkpoint is not None else 0,
+                    "summary_error": summary_error,
+                    "converged": False,
+                    "stalled": True,
+                    "reason": "no-gain",
+                },
+            )
+
+        compacted = req.model_copy(update={"items": result_items})
+        layers = {
+            "pins": len(pins),
+            "pin_tokens": sum(estimate_item_tokens(items[index]) for index in sorted(pins)),
+            "handles": len(handles),
+            "dedup": len(dedup_records),
+            "dropped": len(dropped_indexes),
+            "kept_items": len(result_items),
+            "summarized": bool(summary),
+            "summary_items": summary_items,
+            "summary_replay": bool(summary and self._cfg.summary_replay_prefix),
+            "summary_error": summary_error,
+            "ledger_chars": len(ledger),
+            "budget": budget,
+            "checkpoint_chars": len(checkpoint.text()) if checkpoint is not None else 0,
+            "fit_dropped": len([r for r in fit_records if r.get("action") == "drop"]),
+            "objective": objective_index is not None,
+            "converged": converged,
+        }
         LOGGER.info(
-            "压缩历史：触发 %s，裁掉 %d 条（其中 %d 条截断），估算 %d → %d token"
-            "（窗口 %d，来源 %s）",
+            "压缩历史：触发 %s，裁掉 %d 条（拟合再丢 %d 条），钉住 %d 条、句柄 %d 条、"
+            "去重 %d 条，%d → %d token（预算 %d，窗口 %d，来源 %s，收敛 %s）",
             trigger,
-            len(dropped),
-            len(truncated),
+            len(dropped_indexes),
+            len([r for r in fit_records if r.get("action") == "drop"]),
+            len(pins),
+            len(handles),
+            len(dedup_records),
             before,
             after,
+            budget,
             window,
             window_source,
+            "是" if converged else "否",
         )
         return CompactionResult(
             request=compacted,
             dropped=dropped,
-            kept_items=len(kept_items),
+            kept_items=len(result_items),
             estimated_tokens_before=before,
             estimated_tokens_after=after,
             context_window=window,
             context_window_source=window_source,
             trigger=trigger,
-            # 摘要失败走了截断兜底，分层信息照样留痕：复盘时要能看出
-            # 「钉住了几条、句柄几条、去重几条」，而不是只看到一个 dropped 数。
-            layers={
-                "pins": len(pins),
-                "pin_tokens": sum(estimate_item_tokens(items[index]) for index in sorted(pins)),
-                "handles": len(handles),
-                "dedup": len(dedup_records),
-                "dropped": len(dropped_indexes),
-                "kept_items": len(kept_items),
-                "summarized": False,
-                "summary_items": summary_items,
-                "ledger_chars": len(ledger),
-                "budget": budget,
-                "fallback": "truncate",
-            },
+            summary_text=summary,
+            layers=layers,
         )
+
+    def _fit_to_budget(
+        self,
+        checkpoint: Item | None,
+        kept_pairs: list[tuple[int, Item]],
+        *,
+        fixed_tokens: int,
+        target: int,
+        pins: set[int],
+        anchors: set[int],
+        keep_tail_items: int,
+    ) -> tuple[list[Item], list[dict[str, Any]], int]:
+        """把「checkpoint + 保留条目 + 固定开销」拟合到 `target` 以内。
+
+        预算不自洽是线上丢目标的第二个原因：`target=0.6W`，但 pins 额外加
+        0.25W、anchors/checkpoint 也额外，压完常停在 0.64–0.69W。这里先把
+        固定开销算进去，再按顺序削：
+
+        1. 工具结果（中间截断，保留头尾与 call_id）；
+        2. 整条丢最旧的非锚点条目（pins 最后）；
+        3. 最后才截断「单条就比窗口还大」的消息。
+
+        锚点（任务目标、最近一条用户指令）与 checkpoint 永不丢。
+        返回 `(条目, 留痕, 估算 token)`。
+        """
+        pairs = list(kept_pairs)
+        records: list[dict[str, Any]] = []
+        checkpoint_items = [checkpoint] if checkpoint is not None else []
+
+        def current() -> int:
+            return (
+                fixed_tokens
+                + sum(estimate_item_tokens(item) for _, item in pairs)
+                + sum(estimate_item_tokens(item) for item in checkpoint_items)
+            )
+
+        after = current()
+        # 1) 工具结果：中间截断，比整条丢掉温和，也不破坏 call_id 配对。
+        for _ in range(1000):
+            if after <= target:
+                break
+            best_position = -1
+            best_cost = 0
+            for position, (origin, item) in enumerate(pairs):
+                if origin in anchors or item.type != "function_call_output":
+                    continue
+                cost = estimate_item_tokens(item)
+                if cost > best_cost and item.text():
+                    best_position, best_cost = position, cost
+            if best_position < 0:
+                break
+            origin, item = pairs[best_position]
+            shrunk = shrink_tool_result(item, max(0, best_cost - (after - target)))
+            if shrunk is None:
+                break
+            saved = best_cost - estimate_item_tokens(shrunk)
+            if saved <= 0:
+                break
+            pairs[best_position] = (origin, shrunk)
+            records.append(
+                {
+                    "action": "truncate_tool_result",
+                    "index": origin,
+                    "type": item.type,
+                    "role": item.role,
+                    "name": item.name,
+                    "call_id": item.call_id,
+                    "chars_before": len(item.text()),
+                    "chars_after": len(shrunk.text()),
+                    "estimated_tokens_before": best_cost,
+                    "estimated_tokens_after": estimate_item_tokens(shrunk),
+                    "reason": "fit-budget",
+                }
+            )
+            after = current()
+
+        # 2) 整条丢：最旧的先丢；钉住的条目最后丢，锚点永不丢。
+        for _ in range(1000):
+            if after <= target or not pairs:
+                break
+            # 保留最近 `keep_tail_items` 条是硬下限：再丢就只剩锚点，
+            # 模型连“刚才在干什么”都没有了（宁可这次不收敛）。
+            if len(pairs) <= keep_tail_items:
+                break
+            droppable = [
+                position
+                for position, (origin, _item) in enumerate(pairs)
+                if origin not in anchors
+            ]
+            if not droppable:
+                break
+            non_pin = [position for position in droppable if pairs[position][0] not in pins]
+            position = non_pin[0] if non_pin else droppable[0]
+            origin, item = pairs.pop(position)
+            records.append(
+                {
+                    "action": "drop",
+                    "index": origin,
+                    "type": item.type,
+                    "role": item.role,
+                    "name": item.name,
+                    "call_id": item.call_id,
+                    "chars": len(item.text()),
+                    "estimated_tokens": estimate_item_tokens(item),
+                    "reason": "fit-budget",
+                }
+            )
+            if item.call_id:
+                partner = next(
+                    (
+                        pos
+                        for pos, (other_origin, other) in enumerate(pairs)
+                        if other.call_id == item.call_id
+                        and other.type in ("function_call", "function_call_output")
+                        and other_origin not in anchors
+                    ),
+                    None,
+                )
+                if partner is not None:
+                    partner_origin, partner_item = pairs.pop(partner)
+                    records.append(
+                        {
+                            "action": "drop",
+                            "index": partner_origin,
+                            "type": partner_item.type,
+                            "role": partner_item.role,
+                            "name": partner_item.name,
+                            "call_id": partner_item.call_id,
+                            "chars": len(partner_item.text()),
+                            "estimated_tokens": estimate_item_tokens(partner_item),
+                            "reason": "fit-budget",
+                        }
+                    )
+            after = current()
+
+        items_out = checkpoint_items + [item for _, item in pairs]
+        # 3) 最后才截断「单条就比窗口还大」的消息；checkpoint 与任务目标不可动。
+        if after > target:
+            immutable = {
+                index
+                for index, item in enumerate(items_out)
+                if is_checkpoint_item(item)
+            }
+            # 任务目标按「保护区」处理而不是不可截断：分层截断会先削附件载荷，
+            # 指令分段最后才动，这样既保住指令，又不至于一条超大消息就压不动。
+            protected = {
+                index
+                for index, item in enumerate(items_out)
+                if item.type == "message" and item.role == "user" and item.text().strip()
+            }
+            trimmed, extra = truncate_oversized_items(
+                items_out,
+                budget=max(1, target - fixed_tokens),
+                keep_tail_items=keep_tail_items,
+                protected_indexes=protected,
+                immutable_indexes=immutable,
+            )
+            if extra:
+                for record in extra:
+                    record.setdefault("reason", "fit-budget")
+                records.extend(extra)
+                items_out = trimmed
+                after = fixed_tokens + sum(
+                    estimate_item_tokens(item) for item in items_out
+                )
+        return items_out, records, after
 
 
 class Plugin(PluginBase):

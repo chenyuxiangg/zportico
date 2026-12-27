@@ -367,6 +367,93 @@ _SHORT_PART_CHARS = 8000
 #: 被压缩过的正文都带这个尾巴，模型和用户都能看出这里被裁过。
 _TRUNCATED_MARK = "…（内容已被压缩截断）"
 
+#: 压缩 checkpoint 与任务目标的 vendor 标记：这两类条目**不准被截断**。
+#: 没有标记的历史 checkpoint 靠文本特征识别（老会话升级后照样保护）。
+CHECKPOINT_KIND = "compaction_checkpoint"
+OBJECTIVE_KIND = "objective"
+CHECKPOINT_TAG = "<compacted-summary>"
+CHECKPOINT_PREAMBLE_PREFIX = "This is an automatically generated checkpoint"
+
+#: 工具结果兜底截断的标记。与 `tool_result_pruner` 的中间修剪用同一个标记：
+#: 模型只需要知道「中段被削了」，不需要区分是谁削的。
+TOOL_TRUNCATED_MARK = "\n\n[... tool result middle pruned ...]\n\n"
+
+#: 工具结果兜底截断时保留的头尾字符数。
+_TOOL_HEAD_CHARS = 2048
+_TOOL_TAIL_CHARS = 512
+
+
+def item_kind(item: Item) -> str | None:
+    """条目在压缩语义里的角色标记（没有标记返回 None）。"""
+    kind = (item.vendor or {}).get("portico.kind")
+    return kind if isinstance(kind, str) else None
+
+
+def is_checkpoint_item(item: Item) -> bool:
+    """是不是压缩 checkpoint（含没有 vendor 标记的历史 checkpoint）。"""
+    if item_kind(item) == CHECKPOINT_KIND:
+        return True
+    if item.type != "message" or item.role != "user":
+        return False
+    text = item.text()
+    return CHECKPOINT_TAG in text or text.startswith(CHECKPOINT_PREAMBLE_PREFIX)
+
+
+def is_objective_item(item: Item) -> bool:
+    """是不是被标记为任务目标的用户消息。"""
+    return item_kind(item) == OBJECTIVE_KIND
+
+
+def tag_item(item: Item, kind: str) -> Item:
+    """返回带 vendor 标记的副本（不改原对象：历史条目可能被多处共享）。"""
+    vendor = dict(item.vendor or {})
+    vendor["portico.kind"] = kind
+    return item.model_copy(update={"vendor": vendor})
+
+
+def shrink_tool_result(item: Item, need_tokens: int) -> Item | None:
+    """把一条工具结果压到 `need_tokens` 以内：保留头尾，中间按预算削。
+
+    与 `tool_result_pruner` 的区别：pruner 按固定阈值做一次中间修剪；这里是
+    兜底路径，要按剩余预算连续削。只改文本，不动 `call_id`，配对语义不变。
+    返回新条目；已经够小或没有可削文本时返回 None。
+    """
+    if item.type != "function_call_output":
+        return None
+    text = item.text()
+    cost = estimate_item_tokens(item)
+    if not text or cost <= need_tokens:
+        return None
+    ratio = max(0.0, min(1.0, need_tokens / cost))
+    target_chars = max(len(TOOL_TRUNCATED_MARK) + 2, int(len(text) * ratio))
+    if target_chars >= len(text):
+        return None
+    # 头尾也要跟着预算缩：小窗口下固定留 2.5K 字符会削不进预算。
+    head_len = min(_TOOL_HEAD_CHARS, max(1, target_chars // 2))
+    tail_len = min(_TOOL_TAIL_CHARS, max(0, target_chars // 4))
+    if len(text) <= head_len + tail_len:
+        return None
+    head = text[:head_len]
+    tail = text[-tail_len:] if tail_len > 0 else ""
+    middle_budget = max(
+        0, target_chars - len(head) - len(tail) - len(TOOL_TRUNCATED_MARK)
+    )
+    middle = text[head_len : len(text) - tail_len if tail_len > 0 else len(text)][
+        :middle_budget
+    ]
+    new_text = f"{head}{middle}{TOOL_TRUNCATED_MARK}{tail}"
+    new_item = item.model_copy(deep=True)
+    placed = False
+    new_parts: list[ContentPart] = []
+    for part in new_item.content:
+        if part.type == "text" and part.text:
+            new_parts.append(part.model_copy(update={"text": "" if placed else new_text}))
+            placed = True
+        else:
+            new_parts.append(part)
+    new_item.content = new_parts
+    return new_item
+
 
 def _text_indexes(item: Item) -> list[int]:
     """一条消息里带正文的分段下标。"""
@@ -467,53 +554,106 @@ def truncate_oversized_items(
     budget: int,
     keep_tail_items: int,
     protected_indexes: set[int] | None = None,
+    immutable_indexes: set[int] | None = None,
 ) -> tuple[list[Item], list[dict[str, Any]]]:
-    """保底内容本身就超预算时，截断最长消息的正文。
+    """保底内容本身就超预算时，先削工具结果，再截断最长消息的正文。
 
     单条消息可能比整个窗口还大（用户贴了一大段、工具返回了巨量输出）。
     这时再怎么丢历史也装不下，只能把那条消息的正文截短——对应 dsh 的
     `compaction-tool-result-pruner`。
 
-    截断是分层的：任务指令（第一个文本分段）优先保留，削减量主要由附件
-    之类的载荷承担。保护区里的条目也不是绝对不动的——别的都削完还装不下
-    时照样削它，但走的还是分层规则，指令不会因此消失。
+    削减顺序（线上教训：只削 message 时，超额会全部落到压缩 checkpoint 和
+    用户任务上，把任务目标截成 42 个字）：
+
+    1. **工具结果**：token 大头，中间截断、保留头尾与 `call_id`；
+    2. **普通消息**：分层截断（载荷 → 次要短段 → 主锚点）；
+    3. **保护区消息**：别的都削完还装不下时才动。
+
+    `immutable_indexes`（压缩 checkpoint）**任何情况下都不动**：真要装不下，
+    宁可不压，也不能把摘要（任务目标的唯一载体之一）截坏；用户指令走保护区，
+    按分层规则最后削，指令分段不会被整段砍掉。
 
     返回 `(裁剪后的条目, 截断留痕)`。留痕说明哪条被截了多少。
     """
     if not items:
         return items, []
+    immutable = set(immutable_indexes or ())
     costs = [estimate_item_tokens(item) for item in items]
     total = sum(costs)
     if total <= budget:
         return items, []
 
-    # 所有超长的消息都可能是候选——包括最近的几条：
-    # 保护区不是绝对的，里面某条自己就比窗口还大时，照样得截。
-    protected = protected_indexes or set()
+    result = list(items)
+    truncated: list[dict[str, Any]] = []
+
+    # 1) 工具结果先削：它们是 token 大头，而且截正文不破坏调用配对。
+    tail_from = max(0, len(items) - keep_tail_items)
+    tool_order = sorted(
+        (
+            index
+            for index in range(len(items))
+            if costs[index] > 0
+            and index not in immutable
+            and result[index].type == "function_call_output"
+        ),
+        key=lambda index: (index >= tail_from, -costs[index]),
+    )
+    for index in tool_order:
+        over = total - budget
+        if over <= 0:
+            break
+        current = estimate_item_tokens(result[index])
+        if current <= 0:
+            continue
+        shrunk = shrink_tool_result(result[index], max(0, current - over))
+        if shrunk is None:
+            continue
+        saved = current - estimate_item_tokens(shrunk)
+        if saved <= 0:
+            continue
+        result[index] = shrunk
+        costs[index] = current - saved
+        total -= saved
+        truncated.append(
+            {
+                "action": "truncate_tool_result",
+                "index": index,
+                "type": shrunk.type,
+                "role": shrunk.role,
+                "name": shrunk.name,
+                "call_id": shrunk.call_id,
+                "chars_before": len(items[index].text()),
+                "chars_after": len(shrunk.text()),
+                "estimated_tokens_before": current,
+                "estimated_tokens_after": estimate_item_tokens(shrunk),
+            }
+        )
+
+    # 2) 消息：非保护区先削、保护区最后；immutable 永不碰。
+    protected = (protected_indexes or set()) - immutable
     candidates = [
         (index, costs[index])
         for index in range(len(items))
-        if costs[index] > 0 and index not in protected
+        if costs[index] > 0 and index not in protected and index not in immutable
     ]
-    # 保护区里的条目最后才动：先看别的能不能腾出空间。
     reserve = [
         (index, costs[index])
         for index in range(len(items))
         if costs[index] > 0 and index in protected
     ]
 
-    truncated: list[dict[str, Any]] = []
-    result = list(items)
     # 先截旧的、再截长的：越久远的内容越该让位给用户刚说的话。
     protected_from = max(0, len(items) - keep_tail_items)
     ordered = sorted(candidates, key=lambda pair: (pair[0] >= protected_from, -pair[1]))
     ordered.extend(sorted(reserve, key=lambda pair: (pair[0] >= protected_from, -pair[1])))
     for index, _cost in ordered:
+        if index in immutable:
+            continue
         over = total - budget
         if over <= 0:
             break
         item = result[index]
-        # 只截文本正文；工具调用与结果不截（截了会破坏配对语义）。
+        # 工具调用/结果不在这里处理（上面已经按正文截过；function_call 没有正文）。
         if item.type != "message":
             continue
         current = estimate_item_tokens(item)
@@ -527,6 +667,7 @@ def truncate_oversized_items(
         if saved <= 0:
             continue
         result[index] = new_item
+        total -= saved
         truncated.append(
             {
                 "action": "truncate",
@@ -539,5 +680,4 @@ def truncate_oversized_items(
                 "estimated_tokens_after": estimate_item_tokens(new_item),
             }
         )
-        total = sum(estimate_item_tokens(i) for i in result)
     return result, truncated
