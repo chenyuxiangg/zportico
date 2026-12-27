@@ -1,0 +1,3397 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>内置浏览器面板方案（CDP over pipe） · ZPortico</title>
+<style>
+  /* ===== ADE 设计 token（与 web/src/styles/index.css 同源） ===== */
+  :root {
+    --bg: #f5f6f7;
+    --surface: #ffffff;
+    --surface-2: #fafbfc;
+    --line: rgb(0 0 0 / 0.07);
+    --line-strong: #dfe2e6;
+    --ink: #1a1b1e;
+    --ink-2: #5b6168;
+    --ink-3: #71767f;
+    --accent: #4176e6;
+    --accent-soft: #eef4ff;
+    --ok: #1a7f4b;
+    --ok-soft: #e9f6ef;
+    --warn: #a05c00;
+    --warn-soft: #fdf3dd;
+    --bad: #c03434;
+    --bad-soft: #fdeeee;
+    --radius-card: 12px;
+    --radius-control: 8px;
+    --shadow-card: 0 1px 2px rgb(16 24 40 / 0.04), 0 2px 8px rgb(16 24 40 / 0.03);
+    --shadow-pop: 0 8px 24px rgb(16 24 40 / 0.12);
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115;
+      --surface: #15181d;
+      --surface-2: #1b1f25;
+      --line: rgb(255 255 255 / 0.08);
+      --line-strong: #2a2f37;
+      --ink: #e8eaed;
+      --ink-2: #a9b0b8;
+      --ink-3: #7b828b;
+      --accent: #7aaaff;
+      --accent-soft: #16233d;
+      --ok: #3ba36d;
+      --ok-soft: #14261c;
+      --warn: #e5a63b;
+      --warn-soft: #2c2416;
+      --bad: #e06c6c;
+      --bad-soft: #2a1717;
+      --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3), 0 2px 8px rgb(0 0 0 / 0.25);
+      --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.45);
+      color-scheme: dark;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .page { max-width: 960px; margin: 0 auto; padding: 40px 24px 80px; }
+
+  /* ===== 页头 ===== */
+  .doc-head { margin-bottom: 32px; }
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 13px; color: var(--ink-3); margin-bottom: 12px;
+  }
+  .eyebrow .dot { width: 6px; height: 6px; border-radius: 999px; background: var(--accent); }
+  h1 { font-size: 27px; line-height: 1.3; font-weight: 650; letter-spacing: -0.01em; margin: 0 0 12px; }
+  .lede { font-size: 15px; color: var(--ink-2); max-width: 70ch; margin: 0 0 20px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 8px; font-size: 13px; color: var(--ink-3); }
+  .chip {
+    display: inline-flex; align-items: center; gap: 4px;
+    border: 1px solid var(--line-strong); border-radius: 999px;
+    padding: 2px 10px; background: var(--surface); font-size: 13px; white-space: nowrap;
+  }
+  .chip.accent { border-color: color-mix(in srgb, var(--accent) 30%, transparent); background: var(--accent-soft); color: var(--accent); }
+  .chip.ok { border-color: color-mix(in srgb, var(--ok) 30%, transparent); background: var(--ok-soft); color: var(--ok); }
+  .chip.warn { border-color: color-mix(in srgb, var(--warn) 32%, transparent); background: var(--warn-soft); color: var(--warn); }
+
+  /* ===== 目录 ===== */
+  .toc {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-card);
+    box-shadow: var(--shadow-card); padding: 16px 20px; margin-bottom: 40px;
+  }
+  .toc h2 { font-size: 13px; font-weight: 600; color: var(--ink-3); margin: 0 0 10px; letter-spacing: 0.02em; }
+  .toc ol {
+    list-style: none; margin: 0; padding: 0;
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 24px;
+  }
+  .toc a { display: flex; gap: 8px; padding: 5px 0; color: var(--ink-2); text-decoration: none; font-size: 13px; border-radius: 6px; }
+  .toc a .n { font-variant-numeric: tabular-nums; color: var(--ink-3); min-width: 18px; }
+  .toc a:hover { color: var(--accent); }
+
+  /* ===== 章节 ===== */
+  section { margin-bottom: 44px; scroll-margin-top: 24px; }
+  h2.sec {
+    display: flex; align-items: baseline; gap: 10px;
+    font-size: 19px; font-weight: 650; margin: 0 0 6px;
+    padding-bottom: 10px; border-bottom: 1px solid var(--line);
+  }
+  h2.sec .n { font-variant-numeric: tabular-nums; color: var(--accent); font-size: 15px; font-weight: 600; }
+  h3 { font-size: 15px; font-weight: 600; margin: 28px 0 10px; }
+  h4 { font-size: 13.5px; font-weight: 600; margin: 20px 0 8px; color: var(--ink-2); }
+  p { margin: 0 0 12px; max-width: 76ch; }
+  strong { font-weight: 650; }
+  code {
+    font-family: var(--mono); font-size: 0.86em;
+    overflow-wrap: anywhere;
+    background: var(--surface-2); border: 1px solid var(--line); border-radius: 4px;
+    padding: 0.05em 0.32em; white-space: normal; word-break: break-word;
+  }
+  a { color: var(--accent); }
+
+  /* ===== 表格 ===== */
+  .table-wrap {
+    overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-card);
+    background: var(--surface); box-shadow: var(--shadow-card); margin: 14px 0 18px;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 560px; }
+  thead th {
+    text-align: left; font-weight: 600; color: var(--ink-2); background: var(--surface-2);
+    padding: 10px 14px; border-bottom: 1px solid var(--line); white-space: nowrap;
+  }
+  tbody td { padding: 10px 14px; border-bottom: 1px solid var(--line); vertical-align: top; color: var(--ink-2); }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody td:first-child { color: var(--ink); }
+  td code, th code { white-space: normal; }
+
+  /* ===== 列表 ===== */
+  ul.plain, ol.plain { margin: 0 0 14px; padding-left: 20px; max-width: 76ch; }
+  ul.plain li, ol.plain li { margin: 5px 0; color: var(--ink-2); }
+  ul.plain li > strong, ol.plain li > strong { color: var(--ink); }
+  ul.plain li::marker, ol.plain li::marker { color: var(--ink-3); }
+
+  /* ===== 提示块 ===== */
+  .callout {
+    display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 10px;
+    border: 1px solid var(--line); border-left: 3px solid var(--ink-3);
+    border-radius: var(--radius-control); background: var(--surface);
+    padding: 12px 16px; margin: 16px 0; font-size: 13px; color: var(--ink-2);
+  }
+  .callout .mark { font-weight: 700; color: var(--ink-3); flex: 0 0 auto; }
+  /* 用 grid 而非 flex：flex 子项的 min-width:auto 会被内部宽表格顶大，整页跟着横向溢出 */
+  .callout > div { min-width: 0; }
+  /* 窄屏：标题（.mark）和正文并排会把正文挤成一条细缝，改成上下叠 */
+  @media (max-width: 640px) {
+    .callout { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+    .callout .mark { font-size: 12.5px; }
+  }
+  /* callout 内的窄表：三列表格本来就只有 ~460px，用 scroll 容器会额外套一层边框 */
+  table.mini { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  table.mini th, table.mini td { border-bottom: 1px solid var(--line); padding: 6px 10px; text-align: left; }
+  table.mini th { background: var(--surface-2); color: var(--ink-2); font-weight: 600; }
+  .callout.accent { border-left-color: var(--accent); background: var(--accent-soft); }
+  .callout.accent .mark { color: var(--accent); }
+  .callout.warn { border-left-color: var(--warn); background: var(--warn-soft); }
+  .callout.warn .mark { color: var(--warn); }
+  .callout.bad { border-left-color: var(--bad); background: var(--bad-soft); }
+  .callout.bad .mark { color: var(--bad); }
+  .callout strong { color: var(--ink); }
+
+  /* ===== 代码块 ===== */
+  pre {
+    margin: 14px 0; padding: 14px 16px; background: var(--surface-2);
+    border: 1px solid var(--line); border-radius: var(--radius-card);
+    overflow-x: auto; font-family: var(--mono); font-size: 12.5px; line-height: 1.65;
+    color: var(--ink); -webkit-overflow-scrolling: touch;
+  }
+  pre code { background: none; border: none; padding: 0; white-space: pre; font-size: inherit; }
+  .cmt { color: var(--ink-3); }
+  .kw { color: var(--accent); }
+  .str { color: var(--ok); }
+  .bad-t { color: var(--bad); }
+
+  /* ===== 实测数字卡 ===== */
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 16px 0 20px; }
+  .kpi {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-card);
+    box-shadow: var(--shadow-card); padding: 12px 14px;
+  }
+  .kpi .v { font-size: 19px; font-weight: 650; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+  .kpi .v small { font-size: 12px; font-weight: 500; color: var(--ink-3); margin-left: 2px; }
+  .kpi .k { font-size: 11.5px; color: var(--ink-3); margin-top: 3px; line-height: 1.4; }
+
+  /* ===== 架构图 ===== */
+  .flow {
+    display: grid; gap: 10px; margin: 16px 0 20px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .node {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-card);
+    box-shadow: var(--shadow-card); padding: 10px 12px;
+  }
+  .node .t { font-size: 12px; font-weight: 650; color: var(--ink); }
+  .node .d { font-size: 11.5px; color: var(--ink-3); margin-top: 2px; line-height: 1.45; }
+  .node.hl { border-color: color-mix(in srgb, var(--accent) 34%, transparent); background: var(--accent-soft); }
+  .flow-note { font-size: 11.5px; color: var(--ink-3); margin: -8px 0 18px; }
+
+  /* ===== 右栏面板示意图 ===== */
+  .panel-mock {
+    display: grid; grid-template-columns: 1fr 236px;
+    border: 1px solid var(--line); border-radius: var(--radius-card);
+    background: var(--surface); box-shadow: var(--shadow-card); overflow: hidden;
+    margin: 18px 0 6px; min-height: 300px;
+  }
+  .pm-chat { padding: 14px 16px; display: flex; flex-direction: column; gap: 9px; background: var(--surface); }
+  .pm-line { height: 7px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); }
+  .pm-line.w85 { width: 85%; } .pm-line.w70 { width: 70%; } .pm-line.w50 { width: 50%; }
+  .pm-line.w95 { width: 95%; } .pm-line.w40 { width: 40%; }
+  .pm-side { border-left: 1px solid var(--line); background: var(--surface-2); display: flex; flex-direction: column; }
+  .pm-tabs { display: flex; gap: 2px; padding: 8px 10px 0; border-bottom: 1px solid var(--line); }
+  .pm-tab {
+    flex: 1; text-align: center; font-size: 11.5px; color: var(--ink-3);
+    padding: 5px 4px; border-radius: 7px 7px 0 0;
+  }
+  .pm-tab.on { background: var(--surface); color: var(--ink); font-weight: 600; }
+  .pm-url {
+    display: flex; align-items: center; gap: 5px; margin: 8px 8px 6px;
+    border: 1px solid var(--line-strong); border-radius: 6px; background: var(--surface);
+    padding: 4px 7px; font-family: var(--mono); font-size: 10.5px; color: var(--ink-2);
+    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  }
+  .pm-url .dot { width: 6px; height: 6px; border-radius: 999px; background: var(--ok); flex: 0 0 auto; }
+  .pm-view {
+    flex: 1; margin: 0 8px 8px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--surface); display: flex; flex-direction: column; gap: 6px;
+    padding: 10px 9px; position: relative; overflow: hidden;
+  }
+  .pm-view .h { height: 9px; width: 55%; border-radius: 3px; background: color-mix(in srgb, var(--ink) 16%, transparent); }
+  .pm-view .b { height: 6px; border-radius: 3px; background: var(--surface-2); border: 1px solid var(--line); }
+  .pm-view .b.s { width: 70%; } .pm-view .b.m { width: 88%; }
+  .pm-view .btn {
+    margin-top: 4px; align-self: flex-start; font-size: 10.5px; padding: 3px 8px;
+    border-radius: 5px; background: var(--accent); color: #fff; font-weight: 600;
+  }
+  .pm-pick {
+    position: absolute; right: 8px; bottom: 8px;
+    border: 1.5px solid var(--accent); border-radius: 4px;
+    padding: 3px 6px; background: var(--accent-soft);
+    font-size: 9.5px; color: var(--accent); font-weight: 600;
+  }
+  .pm-actions { display: flex; gap: 4px; padding: 0 8px 8px; flex-wrap: wrap; }
+  .pm-act {
+    font-size: 10.5px; border: 1px solid var(--line-strong); border-radius: 999px;
+    padding: 2px 8px; color: var(--ink-2); background: var(--surface); white-space: nowrap;
+  }
+  .pm-cap {
+    grid-column: 1 / -1; border-top: 1px solid var(--line); background: var(--surface);
+    font-size: 11px; color: var(--ink-3); text-align: center; padding: 9px 0;
+  }
+
+  /* ===== 序列步骤 ===== */
+  .seq { margin: 14px 0 18px; padding: 0; list-style: none; counter-reset: s; }
+  .seq li {
+    position: relative; padding: 0 0 12px 30px; margin: 0;
+    font-size: 13px; color: var(--ink-2); border-left: 1px dashed var(--line-strong);
+    margin-left: 9px;
+  }
+  .seq li:last-child { border-left-color: transparent; padding-bottom: 0; }
+  .seq li::before {
+    counter-increment: s; content: counter(s);
+    position: absolute; left: -9px; top: 0;
+    width: 18px; height: 18px; border-radius: 999px;
+    background: var(--accent-soft); color: var(--accent);
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+    font-size: 10.5px; font-weight: 700; display: grid; place-items: center;
+    font-variant-numeric: tabular-nums;
+  }
+  .seq li b { color: var(--ink); font-weight: 600; }
+
+  /* ===== 徽章 ===== */
+  .stage {
+    display: inline-block; font-size: 11px; font-weight: 650;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line-strong);
+    white-space: nowrap;
+  }
+  .stage.p0 { background: var(--accent-soft); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 30%, transparent); }
+  .stage.p1 { background: var(--warn-soft); color: var(--warn); border-color: color-mix(in srgb, var(--warn) 30%, transparent); }
+  .stage.p2 { background: var(--surface-2); color: var(--ink-3); }
+  .stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin: 18px 0 22px; }
+  .pcard {
+    border: 1px solid var(--line); border-radius: var(--r); background: var(--surface);
+    padding: 14px 16px 12px; display: flex; flex-direction: column;
+  }
+  .pcard .est { font-size: 11.5px; color: var(--ink-3); margin: 8px 0 10px; }
+  .pcard ul.plain { margin: 0 0 10px; padding-left: 18px; font-size: 13px; }
+  .pcard ul.plain li { margin: 4px 0; }
+  .pcard .adds {
+    margin: auto 0 0; padding-top: 10px; border-top: 1px dashed var(--line);
+    font-size: 12px; color: var(--ink-2);
+  }
+  .ok-t { color: var(--ok); font-weight: 600; }
+  .warn-t { color: var(--warn); font-weight: 600; }
+  .bad-t2 { color: var(--bad); font-weight: 600; }
+
+  @media (max-width: 720px) {
+    .page { padding: 24px 14px 56px; }
+    h1 { font-size: 22px; }
+    .toc ol { grid-template-columns: 1fr; }
+    .flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .panel-mock { grid-template-columns: 1fr; }
+    .pm-side { border-left: none; border-top: 1px solid var(--line); }
+    table { min-width: 460px; }
+    h2.sec { font-size: 17px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+  }
+
+  @media print {
+    body { background: #fff; }
+    .page { max-width: none; padding: 0; }
+    .toc { display: none; }
+    section { break-inside: avoid-page; }
+    pre, .table-wrap, .panel-mock, .kpi { box-shadow: none; }
+    a { color: inherit; text-decoration: none; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="doc-head">
+    <div class="eyebrow"><span class="dot"></span>ZPortico · 技术方案</div>
+    <h1>内置浏览器面板（CDP over pipe）</h1>
+    <p class="lede">
+      让 Agent 和应用开发者共用同一个浏览器：右侧面板里看到真实页面、点一下元素就把
+      「哪个组件、哪一行源码」摆到对话里，Agent 的点击/输入/导航走现有工具与审批链路。
+      本文的性能数字都是在<strong>本机 Chrome 161</strong> 上量出来的（脚本可复跑，见 §13），
+      而不是凭经验估的；少数无法在此环境实测的值<strong>逐条标明是估计</strong>
+      （例如「重 SPA 的内存」），并且不参与任何结论推导。
+    </p>
+    <div class="meta">
+      <span class="chip accent">方案 v1</span>
+      <span class="chip">2026-12-26</span>
+      <span class="chip ok">CDP 可行性已验证</span>
+      <span class="chip">状态：待评审</span>
+      <span class="chip">传输层：<code>--remote-debugging-pipe</code></span>
+    </div>
+  </header>
+
+  <nav class="toc" aria-label="目录">
+    <h2>目录</h2>
+    <ol>
+      <li><a href="#s1"><span class="n">1</span>结论先说</a></li>
+      <li><a href="#s2"><span class="n">2</span>现状盘点（已核对代码）</a></li>
+      <li><a href="#s3"><span class="n">3</span>架构</a></li>
+      <li><a href="#s4"><span class="n">4</span>传输层：为什么是 pipe</a></li>
+      <li><a href="#s5"><span class="n">5</span>CDP 消息序列</a></li>
+      <li><a href="#s6"><span class="n">6</span>数据契约</a></li>
+      <li><a href="#s7"><span class="n">7</span>界面与交互</a></li>
+      <li><a href="#s8"><span class="n">8</span>实测数据</a></li>
+      <li><a href="#s9"><span class="n">9</span>安全与边界</a></li>
+      <li><a href="#s10"><span class="n">10</span>分阶段落地</a></li>
+      <li><a href="#s11"><span class="n">11</span>验收</a></li>
+      <li><a href="#s12"><span class="n">12</span>风险与取舍</a></li>
+      <li><a href="#s13"><span class="n">13</span>复现与附录</a></li>
+    </ol>
+  </nav>
+
+  <!-- ================= 1 ================= -->
+  <section id="s1">
+    <h2 class="sec"><span class="n">1</span>结论先说</h2>
+
+    <div class="callout warn">
+      <span class="mark">本版修订（2026-12-27，评审后）</span>
+      <div>
+        ① profile / 截图 / 下载目录从 <code>~/.ade</code> 改到 <code>data_dir</code> 下并配置化——
+        宿主原生部署的 systemd 是 <code>ProtectHome=read-only</code>，写 <code>~</code> 会直接起不来；
+        ② 补部署章节 §3.4：发行镜像装 Chromium + CJK 字体、二进制探测、三种部署形态的路径；
+        ③ 审批的适用范围写清（<code>auto</code>/<code>never</code> 下 <code>requires_approval</code> 不生效），
+        并把真正的边界改成 URL 白名单；
+        ④ §9.7「关窗后流不回来」按后来的复测改写（6/6 自愈，<code>activateTarget</code> 降为兜底）；
+        ⑤ 下载目录、空闲回收两处口径统一；⑥ 最坏带宽按 1.15–1.37 MB/s 修正；
+        ⑦ 补 <code>Overlay.enable</code>、<code>420 → 416</code> 等一致性修正。
+      </div>
+    </div>
+
+    <p>
+      方案成立，<strong>Python 侧不需要引入任何新运行时依赖</strong>（系统侧要一份 Chrome 与中英文字体，
+      部署形态相关的路径要可配，见 §3.4）。四句话：
+    </p>
+
+    <ol class="plain">
+      <li><strong>传输用 <code>--remote-debugging-pipe</code></strong>，不用 <code>--remote-debugging-port</code>。
+        实测监听端口零新增，<code>DevToolsActivePort</code> 文件不生成——CDP 攻击面根本不出进程。</li>
+      <li><strong>画面用 <code>Page.startScreencast</code>，但不是「视频流」</strong>。
+        它<strong>只在画面真的变了才推帧</strong>：静止页面 1.5 秒推 0–1 帧（≈0 带宽），
+        滚动 51.6 fps、带动画 59.6 fps；默认 <code>everyNthFrame=4</code> + <code>maxWidth=720</code>
+        把它节流到 14.9 fps。带宽完全取决于页面内容：几十 KB/s（大色块）到
+        <strong>1.4 MB/s</strong>（满屏中文正文滚动，960 宽），上线前再 ×1.37。
+        <strong>流开着就要 1.2–1.5 个核</strong>，
+        真正省 CPU 的手段是「按需开流」（§8.2），不是调 <code>everyNthFrame</code>。代价是「静止时一帧都不推」，
+        所以<strong>面板挂载时、用户每次操作后、每个 Agent 动作后都要补一张
+        <code>captureScreenshot</code></strong>（热调用 50–68 ms；页面刚加载完的
+        <strong>第一张是 82–201 ms</strong>）——<code>nth=4</code> 下单击有 75% 概率不推帧（§3.3 实测）。</li>
+      <li><strong>前端走 SSE（<code>text/event-stream</code>），命令走 POST</strong>。
+        仓库里没有 <code>websockets</code> / <code>wsproto</code>（<code>uv.lock</code> 里都没有），
+        FastAPI 的 WebSocket 路由实测直接 404 + <code>Unsupported upgrade request</code>；
+        而 SSE 已经有 <code>/api/v1/sessions/{id}/stream</code> 这套成熟实现可抄。</li>
+      <li><strong>Agent 的页面操作全部经 <code>tool_provider</code></strong>，写操作
+        <code>requires_approval=True</code>，复用现有审批卡片与「本会话放行」逻辑
+        （<strong>只在 manual / partition 模式生效</strong>；<code>auto</code>/<code>never</code> 下不问，
+        真正的边界是来源白名单，见 §6.4）；读操作（截图、拾取、取文本）免审批。</li>
+    </ol>
+
+    <div class="callout accent">
+      <span class="mark">一句话</span>
+      <div>
+        这不是「把 Playwright 塞进应用」，而是<strong>给已有工具/审批/面板体系加一个浏览器域</strong>：
+        进程归 <code>tools.browser</code> 插件管，帧归 SSE 管，动作归工具管，界面归右栏第三页签管。
+      </div>
+    </div>
+
+    <div class="kpis">
+      <div class="kpi"><div class="v">409<small>ms</small></div><div class="k">Chrome 冷启动到首个 CDP 响应（中位，n=10，负载&lt;1；负载 3.8–5.6 时 521–541 ms，四批同一量级）</div></div>
+      <div class="kpi"><div class="v">50<small>ms</small></div><div class="k">一张 960×600 截图（<strong>热调用</strong>；页面刚加载完的第一张 82–201 ms）</div></div>
+      <div class="kpi"><div class="v">0.8<small>ms</small></div><div class="k">坐标 → DOM 节点拾取（中位，n=64；常态 0.6–2.6 ms，
+        布局未稳时的<strong>首调</strong>会到 56 ms，见 §8.2）</div></div>
+      <div class="kpi"><div class="v">0</div><div class="k">CDP 模式新增的监听端口</div></div>
+    </div>
+  </section>
+
+  <!-- ================= 2 ================= -->
+  <section id="s2">
+    <h2 class="sec"><span class="n">2</span>现状盘点（已核对代码）</h2>
+
+    <p>先摆清楚「已经有什么」，方案才能只加不推倒。</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>事实</th><th>位置</th><th>对方案的影响</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>工具规格是纯数据类，含 <code>requires_approval</code> / <code>timeout_s</code> / <code>max_output_chars</code></td>
+            <td><code>src/portico/kernel/tooling.py:78,86</code></td>
+            <td>加浏览器工具只是多几条 <code>ToolSpec</code>，不动内核</td>
+          </tr>
+          <tr>
+            <td>任何插件都能注册 <code>tool_provider</code> 能力（按 priority 排序）</td>
+            <td><code>src/portico/kernel/tooling.py:25</code>（<code>TOOL_PROVIDER_CAPABILITY</code>）、
+              <code>src/portico/kernel/capabilities.py:29</code>（<code>provide()</code>）</td>
+            <td>新建 <code>tools.browser</code> 插件即可，不碰 <code>api.v1</code></td>
+          </tr>
+          <tr>
+            <td>审批是「要不要问人」，与访问控制「准不准用」分离；<code>auto</code> / <code>never</code> 直接放行</td>
+            <td><code>plugins/tool_runtime/portico_tool_runtime.py:577</code>（<code>_needs_approval</code>）、
+              <code>:588</code>（<code>mode in ("auto","never")</code>）、门控 636</td>
+            <td>浏览器写操作挂审批<strong>只在 manual / partition 下生效</strong>；
+              <span class="bad-t2">auto/never 等于全放行</span>，真正的边界是 URL 白名单（§6.4）</td>
+          </tr>
+          <tr>
+            <td>审批落库 + 会话级授权（<code>always</code> = 本会话同名工具不再问）</td>
+            <td><code>plugins/tool_runtime/portico_tool_runtime.py:227</code>（<code>ApprovalStore</code>）、
+              <code>src/portico/kernel/tooling.py:30</code>（<code>ApprovalDecision</code>）</td>
+            <td>「允许 agent 点这个按钮」实际是<strong>本会话同名工具</strong>不再问（不是单个按钮），见 §6.4</td>
+          </tr>
+          <tr>
+            <td>工具结果分两路：<code>output</code> 给模型，<code>meta</code> 只给界面并落 <code>messages.meta_json</code></td>
+            <td><code>src/portico/kernel/tooling.py:104</code>（<code>ToolOutcome</code>）</td>
+            <td>截图/元素信息走 <code>meta</code>，不污染上下文 token</td>
+          </tr>
+          <tr>
+            <td>前端已按 <code>meta.path</code> / <code>meta.present</code> 渲染文件卡片</td>
+            <td><code>web/src/features/chat/ToolCallCard.tsx:115-125</code></td>
+            <td>浏览器选中元素可以借同一条渲染路径弹「跳源码」</td>
+          </tr>
+          <tr>
+            <td>右栏是 296px 固定宽 + 两页签（文件 / Worktree），宽度可拖拽</td>
+            <td><code>web/src/features/chat/RightPanel.tsx:22,55-60</code>、<code>web/src/features/chat/ChatPage.tsx:1875</code>、<code>web/src/lib/layout.ts:6-8</code>（<code>PANEL_DEFAULT=296</code> / <code>PANEL_MIN=240</code> / <code>PANEL_MAX=560</code>）</td>
+            <td>加第三页签是最小改动；但 296px 看网页太窄，需按页签放宽</td>
+          </tr>
+          <tr>
+            <td>右栏开合状态在 <code>uiStore</code>，<code>?panel=worktree</code> 深链已存在</td>
+            <td><code>web/src/lib/uiStore.ts:45,55</code>、<code>web/src/features/chat/RightPanel.tsx:48</code></td>
+            <td>加 <code>?panel=browser</code> + <code>?url=</code>，可直接分享「我正在看的页面」</td>
+          </tr>
+          <tr>
+            <td>右侧面板仅桌面端渲染，手机走抽屉</td>
+            <td><code>web/src/features/chat/ChatPage.tsx:1875</code>（<code>!isMobile</code> 判定）、
+              <code>:1892</code>（手机抽屉分支）</td>
+            <td>手机端 P0 只做「截图 + 拾取回传」，不做实时画面</td>
+          </tr>
+          <tr>
+            <td>HTML 预览是 <code>srcDoc</code> + 沙箱 iframe，特意不给 <code>allow-same-origin</code></td>
+            <td><code>web/src/features/chat/HtmlPreview.tsx:16-18,103</code></td>
+            <td>现有 iframe 方案不能用于「真站点」（跨域、CSP、脚本交互都不行）——这正是要 CDP 的理由</td>
+          </tr>
+          <tr>
+            <td>会话流是 SSE over fetch，带 <code>after</code> 游标与断线重连</td>
+            <td><code>web/src/api/sessionStream.ts</code>、<code>sse.ts</code>、后端 <code>plugins/api_v1/portico_api_v1.py:4160</code></td>
+            <td>帧流照抄这套：单调 <code>seq</code> 游标 + <code>once=true</code> 补齐</td>
+          </tr>
+          <tr>
+            <td>插件端点通过 <code>ctx.runtime.mount_endpoint(plugin_id, PREFIX, router)</code> 挂载</td>
+            <td><code>src/portico/kernel/kernel.py:402</code>、<code>plugins/api_v1/portico_api_v1.py:2372</code></td>
+            <td><code>tools.browser</code> 可以自己挂 <code>/api/v1/browser/*</code>，不必挤进 api.v1</td>
+          </tr>
+          <tr>
+            <td>插件清单含 <code>permissions</code> 白名单，<code>process:spawn</code> 是合法项</td>
+            <td><code>src/portico/kernel/plugins.py:40</code>、<code>plugins/tools_jobs/plugin.toml</code></td>
+            <td>启浏览器显式声明 <code>process:spawn</code>，装的时候就能看出「这个插件会起进程」</td>
+          </tr>
+          <tr>
+            <td>E2E 用系统 Chromium（<code>PLAYWRIGHT_CHROMIUM</code> 可覆盖），端口 <code>8798</code> 可覆盖</td>
+            <td><code>web/playwright.config.ts:8,15-19,34-37</code></td>
+            <td>浏览器面板的 E2E 用同一份 Chrome，不必再下一份</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout">
+      <span class="mark">关键</span>
+      <div>
+        仓库<strong>没有</strong> <code>websockets</code> / <code>wsproto</code> 依赖。我实测起了一个 FastAPI
+        <code>@app.websocket</code> 路由（<code>.scratch/cdp/wstest.py</code>，输出留在
+        <code>.scratch/cdp/ws.log</code>），升级请求被 uvicorn 拒绝：
+        <code>WARNING: Unsupported upgrade request. / No supported WebSocket library detected</code>，
+        客户端拿到的是 <code>HTTP/1.1 404 Not Found</code>。
+        <strong>所以「前端 ↔ 后端实时帧」这一层不能选 WebSocket</strong>，除非新增依赖——而本方案不需要。
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 3 ================= -->
+  <section id="s3">
+    <h2 class="sec"><span class="n">3</span>架构</h2>
+
+    <h3>3.1 四个部件</h3>
+
+    <div class="flow">
+      <div class="node hl">
+        <div class="t">tools.browser（插件）</div>
+        <div class="d">管 Chrome 子进程 + CDP 会话；把动作包成 <code>ToolSpec</code>；挂 <code>/api/v1/browser/*</code></div>
+      </div>
+      <div class="node">
+        <div class="t">TabRegistry</div>
+        <div class="d">每个会话一棵「标签页树」：<code>session_id → tab_id → targetId/sessionId/worldId</code></div>
+      </div>
+      <div class="node">
+        <div class="t">FrameHub</div>
+        <div class="d">订阅 <code>Page.screencastFrame</code> + 立即 ack；每 tab 一个 <code>asyncio.Event</code>，
+          SSE 端点挂上去等新帧；挂载/动作后补一张 <code>captureScreenshot</code></div>
+      </div>
+      <div class="node">
+        <div class="t">右栏「浏览器」页签</div>
+        <div class="d">收 SSE 帧、发 POST 动作、拾取时把 <code>data-source</code> 塞回输入框</div>
+      </div>
+    </div>
+    <p class="flow-note">箭头方向：工具调用与面板动作都进同一个 <code>BrowserSession</code>，串行执行（CDP pipe 不是线程安全的，必须一把锁）。</p>
+
+    <h3>3.2 一个会话一个 Chrome，一个 Chrome 多个 tab</h3>
+
+    <p>
+      不要「一个 tab 一个 Chrome」：冷启动中位 409 ms（负载 ≈0.5；负载 5 时 521–541 ms）、单 tab 常驻 PSS 349–363 MB / 10 进程
+      （空白页；换成这份文档自身（<strong>当时约 2.2 万汉字 / 6.3 万字符 / 5.1 万像素高</strong>，
+      由 <code>doc_mass.py</code> 与 <code>verify_doc.py</code> 量；本版已长到
+      <strong>2.4 万汉字 / 6.9 万字符</strong>，内存未重测）就是
+      <strong>409–411 MB / 10 进程</strong>，见 §8.1），
+      每开一个页面就多一份，代价太高。实测一个 Chrome 里开多个 target 完全可以，
+      <code>Target.createTarget</code> + attach 中位 95–215 ms（同一段代码五处测出五个数，
+      见 §8.1；热 tab 上稳定在 94–119 ms），关掉其中一个另一个照常工作：
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>操作</th><th>实测结果（干净配置）</th></tr></thead>
+        <tbody>
+          <tr><td><code>Target.createTarget</code> + <code>attachToTarget</code></td>
+            <td>中位 95–215 ms（五处测量，见 §8.1）；浏览器热了之后 94–119 ms。
+              <strong>不含</strong> 6 个 <code>*.enable</code>（另计 100–250 ms，§8.1）</td></tr>
+          <tr><td>再开一个 tab（同源/异源都一样）</td>
+            <td class="warn-t">轻页面 +13–21 MB / +1 renderer 进程
+              <br><small>同源 <code>http://127.0.0.1</code> 三页两批：<strong>358 / 374 / 395 MB</strong>（<code>measure_tabs_mem.py</code>）与361 / 376 / 397 MB（<code>review9.py</code>），进程 10 → 11 → 12；
+                换成 <code>file://</code> 三页同一个文档量出来几乎相同——
+                <strong>每个 tab 一个 renderer 是默认行为，不是「异源才有」</strong>。
+                同样的位置换成这份长文档，则是 <strong>409 / 460 / 511 MB</strong>（每页 +51 MB，页数越多越线性）</small>
+              <br><small class="bad-t2">上一版这里还有一行「同源 tab 共用 renderer、增量在噪声量级」——<strong>错的，而且与上一行自相矛盾</strong>，已删除。共享 renderer 的是<em>同站点 iframe</em>，<strong>tab 永远各占一个</strong></small></td></tr>
+          <tr><td>跨站 iframe（OOPIF）</td><td class="warn-t">+10 MB / +1 renderer 进程，
+            在 <code>Target.getTargets</code> 里多出一条 <code>type: "iframe"</code></td></tr>
+          <tr><td><code>Target.closeTarget</code> 其中一个</td><td class="ok-t">另一个照常截图</td></tr>
+          <tr><td>父进程的监听 socket 是否被子进程继承</td><td class="ok-t">否（inode 未出现在 <code>/proc/&lt;pid&gt;/fd</code>）</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      <strong>空闲 10 分钟 → 停 Chrome，profile 保留</strong>（下次打开秒起、站点登录态还在）；
+      <strong>会话删除 → 杀进程并 <code>rm -rf</code> profile</strong>。profile 根目录<strong>不在 <code>~</code> 下</strong>：
+      宿主原生部署的 systemd 是 <code>ProtectHome=read-only</code>、可写只有
+      <code>/opt/zportico/{data,config,artifacts}</code> 与 <code>/workspaces</code>，
+      写到 <code>~/.ade</code> 会直接起不来。默认落 <code>&lt;data_dir&gt;/browser/&lt;session_id&gt;/</code>，
+      二进制、白名单、并发等配置见 §3.4。
+    </p>
+
+    <div class="callout bad">
+      <span class="mark">并发上限由 CPU 决定，不由内存决定</span>
+      <div>
+        这一条在复审时被纠正过。上一版按「~400 MB / 会话」推出「并发 3 个」，
+        但那份测量里 CPU 是错的（§8.2）：推流的真实成本是
+        <strong><code>nth=4/960</code> 在滚动中的密集正文页 1.4–1.5 个核</strong>，
+        <code>720</code> 宽 1.2–1.3 个核。三个会话同时推流最坏要 4.5 个核，
+        而 Portico 自己还有 SSE 线程与工具线程池要跑。
+        <br>
+        所以：<code>MAX_CHROMES=2</code>，并且<strong>全局同一时刻只允许一个 tab 推流</strong>
+        （其余 tab 只在被切到前台时才开流）。这条限制的真正理由是 CPU，
+        不是带宽——带宽在 <code>720</code> 下也只有 162 KB/s，反而不是瓶颈。
+      </div>
+    </div>
+
+    <h3>3.3 帧从哪来：用 screencast，但当成「变化推送」用</h3>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>方式</th><th>实测</th><th>结论</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><code>Page.startScreencast</code></td>
+            <td>静态页 1.5 s 推 <strong>0–1 帧</strong>；滚动（<code>nth=1</code>）<strong>51.6 fps</strong>、
+              <code>nth=4</code> <strong>14.7 fps</strong>（密集正文页）；带动画 <strong>59.6 fps</strong></td>
+            <td class="ok-t">默认方案。<strong>「静止不推帧」是特性</strong>：<strong>0 帧 / 0 KB/s</strong>、
+              稳态 CPU ≈ 0。短窗口（2 s）会读到 2–11%，那是<strong>窗口太短的假象</strong>——
+              10 s 窗口下<strong>中位 0.4%</strong>（读数 0.1–3.7%）；页面加载满 30 s 后
+              中位 <strong>0.15%</strong>、60 s 后 0.00%（见 §8.1「空闲 CPU」那行）。
+              但「在动」的时候它是 1.2–1.5 个核（§8.2），别当它是免费的</td>
+          </tr>
+          <tr>
+            <td><code>Page.captureScreenshot</code> 轮询</td>
+            <td>连抓不 sleep 的上限 <strong>19.8–20.2 fps</strong>（≈50 ms/张，八批）；
+              10 fps 轮询<strong>静态页</strong> → 整棵进程树（12 个进程）CPU
+              <strong>37–40%</strong>，净增 35–38%，带宽 <strong>332 KB/s</strong>；
+              同期 screencast 空转 <strong>0–11%</strong>、0 帧 / 0 KB/s
+              <br><small><code>measure_poll.py</code>，负载 0.8–2.9，共 21 批。<strong>2026-12-26 这批 7 次几乎逐位相同</strong>：37/38/39/38/37/40/38%、332 KB/s、空转 0–1%（同期基线 2.1–2.7%）——带宽在这个页面上是个常数（同一张纸同一质量），CPU 那一格才随负载在 30% 与 44% 之间走。
+                <br><span class="bad-t2">自查抓到：上一版写「<strong>960×600</strong>、285 KB/s」，
+                但那个脚本<strong>从来没设过视口</strong></span>——headless 的窗口就是启动参数里的
+                900×457，截出来也是 900×457。补一句
+                <code>Emulation.setDeviceMetricsOverride(960×600)</code> 之后，
+                同一份内容变成 <strong>332 KB/s</strong>（+16%），CPU 37–40%（+3 点）。
+                像素多了 40%、字节只多 16%，因为 JPEG 不吃纯像素数。
+                <span class="bad-t2">所以「285」这个数本身也偏小 16%，它标错了量的是什么</span>
+                <br>更早那次「244 → 285 是页面变长」的误判一并作废：
+                截图只拍视口，页面 3.8 万 px 还是现在的 5.1 万 px 都不影响它
+                （同一视口下七次读数一位没变）；影响带宽的是<strong>视口尺寸</strong>
+                与<strong>那一屏的内容</strong>，不是文档总长。
+                <strong>本文所有截图类数字现在都钉在 960×600 上</strong>，
+                13.2 的跑法会把视口打出来。</small>
+              <br><small class="warn-t">「整棵树 CPU」是 3 s 采样窗口口径，
+                含背景任务尖峰，所以绝对值偏高；它对<em>两组之差</em>（38% vs 1%）仍然有效，
+                要绝对值请用 §8.1 的 10 s 窗口</small>
+              <br><small class="bad-t2">早期版本报的 39% / 287 KB/s 出自只扫一层子进程的脚本
+                ——CPU 碰巧对得上（因为截图是主进程在干活），带宽跟着口径一起飘</small></td>
+            <td class="warn-t">只在「补一张」时用（热调用 50–68 ms；页面刚加载完的第一张
+              82–201 ms），不做轮询</td>
+          </tr>
+          <tr>
+            <td>前端 <code>&lt;iframe&gt;</code> 直连站点</td>
+            <td>跨域 + <code>X-Frame-Options</code> + CSP 基本挡死；且和 Agent 看的不是同一个页面</td>
+            <td class="bad-t2">不可行（现有 <code>srcDoc</code> 预览同理）</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h4>早期误判，值得记一笔</h4>
+    <p>
+      第一版测量得出「headless 下 screencast 不可靠，2 秒只推 1 帧」，于是差点选成轮询截图。
+      复查发现：那 1 帧正是<strong>页面加载完成时的首帧</strong>，之后页面静止不动，Chrome
+      就一帧都不推了——<strong>这不是 bug，是 <code>Page.screencastFrame</code> 的语义</strong>。
+      换成会动的页面立刻变成 59 级 fps。
+    </p>
+    <p>
+      同一个坑踩了第二次：把滚动放进测量循环里（<code>抓帧 → scrollBy → 抓帧</code>），
+      量到 3.6 fps 就以为「滚动时流很慢」。实际是<strong>测量循环自己只有那么快</strong>。
+      改成让页面自己滚（<code>setInterval</code>）、测量侧只收帧，同一配置立刻是 14.6 fps。
+    </p>
+    <div class="callout bad">
+      <span class="mark">教训</span>
+      <div>
+        用「静态页面」测一个「变化驱动」的接口，必然得出「它不工作」的结论；
+        用「慢循环」去催一个「快接口」，必然得出「它很慢」的结论。
+        凡是量频率，<strong>被测量对象要自己动，测量侧不要成为瓶颈</strong>。
+      </div>
+    </div>
+
+    <h4>参数选择（滚动中的密集正文页，整棵进程树口径）</h4>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th><code>everyNthFrame</code></th><th><code>maxWidth</code></th><th>帧率</th><th>带宽</th><th>Chrome CPU</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>1</td><td>960</td><td>51.6 fps</td><td class="bad-t2">964 KB/s</td><td class="bad-t2">250%</td></tr>
+          <tr><td>2</td><td>960</td><td>28.8 fps</td><td>540 KB/s</td><td class="bad-t2">189%</td></tr>
+          <tr><td><strong>4</strong></td><td><strong>720</strong></td><td class="ok-t">14.9 fps</td><td class="ok-t">162 KB/s</td><td class="ok-t">118%</td></tr>
+          <tr><td>4</td><td>960</td><td>14.7 fps</td><td>276 KB/s</td><td class="warn-t">142%</td></tr>
+          <tr><td>8</td><td>960</td><td>7.2 fps</td><td>134 KB/s</td><td>121%</td></tr>
+          <tr><td>4</td><td>480</td><td>15.0 fps</td><td>84 KB/s</td><td class="ok-t">97%</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>
+      取 <code>everyNthFrame=4</code> + <code>maxWidth=720</code>：14–15 fps 够看清「Agent 在点什么」，
+      但 <strong>CPU 不是「不到一个核」，是 1.2 个核</strong>（960 宽是 1.4）——这一条我上一版算错了（只统计了直接子进程，
+      漏掉 zygote 下的 renderer），详见 §8.2「CPU 表全错了」。
+      面板越窄就传更小的 <code>maxWidth</code>，由前端在 resize 停手后重开一次流
+      （<code>stopScreencast</code> → <code>startScreencast</code>：命令本身中位 <strong>0.9 ms</strong>，
+      但重开后第一帧要等中位 <strong>101–112 ms</strong>——所以只在前端 resize 结束（debounce 300 ms）后才做，
+      不要跟着鼠标拖动走）。
+    </p>
+    <p class="flow-note">
+      为什么不干脆用 <code>nth=1</code>（单击也必出帧）？因为 <strong>2.5 个核</strong> / 964 KB/s 起——
+      那是给「看视频」用的档位。正确做法是<strong>两者并存</strong>：流走 <code>nth=4</code> 负责连续场景，
+      单次交互的确定性反馈走一条显式 <code>captureScreenshot</code>。
+    </p>
+
+    <div class="callout bad">
+      <span class="mark">但 <code>everyNthFrame=4</code> 会吃掉「单击」的反馈</span>
+      <div>
+        这是复审里最要命的一条，差点让方案带着一个可用性缺陷出厂：
+        <strong><code>everyNthFrame</code> 数的是合成帧，而一次单击只产生一两帧，
+        大概率被整除掉。</strong>
+        固定跑「单击按钮改背景」，只等 screencast 的帧（<code>.scratch/cdp/measure16.py</code>）：
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table class="mini">
+        <thead><tr><th><code>everyNthFrame</code></th><th>20 次单击出帧</th><th>有帧时延迟</th></tr></thead>
+        <tbody>
+          <tr><td>1</td><td class="ok-t">20 / 20</td><td>p50 49–52 ms，最大 58–63 ms（两遍）</td></tr>
+          <tr><td>4</td><td class="bad-t2">5 / 20（75% 落空）</td><td>p50 46–49 ms（只统计出帧的那些）</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      不是「偶尔丢一帧」这种模糊说法——把 20 次单击编号打出来，出帧的是
+      <strong>第 3、7、11、15、19 次，间隔恒为 4</strong>（另一轮 24 次里出 6 帧，第 23 次也出了；
+      两轮口径不同，表里取 20 次那组）。
+      这就是 <code>everyNthFrame</code> 的字面行为：每次单击产生 1 张新合成帧，
+      计数器每数到第 4 张才放一张过去。滚动和动画能出 14 fps，
+      是因为帧源源不断、总有落在第 4 张上的；单次点击没有这个运气。
+    </p>
+
+<p><strong>结论：交互后的那一帧不能指望流，必须显式补。</strong>
+      用户每次点击 / 输入 / 按键，以及每个 Agent 工具调用之后，都补一张
+      <code>captureScreenshot</code>（热调用 50–68 ms）。这不是「保险」，是功能正确性的一部分——
+      验收里专门有一条盯着它（§11.2 第 5 条）。</p>
+
+    <h4>静止时的两个补帧点</h4>
+    <ul class="plain">
+      <li><strong>挂载 / 重连</strong>：先 <code>captureScreenshot</code> 给一张底图，再开流。
+        否则用户会盯着空白 canvas 等下一次 DOM 变化（可能永远不来）。</li>
+      <li><strong>每次 Agent 动作之后 / 用户每次操作之后</strong>：
+        <code>everyNthFrame=4</code> 下这一步<strong>不是可选</strong>——实测 20 次单击有 15 次
+        screencast 根本没推帧（见上方 callout）。补一张 <code>captureScreenshot</code>（热调用 50–68 ms）
+        才能保证「点了就有反馈」。</li>
+    </ul>
+
+    <div class="callout">
+      <span class="mark">背景标签页</span>
+      <div>
+        screencast 只对<strong>前台 tab</strong>推帧。实测两路都开着时，A 在前台 15.0 fps、B 在后台 3.0 fps；
+        切到 B 后变成 B 18.5 fps / A 6.0 fps。
+        后台那一路的「残量」取决于动画类型：CSS 动画还能挤出 3 fps，
+        <code>requestAnimationFrame</code> 驱动的动画被节流到 <strong>0.5–0.7 fps</strong>（几乎等于停）。
+        所以「多标签页」的正确行为是：
+        <strong>切到哪个标签，就 <code>Target.activateTarget</code> 哪个</strong>，其余标签只在切换瞬间补一张定格图。
+      </div>
+    </div>
+    <h3>3.4 部署与配置（本版新增）</h3>
+
+    <p class="lead">
+      这一节是评审后补的：原方案把 profile / 截图 / 下载都放在 <code>~/.ade/browser/</code>，
+      而且默认「机器上有 Chrome」。两条都不成立——线上宿主原生部署的 systemd 是
+      <code>ProtectHome=read-only</code>（可写只有 <code>/opt/zportico/{data,config,artifacts}</code>
+      与 <code>/workspaces</code>），发行镜像里也没有 Chromium。所以路径、二进制、并发都要可配，
+      并且起不来时要给出可执行的诊断，而不是一个 <code>FileNotFoundError</code>。
+    </p>
+
+    <div class="table-wrap">
+      <table class="mini">
+        <thead><tr><th>配置项</th><th>默认</th><th>说明</th></tr></thead>
+        <tbody>
+          <tr><td><code>browser.binary</code></td><td><code>""</code></td>
+            <td>空 = 自动探测：<code>PLAYWRIGHT_CHROMIUM</code> → 便携 Chrome（<code>/workspaces/toolchain/browsers/chrome</code>）
+              → <code>/usr/bin/chromium</code> / <code>/usr/bin/google-chrome</code>。都找不到就禁用插件（见下）</td></tr>
+          <tr><td><code>browser.profile_root</code></td><td><code>&lt;data_dir&gt;/browser</code></td>
+            <td>每个会话一个子目录 <code>&lt;sid&gt;/</code>；<strong>不要</strong>写 <code>~</code>（systemd 只读）</td></tr>
+          <tr><td><code>browser.allowed_origins</code></td><td><code>["localhost","127.0.0.1"]</code></td>
+            <td>面板允许打开的源；加站要用户显式确认（§6.1、§6.4）</td></tr>
+          <tr><td><code>browser.max_chromes</code></td><td><code>2</code></td><td>单进程并发上限；超限先回收最久未用的，再 429</td></tr>
+          <tr><td><code>browser.idle_kill_s</code></td><td><code>600</code></td><td>停进程、<strong>保留 profile</strong>；会话删除才删目录</td></tr>
+          <tr><td><code>browser.on_demand_stream</code></td><td><code>true</code></td><td>只在交互期间开流（§8.2）</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="table-wrap">
+      <table class="mini">
+        <thead><tr><th>部署形态</th><th>二进制</th><th>profile / 截图</th><th>额外要求</th></tr></thead>
+        <tbody>
+          <tr><td>本地开发（macOS）</td><td>系统 Chrome 或 <code>PLAYWRIGHT_CHROMIUM</code></td>
+            <td><code>&lt;data_dir&gt;/browser</code></td><td>无</td></tr>
+          <tr><td>宿主原生（线上）</td><td><code>/workspaces/toolchain/browsers/chrome</code> 或系统 chromium</td>
+            <td><code>/opt/zportico/data/browser</code>（已在 <code>ReadWritePaths</code> 里）</td>
+            <td>systemd 单元不用改；<strong>不要</strong>落 <code>~</code></td></tr>
+          <tr><td>Docker</td><td>镜像内 <code>chromium</code></td>
+            <td><code>/data/browser</code>（<code>./data</code> 卷）</td>
+            <td><strong>发行镜像要装 Chromium + <code>fonts-noto-cjk</code></strong>；compose 已有
+              <code>seccomp/apparmor=unconfined</code> 与 <code>SYS_ADMIN</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout bad">
+      <span class="mark">镜像与字体是硬依赖</span>
+      <div>
+        现在 <code>Dockerfile</code> 只在 <code>dev</code> 阶段装了 <code>chromium</code> 与
+        <code>fonts-liberation</code>（<code>Dockerfile:87</code>），<code>release</code> 继承的
+        <code>runtime</code> 里没有——Docker 部署下这个功能开箱即死；缺 CJK 字体时，
+        中文站点截图会整屏方块，比报错更难发现。
+        <br>做法：在 <code>runtime</code> 阶段装 <code>chromium fonts-noto-cjk</code>（约 +300 MB），
+        或用构建参数 <code>WITH_BROWSER=1</code> 让 release 默认带、精简镜像显式关；
+        启动时用 <code>fc-list :lang=zh</code> 探一次，没有 CJK 字体就打 WARNING。
+      </div>
+    </div>
+
+    <p>
+      <strong>起不来时的行为</strong>：启动探测失败 → 插件不注册 <code>browser_*</code> 工具、
+      <code>/api/v1/browser/*</code> 统一返回 <code>503 browser_unavailable</code>（带探测过的候选路径），
+      面板空态给出安装指引；<strong>不要</strong>在第一次调用时才抛 <code>FileNotFoundError</code>。
+      这与 §7.5 的错误态是同一套文案。
+    </p>
+
+  </section>
+
+  <!-- ================= 4 ================= -->
+  <section id="s4">
+    <h2 class="sec"><span class="n">4</span>传输层：为什么是 pipe</h2>
+
+    <h3>4.1 两种 CDP 接法的实测对比</h3>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th></th><th><code>--remote-debugging-port=0</code></th><th><code>--remote-debugging-pipe</code></th></tr></thead>
+        <tbody>
+          <tr><td>新增监听端口</td><td class="bad-t2">是（随机高位口）</td><td class="ok-t">零</td></tr>
+          <tr><td>落盘 <code>DevToolsActivePort</code></td><td>是</td><td class="ok-t">否</td></tr>
+          <tr><td>同机其他进程能否连上</td><td>能（无鉴权）</td><td class="ok-t">不能</td></tr>
+          <tr><td>传输格式</td><td>WebSocket</td><td>NUL 分隔 JSON，fd 3 读 / fd 4 写</td></tr>
+          <tr><td>实现复杂度</td><td>要 WebSocket 客户端</td><td>要 <code>os.pipe</code> + <code>select</code> + 分帧</td></tr>
+          <tr><td>实测功能覆盖</td><td>全</td><td class="ok-t">全（导航/截图/拾取/输入/下载/网络事件都对）</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      pipe 的额外好处：不需要端口、不需要 token、不受宿主防火墙影响，
+      容器里也不会有「随机端口忘了关」的问题。代价是必须自己写 CDP 客户端：
+      <code>Pipe</code> 类 <strong>127 行</strong>（分帧 + 请求路由 + 事件等待；去掉注释与空行后 109 行）
+      + 启动器 <code>launch()</code> <strong>53 行</strong>（含 <code>posix_spawn</code>），
+      而这段代码已经写好并跑通了（见 §13 的 <code>poc.py</code>）。
+      整个方案用到 <strong>48 个 CDP 命令 + 15 个事件</strong>——这是 <code>count_cdp.py</code>
+      机械数出来的（正文里抓 <code>Module.method</code> 记号，再按事件名单剔除），不是手数。
+      <code>poc.py</code> 里出现 <strong>23 个命令</strong>，其中 <strong>21 个</strong>在正文里，
+      另外 2 个是 poc 自己的实现细节（Overlay 的 setInspectMode、
+      Runtime 里释放远端对象的那一个），
+      所以<strong>命令并集是 50 个</strong>。那 2 个私有命令的名字<strong>故意不写成 <code>Module.method</code> 的完整记号</strong>——正文里每多写一个这种记号，<code>count_cdp.py</code> 就把它当成「方案用到的命令」，正文那个数就 +1。<strong>计数器和被计数的文本在同一个文件里时，描述本身会改变被描述的对象</strong>：写这份文档时真发生过——补上 §9.7/§9.8 时正文多出 <code>DOM.setFileInputFiles</code>、<code>Target.setDiscoverTargets</code>、<code>Fetch.continueWithAuth</code> 等记号，正文命令数从 <strong>36</strong> 一路走到 <strong>48</strong>（本版把 Overlay.enable 补进 §5.2，又 +1），事件从 11 到 15；每次都要回头把正文里那几个声明改掉再跑一遍。具体名字由脚本打印。
+      正文那 48 个里只有 1 个<strong>没有任何脚本跑过</strong>：
+      <strong><code>Page.addScriptToEvaluateOnNewDocument</code></strong>——它只出现在 §5.8
+      的「可能超 4 KB 的消息」举例里，不属于主链路（拾取用的是
+      <code>DOM.getNodeForLocation</code>，不需要注入脚本）。其余 46 个各自落在哪个脚本，
+      <code>count_cdp.py</code> 会直接打印出来。
+      <br><small class="bad-t2">上一版写「34 个命令、poc 覆盖 25 个、剩 9 个」——
+      <strong>三个数都不准</strong>（手数的）。现在换成脚本数，并把 poc 多出来的 3 个算进并集。
+      <br>另外 <code>count_cdp.py</code> 会把上面这四个数（48 / 15 / 50 / 21）
+      <strong>跟正文自己写的数字对一遍</strong>，四个 ✓ 才算过；补完这段又跑了一次，
+      四个都 ✓——这也是「数字必须由脚本产出」这条规矩唯一能自动执行的地方。</small>
+    </p>
+
+    <h3>4.2 起进程：用 <code>posix_spawn</code>，不要在父进程 <code>dup2</code></h3>
+
+    <p>
+      Chrome 硬性要求 DevTools pipe 在子进程里占 <strong>fd 3（读）</strong> 与 <strong>fd 4（写）</strong>。
+      最早的实现是父进程 <code>os.dup2(tmp, 3)</code> 再 <code>pass_fds=(3,4)</code>。结果：
+      所有本地 HTTP 页面都渲染成
+      <code>This site can't be reached / net::ERR_CONNECTION_REFUSED</code>，
+      而同一个 URL 用 <code>--dump-dom</code> 跑却完全正常。
+    </p>
+
+    <div class="callout bad">
+      <span class="mark">根因</span>
+      <div>
+        <code>os.dup2(tmp, 3)</code> 改的是<strong>父进程（Portico 自己）</strong>的 fd 表。
+        Python 刚绑好的监听 socket 恰好就是 fd 3，被直接覆盖——服务端其实已经不监听了，
+        所以 Chrome 的「连接被拒绝」是<strong>真话</strong>，不是网络策略问题。
+        我在同一个进程里复现了（<code>.scratch/cdp/repro_fd3.py</code>）：
+        起一个监听 socket（<code>fileno()</code> 实测就是 <strong>3</strong>）→
+        <code>urlopen</code> 拿 <code>200</code> → 父进程 <code>os.dup2(devnull, 3)</code> →
+        <code>srv.socket.getsockname()</code> 报
+        <code>OSError: [Errno 88] Socket operation on non-socket</code>，
+        再 <code>urlopen</code> 变成 <code>Connection reset by peer</code>。
+        注意是 <strong>Errno 88（ENOTSOCK）而不是 9（EBADF）</strong>——
+        fd 3 依然「有效」，只是已经指向别的东西了，这也正是它难以察觉的原因。
+      </div>
+    </div>
+
+    <p>正确写法（子进程内 dup，父进程 fd 表零改动）：</p>
+
+<pre><code><span class="cmt"># 三条管道：我们写→chrome 读(in)、chrome 写→我们读(out)、/dev/null 占 0/1/2</span>
+in_r, in_w = os.pipe()
+out_r, out_w = os.pipe()
+cmd_w, evt_r = os.dup(in_w), os.dup(out_r)   <span class="cmt"># 父进程自己留一份</span>
+devnull = os.open(<span class="str">"/dev/null"</span>, os.O_RDWR)
+
+actions = [
+    (os.POSIX_SPAWN_DUP2, in_r, 3),      <span class="cmt"># chrome 读 CDP</span>
+    (os.POSIX_SPAWN_DUP2, out_w, 4),     <span class="cmt"># chrome 写 CDP</span>
+    (os.POSIX_SPAWN_DUP2, devnull, 0),
+    (os.POSIX_SPAWN_DUP2, devnull, 1),
+    (os.POSIX_SPAWN_DUP2, devnull, 2),
+]
+pid = os.posix_spawn(CHROME, args, os.environ, file_actions=actions)
+<span class="cmt"># 关键：以下 3/4 只存在于子进程；父进程 fd 表一个字节都没动</span>
+for fd <span class="kw">in</span> (in_r, in_w, out_r, out_w, devnull):
+    os.close(fd)</code></pre>
+
+    <p class="flow-note">
+      顺带一个副作用：<code>--remote-debugging-pipe</code> 下 Chrome <strong>不写
+      <code>DevToolsActivePort</code> 文件</strong>（实测在用户数据目录整棵子树里搜不到这个名字，
+      连 <code>SingletonLock</code> 也没有）。所以「等端口文件出现再连」那套启动流程在这里完全用不上——
+      好处是没人能在别处读到这个文件来劫持调试通道，坏处是你只能自己管 pipe 的生死
+      （子进程一崩，<code>read()</code> 立刻返回 EOF，见 <code>Pipe._read_once</code>）。
+    </p>
+
+    <p>验证结果（<code>.scratch/cdp/smoke.py</code>）：</p>
+
+<pre><code>1. 本机 HTTP 加载 : http://127.0.0.1:41341/index.html
+   title=<span class="str">'local app'</span> h1=<span class="str">'本地应用'</span>
+   开 tab→可用 1053 ms（其中 navigate 调用 61 ms，调用返回→readyState 140 ms）, loadingFailed=无
+2. 截图           : 18.6 KB → smoke-shot.jpg
+3. 拾取           : (640,54) → &lt;h1&gt; backendNodeId=3
+4. 元素→源码映射  : data-source = <span class="str">'web/src/pages/Home.tsx:12'</span>
+5. 新建隔离世界   : 2.9 ms（每 tab 复用，不必每帧建）</code></pre>
+    <p class="flow-note">
+      端口与毫秒数每次跑都不同（开 tab→可用 1053–1647 ms、建世界 2.1–8.6 ms），
+      其余字段是脚本里的硬断言：拿不到 <code>data-source</code> 直接非 0 退出。
+      <br><strong>注意 <code>web/src/pages/Home.tsx:12</code> 是 <code>smoke.py</code>
+      自己写进测试页的伪造串，不是仓库里的真实路径</strong>（仓库没有
+      <code>web/src/pages/</code> 这个目录，页面在 <code>web/src/features/*/</code> 下）。
+      它在这里只用来演示「<code>data-source</code> 原样透传」这条链路。
+      注意「开 tab→可用」比「导航→readyState」大得多——多出来的是
+      <code>createTarget</code>（约 100–215 ms）+ <code>attach</code>（44–140 ms）
+      + 6 个 <code>*.enable</code>（86–244 ms），§8.1 有逐段实测。
+      <br>
+      <strong>这一行本身修过两次，两次都不是「Chrome 慢」</strong>：
+      最初报 <code>导航→readyState 293–314 ms</code>，而 <code>measure_nav.py</code>
+      在同一台机器上只有 47 ms。查下来①轮询循环里用
+      <code>wait_event(timeout=0.05)</code> 收事件，每次最多先阻塞 50 ms；
+      ②时间戳是在 <code>print</code> 的 f-string 里取的，把之后取 <code>title</code> /
+      <code>h1</code> 的两次 <code>evaluate</code> 也算进了导航。两处修完是
+      <strong>140–206 ms</strong>（修前 289–314 ms）。
+      <br>
+      剩下的 ~200 ms 才是真实现象，而且<strong>不是导航慢</strong>：
+      <code>measure_nav5.py</code> 显示冷浏览器新 tab 上<strong>第一条
+      <code>Runtime.evaluate</code> 就要 47–113 ms</strong>（两遍中位 64 / 69），
+      因为 renderer 进程还在起；浏览器热起来之后同一步只要 47–64 ms。
+      <code>measure_first.py</code> 独立复现了这一点：冷启动链路里
+      「navigate 返回 → readyState」中位 <strong>155–162 ms</strong>（n=5）。
+      <br>
+      <strong>这一节踩过一个真实的坑</strong>：页面原来是写在一个预先存在的
+      <code>.scratch/cdp/site/</code> 目录里，目录一没，脚本照样「成功」返回——
+      只是加载的是 404 页（<code>title='Error response'</code>、<code>data-source=None</code>）。
+      改成脚本运行时把页面写进临时目录，并用 <code>data-source</code> 做非 0 退出的硬断言。
+      <strong>冒烟脚本不校验内容，就只是在校验「HTTP 通了」。</strong>
+    </p>
+
+    <h4><code>Popen</code> 到底行不行？——行，但要用 <code>preexec_fn</code>，而它不安全</h4>
+    <p>
+      这一节我改过两版，两版都错，所以把三版的说法和实测一起列出来，方便审核时判断：
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>版本</th><th>当时的说法</th><th>实测判定</th></tr></thead>
+        <tbody>
+          <tr><td>v1</td><td><code>Popen</code> + <code>preexec_fn</code> 不行，
+            因为 CPython 在 <code>preexec_fn</code> <strong>之后</strong>才按 <code>pass_fds</code> 关 fd</td>
+            <td class="ok-t">机制判断<strong>对</strong>（见下方顺序证据），但没测过 <code>pass_fds</code> 带上 3/4 的写法</td></tr>
+          <tr><td>v2</td><td>真正原因是「父进程必须先占住 fd 3/4」，因为 <code>pass_fds</code> 只能传父进程持有的 fd</td>
+            <td class="bad-t2"><strong>错</strong>。父进程不持有 3/4 时，<code>pass_fds=(3,4,r,w)</code> 依然 3/3 成功</td></tr>
+          <tr><td>v3（本版）</td><td><code>Popen</code> 可行：<code>preexec_fn</code> 里 <code>dup2→3/4</code>，
+            <code>pass_fds</code> 里<strong>写上 3/4</strong>；父进程完全不用碰 3/4</td>
+            <td class="ok-t">3/3 起 Chrome 并完成 <code>Browser.getVersion</code> 往返</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>四种写法的实测（<code>.scratch/cdp/review6.py</code>，源 fd 先挪到 10/13 以排除编号巧合）：</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>写法</th><th>exec 时刻 fd3 / fd4</th><th>Chrome 能起来吗</th></tr></thead>
+        <tbody>
+          <tr><td>A：<code>Popen</code>，只 <code>pass_fds=(r,w)</code>，不 dup</td>
+              <td>closed / closed</td><td class="bad-t2">否</td></tr>
+          <tr><td>B：<code>preexec_fn</code> 里 <code>dup2→3/4</code>，<code>pass_fds=(r,w)</code></td>
+              <td>closed / closed</td><td class="bad-t2">否</td></tr>
+          <tr><td>C：同上，但 <code>pass_fds=(3,4,r,w)</code>（父进程<strong>不</strong>持有 3/4）</td>
+              <td class="ok-t">pipe / pipe</td><td class="ok-t">是（3/3）</td></tr>
+          <tr><td>D：<code>posix_spawn</code> + <code>POSIX_SPAWN_DUP2</code>（本方案）</td>
+              <td class="ok-t">pipe / pipe</td><td class="ok-t">是</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      A、B 的 stderr 是同一句
+      <code>[ERROR:chrome/app/chrome_main_delegate.cc:1335] Remote debugging pipe file descriptors are not open.</code>
+      ——说明 Chrome 在 <code>exec</code> 之后根本没看到 fd 3/4。
+      顺序证据也拿到了：在 <code>preexec_fn</code> 里 <code>dup2</code> 之后，用 <code>/bin/sh</code> 打印
+      <code>/proc/self/fd</code>：
+    </p>
+<pre><code>pass_fds=(10,13)          → fd3 -> (closed)   fd4 -> (closed)
+pass_fds=(3,4,10,13)      → fd3 -> pipe:[…]   fd4 -> pipe:[…]</code></pre>
+    <p>
+      同一个 <code>preexec_fn</code>、同一对管道，唯一的差别是 3/4 在不在 <code>pass_fds</code> 里。
+      所以 CPython 的顺序确实是 <strong>fork → <code>preexec_fn</code> → 按 <code>pass_fds</code> 关其余 fd → exec</strong>；
+      而 <code>pass_fds</code> 的语义只是「<strong>这些编号别关</strong>」，<strong>不是</strong>「从父进程复制这些 fd」——
+      这就是 v2 判断错的地方。
+    </p>
+
+    <div class="callout accent">
+      <span class="mark">那为什么还用 <code>posix_spawn</code></span>
+      <div>
+        不是因为 <code>Popen</code> 做不到，而是因为<strong>做到它的方式不安全</strong>：
+        <code>preexec_fn</code> 会在 <code>fork</code> 出来的子进程里执行一段 Python 回调，
+        而此时的子进程只有<strong>一个线程</strong>——父进程里任何被别的线程持有的锁（logging、SSL、
+        内存分配器、你自己插件的锁）在子进程里都是「永远拿不到」的状态。
+        Python 文档也明确写了 <code>preexec_fn</code> 在多线程程序里不安全。
+        Portico 是个开着 SSE 长连接、跑着线程池的进程，正好踩在这个雷区上：
+        平时看不出问题，压力大时偶发启动卡死，且极难复现。
+        <br><br>
+        <code>posix_spawn</code> 的 <code>file_actions</code> 由 libc 在 <code>vfork</code> 的受限环境里执行，
+        不经过 Python 解释器，也没有「在子进程里跑用户代码」这回事；且 dup 只发生在子进程侧，
+        父进程 fd 表天然不被触碰——顺带免疫 §4.2 开头那个踩掉监听 socket 的坑。
+        <br><br>
+        <strong>给代码评审留一句话：</strong>如果有人把这行改成
+        <code>subprocess.Popen(..., preexec_fn=...)</code>，功能测试会通过，
+        但在真实负载下会引入偶发卡死。这条注释要写进 <code>cdp.py</code>。
+      </div>
+    </div>
+  </section>
+
+  <!-- ================= 5 ================= -->
+  <section id="s5">
+    <h2 class="sec"><span class="n">5</span>CDP 消息序列</h2>
+
+    <p>
+      以下每条都是实测跑通的序列。省略号表示「等响应」，<code class="cmt">//</code> 后是注释。
+      flat session 下所有 per-tab 方法都带 <code>sessionId</code>，浏览器级方法（<code>Browser.*</code>、
+      <code>Target.*</code>）不带。
+    </p>
+
+    <h3>5.1 启动与握手</h3>
+<pre><code><span class="cmt"># 进程侧（Python）：拿 fd 3/4 之后，第一句话必须是它</span>
+→ {"id":1,"method":"Browser.getVersion"}
+← {"id":1,"result":{"product":"Chrome/161.0.8219.4","protocolVersion":"1.3",...}}
+
+<span class="cmt"># 下载目录钉在会话工作区（不是 profile），否则默认落到用户的 ~/Downloads</span>
+<span class="cmt"># 且只有工作区里的文件能被 /api/v1/sessions/{id}/download 读出来（§9.5）</span>
+→ {"id":2,"method":"Browser.setDownloadBehavior","params":{
+     "behavior":"allow","downloadPath":"&lt;session_workspace&gt;/.browser-downloads",
+     "eventsEnabled":true}}
+
+<span class="cmt"># 关掉一堆「新标签页/首次运行」噪音</span>
+<span class="cmt"># 启动参数 —— 这三行是 poc.py 里真正在用的那一串（逐字抄的）</span>
+启动参数：--headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage
+         --no-first-run --no-default-browser-check --remote-debugging-pipe
+         --user-data-dir=&lt;profile&gt; --window-size=900,600
+
+<span class="cmt"># 头一条要注意：headless 的窗口 ≠ 视口。900×600 的窗口扣掉工具栏，</span>
+<span class="cmt"># 实际视口是 900×457（Runtime.evaluate 读 innerWidth/innerHeight 确认）。</span>
+<span class="cmt"># 所以 attach 之后第一件事是把视口钉死（否则「960×600 的截图」是假的）：</span>
+<span class="cmt"># 见 §5.2 里紧跟 attach 的那条 setDeviceMetricsOverride。</span>
+<span class="cmt"># 产品侧再按 §13.3 加 --disable-component-extensions-with-background-pages</span>
+<span class="cmt"># 与 --disable-background-networking。注意 --no-sandbox 在 poc.py 里是硬编码的</span>
+<span class="cmt"># （验证脚本要「一次就跑通」）；产品侧按 §9.2 先不带它试，失败再降级加回来并打 WARNING。</span></code></pre>
+
+    <h3>5.2 打开一个标签页（createTarget+attach ≈95–215 ms，另加 6 个 enable ≈100–250 ms）</h3>
+<pre><code>→ {"id":3,"method":"Target.createTarget","params":{"url":"about:blank"}}
+← {"id":3,"result":{"targetId":"C0B3…"}}
+
+→ {"id":4,"method":"Target.attachToTarget",
+     "params":{"targetId":"C0B3…","flatten":true}}      <span class="cmt">// 扁平化：所有会话共用一条管道</span>
+← {"id":4,"result":{"sessionId":"D7F5…"}}
+
+<span class="cmt">// attach 完第一件事：钉视口。headless 的窗口是 900×457（§5.1），</span>
+<span class="cmt">// 不钉的话后面所有「960×600 的截图」都是假的</span>
+→ {"id":5,"method":"Emulation.setDeviceMetricsOverride","params":{
+     "width":960,"height":600,"deviceScaleFactor":1,"mobile":false}}
+
+<span class="cmt">// 之后每个消息都带 "sessionId":"D7F5…"</span>
+→ Page.enable      ← {frameTree:{...}}
+→ Runtime.enable
+→ DOM.enable
+→ Overlay.enable   <span class="cmt">// 拾取高亮（§5.4）用，算在「6 个 enable」里</span>
+→ Log.enable       <span class="cmt">// 404 / 资源加载错误在这里</span>
+→ Network.enable   <span class="cmt">// 注意：404 不走 loadingFailed（见下）</span>
+→ Page.navigate {"url":"http://localhost:3000/"}
+← Page.frameNavigated → Page.loadEventFired
+→ Runtime.evaluate {"expression":"document.readyState","returnByValue":true}
+← {result:{value:"complete"}}      <span class="cmt">// 轮询它比等事件稳：headless 下事件偶尔先于监听到达</span></code></pre>
+
+    <div class="callout warn">
+      <span class="mark">坑</span>
+      <div>
+        不要在 <code>Page.enable</code> 之后立刻 <code>Page.navigate</code> 然后死等
+        <code>Page.loadEventFired</code>：在管道模式下，事件和响应在同一条流里，
+        如果先收到 loadEventFired 却还没读，它只是躺在缓冲区里；但<strong>如果页面从一开始就没加载成功</strong>
+        （连接被拒），事件永远不会来，你的程序会卡到超时。
+        用「轮询 <code>document.readyState</code>」做主动等待，事件只当补充信息。
+      </div>
+    </div>
+
+    <div class="callout bad">
+      <span class="mark">404 不在 <code>Network.loadingFailed</code> 里</span>
+      <div>
+        这一点我写错过，实测纠正：<code>Network.loadingFailed</code> <strong>只报真正的网络失败</strong>
+        （DNS 失败、连接被拒、<code>ERR_UNSAFE_PORT</code> 之类）。
+        服务器回了 4xx/5xx 属于「请求成功完成，只是状态码不好看」，走的是
+        <code>Network.responseReceived</code> 里 <code>status &gt;= 400</code> 的分支。
+        <br>
+        而「页面报错了」这个提示最省事的来源是 <code>Log.enable</code> →
+        <code>Log.entryAdded</code>：实测 404 与 <code>ERR_UNSAFE_PORT</code> 都会以
+        <code>[error] Failed to load resource: …</code> 的形式出现，中文提示语还现成。
+        所以订阅清单是三条：<code>Log.entryAdded</code>（资源错误）+
+        <code>Runtime.consoleAPICalled</code>（页面自己的 <code>console.error</code>）+
+        <code>Network.loadingFailed</code>（网络故障）。
+      </div>
+    </div>
+
+    <h3>5.3 开始出画面</h3>
+<pre><code><span class="cmt">// 1) 先补一张底图：静止页面 screencast 一帧都不推，不补就是白屏</span>
+→ Page.captureScreenshot {"format":"jpeg","quality":55}
+← {"data":"&lt;base64 …&gt;"}                          <span class="cmt">// 50 ms；4–93 KB 随内容</span>
+
+<span class="cmt">// 2) 再开流（这里写 960 是为了和 §8.2 的表对得上；默认值取 720，见 §3.3）</span>
+→ Page.startScreencast {"format":"jpeg","quality":55,
+                        "maxWidth":960,"maxHeight":720,"everyNthFrame":4}
+ {"deviceWidth":960,"deviceHeight":600,"pageScaleFactor":1,
+      "offsetTop":0,"scrollOffsetX":0,"scrollOffsetY":0}}
+<span class="cmt">// 这两个数就是 Emulation.setDeviceMetricsOverride 钉的那个视口（§5.2）；</span>
+<span class="cmt">// 不钉它的话这里是 900/457——窗口尺寸被当成了视口，本轮就是靠它发现量错的（§3.3）</span>
+→ Page.screencastFrameAck {"sessionId":7}          <span class="cmt">// 不 ack 就停在 3 帧左右</span>
+
+<span class="cmt">// 3) 面板关掉 / 切走</span>
+<span class="cmt">// 整树 CPU 立刻回落：122–136% → 22–23%（密集页 @960×600；页面自己还在滚，那 29–31% 是它）</span></code></pre>
+
+    <div class="callout bad">
+      <span class="mark">必须 ack</span>
+      <div>
+        <code>Page.screencastFrame</code> 是<strong>带流控</strong>的。实测持续动画页、1 秒该推 60 帧的配置下：
+        不 ack 时 4 秒里只到 <strong>3 帧</strong>（到达时刻 18 / 33 / 49 ms），之后彻底静默；
+        补一次 ack 立刻恢复（1.5 秒 92 帧）。
+        <br>
+        注意它<strong>不是</strong>「只推 1 帧」：额度是几帧，用完之后才停。这个「静默」和
+        「页面没有变化」在现象上完全一样，排查时极易被误判成「screencast 坏了」。
+      </div>
+    </div>
+
+    <h3>5.4 元素拾取（用户点一下面板里的画面）</h3>
+<pre><code><span class="cmt">// 前端 POST {x, y}（CSS 像素，已按截图/画布比例换算回页面坐标）</span>
+→ DOM.getNodeForLocation {"x":640,"y":75,"includeUserAgentShadowDOM":false}
+← {"backendNodeId":4,"frameId":"…"}                 <span class="cmt">// 0.8 ms</span>
+
+→ DOM.describeNode {"backendNodeId":4,"depth":0}
+← {"node":{"localName":"h1","attributes":["data-source","web/src/pages/Home.tsx:12"],...}}
+<span class="cmt">// ↑ 这个路径是 smoke.py 写进测试页的伪造串（见 §5.1 的说明），不是真实文件</span>
+
+<span class="cmt">// 往上找最近的带 data-source 的祖先：一次 DOM.resolveNode + 一次 Runtime.callFunctionOn</span>
+→ DOM.resolveNode {"backendNodeId":4}
+← {"object":{"objectId":"…"}}
+→ Runtime.callFunctionOn {"objectId":"…","returnByValue":true,
+   "functionDeclaration":"function(){let n=this;
+     while(n && n.nodeType===1){const s=n.getAttribute&&n.getAttribute('data-source');
+       if(s) return s; n=n.parentElement;} return null;}"}
+← {"result":{"value":"web/src/pages/Home.tsx:12"}}
+
+<span class="cmt">// 高亮 300 ms（纯视觉，不影响页面）</span>
+→ Overlay.highlightNode {"backendNodeId":4,
+     "highlightConfig":{"contentColor":{"r":65,"g":118,"b":230,"a":0.18},
+                        "borderColor":{"r":65,"g":118,"b":230,"a":0.9}}}</code></pre>
+
+    <h3>5.5 Agent 点一个按钮（走审批）</h3>
+<pre><code><span class="cmt">// 1) 先把节点滚进视口并拿屏幕坐标（都在隔离世界/主世界之外算，避免碰页面状态）</span>
+→ Runtime.callFunctionOn {"objectId":"…","awaitPromise":true,
+   "functionDeclaration":"async function(){this.scrollIntoView({block:'center'});
+     await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+     const r=this.getBoundingClientRect();
+     return {x:r.x+r.width/2,y:r.y+r.height/2};}"}
+← {"value":{"x":640,"y":420}}
+
+<span class="cmt">// 2) 三个 Input 事件（少一个多数站点不认）</span>
+→ Input.dispatchMouseEvent {"type":"mouseMoved","x":640,"y":420,"button":"none"}
+→ Input.dispatchMouseEvent {"type":"mousePressed","x":640,"y":420,"button":"left","buttons":1,"clickCount":1}
+→ Input.dispatchMouseEvent {"type":"mouseReleased","x":640,"y":420,"button":"left","buttons":0,"clickCount":1}
+
+<span class="cmt">// 3) 必须补这一张：nth=4 时单击多半不会触发推帧（20 次里只出 5 次）</span>
+→ Page.captureScreenshot {"format":"jpeg","quality":55}
+→ Runtime.evaluate {"expression":"document.title","returnByValue":true}</code></pre>
+
+    <p>输入文字同理：先 <code>Input.insertText</code>（对 contenteditable / 普通 input 都有效），
+      需要触发按键监听时再补 <code>Input.dispatchKeyEvent</code> 的 <code>keyDown</code>/<code>keyUp</code>。</p>
+
+    <p class="flow-note">
+      这一组已单独实测（<code>review13.py</code>）：
+      点击后 <code>document.activeElement.id === 'name'</code>；
+      <code>Input.insertText "张三"</code> 后 <code>input</code> 事件与 <code>input.value</code> 都正确更新
+      （<strong>中文可以，不需要走 IME</strong>）；
+      <code>dispatchKeyEvent a/b</code> 后接两次 <code>Backspace</code>，值从 <code>张三ab</code> 变回 <code>张三</code>。
+      也就是说「点击 → 输入 → 退格」这条最常见的表单路径，纯 CDP 就能走通，不需要 <code>execCommand</code> 之类的兜底。
+    </p>
+
+    <h3>5.6 切标签页</h3>
+<pre><code><span class="cmt">// screencast 只喂前台 tab：切过去必须先 activate</span>
+→ Target.activateTarget {"targetId":"C0B3…"}
+<span class="cmt">// 等价的替代（择一即可，实测两者都稳定）：Page.bringToFront（在该 tab 的 session 上发）</span>
+→ Page.captureScreenshot {"format":"jpeg","quality":55}   <span class="cmt">// 补底图</span>
+→ Page.startScreencast {…}          <span class="cmt">// 上一路已 stop，避免两路抢</span></code></pre>
+
+    <p>
+      后台 tab 的抓帧是「中位几百毫秒、尾部 4–8 s」（§8.3 那张表），切到前台之后它就退化成一张普通的热截图（50–68 ms）。
+      两条路都实测过（<code>verify7.py</code>，两个 tab 交替 A/B，四批，负载 1.3–2.8；
+      下面这个数是<strong>「切 + 抓」合起来</strong>的，不是切换命令本身的耗时）：
+      <strong><code>activateTarget</code> + 抓帧</strong> 14 次全成功，p50 <strong>71–86 ms</strong>、
+      最大 <strong>109–343 ms</strong>；<strong><code>bringToFront</code> + 抓帧</strong> 10 次全成功，
+      p50 <strong>60–77 ms</strong>、最大 <strong>74–95 ms</strong>。
+      选 <code>activateTarget</code> 是因为它在浏览器级会话上发，不依赖该 tab 的 session 是否还活着；
+      但它的长尾明显更差（343 ms 是 <code>bringToFront</code> 的 3.6 倍），
+      所以这一步必须吃进「等首帧 1.5 s」的预算，<strong>不能当 100 ms 用</strong>。
+      <br><small class="bad-t2">上一版这行写「稳定 34–72 ms」——那是同一批里
+      <code>bringToFront</code> 的区间被借去描述两条路了；现在两条各自的数分开写，
+      并标出「最慢一次」可以贵到 p50 的 <strong>4 倍</strong>（343 / 86）。
+      <strong>p50 好看不等于没有长尾</strong>，而面板切 tab 恰好是「用户正盯着等」的那一下。</small>
+    <div class="callout bad">
+      <span class="mark">不只是「切 tab」：页面自己也能把前台抢走</span>
+      <div>
+        上面这套「先 <code>activateTarget</code> 再开流」原以为只在多标签页时才需要。
+        §9.7 的实测把前提推翻了：页面自己开一个 <code>target=_blank</code> 窗口，
+        <strong>我们这个 tab 的 screencast 立刻掉到 0.0 fps</strong>（15.0 → 0.0，两轮），
+        而那个新 window <strong>从来没被我们 attach 过</strong>——它只是抢了前台。
+        关掉它之后<strong>多数情况会自己恢复</strong>：用 <code>Target.getTargets</code> 正确关窗的复测
+        6/6 自愈（12.5–13.5 fps），也见过一轮关窗后仍为 0。所以
+        <code>Target.activateTarget</code> 是<strong>兜底</strong>，不是必经步骤。
+        <br><small class="bad-t2">上一版这里写「必须 activateTarget 才回到 17.0」——那是脚本按
+        <code>targetCreated</code> 的空 url 筛窗口、<code>closeTarget</code> 一次都没发出去造成的假象，已改。</small>
+        <br>所以这条逻辑的触发条件不是「用户点了另一个 tab」，而是
+        <strong>「任何让我们的 tab 失去前台的时刻」</strong>：开新窗口、
+        <code>window.focus()</code>、另一个 target 被 attach。实现上做成
+        「<code>Target.targetInfoChanged</code>/<code>targetCreated</code> 任何一条进来就先确认前台再开流」，
+        别指望只在切 tab 时调一次。<em>§9.7 有完整数据：内存四轮、抢流两轮。</em>
+      </div>
+    </div>
+    </p>
+
+    <h3>5.7 关掉</h3>
+<pre><code>→ Page.stopScreencast
+→ Target.closeTarget {"targetId":"C0B3…"}
+<span class="cmt">// 会话结束：SIGTERM 主进程 → 等 2 s → SIGKILL；再 rm -rf profile 目录</span>
+<span class="cmt">// profile 里可能有 cookie / localStorage，属于用户数据，必须删</span></code></pre>
+
+    <h3>5.8 pipe 是字节流：并发写会把消息搅碎（实测踩到）</h3>
+    <p>
+      这一节不是设计，是<strong>我在写测量脚本时真踩到的故障</strong>，两次，症状完全不同：
+    </p>
+    <div class="table-wrap">
+      <table class="mini">
+        <thead><tr><th>症状</th><th>原因</th><th>修法</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><code>JSONDecodeError: Expecting ',' delimiter: line 1 column 65539</code></td>
+            <td>帧线程在发 <code>screencastFrameAck</code>，主线程同时在发
+              <code>Runtime.evaluate</code>；两根 <code>os.write</code> 的字节交错，
+              对端看到半条 JSON 接另一条</td>
+            <td>写侧加锁；且 <code>os.write</code> 要<strong>循环写到底</strong>（可能短写）</td>
+          </tr>
+          <tr>
+            <td><code>JSONDecodeError: Extra data: line 1 column 2</code></td>
+            <td>读侧同样有并发：两个线程同时 <code>os.read</code> 到同一个
+              <code>self.buf</code>，分帧时把两条消息的字节搅在一起</td>
+            <td>读侧也加锁（同一把递归锁即可）</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p>
+      原子性的边界到底在哪，实测（<code>.scratch/cdp/probe_pipe_atomic.py</code>，
+      两个线程各写 400 条、边写边读避免管道写满）。注意 20020 B 那行的失败数
+      反而比 60020 B 高——<strong>不是「越大越糟」的单调关系</strong>：
+      一旦越过 <code>PIPE_BUF</code> 就不再保证，撞不撞得到取决于调度，是运气。
+      所以这张表只该读成<strong>「≤ 4096 B 实测 0 失败；> 4096 B 实测 0.5%–3.5% 失败」</strong>。
+      （20020 B 两批分别是 24 与 28 / 800——这一行就是随机性本身，不是笔误）。
+    </p>
+    <div class="table-wrap">
+      <table class="mini">
+        <thead><tr><th>单条消息</th><th>不加锁</th><th>加锁</th><th>是否等于 <code>PIPE_BUF</code>(4096)</th></tr></thead>
+        <tbody>
+          <tr><td>120 B</td><td class="ok-t">0 / 800 失败</td><td class="ok-t">0 / 800</td><td>远小</td></tr>
+          <tr><td>4020 B</td><td class="ok-t">0 / 800 失败</td><td class="ok-t">0 / 800</td><td>略小</td></tr>
+          <tr><td>20020 B</td><td class="bad-t2">24–28 / 800 失败</td><td class="ok-t">0 / 800</td><td>超出 5 倍</td></tr>
+          <tr><td>60020 B</td><td class="bad-t2">4 / 800 失败</td><td class="ok-t">0 / 800</td><td>超出 15 倍</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="callout bad">
+      <span class="mark">这是 pipe 相对 WebSocket 的固有代价</span>
+      <div>
+        WebSocket 有<strong>帧边界</strong>，两个线程各发一条消息不会互相污染（库内部保证）。
+        pipe 只有「NUL 分隔」这个约定，<strong>原子性只到 <code>PIPE_BUF</code> = 4096 字节</strong>——
+        实测 4020 B 不加锁 800 条零失败；只要超过 4096，800 条里就有 3%–3.5%（20020 B）
+        或 0.5%（60020 B）解析失败。<strong>从 0% 跳到 0.5% 这个台阶就是它的全部含义</strong>：
+        不是「稍微有点风险」，是「从有保证变成没保证」。
+        <br><br>
+        而 20 KB 的消息在 CDP 里<strong>很常见</strong>：<code>Page.navigate</code> 带长 URL、
+        <code>Runtime.evaluate</code> 带一段脚本、<code>Emulation.setDeviceMetricsOverride</code>
+        加设备描述符、<code>Page.addScriptToEvaluateOnNewDocument</code> 注入拾取脚本——
+        全都可能过 4 KB。
+        <br><br>
+        所以实现上必须：<strong>一个写线程 + 一个读线程</strong>，或读写各加一把锁；
+        绝不能让「补帧」的 HTTP 处理器和「收帧」的 SSE 生成器各自直接写 pipe。
+        方案里 <code>cdp.py</code> 的 <code>Pipe</code> 类就是这么定的——锁收在客户端内部，
+        上层插件看不到。
+      </div>
+    </div>
+    <p class="flow-note">
+      顺带一个反直觉的细节：<strong>短写（short write）是真实存在的</strong>。
+      <code>os.write</code> 返回实际写入字节数，pipe 满时会小于请求长度。
+      不写循环的代码在「高帧率 + 主线程正好在忙」时才会偶发失败——这正是最难查的那类 bug。
+      本方案 <code>poc.py</code> 的 <code>send()</code> 里那个 <code>while data:</code> 循环就是为它写的。
+    </p>
+  </section>
+
+  <!-- ================= 6 ================= -->
+  <section id="s6">
+    <h2 class="sec"><span class="n">6</span>数据契约</h2>
+
+    <h3>6.1 端点</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>方法 / 路径</th><th>用途</th><th>备注</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><code>POST /api/v1/browser/{sid}/tabs</code></td>
+            <td>开一个标签页</td>
+            <td>body <code>{url}</code>；返回 <code>{tab_id, url, title}</code></td>
+          </tr>
+          <tr>
+            <td><code>GET /api/v1/browser/{sid}/tabs</code></td>
+            <td>列标签页</td>
+            <td>含 <code>active</code> 标记与加载状态</td>
+          </tr>
+          <tr>
+            <td><code>POST /api/v1/browser/{sid}/tabs/{tid}/activate</code></td>
+            <td>切前台并开始出帧</td>
+            <td>幂等；重复调只是重开流</td>
+          </tr>
+          <tr>
+            <td><code>DELETE /api/v1/browser/{sid}/tabs/{tid}</code></td>
+            <td>关标签页</td>
+            <td>最后一个关掉则停 Chrome</td>
+          </tr>
+          <tr>
+            <td><code>GET /api/v1/browser/{sid}/frame?tab=&amp;after=</code></td>
+            <td><strong>SSE：帧与状态流</strong></td>
+            <td>事件见 6.3；用 <code>after</code> 单调游标断线补齐</td>
+          </tr>
+          <tr>
+            <td><code>POST /api/v1/browser/{sid}/input</code></td>
+            <td>面板里的用户点击 / 输入 / 滚动 / 按键</td>
+            <td>body <code>{tab, kind, x?, y?, text?, deltaY?, key?}</code></td>
+          </tr>
+          <tr>
+            <td><code>POST /api/v1/browser/{sid}/inspect</code></td>
+            <td>拾取：坐标 → 元素 → 源码位置</td>
+            <td>返回 6.2 的 <code>ElementInfo</code></td>
+          </tr>
+          <tr>
+            <td><code>GET /api/v1/browser/{sid}/state</code></td>
+            <td>一次性取状态（不挂长连）</td>
+            <td>面板重连、移动端降级都走它</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      权限与现有会话一致：<code>{sid}</code> 必须是本进程已知会话，<strong>并套用现有的
+      <code>AuthMiddleware</code></strong>——它拦的是所有 <code>/api/</code> 路径
+      （<code>src/portico/kernel/auth.py:19</code> 的 <code>portico_session</code> Cookie，
+      HMAC 签名 + 过期时间；鉴权关闭时恒为通过）。前端 <code>web/src/api/client.ts:145</code>
+      已经是 <code>credentials: 'same-origin'</code>，新端点不用另加凭证逻辑。
+      跨会话访问返回 404（不是 403，避免探测）。
+      <br>
+      <small class="bad-t2">这一条上一版写的是「走同一套 <code>X-Portico-Worktoken</code> 校验」——
+      <strong>写错了</strong>：仓库里没有这个请求头。工作令牌（<code>plugins/auth_worktoken</code>）
+      是给 <em>Agent 干活</em>用的凭证（git/网络等），不是浏览器接口的鉴权方式。</small>
+      <br><strong>来源白名单</strong>：<code>POST /tabs</code> 与 <code>browser_open</code> /
+      <code>browser_navigate</code> 的 <code>url</code> 都要过 <code>browser.allowed_origins</code>
+      （默认 <code>localhost</code> / <code>127.0.0.1</code>，可加 <code>*.local</code>）；
+      不在名单里的源返回 <code>403 origin_not_allowed</code>，面板的「加入允许列表」需要用户确认。
+    </p>
+
+    <h3>6.2 <code>ElementInfo</code></h3>
+<pre><code>{
+  "tag": "button",
+  "selector": "div:nth-of-type(4) > div > button:nth-of-type(2)",  <span class="cmt">// 生成的，不一定好看</span>
+  "role": "button",                              <span class="cmt">// ARIA role（可空）</span>
+  "name": "保存",                                <span class="cmt">// 可访问名（可空）</span>
+  "text": "保存",                                <span class="cmt">// 截断 200 字</span>
+  "rect": [24, 143.875, 66, 39],                 <span class="cmt">// x,y,w,h，CSS 像素；随滚动/窗口变，示例值</span>
+  "source": "web/src/features/settings/WorkTokenSettings.tsx:651",
+                                                 <span class="cmt">// 见 §9.3，可能为 null</span>
+  "attrs": {"type": "button", "class": "inline-flex shrink-0 …"},
+  "backendNodeId": 6                            <span class="cmt">// 页面生命周期内有效；刷新/renderer 重启后失效</span>
+}</code></pre>
+    <p class="flow-note">
+      这是<strong>仓库里真实存在的节点</strong>（设置 → 工作令牌弹窗底部那个「保存」按钮，
+      <code>WorkTokenSettings.tsx:651</code> 起、文案在 <code>:657</code>）。
+      刻意保留它「不漂亮」的 selector 与 <code>class</code>：<code>class</code> 是 Tailwind
+      拼出来的长串（这里是真实前缀 + 省略号），<code>selector</code> 是机器生成的。
+      <br><small class="warn-t"><strong>诚实标注</strong>：<code>tag / name / text / source / class</code>
+      都是从上面这个文件核对过的；<code>selector</code> 与 <code>rect</code> 是<strong>按 §7.3 的算法写出来的示例值</strong>——
+      没在跑起来的前端里实测过那一串 <code>nth-of-type</code>（面板还没实现，
+      §4.1 的脚本只跑过测试页）。真实实现里这串由「把 backendNodeId 推回前端、
+      再逐级取父节点」生成，长得像但不会一字不差。</small>
+      <strong>上一版这里写的是 <code>web/src/pages/Settings.tsx:42</code>——那个路径在仓库里不存在</strong>，
+      当成示意读没问题，但当引用读就是假的，所以换掉了。
+    </p>
+
+    <h3>6.3 SSE 事件</h3>
+<pre><code>event: frame
+data: {"seq":128,"tab":"t1","data":"&lt;base64 jpeg&gt;","w":960,"h":600,
+       "deviceW":960,"deviceH":600,"scrollY":0}
+<span class="cmt">// w/h 是帧的实际像素（JPEG SOF 里读出来就是 960×600），不是 maxWidth/maxHeight 的原值——</span>
+<span class="cmt">// 那两个是「不许超过」的上限，不是「一定缩到」的目标</span>
+
+event: tab
+data: {"tab":"t1","url":"http://localhost:3000/settings","title":"设置",
+       "loading":false,"canGoBack":true}
+
+event: log
+data: {"tab":"t1","level":"error","text":"Failed to load resource: 404","url":"…/api/x"}
+
+event: dialog
+data: {"tab":"t1","type":"confirm","message":"确定删除？","defaultPrompt":""}
+<span class="cmt">// 前端弹自己的确认框，用户选完 POST /input {kind:"dialog", accept:true}</span>
+
+event: closed
+data: {"tab":"t1","reason":"crashed"}   <span class="cmt">// reason 取自 Inspector.targetCrashed</span></code></pre>
+
+    <div class="callout warn">
+      <span class="mark">base64 让带宽 ×1.37</span>
+      <div>
+        CDP 给的是 JPEG 二进制，SSE 只能发文本。上面 <code>data</code> 里的 base64 会让体积膨胀
+        <strong>4/3 ≈ 1.33 倍</strong>，再算上 SSE 的 <code>event:</code>/<code>data:</code> 行头，
+        实测约 <strong>×1.37</strong>。于是 §8.2 的 1.15–1.37 MB/s（最坏情况的原始 JPEG 字节）
+        对应用户侧 <strong>≈ 1.6–1.9 MB/s</strong>（含 base64 与 SSE 行头）。
+        <br>
+        三档应对（按代价从低到高，P0 只做第 1 条）：
+        ① 前端把 <code>seq</code> 递增当「权威」直接换 <code>&lt;img src&gt;</code>，中间帧允许丢，
+        避免积压放大延迟；② <code>maxWidth</code> 降到 720（帧大小 ≈ −20%）；
+        ③ 若真要省，改成「帧走独立 <code>GET /frame?seq=</code> 返回二进制、SSE 只发序号」，
+        但这会引入轮询语义，先不做（§12.1）。
+      </div>
+    </div>
+
+    <p>
+      <code>seq</code> 单调递增、按 tab 独立；<code>after=</code> 只补最近 50 帧
+      （帧是「最新状态」而不是「历史记录」，补太多没意义）。
+    </p>
+
+    <h3>6.4 Agent 工具</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>工具</th><th>参数</th><th>审批</th><th>返回 <code>meta</code></th></tr></thead>
+        <tbody>
+          <tr>
+            <td><code>browser_open</code></td>
+            <td><code>url</code></td>
+            <td class="warn-t">要（可 always）</td>
+            <td><code>{tab, url, title}</code></td>
+          </tr>
+          <tr>
+            <td><code>browser_snapshot</code></td>
+            <td><code>tab?</code></td>
+            <td class="ok-t">免</td>
+            <td><code>{shot_path, w, h}</code> — 落盘到 <code>&lt;data_dir&gt;/browser/&lt;sid&gt;/shots/</code>（与 §3.4、§9.1 同一个目录），不进上下文</td>
+          </tr>
+          <tr>
+            <td><code>browser_click</code></td>
+            <td><code>tab?, selector | (x,y)</code></td>
+            <td class="warn-t">要</td>
+            <td><code>{element: ElementInfo}</code></td>
+          </tr>
+          <tr>
+            <td><code>browser_type</code></td>
+            <td><code>tab?, selector, text, submit?</code></td>
+            <td class="warn-t">要</td>
+            <td><code>{element: ElementInfo}</code></td>
+          </tr>
+          <tr>
+            <td><code>browser_navigate</code></td>
+            <td><code>tab?, url</code></td>
+            <td class="warn-t">要</td>
+            <td><code>{url, title, status}</code></td>
+          </tr>
+          <tr>
+            <td><code>browser_read</code></td>
+            <td><code>tab?, selector?</code></td>
+            <td class="ok-t">免</td>
+            <td><code>{text}</code> — 纯文本（<code>innerText</code>），截断 8k</td>
+          </tr>
+          <tr>
+            <td><code>browser_console</code></td>
+            <td><code>tab?, level?</code></td>
+            <td class="ok-t">免</td>
+            <td><code>{entries:[…]}</code> — 环缓冲最近 200 条</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout accent">
+      <span class="mark">为什么读操作免审批</span>
+      <div>
+        审批的意义是「防不可逆 / 防外泄」。截图、取文本、看 console 都在本机同一个页面上，
+        不改状态、不发请求。而「点一下」「输入密码」可能触发下单、提交、删除。
+        <strong>边界划在「是否改变页面/服务端状态」</strong>，不是「是否调用工具」。
+      </div>
+    </div>
+
+    <div class="callout bad">
+      <span class="mark">审批的适用范围：<code>auto</code>/<code>never</code> 下它不生效</span>
+      <div>
+        <code>requires_approval</code> 只是「要不要问人」，不是访问控制：<code>approval_mode</code> 为
+        <code>auto</code> / <code>never</code> 时内核直接放行
+        （<code>plugins/tool_runtime/portico_tool_runtime.py:588</code>），线上当前就是 <code>auto</code>。
+        所以<strong>不能把「写操作走审批」当安全边界</strong>；而 <code>always</code> 的粒度是
+        「本会话 × 同名工具」，一次放行 <code>browser_click</code> 等于本会话所有点击都不再问。
+        <br>真正的边界放在两处：<strong>① 来源白名单</strong>
+        （<code>browser.allowed_origins</code>，默认只允许 <code>localhost</code> / <code>127.0.0.1</code>，
+        加站要显式确认）；<strong>② 站点范围</strong>（§9.8 / §9.9 的指纹、权限、证书策略都按
+        「本地 dev server」写）。若要求 <code>auto</code> 下也逐次询问 <code>browser_*</code>，
+        需要给内核加一个 per-tool 例外（<code>ToolSpec.approval_always</code>）——P1 的小改动，需产品拍板。
+      </div>
+    </div>
+
+    <p>
+      截图<strong>不</strong>塞进 <code>output</code>（会吃几十 KB token 且模型也未必看懂），
+      只把「图存在哪」写进文本，图片走 <code>meta</code> 给前端渲染缩略图。
+      已有的 <code>present</code> 就是这么干的（<code>plugins/tools_present/portico_tools_present.py:85</code>）。
+    </p>
+  </section>
+
+  <!-- ================= 7 ================= -->
+  <section id="s7">
+    <h2 class="sec"><span class="n">7</span>界面与交互</h2>
+
+    <h3>7.1 位置：右栏第三页签，而不是新开一个大面板</h3>
+
+    <p>
+      右栏现在是 <code>文件 / Worktree</code> 两个页签（<code>web/src/features/chat/RightPanel.tsx:22</code>），
+      加第三个 <code>浏览器</code> 是最小改动：页签容器、懒渲染、空态提示、拖拽宽度全都能复用。
+    </p>
+
+    <div class="panel-mock" role="img"
+         aria-label="右栏浏览器页签示意：左侧对话区，右侧面板含地址栏、页面画面与操作按钮">
+      <div class="pm-chat" aria-hidden="true">
+        <div class="pm-line w50"></div>
+        <div class="pm-line w95"></div>
+        <div class="pm-line w85"></div>
+        <div class="pm-line w70"></div>
+        <div class="pm-line w40"></div>
+      </div>
+      <div class="pm-side" aria-hidden="true">
+        <div class="pm-tabs">
+          <div class="pm-tab">文件</div>
+          <div class="pm-tab">Worktree</div>
+          <div class="pm-tab on">浏览器</div>
+        </div>
+        <div class="pm-url"><span class="dot"></span>localhost:3000/settings</div>
+        <div class="pm-view">
+          <div class="h"></div>
+          <div class="b m"></div>
+          <div class="b s"></div>
+          <div class="btn">保存</div>
+          <div class="pm-pick">WorkTokenSettings.tsx:651</div>
+        </div>
+        <div class="pm-actions">
+          <span class="pm-act">刷新</span>
+          <span class="pm-act">拾取</span>
+          <span class="pm-act">截图</span>
+          <span class="pm-act">控制台</span>
+        </div>
+      </div>
+      <div class="pm-cap">右栏 296px → 浏览器页签自动放宽到 416px（窄屏按可用宽度截断，可拖到 560px）</div>
+    </div>
+
+    <p>
+      <strong>宽度要按页签区分。</strong> 296px 看网页只能看个大概，而文件树 296px 正好。
+      做法：<code>RightPanel</code> 新增 <code>browser</code> 页签时，若当前宽度小于
+      <code>416</code> 且用户没手动拖过，就临时放宽到
+      <code>min(416, maxPanelWidth(viewport, sidebar))</code>——
+      不改 <code>uiStore.panelWidth</code> 这个持久值，切回文件页签立刻恢复。
+      <code>lib/layout.ts</code> 里的 <code>PANEL_MAX=560</code> 不用动，但
+      <code>BROWSER_PANEL_MIN</code> 必须过 <code>clampPanelWidth</code>：
+      <code>CENTER_MIN=360</code> + 右栏 296 意味着 <strong>1024 宽视口下最多只有 416px</strong>
+      （1024−236−360−12），写死 420 会被压回去。
+    </p>
+
+    <h3>7.2 画面画布：<code>&lt;img&gt;</code> + 手势层，不用 <code>&lt;iframe&gt;</code></h3>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>层</th><th>实现</th><th>职责</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>画面</td>
+            <td><code>&lt;img src="data:image/jpeg;base64,…"&gt;</code>，<code>draggable=false</code></td>
+            <td>只负责显示。<strong>不</strong>用 <code>background-image</code>：base64 频繁换会漏缓存</td>
+          </tr>
+          <tr>
+            <td>手势</td>
+            <td>绝对定位的透明 <code>div</code></td>
+            <td>点击 → <code>POST /input</code>；滚轮 → 转发 <code>deltaY</code>；
+              「拾取模式」下改成 <code>POST /inspect</code></td>
+          </tr>
+          <tr>
+            <td>高亮</td>
+            <td>同一层里画一个 <code>outline</code> 矩形</td>
+            <td>拾取结果的可视反馈，2 秒后淡出</td>
+          </tr>
+          <tr>
+            <td>坐标换算</td>
+            <td><code>(clientX - rect.left) * deviceW / rect.width</code></td>
+            <td>画布尺寸 ≠ 页面尺寸，必须换算；<code>deviceW/H</code> 来自帧的 metadata</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout warn">
+      <span class="mark">别忘 DPR——而且两条路径对 DPR 的态度不一样</span>
+      <div>
+        <code>metadata.deviceWidth</code> 是<strong>页面 CSS 宽度</strong>，不是像素宽度。
+        而「像素宽度」取决于你从哪条路拿图。<code>verify_dpr.py</code> 拿同一张页面、
+        只改 <code>Emulation.setDeviceMetricsOverride</code> 与 <code>maxWidth</code> 量了一遍：
+        <div class="table-wrap" style="margin:10px 0">
+          <table class="mini">
+            <thead><tr><th>视口</th><th><code>captureScreenshot</code></th>
+              <th><code>screencast</code> <code>maxWidth=960</code></th>
+              <th><code>=720</code></th><th><code>=480</code></th></tr></thead>
+            <tbody>
+              <tr><td>800×600 @1x</td><td>800×600，31.4 KB</td><td class="ok-t">800×600，31.4 KB</td>
+                <td>720×540，25.8 KB</td><td>480×360，12.6 KB</td></tr>
+              <tr><td>390×844 @3x</td><td class="warn-t">1170×2532，150.0 KB</td>
+                <td class="ok-t">390×844，31.4 KB</td><td>333×720，22.2 KB</td><td>222×480，11.0 KB</td></tr>
+            </tbody>
+          </table>
+        </div>
+        结论（两条，第二条是<strong>更正</strong>）：
+        <ol class="plain" style="margin:8px 0 0">
+          <li><code>captureScreenshot</code> <strong>吃 DPR</strong>（3 倍像素：1170×2532），
+            <code>screencast</code> 不吃，只吐 CSS 像素。所以补帧比流帧贵——
+            这张页面上 150.0 KB vs 31.4 KB，<strong>4.8 倍</strong>。</li>
+          <li style="margin-top:6px"><code>maxWidth</code> <strong>是生效的</strong>，
+            但要<strong>连 <code>maxHeight</code> 一起传</strong>：竖屏 390×844 时
+            <code>maxWidth=480</code> 根本不构成约束（480 &gt; 390），只有
+            <code>maxHeight=480</code> 才把画面压到 222×480。
+            实测 960 / 720 / 480（两个上限都传）→ 390×844 / 333×720 / 222×480，
+            字节 31.4 / 22.2 / 11.0 KB。
+            <br><small class="bad-t2">上一版这里写的是「<strong>DPR&gt;1 时 <code>maxWidth</code>
+              完全不生效</strong>，三档都吐出 390×844、9.8 KB」——<strong>错的</strong>。
+              那次只传了 <code>maxWidth</code>、没传 <code>maxHeight</code>，而 390 宽一个都不受约束，
+              所以三档当然一样。结论反过来：移动端省带宽这条路<strong>走得通</strong>，
+              前提是两个上限都传。</small></li>
+        </ol>
+        所以前端换算系数恒为 <code>deviceWidth / 画布CSS宽度</code>；对定格图（<code>captureScreenshot</code>）
+        还要额外乘 <code>naturalWidth / deviceWidth</code>，不能写死。
+      </div>
+    </div>
+
+    <h3>7.3 拾取模式：一条「把页面变成可点地图」的路径</h3>
+
+    <ol class="seq">
+      <li><b>用户点「拾取」</b> → 前端置 <code>picking=true</code>，画布光标变十字，边框变强调色。</li>
+      <li><b>用户点画面某处</b> → 换算坐标 → <code>POST /inspect {tab,x,y}</code>。</li>
+      <li><b>后端</b> → <code>DOM.getNodeForLocation</code> → <code>DOM.describeNode</code> →
+        向上找 <code>data-source</code> → 拼 <code>ElementInfo</code>（1–3 ms）。</li>
+      <li><b>后端</b> → <code>Overlay.highlightNode</code> 在真实页面上闪一下同色高亮
+        （用户和 Agent 看到同一个框）。</li>
+      <li><b>前端</b> → 画板内高亮矩形 + 在输入框插入
+        <code>@web/src/features/settings/WorkTokenSettings.tsx:651</code>。</li>
+      <li><b>用户回车</b> → 变成一条正常的用户消息。**不自动发**，避免误触。</li>
+    </ol>
+
+    <p>
+      没有 <code>data-source</code> 时退化成「元素描述」：
+      <code>&lt;button&gt; 保存 → div:nth-of-type(4) &gt; div &gt; button:nth-of-type(2)</code>（机器生成的，长得不好看），同样能插进输入框——
+      Agent 拿到选择器 + 文本就足够定位。
+    </p>
+
+    <h3>7.4 键盘与可达性</h3>
+    <ul class="plain">
+      <li><code>Tab</code> 到页面画面时按 <code>Enter</code> 进入「键盘接管」：按键转发到页面（<code>Input.dispatchKeyEvent</code>），
+        <code>Esc</code> 退出。否则按 Tab 会在应用里跳焦点，用户以为页面坏了。</li>
+      <li>画面 <code>&lt;img&gt;</code> 带 <code>alt="&lt;title&gt; 的页面截图"</code>，
+        并有一行 <code>aria-live="polite"</code> 的「载入中 / 已载入 / 加载失败」文本。</li>
+      <li>拾取结果同时写进一个 <code>role="status"</code> 区域，读屏能听到「已选中 button，WorkTokenSettings.tsx 第 651 行」。</li>
+      <li>「刷新 / 拾取 / 截图」用 <code>aria-pressed</code> 表达开关态（拾取是 toggle）。</li>
+    </ul>
+
+    <h3>7.5 空态与错误态</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>情况</th><th>界面</th></tr></thead>
+        <tbody>
+          <tr><td>还没开浏览器</td><td>一行说明 + 「打开 localhost:3000」按钮（根据会话里探测到的端口给默认值）</td></tr>
+          <tr><td>Chrome 起不来</td><td>错误码 + 「这台机器没有可用 Chromium」+ 指向 <code>PLAYWRIGHT_CHROMIUM</code> 设置项</td></tr>
+          <tr><td>页面导航失败</td><td>保留上一帧画面、盖半透明层写 <code>net::ERR_CONNECTION_REFUSED</code>，并给「重试」</td></tr>
+          <tr><td>页面崩了</td><td>提示 + 自动重开一个 tab 回到原 URL</td></tr>
+          <tr><td>会话结束 / 空闲回收</td><td>页签显示「浏览器已关闭」+ 「重新打开」</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>7.6 移动端</h3>
+    <p>
+      右栏只在桌面渲染（<code>web/src/features/chat/ChatPage.tsx:1875</code>），
+      手机走抽屉（<code>:1892</code>）。
+      P0 <strong>不做</strong>实时画面：手机上 15 fps 的 base64 图流既费流量又费电，
+      而且触控坐标换算在缩放到 1/4 的画布上很难点准。
+      手机端只提供：<strong>「看一眼当前页面」的定格截图 + 拾取结果文本</strong>。
+    </p>
+    <p class="flow-note">
+      代价要说清楚：定格图走 <code>captureScreenshot</code>，它<strong>吃 DPR</strong>——
+      在 3 倍屏上那一下就是 1170×2532（§7.2 实测），像素数是 1x 的 9 倍。
+      <code>verify_mobile.py</code> 在 390×844@3x 下量了 5 档
+      （页面 = <strong>这份文档自身</strong>，q55）：
+    </p>
+    <div class="table-wrap" style="margin:10px 0">
+      <table class="mini">
+        <thead><tr><th>压法</th><th>像素</th><th>体积</th><th>相对全页</th></tr></thead>
+        <tbody>
+          <tr><td>全页（默认）</td><td>1170×2532</td><td>144.4 KB</td><td>1.00×</td></tr>
+          <tr><td><code>clip{scale:0.5}</code></td><td>585×1266</td><td class="ok-t">54.8 KB</td><td class="ok-t">0.38×</td></tr>
+          <tr><td><code>clip{scale:0.34}</code></td><td>398×861</td><td class="ok-t">29.0 KB</td><td class="ok-t">0.20×</td></tr>
+          <tr><td>只把 <code>quality</code> 降到 30</td><td>1170×2532</td><td class="warn-t">109.9 KB</td><td class="warn-t">0.76×</td></tr>
+          <tr><td>q20 + <code>scale:0.5</code></td><td>585×1266</td><td>32.4 KB</td><td>0.22×</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>
+      结论：<strong>要省必须靠 <code>clip.scale</code>，不是 <code>quality</code></strong>
+      ——单独把 quality 从 55 压到 30 只省 24%，而 scale 0.5 省 62%。
+      <br><small class="bad-t2">上一版这张表写的是 37.9 / 12.5 / 7.1 / 32.6 KB，<strong>而且没有脚本</strong>。
+      复测后<strong>尺寸（585×1266、398×861）完全对得上，但绝对值差 2–4 倍</strong>——
+      因为当时量的是个轻页面，这里量的是这份文档（<strong>当时 6.3 万字符</strong>，本版 6.9 万）。比例关系（0.38× / 0.20×）
+      两边一致，所以结论不受影响；现在把绝对值钉在这份文档上，并标清测的是什么</small>
+    </p>
+  </section>
+
+  <!-- ================= 8 ================= -->
+  <section id="s8">
+    <h2 class="sec"><span class="n">8</span>实测数据</h2>
+
+    <p>
+      全部在本机（Linux、Chrome 161.0.8219.4、无 GPU、headless=new、4 核）测得。
+      脚本在 <code>.scratch/cdp/</code>，随时可复跑。
+    </p>
+
+    <div class="callout warn">
+      <span class="mark">先说一条影响所有数字的前提：这台机器是共享的</span>
+      <div>
+        下面所有「中位 X ms」都是在 1 分钟负载 <strong>0.5–6.2</strong> 之间漂着的 4 核机器上量的
+        （同一批脚本，负载自己会变）。
+        <strong>启动类指标对它极其敏感</strong>：同一份 <code>measure_start.py</code>，
+        负载 ≈0.5 时冷启动中位 <strong>409 ms</strong>，负载 ≈5 时 <strong>541 ms</strong>
+        （range 414–566）——多了 32%，代码一个字没改。
+        <code>createTarget</code>+attach 更夸张：95 → 183 → 203 → 210 → 215 ms（五处脚本/批次，
+        见下表），<strong>而轮内负载与它的相关系数只有 r=+0.11</strong>，
+        说明「负载」只解释了一部分，其余是这台机器上无法剥离的背景抖动。
+        <br>
+        所以：
+        <ul class="plain" style="margin:8px 0 0">
+          <li><strong>每个数都跟着它自己的负载标注</strong>：能拿到「负载 &lt; 1」窗口的就报那一批
+            （冷启动 409 ms、createTarget+attach 95 ms），拿不到的就在原地写明负载
+            （createTarget+attach 的 183 ms @ load≈5、215 ms @ load≈2.2）。
+            <strong>不要跨负载把两个数放进同一张表比较</strong>——那正是上一版犯的错；</li>
+          <li><code>measure_start.py</code> / <code>measure_tab.py</code> / <code>measure_first.py</code>
+            现在都会在输出里打 1 分钟负载，<strong>不带负载的启动数字不要用来做回归对比</strong>；</li>
+          <li>CPU 百分比是另一种口径（<code>utime</code> 增量 / 墙钟），负载会抬高它，
+            但 §8.2 的表是同一次运行内互相对比，结论不受影响。</li>
+        </ul>
+      </div>
+    </div>
+
+    <h3>8.1 启动与资源</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>指标</th><th>数值</th><th>说明</th></tr></thead>
+        <tbody>
+          <tr><td>冷启动 → 首个 CDP 响应</td>
+            <td>中位 <strong>409 ms</strong>（367–470，n=10，p25–p75 = 388–427）<br>
+              <small class="warn-t">负载 ≈5 时同一脚本是 541 ms（414–566）；
+                负载 3.75 时 527 ms（451–601）</small></td>
+              <br><strong>2026-12-26 复核</strong>（同一脚本、<code>n=10</code>、负载 5.6）：
+              中位 <strong>521 ms</strong>（492–550，p25–p75 = 503–535），
+              同一批的 attach 中位 <strong>211 ms</strong>（164–281）——和「负载 ≈5」那两行同量级，
+              说明这 400→550 ms 的漂移主要跟着<strong>负载</strong>走（这批的 Chrome 是 161.0.8219.4，十次里启动耗时全在 492–550 ms，没有离群值）。
+            <td>含 fork/exec 与 Chrome 初始化。上一版写 378 ms，碰巧是那一批里的最小值——
+              拿 n=5 的最小值当中位报，是这类「启动耗时」最常见的错误</td></tr>
+          <tr><td><code>Target.createTarget</code> + attach<br>
+            <small>（浏览器刚起，第一个 tab）</small></td>
+            <td class="warn-t">中位 <strong>95–215 ms</strong>，<strong>同一段代码五处不同结果</strong>：
+              <br><small><code>measure_start.py</code> 负载≈0.5：95（63–179，n=10）·
+                负载≈5：183（53–297，n=10）· 负载 3.75：210（165–230，n=10）；
+                <code>measure_attach.py</code> 负载≈2.2：215（142–243，n=12）；
+                <code>measure_tab.py</code> 第一个 tab：129+74 = 203</small></td>
+            <td class="bad-t2">上一版把这解释成「95 ms 那批 <code>about:blank</code> 已预热」——
+              <strong>那是猜的，没验过</strong>。<code>measure_attach.py</code> 用同一段 procedure
+              连跑 12 轮，负载 2.08→2.47 时中位 215 ms，轮内负载与耗时的相关 r=+0.11
+              （负载带宽太窄，归因不了）。<strong>诚实说法：这个数在 95–215 ms 之间漂，
+              设计按 200 ms 算。</strong></td></tr>
+          <tr><td><code>Target.createTarget</code> + attach<br>
+            <small>（之后每开一个 tab，热路径）</small></td>
+            <td class="ok-t">中位 <strong>94–119 ms</strong><br>
+              <small>实测 63+45 / 64+30 / 64+55 ms（<code>measure_tab.py</code> 第 2–4 个 tab）</small></td>
+            <td>浏览器彻底热了之后，建 tab 稳定在 100 ms 上下，
+              <strong>但第一个 tab 是它的两倍</strong>。这也是 §3.2「一个会话一个 Chrome、
+              tab 尽量复用」的理由之一——复用省下的不只是内存</td></tr>
+          <tr><td>6 个 <code>*.enable</code><br>
+            <small>（Page / Runtime / DOM / Overlay / Network / Log，第一次）</small></td>
+            <td class="warn-t">中位 <strong>101–244 ms（三批）</strong>：155（86–223，n=6）·
+              244（181–259，n=6）· 101–119（<code>measure_first.py</code> 完整链路里，两遍 n=5）
+              <br><small>逐个（<code>Page.enable</code> 最大）：75–106 ms；Runtime 15–25 ·
+              DOM 16–36 · Overlay 9–43 · Network 7–10 · Log 4–9</small></td>
+            <td class="bad-t2">① 上一版的「≈0.6 s 到第一帧」算式<strong>整个漏掉了这一段</strong>，
+              这是那个数错得最多的原因。<br>
+              ② 三批差 2.4 倍，主要跟着负载走，<strong>也和「第一次让 renderer/compositor 起来」
+              这件事本身的随机性有关</strong>——<code>Page.enable</code> 是同步等主线程就绪，
+              它是这条链路上唯一「等别人」的步骤。规划按 <strong>200 ms</strong> 留。</td></tr>
+          <tr><td>同样 6 个 <code>*.enable</code>，<strong>在已经 enable 过的 tab 上再发一遍</strong></td>
+            <td class="ok-t">中位 <strong>18 ms</strong>（10–19，n=6）</td>
+            <td>第二次几乎是空操作——所以「复用 tab」省的不只是建 tab 的 100 ms。
+              实现上给每个 tab 记一个 <code>enabled</code> 标记，别在每次操作前重发</td></tr>
+          <tr><td>导航 → <code>readyState=complete</code><br>
+            <small>（<code>Page.setDocumentContent</code>，无网络）</small></td>
+            <td class="ok-t">2–5 ms（中位，n=3）</td>
+            <td>纯字符串注入，最快的极限</td></tr>
+          <tr><td>导航 → <code>readyState=complete</code><br>
+            <small>（本机 HTTP，一行字的页面）</small></td>
+            <td>47–50 ms（中位，n=5）</td>
+            <td>含一次 loopback 往返</td></tr>
+          <tr><td>导航 → <code>readyState=complete</code><br>
+            <small>（本机 HTTP，960×600 图 + 60 节点）</small></td>
+            <td>40–50 ms（中位，n=5）</td>
+            <td>loopback 快到「图大图小没区别」——瓶颈在网络，不在渲染</td></tr>
+          <tr><td><code>Page.captureScreenshot</code><br>
+            <small>（960×600，q55）</small></td>
+            <td class="ok-t">热调用 50–68 ms（n=20 / 12）<br>
+              <span class="warn-t">页面刚加载完的第一张 82–201 ms（中位 106，n=8）</span></td>
+            <td>冷热差 1.5×。面板「点开就补一张」用的是<strong>冷</strong>那条</td></tr>
+          <tr><td><strong>开 tab → 可用</strong>（端到端）</td>
+            <td class="warn-t">≈ 1.0–1.2 s（1056–1225 ms 端到端；负载高时到 1.6 s）</td>
+            <td>这才是用户感知的数。分段中位见 §11.4——两遍跑下来，
+              分量之和与端到端直测的差是 <strong>−20 / +51 ms</strong>，
+              <strong>说明分解是完整的（没有漏项）</strong></td></tr>
+          <tr><td>内存（1 tab，<code>about:blank</code>，干净配置）</td>
+            <td><strong>PSS 349–363 MB / 10 进程</strong><br>
+              <small>多批：349–351（2026-12-26 复测，负载 2.7–4.2）· 359–363（早先）</small></td>
+            <td>同一个 Chrome 装了 <code>--disable-component-extensions-with-background-pages</code>，
+              每多一个<strong>轻</strong> tab <strong>+13–21 MB / +1 进程</strong>（五批十样本；<em>增量不是常量</em>：第 2 个 +13–16、第 3 个 +20–21——<strong>后面的 tab 反而更贵</strong>）；同样的 tab 换成这份长文档则是 <strong>+51 MB/tab</strong>（三页 409 / 460 / 511 MB）</td></tr>
+          <tr><td>内存（1 tab 换成这份长文档）</td><td class="warn-t"><strong>PSS 409–411 MB / 10 进程</strong><br>
+              <small class="bad-t2">旧版写「425 MB / 12 进程」，并说「同一个 Chrome、同一组参数，
+                只换页面内容就多 65 MB / 2 进程」——<strong>这句话是错的，两行的启动参数并不一样</strong>。
+                用四组并排量（<code>measure_mem.py</code> 同一套代码）：<br>
+        空白页 + 带开关 = 10 进程 / 350 MB　　长文档 + 带开关 = 10 进程 / <strong>409–411 MB</strong>
+                 空白页 + 不加开关 = 12 进程 / 376–379 MB　长文档 + 不加开关 = 12 进程 / <strong>438 MB</strong><br>
+                旧版那两行正好横跨「不带开关」与「带开关」两种配置，
+                所以看起来像「换个页面多出 2 个进程」，其实<strong>进程数是跟着开关走的，页面内容只影响 PSS</strong>。
+                （438 MB / 12 进程 ≈ 旧的 425 MB / 12 进程，负载更低时数值略低。）</small></td>
+            <td>同一份启动参数下<strong>只换页面内容</strong>：PSS +59–61 MB（409–411 − 350），
+              <strong>进程数不变</strong>。结论：<strong>PSS 随页面内容涨，进程数只随开关与 tab 数变</strong>。
+              规划内存按 <strong>400–450 MB/会话</strong>留余量</td></tr>
+          <tr><td>跨站 iframe（OOPIF）</td><td class="warn-t">+10 MB / +1 进程
+              <br><small class="bad-t2">旧版写 +13 MB，复测 356 → 366 MB</small></td>
+            <td>独立 target（<code>type: "iframe"</code>），需单独 attach 才能拾到里面的元素
+              <br><small><code>verify12.py</code> 已复现</small></td></tr>
+          <tr><td>空闲 CPU（整棵进程树）</td>
+            <td class="ok-t">10 s 窗口 ×6：中位 <strong>0.4%</strong>，读数 0.1–3.7%（均值 1.0%）
+              <br><small>重尾分布：多数窗口贴着 0，偶尔一个窗口里 Chrome 干点后台活就到 2–7%
+                （最高一次 7.0%，两批各出现一次）</small>
+              <br><small class="warn-t"><strong>为什么别处会读到 2–3%：那是「加载后立刻量」。</strong>
+                <code>verify_idle.py</code> 三批、每批 6 个 10 s 窗口，只改起点：
+                <strong>+2 s 起 中位 1.30%</strong>（3.0 / 3.8 / 2.2 / 0.2 / 0.1 / 0.4）·
+                <strong>+30 s 起 0.15%</strong>（0.0 / 0.0 / 0.2 / 0.1 / 0.2 / 7.0）·
+                <strong>+60 s 起 0.00%</strong>（全 0.0–0.1）。页面刚加载完 Chrome 还在收尾
+                （字体 / compositor / GC），要晾约半分钟才落到底</small></td>
+            <td>页面静止、不开流。旧版写「0–1%」，量法不明；
+              现在补齐：<strong>2 s 窗口会读到 0–14% 的单次尖峰</strong>（Chrome 自己的后台任务），
+              <strong>「空闲 CPU」必须用 10 s 这类长窗口量</strong>，否则会把好版本判成超标。
+              刚起进程的头几秒 33% 属正常预热</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>8.2 帧与延迟</h3>
+    <p class="flow-note">
+      下表的「滚动」用页面自己的 <code>setInterval</code> 循环驱动（每 40 ms 滚 40 px）。
+      第一版测量是在测量循环里顺便调 <code>scrollTo</code>，量到的是测量循环自己的速度
+      （3.6 fps）；第二版页面太短（<code>scrollHeight</code> 不到两屏）根本滚不动，量到 0.4 fps。
+      两个坑都留在脚本注释里了。
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>指标</th><th>数值</th></tr></thead>
+        <tbody>
+          <tr><td>单张 <code>captureScreenshot</code> 960×600（<strong>热调用</strong>）</td>
+            <td>中位 <strong>50 ms</strong>（范围 38–64，n=20，11.8 KB）；
+              另一批连拍 n=12 中位 52 ms（42–62，27.8 KB）</td></tr>
+          <tr><td>同上，<strong>冷调用</strong>（页面刚加载完的第一张）</td>
+            <td class="warn-t">中位 <strong>106 ms</strong>（82–201，n=8），是热调用的 1.5×
+              <br><small>冷调用才是「点开页签补一张」用到的那个；
+                把 50 ms 写进验收门槛会低估一轮</small></td></tr>
+          <tr><td>抓帧上限（连抓不 sleep 40 张）</td>
+            <td class="ok-t">19.2–20.2 fps（≈50 ms/张，八批）——所以「串行连拍」拿不到 30 fps，
+              想更快只能靠 screencast 的并行编码</td></tr>
+          <tr><td>screencast 静止页</td><td class="ok-t">0–1 帧 / 1.5 s（≈0 流量）</td></tr>
+          <tr><td>screencast 滚动 fps，<code>nth=1 / 2 / 4 / 8</code></td>
+            <td>51.6 / 28.8 / <strong>14.7</strong> / 7.2 fps（40 张中文卡片）</td></tr>
+          <tr><td>滚动时帧间隔 <code>nth=4</code></td><td>p50 66–67 ms（≈15 fps，说明是节流在起作用，不是掉帧）</td></tr>
+          <tr><td>坐标 → DOM 节点（<code>DOM.getNodeForLocation</code>）</td>
+            <td class="ok-t">中位 <strong>0.8–0.9 ms</strong>（两批：0.7–1.0 / 0.6–2.6，各 4 轮 ×8 次）
+              <br><small>有一处例外：<strong>布局尚未稳定时的第一次调用出现过 56 ms</strong>——
+                所以拾取要放在「已收到至少一帧之后」，不能和 <code>Page.navigate</code> 抢跑</small></td></tr>
+          <tr><td>新建隔离世界（<code>Page.createIsolatedWorld</code>）</td>
+            <td>中位 <strong>2.6 ms</strong>（两批：2.3–3.7 / 2.1–7.2，各 4 轮 ×8 次）——每 tab 建一次即可</td></tr>
+          <tr><td>重开流：<code>startScreencast</code> 命令本身</td>
+            <td class="ok-t">中位 <strong>0.9 ms</strong>（0.6–1.1，n=8）</td></tr>
+          <tr><td>重开流：命令返回 → 收到第一帧</td>
+            <td>中位 <strong>101–112 ms</strong>（两遍 n=8：94–131 / 90–115）
+              <br><small>上一版报 209 ms。两个数都不算错：那次测在页刚加载完、页面还没动的时候，
+                现在这一对测在页面已经在滚的时候。差别没进一步定位，
+                <strong>设计上仍按 200 ms 留余量</strong></small></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h4>CPU：上一版这张表全错了，错在两个字——「怎么算」</h4>
+    <p>
+      旧表写的是 <code>nth=1/2/4/8</code> → <strong>107% / 52% / 25% / 20%</strong>
+      （§3.3 那张「参数选择」），并据此得出「都在单核预算内」。这个结论不成立，
+      原因有两个，第二个是致命的：
+    </p>
+    <ol class="plain">
+      <li><b>只统计了直接子进程。</b> 旧脚本累加 <code>ppid == chrome.pid</code>。
+        Chrome 的 renderer 挂在 <strong>zygote</strong> 下面，是孙子进程——10 个进程里只算到 4 个。</li>
+      <li><b>页面滚不动。</b> 第二版测量页的 <code>scrollHeight</code> 不够两屏，
+        「滚动」其实是静止，量出来的 0.4 fps 被当成「screencast 很省」的证据。</li>
+    </ol>
+    <p>
+      两处都修好之后（<code>.scratch/cdp/measure_cpu.py</code>、<code>measure18.py</code>），
+      同一台机器、同一份 Chrome、同一组参数：
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>口径</th><th><code>nth=1</code></th><th><code>nth=2</code></th><th><code>nth=4</code></th><th><code>nth=8</code></th></tr></thead>
+        <tbody>
+          <tr><td>旧：主进程 + 直接子进程（4/10 个进程）</td><td>153%</td><td>84%</td><td class="bad-t2">44%</td><td>22%</td></tr>
+          <tr><td>新：整棵后代树（10/10 个进程）</td><td>236%</td><td>161%</td><td><strong>118%</strong></td><td>94%</td></tr>
+          <tr><td class="warn-t">倍数</td><td>1.5×</td><td>1.9×</td><td class="warn-t">2.7×</td><td class="bad-t2">4.2×</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="flow-note">
+      这一组是<strong>同一次运行里的配对测量</strong>（<code>measure18.py</code>，页面 = 本方案文档自身
+      + 一条 CSS 动画），所以倍数本身可信；下一张表换成了「40 张中文卡片 + 滚动」，
+      绝对值会不同，不要混着比。
+      <br>
+      越往下偏差越大（<code>nth=8</code> 时差 4.2 倍）：主进程开销基本恒定，省下来的全是 renderer
+      的合成成本，而旧口径恰好完全没算 renderer。倍数随 <code>everyNthFrame</code> 增大而变大，
+      这本身就是「旧口径漏的是 renderer」的旁证。
+    </p>
+
+    <p>按整棵树重测的完整矩阵（页面：40 张中文卡片 + 每 16 ms 滚 40 px；4 核机器，100% = 一个核）：</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th><code>everyNthFrame</code></th><th><code>maxWidth</code></th><th>fps</th>
+            <th>KB/s（原始 JPEG）</th><th>CPU（整棵树）</th><th>扣掉页面自身 29% 后<br><small>仅供参考</small></th></tr>
+        </thead>
+        <tbody>
+          <tr><td>1</td><td>960</td><td>51.6</td><td class="bad-t2">964</td><td class="bad-t2">250%</td><td>+221%</td></tr>
+          <tr><td>2</td><td>960</td><td>28.8</td><td>540</td><td class="bad-t2">189%</td><td>+160%</td></tr>
+          <tr><td><strong>4</strong></td><td>960</td><td class="ok-t">14.7</td><td class="ok-t">276</td>
+            <td class="warn-t">142%</td><td>+113%</td></tr>
+          <tr><td>8</td><td>960</td><td>7.2</td><td>134</td><td>121%</td><td>+92%</td></tr>
+          <tr><td>4</td><td>720</td><td>14.9</td><td class="ok-t">162</td><td>118%</td><td>+89%</td></tr>
+          <tr><td>4</td><td>480</td><td>15.0</td><td class="ok-t">84</td><td class="ok-t">97%</td><td>+68%</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="flow-note">
+      这张表的噪声：同一配置重复跑，<code>nth=4/960</code> 在 <strong>142%–148%</strong>、
+      <code>nth=4/720</code> 在 <strong>117%–133%</strong>、<code>nth=4/480</code> 在
+      <strong>97%–104%</strong> 之间摆动（±8%）；
+      「页面自身」基线从 <strong>29% 到 36%</strong> 都出现过（同一张页、同一个脚本，
+      差别是负载与「这一分钟页面滚得多勤」）。所以结论要按量级读：
+      <strong>这是个「一个多核」的东西，不是「三分之一核」的东西</strong>，不是精确到个位数。
+      <br>三批复跑（都是 <code>measure_cpu.py</code> 原样，负载 1.4–2.7）：
+      250 / 189 / 142 / 121 / 118 / 97%（表里这组）· 253 / 186 / 143 / 116 / 117 / 92% ·
+      <strong>224 / 184 / 147 / 136 / 129 / 104%</strong>（2026-12-26，基线 36%）。
+      <strong>±8% 的摆幅是这条最该被记住的东西</strong>——最后一列「扣掉页面自身」不建议引用，
+      因为基线与分子是两次独立读数，误差会叠加。
+      <br>fps 与带宽同样在摆（同一批 <code>nth=1/960</code> 是 53.8 fps / 1005 KB/s，
+      表里 51.6 / 964；今天这批 43.4 / 811）——所以 <code>nth=1</code> 那行该读成
+      <strong>「2.5 个核上下」</strong>，不要当 250% 是精确值。
+    </p>
+
+    <div class="callout bad">
+      <span class="mark">这条改变了容量规划</span>
+      <div>
+        <code>nth=4 / 960</code> 不是一个「不到一个核」的配置，它是 <strong>1.4–1.5 个核</strong>
+        （滚动中的密集正文页，实测 142%–148%）。也就是说 <code>MAX_CHROMES=3</code> 时最坏要留 <strong>≈ 4.5 核</strong>，
+        不是 1.5 核。三个直接后果：
+        <ol class="plain" style="margin:8px 0 0">
+          <li><code>MAX_CHROMES</code> 从 3 降到 <strong>2</strong>，且<strong>同一时刻只允许一个 tab 推流</strong>
+            （§3.2 已有这条约束，现在它是硬性的，不是为了省带宽）。</li>
+          <li>默认 <code>maxWidth</code> 从 960 降到 <strong>720</strong>：CPU <strong>142–148% → 117–133%</strong>（约 −17%，按三批区间），
+            带宽 276 → 162 KB/s（−41%），代价是<strong>横向像素少 25%</strong>
+            （<code>720/960 = 0.75</code>；上一版这里写「10%」是错的，10% 是横竖都缩一半时的
+            面积差，两个概念串了）。这个交换仍然划算——带宽降得比像素快。</li>
+          <li>要真正把 CPU 压下去，<strong>只有「按需开流」一条路</strong>（下面单独说），
+            调 <code>everyNthFrame</code> 的收益远小于直觉。</li>
+        </ol>
+      </div>
+    </div>
+
+    <h4>为什么 <code>everyNthFrame</code> 省不了 CPU</h4>
+    <p>
+      同一页面（这份文档 + 一个 60 fps 的 <code>requestAnimationFrame</code> 动画）、
+      固定 <code>maxWidth=960</code>，只调 <code>everyNthFrame</code>：
+    </p>
+    <div class="table-wrap">
+      <table class="mini">
+        <thead><tr><th><code>everyNthFrame</code></th><th>发帧</th><th>带宽</th><th>CPU</th><th>CPU / 发帧</th></tr></thead>
+        <tbody>
+          <tr><td>1</td><td>46.9 fps</td><td class="bad-t2">1020 KB/s</td><td class="bad-t2">244%</td><td>5.2%</td></tr>
+          <tr><td>4</td><td>13.9 fps</td><td>302 KB/s</td><td class="warn-t">150%</td><td>10.8%</td></tr>
+          <tr><td>8</td><td>7.1 fps</td><td>154 KB/s</td><td>129%</td><td>18.2%</td></tr>
+          <tr><td>16</td><td>3.6 fps</td><td>79 KB/s</td><td>106%</td><td>29.4%</td></tr>
+          <tr><td>32</td><td>1.8 fps</td><td>39 KB/s</td><td>99%</td><td>55.0%</td></tr>
+          <tr><td>64</td><td>0.8 fps</td><td class="ok-t">18 KB/s</td><td class="bad-t2">96%</td><td class="bad-t2">120%</td></tr>
+          <tr><td>停流（动画仍在跑）</td><td>0</td><td>0</td><td class="ok-t">15%</td><td>—</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>
+      看最后一列就明白了：<code>nth=1</code> 时发一帧只摊到 5.2% 的 CPU，
+      <code>nth=64</code> 时发一帧要摊 120% 的 CPU——因为<strong>「编码」是按合成帧做的，
+      「发送」才是按 <code>everyNthFrame</code> 抽的</strong>。抽得越狠，被白编的帧越多。
+    </p>
+    <p class="flow-note">
+      带宽从 1020 掉到 18 KB/s（57 倍），CPU 只从 244% 掉到 96%（2.5 倍），
+      而<strong>停流直接到 15%</strong>。所以 <code>everyNthFrame</code> 是<strong>带宽旋钮</strong>，
+      不是 CPU 旋钮；CPU 旋钮只有两个：<code>maxWidth</code> 和「开不开流」。
+      这也解释了为什么 <code>nth=8</code> 是个坏档位：带宽只剩 15%，CPU 还有 129%。
+    </p>
+
+    <h4>按需开流：把 CPU 从 1.2 个核压到 0.16 个核</h4>
+    <p>
+      既然「停流」才是唯一有效的开关，就把它做成常态：<strong>只在有交互的时段开流</strong>
+      （用户滚动 / 拖拽 / Agent 动作进行中），其余时间停流。
+      实测「每 8 s 里滚 1 s、流只在滚动期间开着」：
+    </p>
+    <div class="table-wrap">
+      <table class="mini">
+        <thead><tr><th>策略</th><th>平均 CPU</th><th>平均带宽</th><th>交互期峰值</th></tr></thead>
+        <tbody>
+          <tr><td>流常开 <code>nth=4/720</code></td><td class="bad-t2">122–129%</td><td>160 KB/s</td><td>与本行相同</td></tr>
+          <tr><td>按需 <code>nth=4/960</code>（1/8 占空比）</td><td>20–21%</td><td>32–34 KB/s</td><td>142–146%</td></tr>
+          <tr><td>按需 <code>nth=4/720</code>（1/8 占空比）</td><td class="ok-t">16–19%</td><td class="ok-t">20 KB/s</td><td>118–119%</td></tr>
+          <tr><td>按需 <code>nth=8/720</code>（1/8 占空比）</td><td class="ok-t">15–16%</td><td class="ok-t">9 KB/s</td><td>105%</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>
+      这就是 §3.3 里「<code>stopScreencast</code> 立刻回基线」那条实测的真正用处：
+      它让「开流 / 停流」成为一个<strong>便宜且安全</strong>的操作（命令 0.9 ms + 首帧 101–112 ms，
+      而首帧延迟只影响交互刚开始的那一下，可以先用上一帧定格图顶上）。
+      代价是「Agent 长时间自动操作时流要一直开着」，此时退回 <code>720</code> + <code>nth=4</code>。
+    </p>
+
+    <h4>帧大小取决于页面内容，不是常数</h4>
+    <p>
+      这一条差点让我给出错的容量规划。同一个 960×600 视口、同一组参数，<strong>只换页面内容</strong>，
+      JPEG 帧大小差 <strong>21 倍</strong>（<code>.scratch/cdp/measure_bw.py</code>，每格取 6 帧中位）：
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>页面</th><th>q55 单帧</th><th>q70 单帧</th></tr></thead>
+        <tbody>
+          <tr><td>纯色块 + 一行字（大面积平坦）</td><td class="ok-t">4.5 KB</td><td>4.6 KB</td></tr>
+          <tr><td>表单页（14 个输入框）</td><td>26.6 KB</td><td>30.4 KB</td></tr>
+          <tr><td>渐变卡片 + 阴影</td><td>28.5 KB</td><td>34.7 KB</td></tr>
+          <tr><td>中文正文满屏（高频细节）</td><td class="bad-t2">93.1 KB</td><td class="bad-t2">112.9 KB</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>
+      于是同一套 <code>nth=4</code> 配置，带宽可能是 <strong>1.15–1.37 MB/s</strong>（满屏中文正文 + 滚动；
+      两遍实测分别是 12.2 fps × 94.5 KB = 1153 KB/s 与 14.5 fps × 94.4 KB = 1369 KB/s——
+      <code>nth=4</code> 的达成帧率在 12–15 fps 之间浮动，这就是区间的来源。
+      <span class="bad-t2">上一版写 866–1023 KB/s，与括号里这两个乘积差 25%–35%，已按乘积修正</span>），
+      也可能只有 <strong>几十 KB/s</strong>
+      （大色块页面，4.5 KB/帧）。
+      前面报的 276 KB/s 是「40 张中文卡片」这个中等密度页面上的数，<strong>不能当上限用</strong>。
+    </p>
+    <div class="callout warn">
+      <span class="mark">容量规划改成</span>
+      <div>
+        按<strong>最坏情况</strong>留预算：<code>nth=4</code> + 960 宽 ≈ <strong>1.4 MB/s 原始 JPEG
+        （实测 1.15–1.37 MB/s）/ 1.9 MB/s 上线（base64，×1.37）</strong>，CPU 1.4–1.5 个核。
+        这在一个面板里可以接受，但「同时给 N 个会话推流」就不行——所以架构上限定
+        <strong>全局只有一个 tab 在推流</strong>（§3.2、§7.1）。若目标机器带宽或 CPU 紧张，
+        降级顺序是：<code>maxWidth 720</code>（带宽 −41%、CPU −17%）→ <code>nth=8</code>
+        → <strong>按需开流</strong>（§8.2，最有效）→ 只在动作后抓单帧（§12.1）。
+      </div>
+    </div>
+
+    <h3>8.3 后台标签页的真实行为（重要）</h3>
+
+    <p>
+      这条是设计里最容易被写错的地方，单独列出来：
+    </p>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>场景</th><th>结果</th></tr></thead>
+        <tbody>
+          <tr><td>后台 tab 连抓 6 帧（跑了两遍）</td>
+            <td class="bad-t2">62 / 1455 / 3669 / <strong>超时 8 s</strong> / 58 / 4552 ms<br>
+              <small>另一遍：1708 / 3824 / 超时 8 s / 52 / 4292 / 65 ms。
+                具体数字每次不同，但形状一致：<strong>中位几百 ms，尾部到 4–8 s</strong></small></td></tr>
+          <tr><td>给后台 tab 加 <code>Emulation.setFocusEmulationEnabled(true)</code></td>
+            <td class="bad-t2">76 / <strong>超时 8 s</strong> / 74 ms —— 只解决了 <code>hasFocus</code>，没解决节流</td></tr>
+          <tr><td><code>activateTarget</code> 后连抓 3 帧</td>
+            <td class="ok-t">72 / 46 / 35 ms（另一遍 44 / 34 / 49）—— 稳定在几十 ms</td></tr>
+          <tr><td>两路 screencast 都开着，A 在前台</td>
+            <td>A 15.0 fps，B 3.0 fps<br><small>（后台是 CSS 动画；若页面用 rAF 驱动，后台只有 0.5–0.7 fps）</small></td></tr>
+          <tr><td>切到 B</td><td>B 18.5 fps，A 6.0 fps</td></tr>
+          <tr><td>后台 tab 的一张小裁切图（480×360）</td><td class="ok-t">21 KB / 63 ms（<em>小裁切</em>能拿到）</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout accent">
+      <span class="mark">结论</span>
+      <div>
+        后台 tab <strong>能</strong>拿到「一张小图」，但拿不到「连续帧」。所以多标签页的正确语义是：
+        同一时刻只有<strong>一个</strong> tab 在推流，切换时 <code>activateTarget</code> + 重开 screencast；
+        其余 tab 用一张定格快照展示（每 2 秒可以用小裁切刷新一次，成本可忽略）。
+      </div>
+    </div>
+
+    <div class="callout bad">
+      <span class="mark">两个量错的方法学</span>
+      <div>
+        <p style="margin:0 0 8px">
+          <strong>①「每 tab +3 MB」是错的。</strong> 第一版统计只扫<strong>一层</strong>子进程
+          （<code>ppid == chrome.pid</code>），而 Chrome 的 renderer 是 <code>zygote</code> 的<strong>孙进程</strong>，
+          全被漏掉，于是得出荒唐的「+3 MB/tab」。改成递归遍历整棵进程树、并按
+          <code>smaps_rollup</code> 的 <code>Pss</code> 求和（不重复计算共享页）之后，真实值是
+        <strong>+13–21 MB/tab</strong>（轻页面，如 <code>about:blank</code> 或一张小页；五批十样本，<em>第一个 tab 便宜、后面贵</em>），
+        每个新 tab 精确多一个 renderer 进程；若把<strong>这份文档自身</strong>再开两个 tab，
+        则是 <strong>+51 / +51 MB</strong>（三页 409 / 460 / 511 MB）——<strong>每页的增量是常量，不是「越开越便宜」</strong>。
+        <br>
+        <span class="bad-t2"><strong>这里也要改一处措辞：</strong>上一版说「每个<em>异源</em> tab 多一个 renderer」，
+        好像同源 tab 会共享。2026-12-26 并排量了同源（同一 <code>http://127.0.0.1:port</code> 下三个页）
+        与异源（<code>data:</code> / <code>file:</code>）：<strong>两者一模一样</strong>——
+        1 / 2 / 3 个 tab 都是 10 / 11 / 12 进程、<strong>359–361 / 374–376 / 394–397 MB</strong>（三批：<code>measure_tab_incr.py</code> 359.5 / 374.3 / 394.3 · <code>measure_tabs_mem.py</code> 358 / 374 / 395 · <code>review9.py</code> 361 / 376 / 397）。
+        也就是说<strong>每个 tab 一个 renderer 是默认行为</strong>（站点隔离管的是 iframe，不是 tab），
+        真正会共享 renderer 的是同站点的多个 iframe。原句的因果说反了。</span>
+        </p>
+        <p style="margin:0">
+          <strong>②「480 MB / 4 进程」也偏了。</strong> 便携 Chrome 默认会加载<strong>两个组件扩展</strong>的
+          后台页（<code>chrome-extension://…/background.js</code>）。加
+          <code>--disable-component-extensions-with-background-pages</code> 之后基线是
+          <strong>PSS 349–363 MB / 10 进程</strong>；这个开关应当写进启动参数。
+          <br>
+          <span class="bad-t2"><strong>我在上一版把这里夸大了，现在改正：</strong>
+          上一版说「凭空多出 6 个 renderer、约 120 MB」，并解释成「两个后台页各带 spawn 出一批进程」。
+          2026-12-26 用同一脚本做了<strong>并排对照</strong>（<code>measure_mem.py</code>，三轮，负载 2.6–4.5），
+          结果是：<strong>不加 12 进程 / 376–379 MB，加了 10 进程 / 350–351 MB</strong>
+          —— 省的是 <strong>2 个进程、约 28 MB</strong>，不是 6 个 / 120 MB。
+          <code>Target.getTargets</code> 也印证：不加时多两个 <code>service_worker</code>，
+          <strong>不是两个 <code>page</code></strong>，「两个后台页」这个描述同样不准确。
+          <code>--disable-background-networking</code> 在内存上<strong>没有可测差别</strong>
+          （同样 10 进程 / 351 MB），保留它是因为「关掉后台联网」本身更可预测，不是因为省内存。</span>
+        </p>
+      </div>
+    </div>
+
+<h3>8.4 与 Playwright 的定位对比</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th></th><th>本方案（CDP 自管）</th><th>Playwright</th></tr></thead>
+        <tbody>
+          <tr><td>依赖</td><td class="ok-t">零新增（<code>websockets</code> 都不需要）</td><td>要 <code>playwright</code> + 一份浏览器</td></tr>
+          <tr><td>进程控制</td><td>自己 <code>posix_spawn</code></td><td>Playwright 起了就不好接管</td></tr>
+          <tr><td>「已有一个可见浏览器」</td><td class="ok-t">本来就是自己起的</td><td>要 <code>connectOverCDP</code>，且端口必须暴露</td></tr>
+          <tr><td>帧推送</td><td>screencast 原生</td><td>没有公开的「持续取帧」API</td></tr>
+          <tr><td>E2E 处已有用法</td><td>—</td><td class="ok-t">已用于 35 个 e2e spec（<code>web/e2e/*.spec.ts</code>）</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>
+      不引入 Playwright 不等于「重复造轮子」：本方案用到 48 个 CDP 命令（并集 50）、客户端
+      （<code>Pipe</code> 类 127 行 + 启动器 53 行，含注释与空行）；
+      Playwright 带来的是「跨浏览器 + 自动等待 + 选择器引擎」，而面板要的是「可控的持续帧 + 拾取」。
+      <strong>E2E 仍继续用 Playwright</strong>，它本来就更适合断言。
+    </p>
+  </section>
+
+  <!-- ================= 9 ================= -->
+  <section id="s9">
+    <h2 class="sec"><span class="n">9</span>安全与边界</h2>
+
+    <h3>9.1 攻击面：不新增端口、不新增协议</h3>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>风险</th><th>本方案的处理</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>CDP 被同机其他进程连上</td>
+            <td class="ok-t">pipe 模式：无端口、无 token、fd 只在父进程。<code>verify_listen.py</code> 实测：
+              整棵进程树持有 <strong>70 多个 socket inode（三次跑 72 / 73 / 74），其中处于 LISTEN 的是 0 个</strong>；
+              <code>DevToolsActivePort</code> 文件不生成。
+              <br><small class="bad-t2"><strong>这里我原来的量法是错的：</strong>上一版写「实测
+                <code>/proc/&lt;pid&gt;/net/tcp</code> 无 LISTEN」——那个文件是<em>网络命名空间</em>的表，
+                不是进程的表，照它读会把整机 10 个监听端口全算到 Chrome 头上。
+                正确做法是先从 <code>/proc/&lt;pid&gt;/fd</code> 收 socket inode，再按 inode 反查。
+                结论（0 个）没变，但依据换了</small></td>
+          </tr>
+          <tr>
+            <td>浏览器进程继承 Portico 的监听 socket</td>
+            <td class="ok-t"><code>posix_spawn</code> 默认不继承（实测子进程 <code>/proc/&lt;pid&gt;/fd</code> 里找不到父进程的 socket inode）</td>
+          </tr>
+          <tr>
+            <td>网页通过面板调本地 API</td>
+            <td>页面跑在 Chrome 里，<strong>不</strong>经过 Portico 的鉴权层；它和我们调 <code>localhost:3000</code>
+              是同等的普通客户端。面板不注入任何 token 到页面</td>
+          </tr>
+          <tr>
+            <td>Agent 注入的脚本读到页面机密</td>
+            <td>注入点在<strong>隔离世界</strong>；实测页面 <code>window</code> 变量与 React expando 在隔离世界
+              都是 <code>undefined</code>，但 DOM 是同一个（能读能改）。见 9.3</td>
+          </tr>
+          <tr>
+            <td>面板截图里带敏感信息</td>
+            <td>截图只存在会话目录（<code>&lt;data_dir&gt;/browser/&lt;sid&gt;/shots/</code>），
+              <strong>不进模型上下文</strong>，随会话删除清理</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>9.2 <code>--no-sandbox</code>：上一版说「必须开」，实测是错的</h3>
+
+    <div class="callout bad">
+      <span class="mark">更正：这台机器上不传 <code>--no-sandbox</code> 也能跑，而且沙箱真的开着</span>
+      <div>
+        上一版这里写「Chrome 的 setuid sandbox 在容器里起不来，<code>--no-sandbox</code>
+        是让浏览器能跑的前提」——这句话是照抄工具链 README 的
+        （<code>/workspaces/toolchain/browsers/README.md</code>：「<code>--no-sandbox</code>
+        是必须的：容器里没有 user namespace 权限」）。<strong>那句话在本机不成立</strong>
+        （<code>verify_sandbox.py</code>，四组对照）：
+        <ul class="plain">
+          <li>不传它：进程 2.5 s 后仍在跑，CDP 链路完整（<code>h1</code> 读到
+            <code>hi</code>、<code>captureScreenshot</code> 出 3108 字节），
+            stderr 里 <strong>sandbox / namespace 相关 0 行</strong>。</li>
+          <li>传它：同样能跑、同样 3108 字节。也就是说<strong>两种都能跑</strong>，
+            它<em>不是</em>「能跑的前提」。</li>
+          <li>真正的差别在进程树：不传时 renderer 挂在 <strong>zygote 下（深度 3）</strong>，
+            <code>/proc/&lt;pid&gt;/status</code> 的 <code>NSpid</code>
+            <strong>有三层</strong>——这是命名空间沙箱<strong>真的开着</strong>的直接证据；
+            传了之后 renderer 直接在深度 2、<code>NSpid</code> 只剩一层，flag 也带进
+            每个子进程的 cmdline（<code>renderer</code> 5/5、<code>zygote</code> 2/2、
+            <code>gpu-process</code> 1/1）。</li>
+          <li>旁证：这台机器上 <code>unshare -Ur id -u</code> 返回 <code>0</code>，
+            即 <strong>非特权 user namespace 可用</strong>——工具链README
+            里那句「容器里没有 user namespace 权限」在<em>这个</em>宿主上也不成立。</li>
+        </ul>
+        所以「必须开」这个结论连依据一起撤回。<strong>但产品侧的处置顺序不变</strong>：
+        先不传，失败再降级——只是现在的实测是「先不传就能跑、且沙箱更强」，
+        这条降级路径从「必然走」变成了「兜底」。
+        <br><small class="bad-t2">口径提醒：<code>chrome://sandbox</code> 首表在两种情况下
+        都报 <code>You are NOT adequately sandboxed</code>——那张表说的是
+        <strong>浏览器主进程自己</strong>（它确实不在沙箱里），不能用来判 renderer；
+        判 renderer 要看 <code>NSpid</code> 层数与父进程层级。</small>
+      </div>
+    </div>
+
+    <div class="callout warn">
+      <span class="mark">那为什么生态里到处都在加它</span>
+      <div>
+        因为它解决的是<strong>另一类</strong>故障：setuid helper（<code>chrome_sandbox</code>）
+        在某些容器里不能被 <code>chmod 4755</code>、或 <code>no_new_privs</code> 已置位时
+        setuid 会被静默剥掉。这类环境下 Chrome 的表现往往是
+        <strong>启动即退出</strong>或 <code>Failed to move to new namespace</code>。
+        本机不属于这一类（<code>no_new_privs=1</code> 但走的是 user namespace 路线）。
+        <br>所以判断依据不该是「在不在容器里」，而是<strong>启动结果</strong>：
+        <strong>返回码非 0、或 stderr 出现 <code>namespace</code>/<code>sandbox</code> 字样</strong>
+        才降级，降级后打 <code>WARNING</code>，让部署方知道内层边界没了、只剩外层。
+        这样在「能用沙箱」的机器上我们就白拿一层，在不能用的机器上也不会起不来。
+      </div>
+    </div>
+
+    <div class="callout">
+      <span class="mark">外层边界仍然要有</span>
+      <div>
+        即便内层沙箱开着，<strong>浏览器也不该直接跑在宿主上</strong>：
+        Portico 的 bash 工具本来就在 bwrap 里
+        （<code>src/portico/kernel/sandbox_policy.py</code> 的 <code>bash_sandbox</code>），
+        浏览器应当放进同一层边界。原因是内层沙箱防的是「网页 → 浏览器进程」，
+        而 panel 要防的是「网页 → <em>这台机器</em>」——两层不是同一件事，也不互相替代。
+        落地顺序：给 tools.browser 插件声明 <code>process:spawn</code> 权限 →
+        先不传 <code>--no-sandbox</code> → 按上面那条判据决定是否降级。
+        <br><strong>P0 不做 bwrap 包裹</strong>：把 Chrome 塞进 bwrap 还要处理 profile 绑定、
+        <code>/dev/shm</code> 与回环网络，工作量独立；P0 先靠 Chrome 自己的 namespace 沙箱 +
+        <code>browser.allowed_origins</code> 的站点范围，bwrap 列进 P2，别在计划里写成已覆盖。
+      </div>
+    </div>
+
+
+    <h3>9.3 元素 → 源码映射：三种实现，按可靠性排序</h3>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>来源</th><th>怎么拿</th><th>可靠性</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><code>data-source</code> 属性</td>
+            <td><code>element.closest('[data-source]')</code></td>
+            <td class="ok-t">最可靠。<strong>需要构建期注入</strong>（见下）</td>
+          </tr>
+          <tr>
+            <td>React Fiber <code>_debugSource</code></td>
+            <td>在<strong>主世界</strong>遍历 <code>__reactFiber$*</code> 拿 <code>_debugSource.fileName:lineNumber</code></td>
+            <td class="warn-t">仅 dev 构建 + devtool 插件；生产构建没有</td>
+          </tr>
+          <tr>
+            <td>Source Map 反查</td>
+            <td>console 报错的 stack → <code>Debugger.getScriptSource</code> + sourcemap</td>
+            <td>只能覆盖「报过错的地方」，做兜底提示</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout bad">
+      <span class="mark">隔离世界的硬限制</span>
+      <div>
+        实测：主世界挂的 <code>window.__probe</code> 和 DOM 节点上的 <code>__reactFiber$abc</code>，
+        在隔离世界里读出来都是 <code>undefined</code>。<strong>Fiber 遍历必须在主世界跑</strong>
+        （<code>Runtime.evaluate</code> 不带 <code>contextId</code>），也就意味着那段代码会碰页面 JS 环境。
+        折中：fiber 遍历只做<strong>纯读</strong>（不调用页面函数、不改全局），
+        并且在用户主动「拾取」时才执行，不做后台轮询。
+      </div>
+    </div>
+
+    <h4>构建期注入 <code>data-source</code>（推荐路径）</h4>
+    <pre><code><span class="cmt">// vite.config.ts —— 只在 dev 生效，生产构建不加</span>
+<span class="kw">const</span> sourceTag = {
+  name: <span class="str">'portico-source-tag'</span>,
+  apply: <span class="str">'serve'</span>,
+  transform(code, id) {
+    <span class="kw">if</span> (!/\.[jt]sx?$/.test(id) || id.includes(<span class="str">'node_modules'</span>)) <span class="kw">return</span>
+    <span class="kw">const</span> rel = path.relative(root, id)
+    <span class="cmt">// 把 createElement 的调用点包一层，注入 data-source</span>
+    <span class="kw">return</span> { code: babelAddSource(code, rel), map: <span class="kw">null</span> }
+  },
+}</code></pre>
+    <p>
+      也可以用现成的 <code>babel-plugin-transform-react-jsx-source</code>（React DevTools 同款），
+      它注入的是 <code>__source</code> 属性并出现在 fiber 上；想让「DOM 上直接有属性」就得自己写
+      这十几行。方案取后者，因为它对<strong>任何框架</strong>都成立（Vue/Svelte 也能各自注入）。
+    </p>
+
+    <h3>9.4 跨源 iframe（OOPIF）</h3>
+
+    <p>
+      先区分两种 iframe，它们的拾取行为<strong>完全不同</strong>（同一脚本两种 URL 各跑一遍）：
+    </p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th></th><th>同站 iframe<br><small>127.0.0.1 嵌 127.0.0.1</small></th>
+            <th>跨站 iframe（OOPIF）<br><small>127.0.0.1 嵌 localhost</small></th></tr>
+        </thead>
+        <tbody>
+          <tr><td>父会话 <code>getNodeForLocation</code> 命中</td>
+              <td class="ok-t"><code>&lt;button id=innerbtn data-source=…&gt;</code></td>
+              <td class="bad-t2"><code>&lt;iframe src=http://localhost:…&gt;</code></td></tr>
+          <tr><td><code>Target.setAutoAttach</code> 出来的子会话</td>
+              <td>无（同进程）</td><td class="ok-t"><code>type:"iframe"</code> + 独立 sessionId</td></tr>
+          <tr><td>子会话里的坐标</td><td>不适用</td>
+              <td>相对 iframe 视口（<code>(140,70)</code> 命中内部按钮）</td></tr>
+          <tr><td>截图是否包含 iframe 内容</td>
+              <td class="ok-t">是（红色按钮像素占比 96.9%）</td>
+              <td class="ok-t">是（同一页面，96.9%）</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p>
+      也就是说「父会话只看得到 <code>&lt;iframe&gt;</code>」<strong>只对跨站成立</strong>；
+      同站 iframe 里 DOM 是同一个渲染进程，父会话直接就能拿到内部节点。
+      拾取算法必须先判断命中的是不是 <code>iframe</code>，不能一律往下递归。
+    </p>
+    <p>跨站情形的时序：</p>
+    <pre><code>Target.setAutoAttach {autoAttach:true, flatten:true}   <span class="cmt">// 在页面会话上开</span>
+← Target.attachedToTarget {targetInfo:{type:"iframe",url:"http://localhost:…"},sessionId:"7ECD…"}
+
+<span class="cmt">// 子会话里的坐标是相对 iframe 视口的</span>
+DOM.getNodeForLocation {x:100,y:50}  → &lt;button id=innerbtn data-source="src/Inner.tsx:7"&gt;
+<span class="cmt">// 父会话里同一坐标只能拿到 &lt;iframe&gt; 本身</span>
+<span class="cmt">// 注：src/Inner.tsx 是 verify12.py 临时生成的测试页里的伪造串，不是仓库文件</span></code></pre>
+
+    <p>所以拾取算法必须是：</p>
+    <ol class="seq">
+      <li>先在顶层会话 <code>getNodeForLocation</code>。</li>
+      <li>拿到的是 <code>iframe</code> 且它有 auto-attach 出来的子会话 →
+        把坐标减去 iframe 的 <code>getBoundingClientRect()</code> 原点，到子会话里再查一次。</li>
+      <li>最多递归 3 层（再深就是广告位，不值得）。</li>
+    </ol>
+    <p>
+      截图<strong>不用</strong>关心 OOPIF：<code>Page.captureScreenshot</code> 会把 iframe 内容一起合成。
+      这条不是靠肉眼看的——把 iframe 里那个 <code>#ff0000</code> 按钮所在矩形解出来数像素，
+      红色占比 <strong>96.9%</strong>，与同站情形完全一致。
+    </p>
+
+    <h3>9.5 下载与对话框</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>行为</th><th>处理</th><th>实测</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>页面触发下载</td>
+            <td><code>Browser.setDownloadBehavior {behavior:"allow",
+              downloadPath:"&lt;session_workspace&gt;/.browser-downloads", eventsEnabled:true}</code></td>
+            <td class="ok-t">落盘 <code>report.csv</code> 8 B，收到 <code>Browser.downloadWillBegin</code></td>
+          </tr>
+          <tr>
+            <td>面板里点「下载」</td>
+            <td>下载目录设成<strong>会话工作区下</strong>的 <code>.browser-downloads/</code>，
+              然后走已有 <code>/api/v1/sessions/{id}/download?path=…</code> 出口</td>
+            <td>复用 <code>plugins/api_v1/portico_api_v1.py:4135-4153</code>（<code>is_sensitive_path</code> 在 4151、
+              <code>WorkspaceFS.resolve</code> 在 4154，限制在
+              <code>workspace</code> 内；<strong>没有</strong> MIME 白名单，那是图片内联那条路由的事）</td>
+          </tr>
+          <tr>
+            <td><code>alert</code> / <code>confirm</code> / <code>prompt</code></td>
+            <td>监听 <code>Page.javascriptDialogOpening</code> → 前端弹自己的对话框 → 回
+              <code>Page.handleJavaScriptDialog {accept}</code></td>
+            <td class="ok-t">alert 收到 <code>type=alert msg='hi'</code>；confirm 选「否」页面拿到 false</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout">
+      <span class="mark">不处理对话框 = 页面卡死</span>
+      <div>
+        <code>alert()</code> 会阻塞渲染与脚本执行。没人点掉它，screencast 就停在那一帧，
+        用户会以为「浏览器挂了」。所以 <code>dialog</code> 事件必须在后端<strong>立即</strong>转发到前端，
+        并对超过 30 秒没人处理的对话框自动 <code>dismiss</code>。
+      </div>
+    </div>
+
+    <h3>9.6 会话隔离</h3>
+    <ul class="plain">
+      <li><strong>一个会话一个 Chrome</strong>（不是全局共享）：cookie / localStorage / 登录态天然隔离，
+        不会出现「A 会话登录了后台，B 会话看到 A 的身份」。</li>
+      <li>profile 目录 <code>&lt;data_dir&gt;/browser/&lt;sid&gt;/</code>（<code>browser.profile_root</code> 可覆盖），
+        权限 <code>0700</code>；会话删除时 <code>rm -rf</code>。</li>
+      <li>会话空闲 10 分钟 → <strong>停 Chrome，profile 保留</strong>；再打开时重新起
+        （中位 0.4–0.55 s，可接受，站点登录态不丢）。</li>
+      <li>并发上限：单进程最多 <strong>2</strong> 个 Chrome（<code>MAX_CHROMES=2</code>，见 §12）。
+        内存不是瓶颈（单 tab 会话 <strong>350–438 MB</strong>，两个合计 0.7–0.88 GB；各开满 3 个 tab 则是 1.02 GB，所以「并发 2」必须配「每会话只留 1 个 tab」），
+        <strong>CPU 才是</strong>：两个同时推流最坏要 3.0 个核。超出返回 429。</li>
+    </ul>
+    <h3>9.7 页面自己开新窗口 / 上传文件（两条会悄悄冲破「只留 1 个 tab」）</h3>
+    <p class="lead">这两条不在主线上，但都会让「每会话只留 1 个 tab」这条约束失效，
+      而且失效时界面<strong>看起来一切正常</strong>——所以单独立一节，附实测。</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>场景</th><th>实测（<code>verify_popup.py</code> / <code>verify_popup2.py</code> / <code>verify_bg4.py</code>）</th><th>方案怎么接</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><code>&lt;a target=_blank&gt;</code></td>
+            <td class="ok-t"><code>Target.getTargets</code> 里多出一条 <code>type:"page"</code>、
+              <code>attached:false</code>；进程树 <strong>+1 进程 / +12–15 MB</strong>（四轮）。
+              <strong>但更麻烦的是抢流</strong>：新窗口一出现，我们那个 tab 的 screencast
+              <strong>立刻掉到 0.0 fps</strong>（15.0 → 0.0，两轮）。关掉它之后<strong>多数情况会自己恢复</strong>
+              （用 <code>Target.getTargets</code> 正确关窗的复测 6/6 自愈，12.5–13.5 fps），
+              也见过一轮关窗后仍为 0——所以 <code>Target.activateTarget</code> 是<strong>兜底</strong>，
+              不是必经步骤。
+            </td>
+            <td>新 page target 一律<strong>当场决定</strong>：<code>attach</code> 接管并提示，
+              或 <code>Target.closeTarget</code> 关掉；关窗后<strong>确认前台</strong>，
+              没恢复就 <code>activateTarget</code> 回到我们的 tab 再重开流（见下）。
+              <strong>不能放着不管</strong>：它会一直跑，我们的 tab 表里却没有它</td>
+          </tr>
+          <tr>
+            <td><code>window.open(…)</code></td>
+            <td class="warn-t">用 <code>element.click()</code> 触发时<strong>一个都不开</strong>
+              （没有 user activation，被静默拦掉）；换成
+              <code>Input.dispatchMouseEvent</code> 的真点击才开得出来
+            </td>
+            <td>同一套处理。<em>这条同时是 §5.5「点击必须用真事件」的旁证</em>：
+              <code>el.click()</code> 在测试里能过、在真实交互里行为不同</td>
+          </tr>
+          <tr>
+            <td><code>&lt;input type=file&gt;</code></td>
+            <td class="ok-t"><code>DOM.setFileInputFiles {files:[宿主路径], nodeId}</code> →
+              <code>input.files.length === 1</code>，不需要真的弹文件选择框
+            </td>
+            <td>P2 的「上传」不做前端文件选择器，直接让 Agent 把
+              <strong>会话工作区里的文件</strong>填进去（路径必须过
+              <code>WorkspaceFS.resolve</code>，不然等于把宿主任意文件递给网页）</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="callout warn">
+      <span class="mark">关掉之后内存不会立刻回来</span>
+      <div>
+        <code>Target.closeTarget</code> 返回成功、target 列表也干净了，但进程树在
+        <strong>+2 / +5 / +10 / +20 s 仍是 13 个进程 / 404–413 MB</strong>，
+        到 <strong>+30 s 才降到 10 个进程 / 365–366 MB（四轮）</strong>。
+        降下去的那 3 个<em>不是我们关的</em>，是 Chrome 自己的后台任务 / 组件扩展
+        <code>service_worker</code> 超时退出。
+        <br><small class="bad-t2">这次测量<strong>没带</strong>
+        <code>--disable-component-extensions-with-background-pages</code>，而 §13.3 的发行配置是带的；
+        带上之后这两个 SW 不存在，「30 秒」这条要在发行配置下重测（已列进 §11.3 的第 6 条）。
+        重测之前，「回收看 30 秒稳态」只能当保守估计。</small>
+      </div>
+    </div>
+
+    <div class="callout bad">
+      <span class="mark"><code>Target.targetCreated</code> 到达时 <code>url</code> 还是空的</span>
+      <div>
+        订阅 <code>Target.setDiscoverTargets</code> 之后，开新窗口会在毫秒级来一条事件，
+        但那次 <code>targetInfo.url</code> 是 <strong><code>''</code></strong>——
+        真正的 URL 要等随后的 <code>Target.targetInfoChanged</code> 才补上
+        （两轮都是这样：<code>targetCreated</code> 5 条里那条 page 的 url 为空，
+        <code>targetInfoChanged</code> 1 条把它改成 <code>…/two.html</code>）。
+        <br>所以「按 URL 白名单拦截」在 <code>targetCreated</code> 这一步做不成：
+        那时你还不知道它要去哪。<strong>正确做法是先 <code>attach</code> 再判定</strong>
+        （attach 会立刻回 <code>targetInfo</code>，且能拿到 <code>Page.frameNavigated</code>），
+        或者干脆一律 <code>closeTarget</code> 掉并给用户一句「页面想开新窗口，已拦下」。
+        <br>这个「0 fps」不是新 bug，就是本方案第一条硬约束的另一种表现：
+        <strong>headless 里只有前台那个 tab 会推帧</strong>——新窗口一开就成了前台，
+        我们那个 tab 退到后台，于是「画面停住」。§5.6 写的是「切标签页要先 activate」，
+        现在看这条得放宽：<strong>任何会让页面离开前台的路径</strong>（开新窗口、
+        页面自己 <code>window.focus()</code>、另一个 target 被 attach）都要走一遍，
+        <strong>不能只在多标签页时用</strong>。
+      </div>
+    </div>
+    <h3>9.8 指纹、自签证书、Basic 认证：三处「看起来能用、其实会露馅」</h3>
+    <p class="lead">前两节讲的是「页面自己干的事」，这一节讲的是<strong>我们自己这层壳</strong>
+      在网站眼里长什么样。三条都实测过，结论都是「默认不行，得显式做一步」。</p>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>场景</th><th>实测</th><th>方案怎么接</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>headless 指纹（<code>verify_fp.py</code>）</td>
+            <td class="warn-t">默认 <code>navigator.webdriver === true</code>，
+              UA 是 <code>…HeadlessChrome/161.0.0.0…</code>。
+              加 <code>--disable-blink-features=AutomationControlled</code> 后
+              <code>webdriver</code> 变 <code>false</code>、<strong>UA 里的
+              <code>HeadlessChrome</code> 还在</strong>；只调
+              <code>Emulation.setUserAgentOverride</code> 则<strong>反过来</strong>——
+              UA 干净了，<code>webdriver</code> 仍是 <code>true</code>
+            </td>
+            <td><strong>两个都要做</strong>：启动参数去掉自动化标记 +
+              按目标站点覆盖 UA。<em>但别把它当反爬工具</em>：面板只开
+              <code>127.0.0.1</code>/<code>localhost</code> 上的 dev server，
+              这条是为了「别让前端代码走 headless 分支」，不是为了绕过谁</td>
+          </tr>
+          <tr>
+            <td>自签 HTTPS（<code>verify_tls.py</code>）</td>
+            <td>不忽略时页面变成 <code>chrome-error:</code>（标题 <code>Privacy error</code>），
+              <code>loadingFailed</code> 一条 <code>net::ERR_CERT_AUTHORITY_INVALID</code>；
+              <code>Security.certificateError</code> <strong>要先 <code>Security.enable</code>
+              才会来</strong>（第一轮没 enable，读到 0 条）。
+              设 <code>Security.setIgnoreCertificateErrors{ignore:true}</code> 之后
+              同一 URL 正常加载、<code>loadingFailed</code> 0 条
+            </td>
+            <td>默认<strong>不</strong>全局忽略；只在用户点「信任本次」时临时开，
+              并在面板上常驻一条「证书已忽略」的提示。dev server 自签很常见，
+              但静默全局忽略等于把中间人检测关掉</td>
+          </tr>
+          <tr>
+            <td>Basic 认证（<code>verify_auth.py</code>）</td>
+            <td class="warn-t">带 <code>WWW-Authenticate</code> 的 401 <strong>不会报错</strong>：
+              <code>loadingFailed</code> 0 条、<code>Page.navigate</code> 在 5 s 内
+              都<strong>不返回</strong>——看起来就是「卡住了」。
+              <code>Fetch.enable{handleAuthRequests:true}</code> 之后才有
+              <code>Fetch.authRequired</code>（<code>scheme:"basic"</code>），
+              <code>Fetch.continueWithAuth</code> 填上用户名密码后页面正常出来
+              （<code>h1</code> 读到 <code>secret</code>）
+            </td>
+            <td>面板给一个用户名/密码小表单，走 <code>continueWithAuth</code>；
+              <strong>不要</strong>把凭据写进启动参数（会进
+              <code>/proc/&lt;pid&gt;/cmdline</code>）。10 秒没人填就
+              <code>Fetch.failRequest</code> 掉，否则那条请求一直挂着</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="callout">
+      <span class="mark">为什么这三条值得单列</span>
+      <div>
+        它们都<strong>不会在日志里报错</strong>：指纹不对是「网站行为怪」、
+        证书错是「一张 Chrome 自己的错误页」、401 是「什么都不发生」。
+        三种都是「面板看起来在工作，其实什么都没发生」——
+        比崩溃难查得多，所以要在实现时就写死处理路径。
+      </div>
+    </div>
+    <h3>9.9 权限、历史后退、剪贴板：三条「要么显式给，要么根本给不了」</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>场景</th><th>实测</th><th>方案怎么接</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>通知 / 定位（<code>verify_perm.py</code>）</td>
+            <td class="warn-t">headless 里默认<strong>一律 denied</strong>，连问都不问：
+              <code>Notification.requestPermission()</code> 直接回 <code>"denied"</code>，
+              <code>getCurrentPosition</code> 直接抛 <code>User denied Geolocation</code>。
+              <code>Browser.grantPermissions{origin, permissions:["notifications"]}</code>
+              之后 <code>Notification.permission === "granted"</code>
+            </td>
+            <td>不弹权限条：<strong>按来源白名单预先授权</strong>（只对
+              <code>127.0.0.1</code>/<code>localhost</code>），并在面板上标明「已授权通知」。
+              没有白名单就先 deny 并告诉用户——比「点了没反应」强</td>
+          </tr>
+          <tr>
+            <td>历史后退（<code>verify_perm.py</code>）</td>
+            <td class="ok-t"><code>Page.getNavigationHistory</code> 给出的
+              <code>entries[]</code> <strong>没有 <code>index</code> 字段</strong>（第一版脚本按
+              <code>e["index"]</code> 取值，<code>KeyError</code>），要靠数组下标与
+              <code>currentIndex</code> 自己配；<code>Page.navigateToHistoryEntry</code>
+              带 <code>entries[currentIndex-1].id</code> 能把页面退回上一页（标题回到
+              <code>perm</code>）
+            </td>
+            <td>前端那个 <code>canGoBack</code> 由后端在每次导航后重算（
+              <code>currentIndex &gt; 0</code>），<strong>不要</strong>在前端自己记栈——
+              <code>location.replace</code> 与重定向会让两边不一致</td>
+          </tr>
+          <tr>
+            <td>剪贴板（<code>verify_clip.py</code>）</td>
+            <td>默认 <code>navigator.clipboard.readText()</code> 抛
+              <code>NotAllowedError</code>；<code>Browser.grantPermissions</code> 加了
+              <code>clipboardReadWrite</code> 之后<strong>能读，但读到的是空串</strong>——
+              宿主剪贴板里的东西本来就不在这个无头实例里。
+              往输入框放字可行的是 <code>Input.insertText</code>
+              （<code>textarea.value</code> 立刻就是 <code>粘贴进来的字</code>）
+            </td>
+            <td><strong>不做「复制到宿主剪贴板」</strong>，也不假装能粘贴。
+              前端在面板里给一个「把这段文本填进输入框」的按钮 → 走 <code>Input.insertText</code>；
+              用户真从自己系统复制的文字，得先粘到聊天框再让 Agent 送进去</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="callout warn">
+      <span class="mark">明确不做的（写下来免得被当成漏了）</span>
+      <div>
+        <strong>Service Worker 调试</strong>（<code>ServiceWorker.*</code> 域一整套）、
+        <strong>网络瀑布图</strong>（<code>Network.*</code> 只取
+        <code>loadingFailed</code> 与 <code>responseReceived</code> 的错误码）、
+        <strong>元素样式面板</strong>（<code>CSS.*</code> 不用）、
+        <strong>Node / 断点调试</strong>（<code>Debugger.*</code> 只读一次脚本源码用于映射）、
+        <strong>多标签页同时推流</strong>（§10 的 P2 有多标签页，但「同一时刻只有一个 tab 推流、其余定格」这条不放开；§9.7 已论证「多开一个 page target」会连流都抢走）、
+        <strong>打印 / 导出 PDF</strong>、<strong>移动端真机尺寸以外的模拟</strong>
+        （只做 <code>setDeviceMetricsOverride</code> 的视口与 DPR，不做触摸手势，
+        连那个把鼠标当触摸用的命令也不接——名字不写完整记号，免得被
+        <code>count_cdp.py</code> 算成「方案用到了它」）。
+        这些不是「以后再说」，是<strong>这一版就划出去的边界</strong>；
+        每一条都能在做完 P0 之后再议，但初版保持「看得见 + 点得着 + 能拾取」三件事。
+      </div>
+    </div>
+
+
+  </section>
+
+  <!-- ================= 10 ================= -->
+  <section id="s10">
+    <h2 class="sec"><span class="n">10</span>分阶段落地</h2>
+
+    <div class="stages">
+      <div class="pcard">
+        <div class="stage p0">P0 · 看得见</div>
+        <p class="est">约 1.5 天</p>
+        <ul class="plain">
+          <li><code>tools.browser</code> 插件骨架 + <code>process:spawn</code> 权限</li>
+          <li>CDP pipe 客户端（照搬 <code>.scratch/cdp/poc.py</code>）</li>
+          <li>一个会话一个 Chrome；<code>createTarget</code> / <code>activateTarget</code></li>
+          <li>screencast → <code>/api/v1/browser/{sid}/frame</code>（SSE）</li>
+          <li>右栏第三页签：画面 + 地址栏 + 刷新</li>
+          <li>挂载补帧、<strong>动作后补帧</strong>、停流回收、崩溃提示</li>
+        </ul>
+        <p class="adds">完成即可「看着 Agent 上网」。</p>
+      </div>
+
+      <div class="pcard">
+        <div class="stage p1">P1 · 点得动</div>
+        <p class="est">约 2 天</p>
+        <ul class="plain">
+          <li>用户输入转发（点击 / 滚轮 / 输入 / 按键）</li>
+          <li>拾取：<code>getNodeForLocation</code> + <code>data-source</code></li>
+          <li>高亮 + 「插入到输入框」</li>
+          <li>Agent 工具：<code>browser_open/click/type/read/snapshot</code></li>
+          <li>写操作挂审批（<code>manual</code>/<code>partition</code> 下生效）；<code>ToolResult.meta</code> 带截图</li>
+          <li>OOPIF 子会话递归拾取</li>
+        </ul>
+        <p class="adds">完成即可「Agent 改页面，我点一下告诉它改哪」。</p>
+      </div>
+
+      <div class="pcard">
+        <div class="stage p2">P2 · 用得住</div>
+        <p class="est">约 2 天</p>
+        <ul class="plain">
+          <li>多标签页（只有一个推流，其余定格）</li>
+          <li>console / network 面板（环缓冲 200 条）</li>
+          <li>对话框接管、下载转会话文件</li>
+          <li>设备尺寸预设（桌机 / 手机 / 自定义）</li>
+          <li>空闲回收 + 并发上限 + 429 提示</li>
+          <li>移动端：定格截图 + 拾取文本</li>
+        </ul>
+        <p class="adds">完成即可「日常调试都在里面」。</p>
+      </div>
+    </div>
+
+    <h3>10.1 文件改动清单</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>路径</th><th>改动</th><th>阶段</th></tr></thead>
+        <tbody>
+          <tr><td><code>plugins/browser/plugin.toml</code></td><td>新建：<code>provides=["tool_provider"]</code>、<code>permissions=["process:spawn"]</code>、<code>depends=["tool.runtime"]</code></td><td>P0</td></tr>
+          <tr><td><code>plugins/browser/portico_browser.py</code></td><td>新建：插件入口 + <code>mount_endpoint</code></td><td>P0</td></tr>
+          <tr><td><code>plugins/browser/cdp.py</code></td><td>新建：pipe 客户端（<code>posix_spawn</code> / 分帧 / 请求路由）</td><td>P0</td></tr>
+          <tr><td><code>plugins/browser/session.py</code></td><td>新建：Chrome 生命周期、tab 表、帧分发、空闲回收</td><td>P0</td></tr>
+          <tr><td><code>plugins/browser/tools.py</code></td><td>新建：7 个 <code>ToolSpec</code></td><td>P1</td></tr>
+          <tr><td><code>web/src/features/chat/RightPanel.tsx</code></td><td>加 <code>browser</code> 页签与懒渲染</td><td>P0</td></tr>
+          <tr><td><code>web/src/features/browser/BrowserTab.tsx</code></td><td>新建：画面 + 手势层 + 工具栏</td><td>P0</td></tr>
+          <tr><td><code>web/src/features/browser/useFrameStream.ts</code></td><td>新建：SSE 订阅 + <code>seq</code> 去重 + 重连（复用 <code>web/src/api/sse.ts</code> 的解析器，不用 <code>EventSource</code>——它不支持自定义头、也没法 <code>abort</code>）</td><td>P0</td></tr>
+          <tr><td><code>web/src/api/browser.ts</code></td><td>新建：端点封装（照 <code>api/client.ts</code> 风格）</td><td>P0</td></tr>
+          <tr><td><code>web/src/lib/layout.ts</code></td><td>加 <code>BROWSER_PANEL_MIN = 416</code>，并让页签宽度过 <code>clampPanelWidth</code></td><td>P0</td></tr>
+          <tr><td><code>src/portico/kernel/config.py</code></td><td>加 <code>browser</code> 配置段（binary / profile_root / allowed_origins / max_chromes / idle_kill_s / on_demand_stream）</td><td>P0</td></tr>
+          <tr><td><code>Dockerfile</code> <code>docker-compose.yml</code></td><td>release 阶段装 <code>chromium</code> + <code>fonts-noto-cjk</code>（或 <code>WITH_BROWSER=1</code> 开关），并写清镜像体积代价</td><td>P0</td></tr>
+          <tr><td><code>plugins/api_v1/portico_api_v1.py</code></td><td>会话删除时触发浏览器插件清理 profile（插件订阅会话删除事件，或由 api.v1 回调）</td><td>P0</td></tr>
+          <tr><td><code>tests/plugins/browser/</code></td><td>新建：§11.1 的单元测试</td><td>P0</td></tr>
+          <tr><td><code>web/vite.config.ts</code></td><td>dev 期注入 <code>data-source</code> 的插件（可选，P1）</td><td>P1</td></tr>
+          <tr><td><code>web/e2e/browser-panel.spec.ts</code></td><td>新建 E2E</td><td>P0/P1</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>
+      <strong>不建议</strong>把浏览器代码塞进 <code>plugins/api_v1</code>：那个文件已经 <strong>7385 行</strong>，
+      而且 api.v1 的职责是「协议」，不是「能力」。用 <code>mount_endpoint</code> 挂
+      <code>/api/v1/browser/*</code> 可以保持路由前缀统一，实现却在自己插件里
+      （<code>src/portico/kernel/kernel.py:402</code> 就是为这个场景提供的）。
+    </p>
+  </section>
+
+  <!-- ================= 11 ================= -->
+  <section id="s11">
+    <h2 class="sec"><span class="n">11</span>验收</h2>
+
+    <h3>11.1 单元测试（pytest，<code>tests/plugins/browser/</code>）</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>测什么</th><th>怎么测</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>CDP 分帧</td>
+            <td>喂一条被 NUL 切成 3 段的 JSON 字节流，断言拼回一个消息；喂半条则挂起</td>
+          </tr>
+          <tr>
+            <td>请求/响应路由</td>
+            <td>乱序返回 <code>id</code>，断言各自 <code>call()</code> 拿到自己的结果；<code>id</code> 不串号</td>
+          </tr>
+          <tr>
+            <td>错误传播</td>
+            <td>返回 <code>{"error":{code,message}}</code> 时抛带 code 的异常，不是静默 None</td>
+          </tr>
+          <tr>
+            <td>坐标换算</td>
+            <td>画布 420×300、帧 <code>deviceW=960</code>、点在 (210,150) → 页面 (480, 300)</td>
+          </tr>
+          <tr>
+            <td>拾取回退</td>
+<td>无 <code>data-source</code> → 生成 <code>div:nth-of-type(4) &gt; div &gt; button:nth-of-type(2)</code> 形式的描述（照 §6.2 的真实节点写；<code>#save.btn-primary</code> 那种好看的选择器仓库里不存在）</td>
+          </tr>
+          <tr>
+            <td>生命周期</td>
+            <td>mock 进程：<code>close()</code> 后必定 <code>kill</code> + 删 profile 目录；重复 close 不报错</td>
+          </tr>
+          <tr>
+            <td>SSE 编码</td>
+            <td>帧事件里的 base64 不含裸换行；<code>event:</code> 与 <code>data:</code> 各一行</td>
+          </tr>
+          <tr>
+            <td>审批判定</td>
+            <td>写工具 <code>requires_approval=True</code>；<code>always</code> 之后同名工具不再问
+              （复用 <code>ApprovalStore.has_grant</code>，
+              <code>plugins/tool_runtime/portico_tool_runtime.py:313</code>；判定入口
+              <code>:579</code>）</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>11.2 E2E（Playwright，<code>web/e2e/browser-panel.spec.ts</code>）</h3>
+    <p>
+      沿用现有 <code>tests/browser/server.py</code> 起的服务（<code>E2E_PORT=8798</code>）与
+      <code>web/playwright.config.ts</code> 的 <code>PLAYWRIGHT_CHROMIUM</code> 便携浏览器。
+    </p>
+    <ol class="seq">
+      <li><b>页签出现</b>：右栏能看到「浏览器」页签，点开后有空态文案与「打开」按钮。</li>
+      <li><b>能看见页面</b>：点「打开」→ 画布出现 <code>img</code> 且 <code>naturalWidth &gt; 0</code>；
+        地址栏显示 URL；<strong>不改</strong> <code>uiStore.panelWidth</code>（切回文件页签宽度复原）。</li>
+      <li><b>拾取</b>：点「拾取」→ 点画面 → 输入框里出现 <code>@…tsx:</code> 形式的位置；
+        高亮矩形出现过（用 <code>data-testid="pick-box"</code> 断言）。</li>
+      <li><b>用户点击生效</b>：点画面上的「+1」 → 页面里的计数从 0 变 1（用 <code>dom</code> 断言，不靠像素）。</li>
+      <li><b>点完画面立刻刷新（防回归）</b>：点「+1」后 300 ms 内，
+        画面 <code>img.src</code> 的 hash 变化。这一条专门守住 §3.3 那个坑——
+        若哪天有人删掉「动作后补帧」只留 screencast，<code>nth=4</code> 下这条会以约 75% 概率失败。</li>
+      <li><b>Agent 工具 + 审批</b>：发一句「打开 localhost:8798 点一下保存」→ 出现审批卡片
+        <code>待确认 · browser_click</code> → 允许一次 → 断言页面变了。</li>
+      <li><b>截图不进上下文</b>：工具结果卡片里有缩略图（<code>meta</code>），
+        但消息文本长度 &lt; 500 字（证明 base64 没进 <code>output</code>）。</li>
+      <li><b>关闭与回收</b>：关掉页签 → 后端 <code>GET /state</code> 返回 <code>closed</code>；
+        再打开能拿到新 tab。</li>
+      <li><b>移动端</b>：390 宽下打开抽屉 → 看到的是定格截图 + 「拾取」按钮，没有实时画布。</li>
+    </ol>
+
+    <h3>11.3 手工验收（这几条 E2E 不好断言）</h3>
+    <ul class="plain">
+      <li>Agent 连续点 5 次，画面不漂移、不失焦、不叠帧（<code>seq</code> 单调）。</li>
+      <li>页面弹 <code>confirm</code>：面板出现自己的对话框，选「否」后页面继续跑。</li>
+      <li>点一个 <code>&lt;a download&gt;</code>：文件落到会话目录，面板不跳走。</li>
+      <li>拔网线 / 停掉 dev server：面板显示「连接失败」而不是空白，恢复后点刷新能回来。</li>
+      <li>切到另一个会话：各自页面的登录态互不影响（在同一站点登录两次，验证 cookie 隔离）。</li>
+      <li><strong>关 tab 后的内存回收（发行启动参数下）</strong>：+30 s 进程数应回落到开 tab 前的基线。
+        §9.7 那次没带 <code>--disable-component-extensions-with-background-pages</code>，
+        结论要在发行配置下复核（这一条是评审补的）。</li>
+    </ul>
+
+    <h3>11.4 性能门槛（回归时卡这几条）</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>指标</th><th>门槛</th><th>实测</th></tr></thead>
+        <tbody>
+          <tr><td>点开页签到第一帧</td><td>&lt; 2.5 s</td>
+            <td class="warn-t">本机页面 <strong>1.1–1.2 s</strong>（上一批 n=5，端到端真跑）；<strong>2026-12-26 两遍 856 / 880 ms</strong>
+              <br><small>分段中位（<code>measure_first.py</code>，两遍）：
+                <code>启动 488–513 + createTarget 129–150 + attach 74–80 + 6×enable 101–119
+                + navigate 31–43 + →readyState 135–162 + setDeviceMetrics 10–36
+                + 冷截图 107–126 ≈ 1100–1200 ms</code>（这条链路里 enable 只用了
+                101–119 ms；单独测同一步是 155–244 ms，见 §8.1 那条的说明）；
+                端到端直接量到 1149 / 1184 ms，<strong>分量之和与端到端相差 −20 / +51 ms</strong>
+                ——分解是完整的，没有漏项，剩下的差就是抖动</small>
+            <br><strong>2026-12-26 复核</strong>（同一脚本、<code>n=5</code>、负载 3.1–3.7）：
+            端到端中位 <strong>856 / 880 ms</strong>（两遍各 <code>n=5</code>：第一遍 809–1086、第二遍 838–995）。<br>分段（第二遍）：
+            <code>450 + 67 + 36 + 52 + 28 + 122 + 25 + 111</code>
+            = 890 ms（差 −11 ms）。<strong>同一份代码，比上一批快 220–320 ms</strong>，
+            而且<strong>不是某一段的锅</strong>：createTarget+attach 少了约 120 ms（103 vs 203–230）、
+            6 个 enable 少 60 ms、启动段少 50 ms、readyState 少 20 ms——
+            <strong>每一段都便宜一点</strong>，合起来就是 25%。所以这条门槛要按
+            「&lt; 2.5 s，有 2 倍余量」读，不要把 1.1 s 当常数。
+              <br><small class="bad-t2"><strong>上一版这里写的是「≈0.6 s」，是错的</strong>：
+                算式 <code>409+95+50+50=604</code> 漏了 6 个 <code>*.enable</code>（实测 119 ms）
+                与 <code>setDeviceMetrics</code>，而且 95 ms 是 createTarget+attach
+                在负载最低那一批里的数——第一个 tab 上同一段是 129+74 ms</small>
+              <br><small><strong>真实站点另算</strong>：导航是本机唯一便宜的一段（31+162 ms），
+                公网首字节通常 200–800 ms</small></td></tr>
+          <tr><td>用户点击到画面更新</td><td>&lt; 250 ms</td>
+            <td class="ok-t">≈ 50–68 ms（<code>captureScreenshot</code> 热调用）+ 传输
+              <br><small>页面刚加载完的<strong>第一张</strong>截图是 82–201 ms（中位 106），
+                之后 52–98 ms（中位 68）——同一份代码，冷热差 1.5×</small>
+              <br><small>若依赖 screencast：<code>nth=1</code> 49 ms、<code>nth=4</code> 有 75% 概率不来帧</small></td></tr>
+          <tr><td>静止时 Chrome CPU（整棵树）</td>
+            <td>&lt; 5%（<strong>10 s 窗口的中位数</strong>）</td>
+            <td class="ok-t">中位 0.4%（6 次 ×10 s，读数 0.1–3.7%）；页面加载 30 s 后中位降到 0.15%
+              <br><small class="warn-t">两个坑都要避开：① 别用 2 s 窗口（单次能读到 10–14% 的尖峰）；
+                ② 别在页面刚加载完就量（<code>verify_idle.py</code>：+2 s 起 1.30% vs +60 s 起 0.00%）。
+                判定看<strong>中位数</strong>，且「打开页签 30 s 后再量」</small></td></tr>
+          <tr><td>滚动时带宽（原始 JPEG，<code>nth=4</code>）</td>
+            <td>中等密度页 &lt; 400 KB/s<br><small>密集正文页放宽到 &lt; 1.2 MB/s</small></td>
+            <td>这份文档自身 <strong>332 KB/s</strong>（<code>nth=4/960</code>、视口 960×600，2026-12-26 七批逐位相同）；
+            <span class="bad-t2">上一版写 285（更早 244），那是视口 900×457 下的读数</span>——补上 <code>setDeviceMetricsOverride</code> 后同一屏内容涨到 332 KB/s。40 张卡片的页 276 KB/s；最坏 1.15–1.37 MB/s（满屏中文正文）
+            <br>上线后 ×1.37（base64 + SSE 行头）≈ <strong>455 KB/s</strong>（这份文档）/ <strong>378 KB/s</strong>（40 张卡片）；最坏那档 1.15–1.37 → 1.6–1.9 MB/s</td></tr>
+          <tr><td>滚动时 Chrome CPU（整棵树）</td><td>&lt; 160%（1.6 核）</td>
+            <td class="warn-t">142–148%（<code>nth=4/960</code>）· 117–133%（<code>nth=4/720</code>）· 16%（按需开流）</td></tr>
+          <tr><td>单会话内存（PSS，整棵树）</td><td>&lt; 700 MB</td>
+            <td class="ok-t">空白页 349–363 MB；这份长文档 409–411 MB；重 SPA 按 500–600 MB <strong>估</strong>
+              <br><small>预算按 <strong>400–450 MB/会话</strong> 留余量</small></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ================= 12 ================= -->
+  <section id="s12">
+    <h2 class="sec"><span class="n">12</span>风险与取舍</h2>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>风险</th><th>概率 / 影响</th><th>应对</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>Chrome 在宿主上根本起不来（缺库、<code>no_new_privs</code> 已置位<em>且</em>内核不允许非特权 user namespace）</td>
+            <td>中 / 高</td>
+            <td>启动失败要给出可执行的诊断（缺失的 <code>.so</code>、建议设 <code>PLAYWRIGHT_CHROMIUM</code>），
+              而不是一个 <code>FileNotFoundError</code>。已有一套便携浏览器可复用</td>
+          </tr>
+          <tr>
+            <td>发行环境没有可用浏览器 / 没有 CJK 字体：Docker release 镜像不含 Chromium，
+              宿主原生 <code>~</code> 不可写</td>
+            <td class="bad-t2">高 / 高</td>
+            <td>release 镜像装 <code>chromium</code> + <code>fonts-noto-cjk</code>；profile 落
+              <code>data_dir</code>；启动时探测二进制与中文字体，缺失就禁用插件并给安装指引（§3.4）</td>
+          </tr>
+          <tr>
+            <td>每会话 <strong>350–511 MB</strong>（四格：350 / 409–411 / 377 / 438，
+              <small>后两个是「不带 <code>--disable-component-extensions…</code>」的 12 进程配置</small>；
+              若同一会话开 3 个 tab 实测到 511）× N 把机器吃满</td>
+            <td>中 / 中</td>
+            <td>并发 <strong>2</strong> 个上限 + 空闲 10 分钟回收 + 启动前查可用内存</td>
+          </tr>
+          <tr>
+            <td><strong>推流把宿主的 CPU 吃掉</strong>：<code>nth=4/960</code> 在滚动中的密集正文页上是
+              <strong>1.4–1.5 个核</strong>（整棵进程树），不是上一版以为的 0.3 个核</td>
+            <td class="warn-t">高 / 中</td>
+            <td>默认 <code>maxWidth=720</code>（1.2–1.3 核）+ <strong>按需开流</strong>（1/8 占空比 → 平均 16–19%）+
+              <code>MAX_CHROMES=2</code> + 同一时刻只允许一个 tab 推流。见 §8.2</td>
+          </tr>
+          <tr>
+            <td>screencast 在某个 Chrome 版本上不推帧</td>
+            <td>低 / 高</td>
+            <td>首帧超时 1.5 s 就退回 <code>captureScreenshot</code> 轮询（10 fps），并打日志记录降级</td>
+          </tr>
+          <tr>
+            <td>页面用 <code>Page.setWebLifecycleState</code> 之类把自己冻住</td>
+            <td>低 / 低</td>
+            <td>拾取/点击前先 <code>Runtime.evaluate('1')</code> 探活，超时就提示「页面无响应」。
+              实测补充：<code>frozen</code> 后 <code>captureScreenshot</code> <strong>仍能出图</strong>（3.8 KB），
+              所以「画面还在但点不动」是可能的，探活不能省</td>
+          </tr>
+          <tr>
+            <td>用户以为这是「远程桌面」，一卡就报 bug</td>
+            <td class="warn-t">高 / 低</td>
+            <td>界面上明确写「约 15 fps」，并在拖动滚动条时显示「松开后刷新」。
+              不做无谓的 fps 军备竞赛</td>
+          </tr>
+          <tr>
+            <td>没有 <code>data-source</code>，拾取只能给选择器</td>
+            <td class="warn-t">高 / 中</td>
+            <td>P1 就交付「选择器 + 文本」这条兜底路径，源码位置是加分项而非前提</td>
+          </tr>
+          <tr>
+            <td>把 <code>data-source</code> 注入到生产构建里泄露源码路径</td>
+            <td>低 / 低</td>
+            <td>注入插件限定 <code>apply:'serve'</code>，且加一个 e2e 断言 <code>dist/</code> 里不含 <code>data-source=</code>
+              的源码路径</td>
+          </tr>
+          <tr>
+            <td><code>--no-sandbox</code> 被安全评审挡下</td>
+            <td>中 / 中</td>
+            <td>默认就不带（§9.2：实测能跑、沙箱更强），只在启动失败时降级并打 WARNING；边界仍写清在外层容器</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>12.1 明确不做的</h3>
+    <ul class="plain">
+      <li><strong>不做多用户共享浏览器</strong>：并发就是内存，且身份会串。</li>
+      <li><strong>不做视频编码（H.264/WebRTC）</strong>：为了把 ~330 KB/s 降到 100 KB/s 要引入一整套编解码，
+        在「本地回环」场景没有收益。</li>
+      <li><strong>不接管用户本机已开的 Chrome</strong>：要么起自己的，要么不用。
+        「连上用户的日常浏览器」意味着能读到全部登录态，风险远超收益。</li>
+      <li><strong>不做 DOM 级像素级回放</strong>（如 rrweb 那种）：它要求注入页面脚本、
+        录制所有 DOM 变更，和隔离世界的前提冲突，且只能看不能点。</li>
+    </ul>
+
+    <h3>12.2 与既有 <code>HtmlPreview</code> 的关系</h3>
+    <p>
+      现有预览是 <code>srcDoc</code> + <code>sandbox="allow-scripts allow-forms allow-modals allow-popups"</code>
+      （<code>web/src/features/chat/HtmlPreview.tsx:103</code>，刻意不加 <code>allow-same-origin</code> → 不透明源）。
+      它解决的是<strong>「看一眼单个 HTML 文件」</strong>，不需要 cookie、不需要联网、不需要交互回传。
+      浏览器面板解决的是<strong>「跑一个真站点并操作它」</strong>。
+      两者<strong>并存</strong>，不互相替代：前者零成本、后者重。
+    </p>
+  </section>
+
+  <!-- ================= 13 ================= -->
+  <section id="s13">
+    <h2 class="sec"><span class="n">13</span>复现与附录</h2>
+
+    <h3>13.1 脚本清单（<code>.scratch/cdp/</code>）</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>文件</th><th>作用</th></tr></thead>
+        <tbody>
+          <tr><td><code>poc.py</code></td><td>CDP pipe 客户端 + <code>posix_spawn</code> 启动器；其它脚本都 <code>from poc import launch</code></td></tr>
+          <tr><td><code>smoke.py</code></td><td>端到端冒烟：起本地 HTTP → 加载 → 截图 → 拾取 → <code>data-source</code> → 隔离世界</td></tr>
+          <tr><td><code>repro_fd3.py</code></td><td><strong>§4.2 的幽灵 bug</strong>：父进程 <code>dup2</code> 到 fd 3 后监听 socket 失效</td></tr>
+          <tr><td><code>final_measure.py</code></td><td>§8.1 的全部数字一把跑完（冷启动 / 端口 / PSS / 首帧 / 拾取 / 隔离世界）</td></tr>
+          <tr><td><code>measure_start.py</code></td><td><strong>§8.1 的启动数字，n=10</strong>：冷启动与 <code>createTarget</code>+attach
+            逐次打点。上一版拿 n=5 的最小值当中位报</td></tr>
+          <tr><td><code>measure_attach.py</code></td><td><strong>证伪一条我自己写的解释</strong>：同一段 procedure 连跑 12 轮，
+            负载 2.08→2.47 时 createTarget+attach 中位 215 ms，轮内负载与它的相关
+            <strong>r=+0.11</strong>——「95 ms 那批是因为负载低」站不住，这个数就是会漂 95–215 ms</td></tr>
+          <tr><td><code>measure_nav.py</code></td><td>§8.1 的导航延迟分三种场景：<code>setDocumentContent</code> / 本机小页面 / 本机大页面</td></tr>
+          <tr><td><code>measure_nav2.py</code></td><td>「冷浏览器首次导航」vs「同 tab 重导航」——证明导航本身没有 300 ms 的坑</td></tr>
+          <tr><td><code>measure_nav3.py</code></td><td>把 smoke 的每一段（建 tab / 6 enable / navigate / drain / readyState）逐段打点</td></tr>
+          <tr><td><code>measure_nav4.py</code></td><td>同 tab 内 2×2 对照：<code>Network.enable</code> 与 drain 各开/关，<strong>证伪
+            「是这两个拖慢了导航」</strong>（四组都在 45–50 ms）</td></tr>
+          <tr><td><code>measure_nav5.py</code></td><td><strong>真凶定位</strong>：冷浏览器新 tab 上第一条
+            <code>Runtime.evaluate</code> 中位 64 ms（47–113），热 tab 同一步 47–64 ms——
+            这段延迟是 renderer 起进程，不是导航</td></tr>
+          <tr><td><code>measure_tab.py</code></td><td><strong>第一个 tab vs 后续 tab</strong>：第一个端到端
+            332–606 ms、后续 175–259 ms，逐段拆开。<strong>「95 ms」只是 createTarget+attach 的一个下限值</strong></td></tr>
+          <tr><td><code>measure_enable.py</code></td><td>6 个 <code>*.enable</code> 逐个计时（Page 最贵 130 ms），
+            证明上一版「≈0.6 s 到第一帧」的算式漏了这一整段</td></tr>
+          <tr><td><code>measure_first.py</code></td><td><strong>§11.4 第一行的唯一来源</strong>：从 0 开始走完
+            「启动 → 建 tab → enable → 导航 → 截图」，既报端到端也报分量之和，
+            两者对得上才说明分解没漏项（实测差 −20 / +51 ms）</td></tr>
+          <tr><td><code>measure_shot.py</code></td><td>截图连拍 vs 间隔 1 s：证明热调用稳定在 50 ms 上下</td></tr>
+          <tr><td><code>measure_shot2.py</code></td><td><strong>冷调用 vs 热调用</strong>：页面刚加载完的第一张
+            中位 106 ms（82–201），之后 68 ms——「一张截图 50 ms」只对热调用成立</td></tr>
+          <tr><td><code>verify_listen.py</code></td><td><strong>证「不开端口」</strong>：按 socket inode
+            收整棵进程树（不读 <code>/proc/&lt;pid&gt;/net/tcp</code>，那是命名空间的表），
+            LISTEN = 0 / <code>DevToolsActivePort</code> 不生成 / 父 socket 没被继承</td></tr>
+          <tr><td><code>count_cdp.py</code></td><td><strong>机械数 CDP 命令/事件</strong>：
+            正文 <strong>48</strong> 命令 / <strong>15</strong> 事件，<code>poc.py</code> 覆盖 21 个正文命令 +
+            2 个自己的（Overlay 的 setInspectMode、Runtime 的 releaseObject——
+            名字在这里<strong>不写完整记号</strong>，否则会被自己数进去），并集 50。
+            否掉了手数的「34 / 25 / 9」</td></tr>
+          <tr><td><code>measure_tabs_mem.py</code></td><td>§3.2 / §8.1 的<strong>每 tab 内存增量</strong>：
+            同源三页 358 / 374 / 395 MB（进程 10 / 11 / 12）；
+    同一位置换成这份长文档 <strong>409 / 460 / 511 MB</strong>（<strong>+51 MB/tab，是个常量</strong>）。<em>替换掉上一版手记的三页数</em>（旧数在 §8.1 里逐字留着对照）</td></tr>
+          <tr><td><code>measure_tab_incr.py</code></td><td>只测轻页面那半，<strong>一批里连开 2 个 tab</strong>，跑三批：
+            360/375/394 · 361/374/395 · 359/374/394，增量如上一行所列——
+            三批的增量是 +14/+20 · +13/+20 · +15/+20。加上 <code>measure_tabs_mem.py</code>（一个 tab 时 +16/+21）与 <code>review9.py</code>（+15/+21），一共<strong>五批十样本</strong>，所以 §3.2 写 +13–21 MB 而不是一个数；<em>第一个便宜、后面贵</em>。长文档那半则相反（<strong>每页都 +51 MB</strong>，是常量）。</td></tr>
+          <tr><td><code>measure_mem.py</code></td><td><strong>并排对照</strong>组件扩展开关的占用：
+            不加 12 进程 / 376–379 MB，加了 10 进程 / 350–351 MB（三轮）。否掉了上一版的
+            「6 renderer / 120 MB」</td></tr>
+          <tr><td><code>measure_poll.py</code></td><td><strong>整棵树口径</strong>重测「10 fps 轮询 vs screencast 空转」：
+            CPU <strong>37–40%</strong> vs 0–11%，带宽 <strong>332 KB/s</strong> vs 0（共 21 批：前十四批 228–285，2026-12-26 补上视口后的七批全是 332）。
+            修正了 §3.3 里 287 KB/s 那个偏大的值，也顺手复现了「连抓上限 ≈20 fps」；并把空闲基线改成 10 s 窗口（2 s 窗口会读到 10–14% 的假尖峰）。
+            <strong>顺带抓到一个真 bug</strong>：这个脚本以前没设视口，所谓「960×600」其实是 900×457；补上之后涨到 332（+16%）。
+            同一段历史还推翻了「页面越长带宽越高」——文档从 3.8 万 px 长到 5.1 万 px，读数一位没变</td></tr>
+          <tr><td><code>measure_vp.py</code></td><td><strong>视口对 PSS 有没有影响</strong>（本轮新增的对照）：同一份文档，
+            默认窗口 900×457 是 <strong>444 / 444 MB</strong>，改成 <code>override 960×600</code> 是 <strong>442 / 446 MB</strong>——
+            差在噪声里。所以 §8.1 那几批 PSS <em>没被</em>视口污染，只有带宽与帧大小被污染（§3.3）。<br><small>注意这两组都是 12 进程 / 444 MB，因为 <code>poc.launch()</code> 默认<strong>不带</strong>那个组件扩展开关；与 §8.1 的 10 进程 / 409–411 MB 不是同一组参数，别横着比</small></td></tr>
+          <tr><td><code>measure_pick.py</code></td><td>拾取与隔离世界各测 8 次（0.8–0.9 ms / 2.6 ms 的来源）</td></tr>
+          <tr><td><code>measure6.py</code></td><td>screencast 在静态 / 滚动 / 动画三种页面上的帧率（<strong>第一版，滚动数不可信</strong>）</td></tr>
+          <tr><td><code>measure8.py</code></td><td><code>everyNthFrame</code> × <code>maxWidth</code> 的 fps / KB/s / CPU 矩阵</td></tr>
+          <tr><td><code>measure10.py</code></td><td>两路 screencast、前后台切换、后台定格快照</td></tr>
+          <tr><td><code>measure11.py</code></td><td>「轮询 + 变化检测」在动画落在裁切区内时还省不省（答案：不省）</td></tr>
+          <tr><td><code>measure12.py</code></td><td>静态页各 <code>everyNthFrame</code> 推几帧；单次 DOM 变化的最早出帧延迟</td></tr>
+          <tr><td><code>measure13.py</code></td><td>自适应轮询（1 fps / 15 fps）的 CPU 与带宽对照</td></tr>
+          <tr><td><code>measure14.py</code></td><td>停流后 CPU 是否回基线；动作后补拍是否能拿到新画面</td></tr>
+          <tr><td><code>verify_stop.py</code></td><td><strong>§5.3 那句「一停流 CPU 就回落」的量</strong>：同一张自己滚的密集正文页、<strong>视口 960×600</strong>（与 §8.2 同口径），「滚但无流 29–31% → 开流 <code>nth=4/960</code> 122–136% → 停流 22–23%」六轮。停流后不是 0——页面自己还在滚，那 30% 是它；所以「回落」只该读成「流本身的那 100 点没了」。<em>上一版这里写 96–99% / 24–25% 是没设视口（900×457）量的</em>，改成 960×600 后开流那一段涨到 122–136%，与 §8.2 的 142–148% 同向。</td></tr>
+          <tr><td><code>measure15.py</code></td><td><strong>§8.2 的滚动数字</strong>：页面自己滚，测 nth=1/2/4/8 的 fps 与帧间隔</td></tr>
+          <tr><td><code>verify_popup.py</code></td><td><strong>§9.7 的三条</strong>：<code>&lt;a target=_blank&gt;</code> 与 <code>window.open</code> 会不会多开 target（用真鼠标事件才开得出来，<code>el.click()</code> 会被静默拦）、
+            <code>DOM.setFileInputFiles</code> 能不能填 <code>&lt;input type=file&gt;</code>（能，<code>files.length === 1</code>），以及关掉之后多少秒才真正回收（<strong>+30 s</strong> 才从 13 进程 / 404–413 MB 掉到 10 进程 / 365–366 MB；掉的那 3 个是扩展的 <code>service_worker</code> 自己超时）</td></tr>
+          <tr><td><code>verify_popup2.py</code></td><td><strong>§9.7 的「抢流」</strong>：
+            页面自己开新窗口时，我们那个 tab 的 screencast <strong>15.0 → 0.0 fps</strong>；
+            <code>closeTarget</code> 之后<strong>仍是 0</strong>，要
+            只发 <code>Target.activateTarget</code> 就回到 17.0（两轮 17.0；再补 <code>Page.bringToFront</code> 是 16.5，两者等价不叠加）；
+            顺带证实 <code>Target.targetCreated</code> 到达时 <code>url</code> 是空串、
+            要等 <code>Target.targetInfoChanged</code> 才补上</td></tr>
+          <tr><td><code>verify_fp.py</code> / <code>verify_tls.py</code> / <code>verify_auth.py</code></td>
+            <td><strong>§9.8 的三条「静默失败」</strong>：headless 指纹（<code>webdriver</code> 与
+            <code>HeadlessChrome</code> 要分别处理，一个开关治不了两个）、自签证书
+            （<code>Security.certificateError</code> 要先 <code>Security.enable</code>）、
+            Basic 认证（401 既不报 <code>loadingFailed</code> 也不让 <code>Page.navigate</code> 返回）</td></tr>
+          <tr><td><code>verify_perm.py</code> / <code>verify_clip.py</code></td>
+            <td><strong>§9.9 的三条「要么显式给，要么根本给不了」</strong>：headless 里通知与定位
+            <strong>默认一律 denied</strong>（<code>Notification.requestPermission()</code> 直接回
+            <code>"denied"</code>），要 <code>Browser.grantPermissions</code> 才变
+            <code>granted</code>；<code>Page.getNavigationHistory</code> 的 entries
+            <strong>没有 <code>index</code> 字段</strong>；页面读剪贴板默认
+            <code>NotAllowedError</code>，授权后也是<strong>空串</strong>，往输入框填字得用
+            <code>Input.insertText</code></td></tr>
+          <tr><td><code>measure16.py</code></td><td><strong>§3.3 的单击出帧率</strong>：20 次单击对比 nth=1 与 nth=4，
+            证明 <code>everyNthFrame</code> 会吃掉单次交互的反馈</td></tr>
+          <tr><td><code>measure_cpu.py</code></td><td><strong>§8.2 的 CPU 主表</strong>：按整棵进程树统计，
+            <code>nth</code> × <code>maxWidth</code> 矩阵，并单列「页面自身」基线</td></tr>
+          <tr><td><code>measure17.py</code></td><td>CPU 口径对比的早期版本：证明旧脚本漏算 zygote 下的 renderer</td></tr>
+          <tr><td><code>measure18.py</code></td><td><strong>同一页、同一参数，两种口径并排跑</strong>：
+            旧口径 44% vs 新口径 118%，倍数 2.7×（§8.2 那张「口径」表）</td></tr>
+          <tr><td><code>measure_nth.py</code></td><td><code>everyNthFrame</code> 从 1 扫到 64 再停流：
+            带宽降 57 倍、CPU 只降 2.5 倍（§8.2 那张「省不了 CPU」表）</td></tr>
+          <tr><td><code>measure19.py</code></td><td>同一结论的早期版本（换了个页面），用来交叉验证 64 档的趋势</td></tr>
+          <tr><td><code>measure_anim.py</code></td><td>动画页帧率，以及两路 screencast 互相抢帧（rAF 页在后台只剩 0.5 fps）</td></tr>
+          <tr><td><code>measure_reopen.py</code></td><td><code>stopScreencast</code> → <code>startScreencast</code> → 第一帧
+            两段延迟分开量（0.9 ms + 101–112 ms）</td></tr>
+          <tr><td><code>probe_pipe_atomic.py</code></td><td><strong>§5.8</strong>：pipe 上不加锁并发写的临界点，
+            证明它正好落在 <code>PIPE_BUF</code>=4096</td></tr>
+          <tr><td><code>measure_bw.py</code></td><td>四类页面的单帧大小（q55/q70）+ 最坏情况 KB/s；
+            每格 6 帧取中位</td></tr>
+          <tr><td><code>measure_burst.py</code></td><td><strong>按需开流</strong>：1/8 占空比下平均 CPU 与带宽（§8.2）</td></tr>
+          <tr><td><code>verify5/6.py</code></td><td>后台标签页抓帧：连抓 6 帧的抖动形状、<code>Emulation.setFocusEmulationEnabled</code> 为何不够</td></tr>
+          <tr><td><code>verify7/8.py</code></td><td>靠 <code>activateTarget</code> 交替抓两 tab 的稳定性与代价</td></tr>
+          <tr><td><code>verify9/10.py</code></td><td>下载落盘、<code>alert</code>/<code>confirm</code> 接管</td></tr>
+          <tr><td><code>verify11.py</code></td><td>隔离世界与主世界的可见性边界（§9.3 那条硬限制）</td></tr>
+          <tr><td><code>verify12/13.py</code></td><td>OOPIF：跨站 iframe 是独立 target，子会话才能拾到里面</td></tr>
+          <tr><td><code>verify_doc.py</code></td><td>渲染这份文档：收集 console/网络错误 + 桌面/暗色/手机截图</td></tr>
+          <tr><td><code>audit_layout.py</code></td><td>几何审计：超宽元素、零尺寸块、章节编号、死锚点、裸表格</td></tr>
+          <tr><td><code>audit_clip.py</code></td><td>裁切审计：找「内容比盒子大但不滚动」的地方（被吃掉的字）</td></tr>
+          <tr><td><code>audit_content.py</code></td><td><strong>内容不变量（59 条）</strong>：在便携 Chrome 里渲染本文档，
+            逐条断言「关键结论还在、关键数字还是那个数」（如 <code>409–411 MB</code> / <code>10 进程</code> /
+            <code>48 个 CDP 命令</code> / <code>LISTEN 的是 0 个</code>），并按节检查关键词。
+            任何一条改坏就直接 ✗</td></tr>
+          <tr><td><code>verify_dpr.py</code></td><td>§7.2 的 DPR 表：<code>captureScreenshot</code> 吃不吃 DPR、
+            <code>maxWidth</code>/<code>maxHeight</code> 到底生不生效（结论是生效，但两个都要传）</td></tr>
+          <tr><td><code>verify_mobile.py</code></td><td>§7.6 手机定格图的 5 档压法：全页 / scale 0.5 / 0.34 / 只降 quality / 两者一起</td></tr>
+          <tr><td><code>verify_idle.py</code></td><td>§8.1 空闲 CPU 的<strong>时间依赖性</strong>：+2 s / +30 s / +60 s
+            三批各 6×10 s，证明「加载后立刻量」会读到 1.3%，晾半分钟才到 0.15%</td></tr>
+          <tr><td><code>doc_mass.py</code></td><td>这份文档自身有多重（汉字 / 非空白字符 / KB）；
+          <tr><td><code>count_scripts.py</code></td><td>§13.2 的<strong>启动器统计</strong>：
+            先剥掉注释与文档字符串，再正则找 <code>Popen(</code> / <code>posix_spawn(</code>，
+            一个文件只归一类，输出 73 / 4 / 1 / 15 / 19（合计 112）并自校验合计等于文件数</td></tr>
+            §3.2 与 §8.2 里「约 2.2 万汉字 / 6.3 万字符」是它量的（本版实测 2.4 万 / 6.9 万）</td></tr>
+          <tr><td><code>check_cites.py</code></td><td><strong>核实每一个 <code>路径:行号</code></strong>：
+            全文 <strong>45 次</strong>引用（去重后 <strong>35 个位置</strong>）逐个解析到真实文件、真实行，并把那一行打印出来。
+            故意伪造的 3 处（<code>pages/Home.tsx</code> /
+            <code>pages/Settings.tsx</code> / <code>Inner.tsx</code>）只有在上下文
+            400 字内出现「伪造 / 示意 / 不存在」时才放行</td></tr>
+          <tr><td><code>audit_overlap.py</code></td><td>重叠审计：卡片互相压住 / 贴死；并解码截图确认不是白板</td></tr>
+          <tr><td><code>audit_contrast.py</code></td><td>对比度：亮色 + 暗色下逐类文字算 WCAG 比值</td></tr>
+          <tr><td><code>audit_font.py</code></td><td>字形审计：两种不同中文串渲成图，若逐字节相同说明全是豆腐块</td></tr>
+          <tr><td><code>review1–13.py</code></td><td><strong>复审脚本</strong>：逐条验/推翻上一版结论（见 §8.1 的「两个量错的方法学」、
+            §4.2 的 <code>Popen</code> 对照表、§9.4 的同站/跨站对比、§5 的 <code>insertText</code>）</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>13.2 怎么跑</h3>
+<pre><code><span class="cmt"># 需要一台有 Chrome 的机器；本仓库用便携浏览器</span>
+<span class="kw">export</span> CHROME=/workspaces/toolchain/browsers/chrome
+
+<span class="kw">cd</span> .scratch/cdp
+python3 poc.py             <span class="cmt"># 冒烟：起浏览器 → 加载 → 截图 → 拾取</span>
+python3 smoke.py           <span class="cmt"># 端到端：本地 HTTP + 源码映射 + 隔离世界</span>
+python3 repro_fd3.py       <span class="cmt"># §4.2 的 fd 3 幽灵 bug</span>
+python3 measure_start.py   <span class="cmt"># §8.1 冷启动 / 建 tab，n=10（会打负载）</span>
+python3 measure_tab.py     <span class="cmt"># §8.1 第一个 tab vs 后续 tab，逐段拆</span>
+python3 measure_enable.py  <span class="cmt"># §8.1 6 个 *.enable 逐个计时（第一遍 vs 再发一遍）</span>
+python3 measure_attach.py  <span class="cmt"># §8.1 证伪「95 ms 是因为负载低」的那 12 轮</span>
+python3 measure_first.py   <span class="cmt"># §11.4「点开页签到第一帧」，端到端</span>
+python3 measure_nav5.py    <span class="cmt"># §5.6 新 tab 首条 Runtime.evaluate 的排队时间</span>
+python3 measure_shot2.py   <span class="cmt"># 截图冷调用 vs 热调用</span>
+python3 measure_poll.py    <span class="cmt"># §3.3 轮询截图 vs screencast 空转（整棵树 CPU）</span>
+python3 measure_vp.py       <span class="cmt"># 视口会不会影响 PSS（结论：不影响，444 vs 442–446 MB）</span>
+python3 verify_popup.py     <span class="cmt"># §9.7 新窗口 / 文件上传 / 关掉后的回收时间</span>
+python3 verify_popup2.py    <span class="cmt"># §9.7 新窗口会不会抢走流（15.0 → 0.0 fps），以及 targetCreated 的 url 是空的</span>
+python3 verify_fp.py        <span class="cmt"># §9.8 headless 指纹：webdriver / HeadlessChrome / UA 覆盖，三组对照</span>
+python3 verify_tls.py       <span class="cmt"># §9.8 自签证书：ERR_CERT_AUTHORITY_INVALID → Security.certificateError（要先 enable）</span>
+python3 verify_auth.py      <span class="cmt"># §9.8 Basic 认证：401 不报错、navigate 不返回，只能靠 Fetch.authRequired</span>
+python3 verify_perm.py      <span class="cmt"># §9.9 权限默认全 deny、grantPermissions 之后 granted；历史后退要自己配下标</span>
+python3 verify_clip.py      <span class="cmt"># §9.9 读剪贴板默认 NotAllowedError，授权后也是空串；填字只能 Input.insertText</span>
+python3 measure_pick.py    <span class="cmt"># §8.2 拾取 0.8 ms / 隔离世界 2.6 ms</span>
+python3 measure_reopen.py  <span class="cmt"># §8.2 重开流的命令开销与首帧延迟</span>
+python3 final_measure.py   <span class="cmt"># §8.1 一把跑完（PSS / 首帧 / 拾取 / 隔离）</span>
+python3 measure_cpu.py     <span class="cmt"># §8.2 CPU 主表（整棵树）</span>
+python3 measure_nth.py     <span class="cmt"># §8.2 everyNthFrame 省不了 CPU</span>
+python3 measure_bw.py      <span class="cmt"># §8.2 帧大小随内容</span>
+python3 measure_burst.py   <span class="cmt"># §8.2 按需开流</span>
+python3 probe_pipe_atomic.py  <span class="cmt"># §5.8 pipe 写入的原子性边界</span>
+python3 count_cdp.py ../../docs/browser-panel-plan.html   <span class="cmt"># §4.1 数 CDP 命令/事件（48 / 15 / 并集 50）</span>
+python3 verify_listen.py   <span class="cmt"># §9.1 证「零监听端口」：按 socket inode 查，不看 /proc/&lt;pid&gt;/net/tcp</span>
+python3 verify_dpr.py      <span class="cmt"># §7.2 DPR 与 maxWidth/maxHeight 是不是生效</span>
+python3 verify_mobile.py   <span class="cmt"># §7.6 手机定格图的 5 档压法</span>
+python3 verify_stop.py     <span class="cmt"># §5.3 停流后 CPU 落多少：30% → 122–136% → 22–23%（960×600）</span>
+python3 verify_idle.py     <span class="cmt"># §8.1 空闲 CPU 随时间降：+2 s 1.3% / +30 s 0.15% / +60 s 0.00%</span>
+python3 measure_mem.py     <span class="cmt"># §8.1 / §8.3 内存并排对照（组件扩展开关 开/关）</span>
+python3 measure_tabs_mem.py     <span class="cmt"># §3.2 每 tab 内存：轻页面三页 vs 长文档三页</span>
+python3 measure_tab_incr.py 3   <span class="cmt"># 同上，只测轻页面，跑三批看增量稳不稳</span>
+python3 verify12.py        <span class="cmt"># §9.4 跨站 iframe（OOPIF）是独立 target</span>
+python3 verify_doc.py ../../docs/browser-panel-plan.html   <span class="cmt"># 渲染校验本文档</span>
+python3 doc_mass.py             <span class="cmt"># 文档自身多重（汉字/字符数，§3.2 引用它）</span>
+python3 check_cites.py          <span class="cmt"># 核实全文每个 路径:行号 都真实存在</span>
+python3 audit_content.py   <span class="cmt"># 内容不变量：全文的数字/口径断言（59 条）</span></code></pre>
+
+    <p class="flow-note">
+      除 <code>wstest.py</code> / <code>transport.py</code>（只用来验证 WebSocket 与 SSE 两条传输路线，
+      不参与任何性能数字）之外，全部脚本只依赖标准库 + 便携 Chrome——
+      <strong>不需要 <code>npm install</code>、不需要 Playwright</strong>。
+      每个文件头部都写了「它回答什么问题」和「上一次跑出的数」，重跑时先看 docstring。
+      除少数例外，起浏览器的脚本都走同一个启动器。按
+      <code>poc.py</code> 的实际依赖关系机械分类（<strong>112 个 .py</strong>，本轮改用
+      <code>count_scripts.py</code> 数，不再手数）：
+      <strong>73 个</strong>直接 <code>from poc import launch</code>、
+      <strong>4 个</strong>用 <code>import poc</code> + <code>poc.launch(…)</code>
+      （<code>verify_idle</code> / <code>verify_dpr</code> /
+      <code>verify_listen</code> / <code>verify_mobile</code>）、
+      <strong>1 个</strong>就是启动器本身（<code>poc.py</code>）、
+      <strong>15 个</strong>留着<strong>自己那套 <code>Popen</code> / <code>posix_spawn</code></strong>
+      （<code>measure.py</code> / <code>measure2.py</code> / <code>measure3.py</code> /
+      <code>probe_popen.py</code> / <code>review1.py</code> / <code>review2.py</code> /
+      <code>review4.py</code> / <code>review5.py</code> / <code>review6.py</code> /
+      <code>review8.py</code> / <code>smoke.py</code> / <code>transport.py</code> /
+      <code>verify2.py</code> / <code>verify3.py</code> / <code>verify4.py</code> ——
+      它们是 §4.2 那条「<code>Popen</code> 为什么不行」的<strong>证据</strong>，故意不迁移）、
+      <strong>剩下 19 个</strong>根本不起浏览器：
+      <code>count_cdp</code> / <code>check_cites</code> / <code>doc_mass</code> /
+      <code>count_scripts</code> 是纯文本工具，
+      <code>probe_pipe_atomic</code> 只开两个 <code>pipe()</code> 对打，
+      <code>repro_fd3</code> 在同进程里用两次 <code>os.dup2</code> 复现 fd 3 那个 bug、
+      <code>review7</code> 用 <code>subprocess</code> + <code>pass_fds</code> 验证 Popen 路线到底可不可行，
+      <code>unify_*.py</code> 是改文档的一次性补丁脚本。
+      <br><small class="bad-t2">三个数都被改过两次，留在这里免得又被当成手数：
+      上一版写「<strong>79 个</strong>用 <code>from poc import launch</code>」——79 是
+      「文件里出现 <code>from poc import</code> 这一行」的数，其中十几个其实自带启动器；
+      再上一版写「105 个 .py / 69 + 4 + 1 + 12 + 19」——105 是当时的文件数，
+      12 是当时肉眼挑出来的自带启动器数。改用 <code>count_scripts.py</code>
+      （先剥注释与文档字符串，再正则找 <code>Popen(</code>/<code>posix_spawn(</code>，
+      一个文件只归一类）之后是 <strong>73 + 4 + 1 + 15 + 19 = 112</strong>，
+      多出来的 3 个是 <code>review1</code>/<code>review2</code>/<code>review4</code>——
+      它们确实自己起浏览器，只是当时被漏了。</small>
+      <strong>同一套 <code>posix_spawn</code> 启动器
+      是刻意的：避免「每个脚本一套启动逻辑」导致参数漂移（§8.1 的「两种量错的方法学」就是参数不一致造成的）。</strong>
+    </p>
+
+    <p>
+      这些脚本<strong>故意不放进 <code>tests/</code></strong>：它们要起真实 Chrome、跑几十秒、
+      读 <code>/proc</code>，属于「设计验证」而不是「回归测试」。落地后，
+      §11.1 的那些纯逻辑测试才进 <code>tests/plugins/browser/</code>（与 <code>tests/plugins/tool_runtime</code> 等并列）。
+    </p>
+
+    <h3>13.3 推荐启动参数（实测得出的「干净配置」）</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>参数</th><th>为什么</th></tr></thead>
+        <tbody>
+          <tr><td><code>--headless=new</code></td><td>无显示器；新版 headless 与有头共享渲染路径</td></tr>
+          <tr><td><code>--remote-debugging-pipe</code></td><td>不占端口（§4.1）</td></tr>
+          <tr><td><code>--user-data-dir=&lt;每会话独立&gt;</code></td><td>cookie/localStorage 隔离（§9.6）</td></tr>
+          <tr><td><code>--disable-component-extensions-with-background-pages</code></td>
+              <td class="warn-t">并排实测省 <strong>2 个进程 / 28–30 MB</strong>
+                （12 进程 376–379 MB → 10 进程 350–351 MB；<code>measure_mem.py</code>，三轮）。
+                不加时 <code>Target.getTargets</code> 多出两个 <code>service_worker</code>
+                （<strong>不是两个 page</strong>）。<strong>上一版写「6 个 renderer / 120 MB」是错的</strong>，
+                连同「两个后台页各带 spawn 出一批进程」的解释一起作废</td></tr>
+          <tr><td><code>--disable-background-networking</code></td>
+              <td>关掉后台联网，更可预测。<strong>内存上没有可测差别</strong>
+                （加了它仍是 10 进程 / 351 MB）——别指望它省内存</td></tr>
+          <tr><td><code>--disable-dev-shm-usage</code></td><td>容器里 <code>/dev/shm</code> 常只有 64 MB，不加会崩</td></tr>
+          <tr><td><code>--no-first-run</code> <code>--no-default-browser-check</code></td><td>去掉首启弹窗与网络请求</td></tr>
+          <tr><td><code>--no-sandbox</code></td><td class="warn-t"><strong>不是「必需」</strong>（§9.2 实测：不传也能跑，且 renderer 真在 namespace 沙箱里）。默认先不带它，启动失败（返回码非 0 / stderr 含 sandbox 字样）才降级并打 WARNING</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>13.4 关键常量</h3>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>常量</th><th>值</th><th>依据</th></tr></thead>
+        <tbody>
+          <tr><td><code>SCREENCAST_EVERY_NTH</code></td><td>4</td>
+            <td>14.7 fps（960）/ 14.9 fps（720）；带宽随页面内容 几十 KB/s – <strong>1.4 MB/s</strong>。
+              <strong>这是带宽旋钮，不是 CPU 旋钮</strong>：1→64 带宽降 57 倍，CPU 只降 2.5 倍（§8.2）</td></tr>
+          <tr><td><code>SCREENCAST_MAX_WIDTH</code></td><td>720</td>
+            <td>960 → 720：带宽 −41%、CPU −17%，代价是横向像素少 25%（§8.2）。
+              <strong>这才是 CPU 旋钮</strong></td></tr>
+          <tr><td><code>FRAME_QUALITY</code></td><td>55</td>
+            <td>q70 体积只多 4%–22%（正文页 +21%），肉眼差别不大，不值得为它多付带宽（§8.2）</td></tr>
+          <tr><td><code>ON_DEMAND_STREAM</code></td><td><code>true</code></td>
+            <td class="warn-t"><strong>不加流常开</strong>：常开 122–129%，按需（1/8 占空比）16–19%。
+              流常开在 4 核机器上会挤占 Portico 自己的线程（§8.2）</td></tr>
+          <tr><td><code>REFETCH_AFTER_ACTION</code></td><td><code>true</code></td>
+            <td class="warn-t"><strong>不能关</strong>：<code>nth=4</code> 时单击 20 次只有 5 次会推帧（§3.3），
+              关掉就等于「点了没反应」</td></tr>
+          <tr><td><code>FIRST_FRAME_TIMEOUT</code></td><td>1.5 s</td><td>超时降级为轮询</td></tr>
+          <tr><td><code>IDLE_KILL</code></td><td>10 min</td><td>冷启动中位 0.41–0.54 s，重开代价可忽略；
+            只停进程、<strong>保留 profile</strong>（会话删除才删目录，见 §9.6）</td></tr>
+          <tr><td><code>MAX_CHROMES</code></td><td>2</td>
+            <td>内存不是瓶颈（单会话 PSS 350–438 MB，两个合计 0.7–0.88 GB；<em>按 3 tab 算则 1.02 GB</em>），<strong>CPU 才是</strong>：
+              若两个都在推流，<code>nth=4/960</code> 最坏 2×1.5 = 3.0 个核（§8.2）。
+              设计上 <code>MAX_CHROMES=2</code> 同时只允许一个 tab 推流，
+              所以<strong>推流期间</strong>稳态是 1.2–1.5 个核；按需开流（<code>ON_DEMAND_STREAM</code>）
+              下平均只有 16–19%。3.0 是「约束被绕过」时的上限，不是常态</td></tr>
+          <tr><td><code>BROWSER_PANEL_MIN</code></td><td>416 px</td>
+            <td>≤ 390 宽时网页进入移动布局，面板不好点；<strong>416 是 1024 宽视口下
+              <code>maxPanelWidth</code> 的上限</strong>（1024−236−360−12），写更大也会被
+              <code>clampPanelWidth</code> 压回来（§7.1）</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="callout accent">
+      <span class="mark">一句话</span>
+      <div>
+        这套东西的难点不在「截个图」，而在<strong>三件容易被忽略的事</strong>：
+        ① screencast 是变化驱动，静止就静默，必须自己补底图；
+        ② 后台标签页拿不到连续帧，多标签页要显式切前台；
+        ③ 隔离世界里读不到 React 的 fiber，源码映射得靠构建期注入的属性。
+        这三条都已实测钉死，方案是照着它们设计的。
+        <br>
+        另外<strong>十件事的量法本身就出过错</strong>——列在这里，因为「结论对」不等于「过程对」：
+      </div>
+    </div>
+    <ol class="plain" style="margin:-6px 0 0">
+      <li><strong>进程树只扫一层</strong>：<code>ppid == chrome.pid</code> 漏掉 zygote 下的 renderer，
+        CPU 差 2.7 倍（§8.2）。<em>这条改了结论</em>：推流不是「不到一个核」，是 1.2–1.5 个核，
+        并发上限从 3 降到 2，且必须按需开流。</li>
+      <li><strong>组件扩展的占用被夸大成「6 renderer / 120 MB」</strong>：实测是 2 个
+        <code>service_worker</code> / 28–30 MB，且进程数跟着<em>开关</em>走、不跟着页面内容走（§8.1）。</li>
+      <li><strong>带宽把「两次读数」当成「长度效应」</strong>：上一版说页面从 3.7 万 px 长到 3.8 万 px、
+        带宽就从 244 涨到 285 KB/s。2026-12-26 复测（<code>measure_poll.py</code> 七批）：
+        同一视口下七次读数<strong>全是 285 KB/s，一位没变</strong>——截图只拍视口，页面多长不影响它。
+        <strong>但同一轮自查又发现这七批本身也量错了</strong>：脚本没设视口，
+        「960×600」实为 900×457，补上 <code>setDeviceMetricsOverride</code> 后是 <strong>332 KB/s</strong>。
+        所以整件事有两层错：口径（越长越贵）与单位（拿 900×457 当 960×600）；
+        结论仍是「同一张纸上是常数、换一屏就变」，但那个常数是 332，不是 285。</li>
+      <li><strong>「无端口」用了错的量法</strong>：读 <code>/proc/&lt;pid&gt;/net/tcp</code> 拿到的是
+        <em>网络命名空间</em>的表，会把整机 10 个监听端口算到 Chrome 头上。改成按 socket inode
+        反查后是 0（§9.1）。</li>
+      <li><strong>「DPR&gt;1 时 <code>maxWidth</code> 不生效」整个反了</strong>：那次只传了
+        <code>maxWidth</code>、没传 <code>maxHeight</code>。两个都传就生效（§7.2）。</li>
+      <li><strong>空闲 CPU 当成与时间无关</strong>：加载后 +2 s 量是 1.30%，+60 s 量是 0.00%
+        （<code>verify_idle.py</code>，§8.1）。加上「2 s 窗口会虚高」这条，一共两个坑。</li>
+      <li><strong>CDP 命令数、<code>Pipe</code> 行数、手机定格图的体积都是手数的</strong>：
+        改成脚本机械数之后是 48 命令 / 15 事件 / 并集 50（补 §9.7–§9.9 之前是 36 / 11 / 39；本版补 Overlay.enable 又 +1）（<code>count_cdp.py</code>）、
+        127 / 109 行（AST）、144.4 → 54.8 / 29.0 KB（<code>verify_mobile.py</code>）。</li>
+      <li><strong>「每多一个 tab 涨多少」有三页数是手记的</strong>：上一版写「同源三页 355/369/388 MB、
+        换成长文档 409/465/504 MB」，背后没有脚本。<code>measure_tabs_mem.py</code> 复测是
+        358/374/395 与 <strong>409/460/511</strong>（长文档 <strong>+51 MB/tab，是常量</strong>）；
+        顺带发现「每 tab 增量」本身也不是常量（<code>measure_tab_incr.py</code> 三批：
+        +14/+20、+13/+20、+15/+20），所以区间写 +13–21 MB，不给单值。</li>
+      <li><strong>本轮我自己又编了一批数</strong>：那张三批表第一次写的是
+        「+14/+19、+15/+18、+16/+18」——<em>三组全是照「应该长这样」手填的，一次没跑</em>。
+        写完复核时发现，才去跑 <code>measure_tab_incr.py</code> 换成真值。
+        <strong>同一个错误在一份「专门记录量法错误」的文档里原地重犯了一次</strong>，
+        所以留在列表里而不是悄悄改掉。</li>
+      <li><strong>三个脚本都自称「960×600」，其实一次没设过视口</strong>（本轮才发现）：
+        <code>measure_poll.py</code> 与 <code>verify_stop.py</code> 直接截 headless 的窗口，
+        而窗口是启动参数里的 <code>--window-size=900,600</code>——headless 扣掉工具栏后
+        实际是 <strong>900×457</strong>（用 <code>Runtime.evaluate</code> 读 <code>innerWidth/innerHeight</code> 确认）。
+        补上 <code>Emulation.setDeviceMetricsOverride(960×600)</code> 后：带宽 285 → <strong>332 KB/s</strong>（+16%）、
+        停流前的整树 CPU 96–99% → <strong>122–136%</strong>。
+        <code>measure_cpu.py</code> / <code>measure_bw.py</code> / <code>measure_shot2.py</code> /
+        <code>measure_first.py</code> 一直是对的（它们都设了），所以只有这两条链上的数在漂。
+        <em>记在这里是因为它最像「不可能错」的那种错</em>：文档里写了几十遍 960×600。</li>
+    </ol>
+  </section>
+
+</div>
+</body>
+</html>
