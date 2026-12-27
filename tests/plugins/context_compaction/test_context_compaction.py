@@ -13,12 +13,16 @@ from pathlib import Path
 from helpers import collect, make_rc, make_request
 
 from portico.kernel.compaction import (
+    CHECKPOINT_KIND,
+    CHECKPOINT_PREAMBLE_PREFIX,
+    OBJECTIVE_KIND,
     CompactionPolicy,
     CompactionResult,
     dropped_records,
     estimate_item_tokens,
     estimate_request_tokens,
     estimate_text_tokens,
+    is_checkpoint_item,
     select_keep_slice,
     truncate_oversized_items,
 )
@@ -1358,5 +1362,186 @@ async def test_summary_replay_falls_back_to_cold_prefix_on_error(tmp_path):
         assert len(seen) >= 2
         assert seen[0].tools, "第一次应当带热前缀"
         assert seen[-1].tools == [], "回退后应当走冷前缀（tools=[]）"
+    finally:
+        await harness.stop()
+
+
+# ---------- 回归：压缩不能把任务目标弄丢（线上 sess_a5cb4b6ad9974fd9） ----------
+
+
+def _checkpoint(text: str = "旧摘要内容" * 2000) -> Item:
+    """模拟一份历史 checkpoint（带 vendor 标记，内容里有任务章节）。"""
+    return Item(
+        type="message",
+        role="user",
+        vendor={"portico.kind": CHECKPOINT_KIND},
+        content=[
+            ContentPart(
+                type="text",
+                text=(
+                    f"{CHECKPOINT_PREAMBLE_PREFIX} condensing an earlier span.\n\n"
+                    f"<compacted-summary>\n## Primary Request and Intent\n- 原始任务\n{text}\n"
+                    "</compacted-summary>"
+                ),
+            )
+        ],
+    )
+
+
+def _tool_output(call_id: str, chars: int = 2000) -> Item:
+    return Item(
+        type="function_call_output",
+        call_id=call_id,
+        content=[ContentPart(type="text", text="工具输出" * (chars // 4))],
+    )
+
+
+def test_truncate_never_touches_immutable_checkpoint():
+    """checkpoint 是不可截断的：超额再大也不能把它切成残片。"""
+    checkpoint = _checkpoint()
+    items = [
+        checkpoint,
+        _msg("user", "原始任务：把断点表跨镜像的问题查清楚"),
+        _tool_output("c1", 20000),
+        _tool_output("c2", 20000),
+    ]
+    out, records = truncate_oversized_items(
+        items, budget=800, keep_tail_items=2, immutable_indexes={0}
+    )
+    assert out[0].text() == checkpoint.text(), "checkpoint 必须逐字保留"
+    assert all(record["index"] != 0 for record in records), "留痕里不能有 checkpoint"
+
+
+def test_truncate_shrinks_tool_results_before_user_messages():
+    """超额应先由工具结果承担，而不是直接砍用户指令。"""
+    items = [
+        _msg("user", "原始任务：把断点表跨镜像的问题查清楚"),
+        _tool_output("c1", 20000),
+    ]
+    out, records = truncate_oversized_items(items, budget=1200, keep_tail_items=2)
+    assert out[0].text() == "原始任务：把断点表跨镜像的问题查清楚"
+    assert "[... tool result middle pruned ...]" in out[1].text()
+    assert any(record["action"] == "truncate_tool_result" for record in records)
+
+
+async def test_compaction_never_truncates_checkpoint_or_objective(tmp_path):
+    """摘要失败 + 严重超预算时：旧 checkpoint 被替换，任务目标逐字保留。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = "收到"  # 结构无效：走账本兜底
+        objective = "原始任务：把断点表跨镜像保留的问题查清楚，并给出修复方案"
+        items = [_checkpoint(), _msg("user", objective)] + [
+            _tool_output(f"c{index}") for index in range(24)
+        ]
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=10000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+
+        assert result.compacted
+        texts = [item.text() for item in result.request.items]
+        assert objective in texts, "任务目标必须逐字保留"
+        assert not any("（内容已被压缩截断）" in text for text in texts), (
+            "任何条目都不该被截成残片"
+        )
+        checkpoints = [item for item in result.request.items if is_checkpoint_item(item)]
+        assert len(checkpoints) == 1, "只允许一份 checkpoint"
+        tagged = [item for item in result.request.items if item.vendor.get("portico.kind") == OBJECTIVE_KIND]
+        assert len(tagged) == 1 and tagged[0].text() == objective
+        assert str(result.layers.get("summary_error", "")).startswith("invalid-structure")
+    finally:
+        await harness.stop()
+
+
+async def test_old_checkpoint_is_replaced_not_accumulated(tmp_path):
+    """连续两次压缩：旧 checkpoint 被替换，不会两份叠着复读。"""
+    harness, compactor = await _boot(tmp_path, summarize=False)
+    try:
+        items = [_msg("user", "原始任务：实现分档价")] + [
+            _msg("assistant", "中间输出" * 80) for _ in range(45)
+        ]
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=10000)
+        )
+        first = await compactor.compact(
+            make_request(items=items, model="small"), deployment=deployment, trigger="pressure"
+        )
+        assert first.compacted
+        second = await compactor.compact(
+            make_request(items=first.request.items, model="small"),
+            deployment=deployment,
+            trigger="pressure",
+        )
+        if second.compacted:
+            checkpoints = [item for item in second.request.items if is_checkpoint_item(item)]
+            assert len(checkpoints) == 1
+    finally:
+        await harness.stop()
+
+
+async def test_summary_with_truncated_primary_request_is_rejected(tmp_path):
+    """Primary Request 被截断的摘要不能当 checkpoint（线上就是这么丢的）。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = (
+            "## Primary Request and Intent\n- Defect (v…（内容已被压缩截断）\n"
+            "## Current Work\n- 中间\n## Next Step\n- 下一步\n" + "补充" * 100
+        )
+        items = [_msg("user", "原始任务：查断点表")] + [
+            _msg("assistant", "中间输出" * 80) for _ in range(20)
+        ]
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.layers.get("summary_error", "").startswith("invalid-structure")
+        # 回退成账本后，任务原文仍然逐字在请求里
+        assert any("原始任务：查断点表" in item.text() for item in result.request.items)
+    finally:
+        await harness.stop()
+
+
+async def test_overlong_summary_is_clipped_at_section_boundary(tmp_path):
+    """超长摘要按章节边界截断，Primary Request 必须完整保留。"""
+    harness, compactor = await _boot(tmp_path, checkpoint_max_chars=600)
+    try:
+        harness.fake_llm.complete_text = (
+            VALID_SUMMARY + "\n## Critical Context\n" + "细节" * 2000
+        )
+        items = [_msg("user", "原始任务：实现分档价")] + [
+            _msg("assistant", "中间输出" * 80) for _ in range(20)
+        ]
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.summary_text
+        assert "## Primary Request and Intent" in result.summary_text
+        assert "实现分档价" in result.summary_text
+        assert "其余章节因摘要长度上限被省略" in result.summary_text
+        assert len(result.summary_text) <= 700
+    finally:
+        await harness.stop()
+
+
+async def test_compaction_reaches_its_target_with_checkpoint_overhead(tmp_path):
+    """固定开销算进预算：压完应当落在 target 以内，而不是恒高 4~7 个百分点。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = VALID_SUMMARY
+        items = [_msg("user", "原始任务：实现分档价")] + [
+            _msg("assistant", "中间输出" * 200) for _ in range(20)
+        ]
+        req = make_request(items=items, model="small")
+        deployment = Deployment(
+            provider="fake", model="fake-small", caps=ModelCaps(context_window=10000)
+        )
+        result = await compactor.compact(req, deployment=deployment, trigger="pressure")
+        assert result.compacted
+        assert result.layers.get("converged") is True
+        assert result.estimated_tokens_after <= int(10000 * 0.6)
     finally:
         await harness.stop()
