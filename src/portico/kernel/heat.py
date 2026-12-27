@@ -56,6 +56,12 @@ class HeatConfig(BaseModel):
     handle_threshold: float = Field(default=DEFAULT_HANDLE_THRESHOLD, ge=0)
     #: 钉住集上限（占上下文窗口比例）。
     pin_budget_ratio: float = Field(default=DEFAULT_PIN_BUDGET_RATIO, gt=0, le=1)
+    #: 编辑密集时把钉住预算提到这个比例：正在改的那几个文件整段留下，
+    #: 比「近端窗口宽一点」更值钱。近端预算会相应收窄，两者之和不超过
+    #: 压缩插件的 `recompact_ratio`（默认 0.85）。
+    edit_dense_pin_ratio: float = Field(default=0.40, gt=0, le=0.6)
+    #: 判定编辑密集的门槛：本请求里出现多少条 edit/write 的结果。
+    edit_dense_min_edits: int = Field(default=3, ge=1)
     #: 单轮最多生成多少条句柄。
     max_handles: int = Field(default=DEFAULT_MAX_HANDLES, ge=0)
     #: 同一文件的重复读折叠成引用行。
