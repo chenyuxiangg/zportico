@@ -1189,6 +1189,9 @@ class ChatPipeline:
         context = {
             "session_id": session_id,
             "workspace": workspace or None,
+            # 部署工具按项目解析 target；只认服务端写入的 project_id，
+            # 模型/前端都没有机会自己指定。
+            "project_id": str(req.metadata.get("project_id") or ""),
             # goal 工具的权限判定：只有用户直接发起的轮次才能 create/edit/pause/resume；
             # 自动续行的 goal round 允许 complete/blocked。
             "human": bool(req.metadata.get("human")) and not bool(req.metadata.get("node_id")),
