@@ -1627,6 +1627,10 @@ class AgentSettingsOut(BaseModel):
     detached_max_turn_input_tokens: int = 0
     #: 掉线后的费用预算；0 = 不额外限制。与全局预算取更严的那个。
     detached_max_turn_cost: float = 0.0
+    #: 单轮无进展熔断：连续这么多轮没有正文/文件改动/todo 更新就先催一次；0 = 关闭。
+    no_progress_nudge_rounds: int = 20
+    #: 催办后仍空转，连续这么多轮无进展就收口（finish_reason=no-progress）；0 = 不收口。
+    no_progress_stop_rounds: int = 40
     #: 进程重启后的续跑策略：off / ask / resume。
     auto_resume: Literal["off", "ask", "resume"] = "ask"
     #: 只自动续跑最近这么多秒内开始的中断轮；0 = 不按时间过滤。
@@ -5779,7 +5783,17 @@ class Plugin(PluginBase):
         objective = text.strip()
         if objective_parts:
             tail = "；".join(part for part in objective_parts if part)
-            objective = f"{objective}\n\n待办：{tail}" if objective else f"完成当前任务：{tail}"
+            # 待办是「模型自己登记的进度草稿」，不是用户需求：线上真实事故
+            # （sess_a5cb4b6ad9974fd9「新需求」）里，一条模型自己写的
+            # 「复位 R-14 保持断点」被拼进 goal objective，压缩之后被当成既定
+            # 事实反复自证。保留它帮模型对抗压缩失忆，但必须标明来源与权威性
+            # （对齐 DSH：goal objective 只来自 direct human request）。
+            note = "模型自登记、未经用户确认，可能过时或本身有误；冲突时以用户原始需求为准"
+            objective = (
+                f"{objective}\n\n待办（{note}）：{tail}"
+                if objective
+                else f"完成当前任务：{tail}\n\n（{note}）"
+            )
         objective = objective.strip()[:4000]
         if not objective:
             return
@@ -5895,7 +5909,9 @@ class Plugin(PluginBase):
             # 有人在等结论：审批/提问没处理就续行，等于替用户把它取消掉。
             return
         reason = (finish_reason or "").strip()
-        if reason in ("budget", "cancelled", "error", "degenerate"):
+        if reason in ("budget", "cancelled", "error", "degenerate", "no-progress"):
+            # no-progress：单轮无进展熔断已经把 goal 置 blocked 并给用户账单，
+            # 这里再排一轮 goal round 等于把刚收掉的空转重新点起来。
             return
         if reason != "dangling":
             # 正常收尾：把「可疑收尾自动续行」的计数清零，下次退化重新给额度。

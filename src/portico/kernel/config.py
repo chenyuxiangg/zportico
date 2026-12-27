@@ -180,6 +180,16 @@ class AgentConfig(BaseModel):
     #: 催促用尽后仍只回计划（finish_reason=dangling）：若没有 armed goal 但 todo
     #: 里还有未完成项，自动建一个最多这么多轮的 goal 把活接着做完；0 = 不自动续。
     dangling_auto_continue_rounds: int = 4
+    #: 单轮「无进展」熔断第一级：连续这么多轮模型既没写正文、也没改文件、
+    #: 也没动 todo/goal，就先注入一次催办，要求给结论或明确报阻塞；0 = 关闭。
+    #: 对齐 DSH 的 agent/turn-stopping 扩展点——DSH 核心不设单轮预算，限制失控
+    #: 轮次的策略由宿主在此实现。线上真实案例 sess_a5cb4b6ad9974fd9：一个 turn
+    #: 里 716 轮、0 条可见输出、0 行代码改动，全靠 grep/git log 反复自证。
+    no_progress_nudge_rounds: int = 20
+    #: 单轮「无进展」熔断第二级：催办后仍然空转，连续这么多轮无进展就收口
+    #: （finish_reason=no-progress，本会话 goal 置 blocked(code=no-progress)，
+    #: 并给用户一份可见账单）；0 = 只催办、不收口。
+    no_progress_stop_rounds: int = 40
     #: 收尾时 todo 里还有未完成项（实际可能早已做完、只是没勾）就在本轮结束前
     #: 提醒模型一次「做完的调用 todo_write 勾掉」。只提醒一次，不强制续跑。
     todo_close_reminder: bool = True
