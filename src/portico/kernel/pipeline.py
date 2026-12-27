@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import itertools
 import json
@@ -263,10 +264,25 @@ class _Turn:
     last_input_tokens: int = 0
     #: 为「只回计划、不调工具」追加过几次催促。
     dangling_nudges: int = 0
-    #: 连续多少轮「没有正文、没有文件改动、没有 todo/goal 更新」（无进展熔断用）。
+    #: 连续多少轮「没有新信息、没有改文件、也没有正文」（原地打转判定用）。
     no_progress_rounds: int = 0
-    #: 无进展熔断的第一级催办是否已经发过（每轮最多一次）。
+    #: 原地打转的催办是否已经发过（每 turn 最多一次）。
     no_progress_nudged: bool = False
+    #: 本轮见过的「取证指纹」→ 首次出现在第几轮（判断是不是又读了一遍）。
+    evidence_seen: dict[str, int] = field(default_factory=dict)
+    #: 每个文件已经被读过的行区间：（起点, 终点, 首次出现的轮号）。
+    read_coverage: dict[str, list[tuple[int, int, int]]] = field(default_factory=dict)
+    #: 最近一次压缩完成时已经跑完的轮数（压缩后重读不算重复）。
+    last_compaction_round: int = 0
+    #: 本 turn 里压缩了多少次（压缩抖动看这条）。
+    compactions: int = 0
+    #: 连续多少轮没有可见正文（静默长跑提醒用）。
+    silent_rounds: int = 0
+    #: 静默提醒 / 抖动提醒是否已经发过（各级每 turn 只发一次）。
+    silent_nudged: bool = False
+    thrash_nudged: bool = False
+    #: 最近一轮被判成「重复」的取证目标：（指纹, 首次出现的轮号），账单里点名用。
+    last_repeats: list[tuple[str, int]] = field(default_factory=list)
     #: 为「todo 里有做完没勾的项」提醒过没有（每轮最多一次）。
     todo_reminded: bool = False
     #: 这一轮是不是以「悬空计划」收尾（正文停在「：」后面、没有任何工具调用）。
@@ -292,12 +308,93 @@ class _ToolPhase:
 #: DSH 风格的重复工具调用提醒阈值（仅提醒，不阻断）。
 _REPEAT_REMINDER_THRESHOLDS = (3, 5, 8)
 
-#: 改动会话状态、算「有进展」的工具（正文与文件改动另算；见 _round_counts_as_progress）。
+#: 改动会话状态、算「有进展」的工具（正文与文件改动另算；见 _stall_nudge）。
 _PROGRESS_TOOLS = frozenset({"todo_write", "create_goal", "update_goal", "ask_user", "present"})
+
+#: 取证指纹的长度上限：只用来判断「是不是同一处」，不需要可变部分的全文。
+_EVIDENCE_MAX_CHARS = 200
 
 
 def _tool_call_key(call: ToolCall) -> str:
     return json.dumps([call.name, call.arguments], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _squash(value: object) -> str:
+    """把参数压成一行短文本：空白折叠、截断到固定长度。"""
+    return " ".join(str(value or "").split())[:_EVIDENCE_MAX_CHARS]
+
+
+def _evidence_key(call: ToolCall) -> str:
+    """一次工具调用的「取证指纹」（参数归一化后的身份）。
+
+    光有指纹还判不了重复（同样的命令可能读到新内容），`_record_evidence` 会再拼上
+    返回内容摘要，两者都相同才算「同一份内容又取了一遍」。只覆盖「取信息」的工具；
+    写文件、动 todo 这些由调用方单独算作进展。
+    """
+    args = call.arguments if isinstance(call.arguments, dict) else {}
+    name = (call.name or "").strip()
+    if name == "read":
+        path = _squash(args.get("path") or args.get("file_path"))
+        return f"read:{path}:{args.get('offset')}:{args.get('limit')}"
+    if name in ("bash", "shell"):
+        return "bash:" + _squash(args.get("command"))
+    if name in ("grep", "glob", "list", "find"):
+        target = _squash(args.get("pattern") or args.get("query") or args.get("glob"))
+        return f"{name}:{target}@{_squash(args.get('path') or '')}"
+    if name in ("web_search", "web_fetch"):
+        return f"{name}:{_squash(args.get('query') or args.get('url'))}"
+    return f"{name}:{_squash(json.dumps(args, sort_keys=True, ensure_ascii=False))}"
+
+
+def _evidence_digest(text: str) -> str:
+    """把「这一次实际读回来的内容」压成一个短摘要。
+
+    指纹只认参数，没法区分「同样的命令、文件已经变了」；带上结果摘要之后，
+    「同一次调用 + 同一份返回」才算重复，内容变了就是新信息。
+    """
+    return hashlib.blake2b(text.encode("utf-8", "replace"), digest_size=8).hexdigest()
+
+
+def _read_span(call: ToolCall) -> tuple[str, int, int] | None:
+    """`read` 的行区间（起点, 终点）；整读或参数缺失时返回 None。"""
+    if call.name != "read":
+        return None
+    args = call.arguments if isinstance(call.arguments, dict) else {}
+    path = str(args.get("path") or args.get("file_path") or "").strip()
+    if not path:
+        return None
+    try:
+        start = max(0, int(args.get("offset") or 0))
+        limit = int(args.get("limit") or 0)
+    except (TypeError, ValueError):
+        return None
+    if limit <= 0:
+        return None
+    return path, start, start + limit
+
+
+def _covered_round(
+    spans: list[tuple[int, int, int]], start: int, end: int
+) -> int | None:
+    """这段区间是否已经被读过：被覆盖就返回最早那次读它的轮号。"""
+    cursor, earliest = start, None
+    for begin, finish, round_no in sorted(spans):
+        if finish <= cursor:
+            continue
+        if begin > cursor:
+            return None
+        if earliest is None or round_no < earliest:
+            earliest = round_no
+        cursor = max(cursor, finish)
+        if cursor >= end:
+            return earliest
+    return None
+
+
+def _evidence_label(key: str) -> str:
+    """把指纹变成账单里能读懂的一句话。"""
+    label = key.replace(":", " ", 1)
+    return label if len(label) <= 120 else label[:117] + "…"
 
 
 #: 「悬空计划」的句尾：模型写完「接下来/现在…」的预告就停了，工具调用没发出来。
@@ -1049,77 +1146,136 @@ class ChatPipeline:
         turn.written_files.update(phase.touched_files)
         turn.created_files += phase.created_files
 
-    # ---------- 单轮无进展熔断（对齐 DSH 的 agent/turn-stopping） ----------
+    # ---------- 单轮提醒：打转 / 压缩抖动 / 只读长跑 ----------
+    #
+    # DSH 核心不设单轮预算：`dsh-agent-loop` 的 Known Limitations 明确把「限制失控
+    # 轮次」交给宿主在 `agent/turn-stopping` 这类扩展点上自己实现；DSH 自己对
+    # 退化的处理只有 dsh-repeat-tool-reminder 那种「完全相同调用 3/5/8 次就提醒」，
+    # 从不判断「这一轮算不算有进展」。
+    #
+    # Portico 以前在宿主这一半上做了个「无进展熔断」，按「有没有写正文/改文件」判，
+    # 把「在一堆没读过的文件里取证」算成空转（线上 sess_a6156a5ecc34474e：40 轮里
+    # 每一轮都在读没读过的文件、搜没搜过的符号，照样被收口）。判「进展」这件事本身
+    # 就不可靠：线上 202 个 turn 里 38% ≥40 轮、输入 token p90 13.9M，正常取证和
+    # 空转在工具形状上区分不开。
+    #
+    # 所以这里只保留**提醒**（对齐 DSH：提醒、不阻断），停不停交给两条明确的线：
+    #   1. 单轮预算（max_turn_input_tokens / max_turn_cost）——数字到了就停，账单
+    #      写清是哪条上限，可解释、可复现、不猜模型动机；
+    #   2. 用户自己点停止（状态条实时显示轮次/工具数/压缩次数/token）。
+    #
+    # 提醒本身仍然要拿证据，否则就是噪音。三类触发：
+    #   - 原地打转：连续多轮读的都是已读内容（取证指纹 + 已读区间，见 _record_evidence）；
+    #   - 压缩抖动：一轮里压缩次数到线（上下文装不住，模型在「读→压缩→重读」里转）；
+    #   - 只读长跑：连续多轮没有可见正文、也没动过文件（用户看不到进展）。
+    #
+    # 每条每 turn 只提醒一次，只注入系统消息，绝不收口。
 
-    def _no_progress_limits(self) -> tuple[int, int]:
-        """返回（催办阈值, 收口阈值）；任一为 0 表示该级关闭。
-
-        DSH 核心明确不设单轮预算（`dsh-agent-loop` 的 Known Limitations：失控轮次
-        必须由策略插件在 `agent/turn-stopping` 上取消）。这里实现的就是那条策略：
-        轮次跑得久不是问题，**原地空转**才是。
-        """
+    def _stall_limits(self) -> tuple[int, int, int]:
+        """返回（打转提醒轮数, 压缩抖动提醒次数, 只读长跑提醒轮数）；0 = 该项关闭。"""
         agent = getattr(self._k.config, "agent", None)
         nudge = max(0, int(getattr(agent, "no_progress_nudge_rounds", 0) or 0))
-        stop = max(0, int(getattr(agent, "no_progress_stop_rounds", 0) or 0))
-        return nudge, stop
+        compaction = max(0, int(getattr(agent, "no_progress_compaction_rounds", 0) or 0))
+        silence = max(0, int(getattr(agent, "no_progress_silence_rounds", 0) or 0))
+        return nudge, compaction, silence
 
-    def _round_counts_as_progress(
-        self,
-        *,
-        text_chars: int,
-        calls: list[ToolCall],
-        phase: _ToolPhase,
-    ) -> bool:
-        """这一轮算不算「有进展」。
+    def _record_evidence(
+        self, turn: _Turn, calls: list[ToolCall], outputs: list[Item]
+    ) -> tuple[list[str], list[tuple[str, int]]]:
+        """记下本轮的取证指纹，返回（新指纹, 重复指纹及其首次出现的轮号）。
 
-        三类都算：给用户写了正文；改了工作区里的文件（bash 也走工作区快照，
-        heredoc/脚本写文件一样逃不掉）；动了 todo / goal 这类状态。
-        只是反复 grep / git log / curl 取证，一条都不占。
+        「重复」判的是「同一次调用 + 同一份返回」，不是只看参数：
+
+        - `read` 按行区间判：这次要读的区间已经被读过 → 重复（换 offset 重读同一段也算）；
+        - 其它工具按「参数指纹 + 结果摘要」判：参数一样、读回来的内容变了 → 新信息；
+        - 压缩之后的重读不算重复（压缩把原文换成了摘要，模型确实得再看一遍）。
         """
-        if text_chars > 0:
-            return True
-        if phase.touched_files or phase.created_files:
-            return True
-        return any(call.name in _PROGRESS_TOOLS for call in calls)
+        fresh: list[str] = []
+        repeats: list[tuple[str, int]] = []
+        texts = {
+            item.call_id: "".join(part.text or "" for part in item.content)
+            for item in outputs
+            if item.type == "function_call_output" and item.call_id
+        }
+        for call in calls:
+            if call.name in _PROGRESS_TOOLS:
+                continue
+            span = _read_span(call)
+            if span is not None:
+                path, start, end = span
+                label = f"read:{path}:{start}-{end}"
+                spans = turn.read_coverage.setdefault(path, [])
+                covered = _covered_round(spans, start, end)
+                if covered is not None and covered > turn.last_compaction_round:
+                    repeats.append((label, covered))
+                    continue
+                spans.append((start, end, turn.rounds))
+                fresh.append(label)
+                continue
+            digest = _evidence_digest(texts.get(call.call_id) or "")
+            key = f"{_evidence_key(call)}|{digest}"
+            first = turn.evidence_seen.get(key)
+            if first is None or first <= turn.last_compaction_round:
+                turn.evidence_seen[key] = turn.rounds
+                fresh.append(key)
+            else:
+                repeats.append((key, first))
+        return fresh, repeats
 
-    def _no_progress_decision(
+    def _stall_nudge(
         self,
         turn: _Turn,
         *,
         text_chars: int,
         calls: list[ToolCall],
         phase: _ToolPhase,
-    ) -> tuple[str, Item | None] | None:
-        """每轮结束时判一次：还空转吗？返回（动作, 催办条目）或 None。
-
-        - `nudge`：到达第一级阈值，注入一次催办（每 turn 只发一次）；
-        - `stop`：到达第二级阈值，由调用方收口并给用户账单。
-        """
-        nudge_at, stop_at = self._no_progress_limits()
-        if nudge_at <= 0 and stop_at <= 0:
+    ) -> Item | None:
+        """每轮结束看一眼：要不要给模型补一句提醒（只提醒，永远不收口）。"""
+        nudge_at, compaction_at, silence_at = self._stall_limits()
+        if nudge_at <= 0 and compaction_at <= 0 and silence_at <= 0:
             return None
-        if self._round_counts_as_progress(text_chars=text_chars, calls=calls, phase=phase):
+        turn.silent_rounds = 0 if text_chars > 0 else turn.silent_rounds + 1
+        wrote = bool(phase.touched_files or phase.created_files)
+        state_moved = any(call.name in _PROGRESS_TOOLS for call in calls)
+        fresh, repeats = self._record_evidence(turn, calls, phase.outputs)
+        turn.last_repeats = repeats
+        if text_chars > 0 or wrote or state_moved or fresh:
             turn.no_progress_rounds = 0
-            return None
-        turn.no_progress_rounds += 1
-        if stop_at > 0 and turn.no_progress_rounds >= stop_at:
-            return ("stop", None)
+        else:
+            turn.no_progress_rounds += 1
+        # 压缩抖动优先：它在解释「为什么打转」，说清楚比催「动手」有用。
+        if (
+            compaction_at > 0
+            and not turn.thrash_nudged
+            and turn.compactions >= compaction_at
+        ):
+            turn.thrash_nudged = True
+            return self._stall_nudge_thrash(turn, compaction_at)
         if (
             nudge_at > 0
-            and turn.no_progress_rounds >= nudge_at
             and not turn.no_progress_nudged
+            and turn.no_progress_rounds >= nudge_at
         ):
             turn.no_progress_nudged = True
-            return ("nudge", self._no_progress_nudge(turn, stop_at))
+            return self._stall_nudge_loop(turn)
+        if (
+            silence_at > 0
+            and not turn.silent_nudged
+            and turn.silent_rounds >= silence_at
+            and not turn.written_files
+            and not turn.created_files
+        ):
+            turn.silent_nudged = True
+            return self._stall_nudge_silence(turn)
         return None
 
-    def _no_progress_nudge(self, turn: _Turn, stop_at: int) -> Item:
-        """第一级：给模型一条系统催办，要求给结论或明确报阻塞。"""
-        tail = (
-            f"再连续 {stop_at} 轮没有进展，我会强制收口这一轮。"
-            if stop_at > 0
-            else "如果你判断这是死路，直接给用户结论或说明缺什么。"
+    def _stall_nudge_loop(self, turn: _Turn) -> Item:
+        """原地打转：点名重复读的地方，要求换角度或直接动手。"""
+        targets = "、".join(
+            f"`{_evidence_label(key)}`（第 {first} 轮读过）"
+            for key, first in turn.last_repeats[:3]
         )
+        what = f"：{targets}" if targets else ""
         return Item(
             type="message",
             role="system",
@@ -1127,43 +1283,55 @@ class ChatPipeline:
                 ContentPart(
                     type="text",
                     text=(
-                        f"[无进展提醒] 这一轮已经连续 {turn.no_progress_rounds} 轮既没有写正文、"
-                        "也没有改动任何文件、也没有更新 todo/goal，只是在反复取证。"
-                        "先停下来判断：现有证据是否已经足够？够就直接给用户结论并收尾；"
-                        "不够就说明缺什么、打算怎么拿到；如果同一个阻塞已经跨多轮不变，"
-                        "按 goal 的 blocked 规则报阻塞（写清具体条件），不要继续重复取证。"
+                        f"[打转提醒] 你已经连续 {turn.no_progress_rounds} 轮读的是同一批地方{what}，"
+                        "这些内容已经在上文里，再读一遍不会有新信息，这一轮也还没有改任何文件。"
+                        "先判断一下：证据够就直接给结论、或者动手改文件（write/edit）；"
+                        "不够就换一个角度（换文件、换关键词、看调用方），别再把同一处取一遍。"
+                        "如果你判断这条线索是死路，直接给结论或说明缺什么。"
+                    ),
+                )
+            ],
+        )
+
+    def _stall_nudge_silence(self, turn: _Turn) -> Item:
+        """只读长跑且一句话没说：提醒先给判断或先落盘，但不停。"""
+        targets = "、".join(f"`{_evidence_label(key)}`" for key, _ in turn.last_repeats[:2])
+        tail = f"（最近在重复看：{targets}）" if targets else ""
+        return Item(
+            type="message",
+            role="system",
+            content=[
+                ContentPart(
+                    type="text",
+                    text=(
+                        f"[进度提醒] 这一轮你已经连续 {turn.silent_rounds} 轮只读，"
+                        "没有给用户任何可见输出，也还没有动过文件。"
+                        "取证本身不算错，但别把结论只留在上下文里：先回一句当前判断"
+                        "（查到了什么、下一步改哪里），或者先把最小改动写到文件上，再继续读。"
                         + tail
                     ),
                 )
             ],
         )
 
-    def _no_progress_report(
-        self, turn: _Turn, started: float, limit: int
-    ) -> str:
-        """收口时给用户的账单：为什么停、跑了多少、最后在干什么。"""
-        elapsed_s = max(0, int(time.monotonic() - started))
-        steps = self._budget_steps(turn)
-        lines = ["## 这一轮没有进展，先停在这里", ""]
-        lines.append(
-            f"连续 **{turn.no_progress_rounds}** 轮模型调用既没有产出正文，也没有改动文件，"
-            "也没有更新 todo/goal——只有反复的读取与检索，所以按无进展熔断收口（不是失败）。"
+    def _stall_nudge_thrash(self, turn: _Turn, compaction_at: int) -> Item:
+        """压缩抖动：说明白「瓶颈是上下文，不是信息」，要求先落盘。"""
+        return Item(
+            type="message",
+            role="system",
+            content=[
+                ContentPart(
+                    type="text",
+                    text=(
+                        f"[上下文抖动] 这一轮上下文已经被压缩 {turn.compactions} 次："
+                        "每次压缩都会把刚读到的代码换成摘要，你下一轮只能再读一遍。"
+                        "现在的瓶颈不是信息不够，是上下文装不住：先把已经定下来的结论"
+                        "落到文件或 todo（哪怕只是骨架/注释），再继续读。"
+                        "如果你确实是在按计划推进，可以忽略这条提醒。"
+                    ),
+                )
+            ],
         )
-        lines.append("")
-        lines.append(
-            f"**这一轮花了**：{turn.rounds} 轮模型调用 / {elapsed_s // 60} 分 {elapsed_s % 60} 秒；"
-            f"输入 {turn.usage.input_tokens:,} token（其中缓存命中 {turn.usage.cached_tokens:,}）、"
-            f"输出 {turn.usage.output_tokens:,} token；熔断阈值：连续 {limit} 轮无进展。"
-        )
-        if steps:
-            lines.append("")
-            lines.append(f"**最后几步**：{' → '.join(steps)}")
-        lines.append("")
-        lines.append("怎么继续（回复其中一条即可）：")
-        lines.append("1. `继续` —— 带上新的信息/方向，我会重新开一轮")
-        lines.append("2. `按现有结论收尾` —— 我只整理当前结论与遗留项，不再取证")
-        lines.append("3. 如果确实卡在外部条件上（权限、凭据、别人没给的东西），直接说明，我按阻塞收口")
-        return "\n".join(lines)
 
     def _dangling_limits(self) -> int:
         """本轮最多为「只回计划」催几次；0 = 关闭。"""
@@ -1593,6 +1761,12 @@ class ChatPipeline:
             )
             if compaction is not None and compaction.compacted:
                 turn.compaction = compaction
+                turn.compactions += 1
+                turn.last_compaction_round = turn.rounds
+                # 压缩把读过的东西换成了摘要：之前记的取证指纹/已读区间全部作废，
+                # 否则「压缩后重读」会被一直判成重复，也会让这两个表无限增长。
+                turn.evidence_seen.clear()
+                turn.read_coverage.clear()
                 bound = compaction.request
             turn.bound = bound
             await self._publish_compaction(bound, compaction)
@@ -1791,61 +1965,10 @@ class ChatPipeline:
             if not phase.outputs:
                 return
             self._merge_round_files(turn, phase)
-            # 无进展熔断：跑得久不是问题，原地空转才是。两级动作见 _no_progress_limits。
-            decision = self._no_progress_decision(
+            # 打转/抖动/只读长跑：只提醒，不收口（停不停交给单轮预算与用户）。
+            nudge_item = self._stall_nudge(
                 turn, text_chars=text_chars, calls=calls, phase=phase
             )
-            nudge_item = (
-                decision[1] if decision is not None and decision[0] == "nudge" else None
-            )
-            if decision is not None and decision[0] == "stop":
-                _nudge_at, stop_at = self._no_progress_limits()
-                report = self._no_progress_report(turn, started, stop_at)
-                agent_state = self._k.capabilities.get("agent_state")
-                block = getattr(agent_state, "block_for_stall", None)
-                if req.conversation_id and callable(block):
-                    try:
-                        block(
-                            req.conversation_id,
-                            reason=(
-                                f"连续 {turn.no_progress_rounds} 轮模型调用没有正文、"
-                                "没有文件改动、也没有 todo/goal 更新"
-                            ),
-                        )
-                    except Exception as exc:  # noqa: BLE001 - 记录失败别盖住收口
-                        self._k.logger.warning("无进展熔断时 block goal 失败：%s", exc)
-                await self._k.events.publish(
-                    "turn.stalled",
-                    {
-                        "request_id": req.id,
-                        "conversation_id": req.conversation_id,
-                        "round": round_no,
-                        "rounds": turn.rounds,
-                        "no_progress_rounds": turn.no_progress_rounds,
-                        "threshold": stop_at,
-                        "usage": turn.usage.model_dump(),
-                        "steps": self._budget_steps(turn),
-                        "report": report,
-                    },
-                )
-                turn.items.append(
-                    Item(
-                        type="message",
-                        role="assistant",
-                        content=[ContentPart(type="text", text=report)],
-                    )
-                )
-                state.finish_reason = "no-progress"
-                yield StreamEvent(
-                    type="text.delta", index=0, text=report, seq=next(seq), request_id=req.id
-                )
-                yield StreamEvent(
-                    type="end",
-                    seq=next(seq),
-                    request_id=req.id,
-                    finish_reason="no-progress",
-                )
-                return
             await self._k.events.publish(
                 "turn.progress",
                 {
@@ -1855,6 +1978,8 @@ class ChatPipeline:
                     "tool_calls": turn.tool_calls,
                     "written_files": len(turn.written_files),
                     "created_files": turn.created_files,
+                    "compactions": turn.compactions,
+                    "silent_rounds": turn.silent_rounds,
                     "elapsed_ms": int((time.monotonic() - started) * 1000),
                     "input_tokens": turn.usage.input_tokens,
                     "output_tokens": turn.usage.output_tokens,

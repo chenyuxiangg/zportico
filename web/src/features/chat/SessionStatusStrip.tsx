@@ -61,7 +61,9 @@ export function SessionStatusStrip({
       ? healthHint
       : server?.running
         ? progress?.round
-          ? `第 ${progress.round} 回合 · 工具 ${progress.tool_calls ?? 0} 次 · 已改 ${progress.written_files ?? 0} 个文件`
+          ? `第 ${progress.round} 回合 · 工具 ${progress.tool_calls ?? 0} 次 · 已改 ${progress.written_files ?? 0} 个文件${
+              progress.compactions ? ` · 压缩 ${progress.compactions} 次` : ''
+            }`
           : isStreaming
             ? '正在生成'
             : '服务端仍在生成这一轮'
@@ -203,6 +205,10 @@ export function SessionStatusStrip({
             <p className="mb-1 text-12 text-ink-3">
               本回合工具 {progress.tool_calls ?? 0} 次 · 写入 {progress.written_files ?? 0} 个文件
               {progress.created_files ? ` · 新建 ${progress.created_files} 个` : ''}
+              {progress.compactions ? ` · 压缩 ${progress.compactions} 次` : ''}
+              {progress.input_tokens
+                ? ` · 输入 ${(progress.input_tokens / 1000).toFixed(1)}k token`
+                : ''}
               {progress.elapsed_ms
                 ? ` · 已用时 ${Math.floor(progress.elapsed_ms / 1000)}s`
                 : ''}

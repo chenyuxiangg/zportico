@@ -603,30 +603,6 @@ class AgentState:
         )
         self._armed.discard(session_id)
 
-    def block_for_stall(self, session_id: str, *, reason: str) -> None:
-        """单轮无进展熔断收口时把 goal 置为 blocked（code=no-progress）。
-
-        对齐 DSH goal-round-driver 的 `round-limit`：到顶/空转不是「失败」，
-        而是一个带稳定码的阻塞态，用户 `update_goal resume` 或界面上恢复即可，
-        driver 不会自己复活。
-        """
-        goal = self.get_goal(session_id)
-        if goal is None or goal.phase != "active":
-            return
-        self._save(
-            session_id,
-            goal.model_copy(
-                update={
-                    "phase": "blocked",
-                    "blocked_code": "no-progress",
-                    "blocked_reason": reason,
-                    "revision": goal.revision + 1,
-                }
-            ),
-        )
-        self._armed.discard(session_id)
-
-
 class AgentStateProvider:
     plugin_id = PLUGIN_ID
 

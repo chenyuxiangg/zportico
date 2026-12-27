@@ -345,11 +345,12 @@ class SettingsWriter:
         stall_nudge = int(cleaned.get("no_progress_nudge_rounds") or 0)
         if stall_nudge < 0:
             raise SettingsError("no_progress_nudge_rounds 必须是 0（关闭）或正整数")
-        stall_stop = int(cleaned.get("no_progress_stop_rounds") or 0)
-        if stall_stop < 0:
-            raise SettingsError("no_progress_stop_rounds 必须是 0（只催办不收口）或正整数")
-        if stall_stop and stall_nudge and stall_stop < stall_nudge:
-            raise SettingsError("no_progress_stop_rounds 不能小于 no_progress_nudge_rounds")
+        thrash = int(cleaned.get("no_progress_compaction_rounds") or 0)
+        if thrash < 0:
+            raise SettingsError("no_progress_compaction_rounds 必须是 0（关闭）或正整数")
+        silence = int(cleaned.get("no_progress_silence_rounds") or 0)
+        if silence < 0:
+            raise SettingsError("no_progress_silence_rounds 必须是 0（关闭）或正整数")
 
         auto_age = int(cleaned.get("auto_resume_max_age_s") if cleaned.get("auto_resume_max_age_s") is not None else 86400)
         if auto_age < 0:
