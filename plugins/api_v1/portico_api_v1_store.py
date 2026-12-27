@@ -1346,11 +1346,20 @@ class SessionStore:
                 )
         return event
 
-    def latest_stream_seq(self, session_id: str) -> int:
-        row = self._conn.execute(
-            "SELECT COALESCE(MAX(stream_seq), 0) FROM session_events WHERE session_id = ?",
-            (session_id,),
-        ).fetchone()
+    def latest_stream_seq(self, session_id: str, *, types: list[str] | None = None) -> int:
+        """会话最新一行事件的 stream_seq（带 `types` 时只看这些类型）。
+
+        同步流的游标是「按 wanted 类型过滤后」的序号，判断「还有没有积压」必须
+        用同一套过滤，否则尾部只要剩一行 `turn.end` 这类不透传的轨迹事件，游标
+        就永远追不上，长连接会退化成空转。
+        """
+        sql = "SELECT COALESCE(MAX(stream_seq), 0) FROM session_events WHERE session_id = ?"
+        params: list[Any] = [session_id]
+        if types:
+            placeholders = ",".join("?" for _ in types)
+            sql += f" AND type IN ({placeholders})"
+            params.extend(types)
+        row = self._conn.execute(sql, params).fetchone()
         return int(row[0])
 
     def events_after(

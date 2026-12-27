@@ -4220,7 +4220,10 @@ class Plugin(PluginBase):
                             return
                         # 先 clear 再查库再等：避免「查空 → 写入 → 再等待」漏唤醒
                         waiter.clear()
-                        if self.store.latest_stream_seq(session_id) > cursor:
+                        # 用同一套 types 过滤算「还有没有积压」。不带过滤的
+                        # MAX(stream_seq) 会被尾部那些不透传的轨迹事件（turn.end /
+                        # step.end）顶住：游标永远追不上，这里就变成 100% CPU 的空转。
+                        if self.store.latest_stream_seq(session_id, types=wanted) > cursor:
                             continue
                         try:
                             await asyncio.wait_for(waiter.wait(), timeout=SYNC_HEARTBEAT_S)
