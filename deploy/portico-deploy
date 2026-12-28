@@ -7,9 +7,10 @@
 - **stdout 只打一条 JSON**；日志走 stderr。插件按 JSON 判断成败。
 - 只认两种 target：
   - `docker`：pull `image:tag` → 保留旧容器 → 重建 → 健康检查 → 失败自动回滚；
-  - `release_dir`：切 `current` 软链到 `releases/<version>` → restart → 健康检查
-    → 失败切回旧版本。默认用 `systemd-run` 异步执行，避免部署 portico 自己时
-    把调用方一起重启掉。
+  - `release_dir`：必要时先用 CI 产物（`artifacts/<version>/portico-release-*.tar.gz`）
+    建出 `releases/<version>`（解包 + venv + 装 wheel），再切 `current` 软链
+    → restart → 健康检查 → 失败切回旧版本。默认用 `systemd-run` 异步执行切换，
+    避免部署 portico 自己时把调用方一起重启掉。
 - 同一 target 同时只允许一次部署（flock）；状态写在
   `/opt/zportico/artifacts/deploy/<target>.json`，`status` / `rollback` 都读它。
 """
@@ -20,8 +21,10 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.request
@@ -34,6 +37,10 @@ STATE_DIR = Path(os.environ.get("PORTICO_DEPLOY_STATE", "/opt/zportico/artifacts
 # 锁放在 artifacts 下：服务进程被 ProtectSystem=strict 收成只读根后，/run/lock 不可写。
 LOCK_DIR = Path(os.environ.get("PORTICO_DEPLOY_LOCK_DIR", "/opt/zportico/artifacts/deploy/locks"))
 DEFAULT_TAG_PATTERN = r"^v[0-9]+\.[0-9]+\.[0-9]+$"
+DEFAULT_RELEASES = "/opt/zportico/releases"
+DEFAULT_ARTIFACTS = "/opt/zportico/artifacts"
+DEFAULT_HOST_PYTHON = "/opt/zportico/toolchain/python-3.13.18/bin/python3"
+DEFAULT_PIP_INDEX = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 
 def log(message: str) -> None:
@@ -87,6 +94,8 @@ def run(
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     log("$ " + " ".join(argv))
+    # pip / venv 会用到 HOME（缓存目录）；sudo 环境下这里通常是 /root。
+    home = os.environ.get("HOME") or "/root"
     try:
         proc = subprocess.run(
             argv,
@@ -97,6 +106,7 @@ def run(
                 "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                 "LANG": "C.UTF-8",
                 "LC_ALL": "C.UTF-8",
+                "HOME": home,
             },
         )
     except FileNotFoundError as exc:
@@ -430,14 +440,142 @@ def _version_of(tag: str) -> str:
     return tag[1:] if tag.startswith("v") else tag
 
 
+def release_root(target: dict[str, Any]) -> Path:
+    return Path(str(target.get("releases") or DEFAULT_RELEASES))
+
+
+def artifact_path(target: dict[str, Any], version: str) -> Path:
+    """CI 落在部署机上的发布包：artifacts/<version>/portico-release-<version>.tar.gz。"""
+
+    artifacts = Path(str(target.get("artifacts") or DEFAULT_ARTIFACTS))
+    return artifacts / version / f"portico-release-{version}.tar.gz"
+
+
+def release_ready(release: Path, version: str) -> bool:
+    """版本目录是否可用：产物版本对得上，venv 与前端静态文件都在。"""
+
+    try:
+        stamp = (release / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return (
+        stamp == version
+        and (release / "venv" / "bin" / "portico").is_file()
+        and (release / "dist" / "index.html").is_file()
+    )
+
+
+def _extract_artifact(tarball: Path, dest: Path) -> None:
+    with tarfile.open(tarball, "r:gz") as tar:
+        try:
+            # Python 3.12+ 有内建的解包安全检查；宿主 python3 可能是 3.10。
+            tar.extractall(dest, filter="data")  # type: ignore[call-arg]
+        except TypeError:
+            tar.extractall(dest)
+
+
+def prepare_release(name: str, target: dict[str, Any], tag: str) -> dict[str, Any]:
+    """从 CI 产物把 `releases/<version>` 建出来；已就绪就直接复用。
+
+    venv 必须在**最终路径**里创建：pip 写进 shebang 的是 venv 自己的绝对路径，
+    在 staging 建好再改名会让 shebang 指向不存在的路径（update-rollback-host.sh
+    里踩过）。所以顺序是：解包到 staging → 核对 VERSION → 改名为最终目录 →
+    在最终目录建 venv、装 wheel。
+    """
+
+    version = _version_of(tag)
+    release = release_root(target) / version
+    tarball = artifact_path(target, version)
+    if release_ready(release, version):
+        return {"prepared": False, "reused": True, "release": str(release), "artifact": str(tarball)}
+
+    current_value = str(target.get("current") or "").strip()
+    if release.exists() and current_value:
+        current = Path(current_value)
+        if os.path.realpath(current) == os.path.realpath(release):
+            raise DeployFailure(
+                f"{release} 是不完整的当前版本目录，拒绝自动清理；请人工处理"
+            )
+    if release.exists():
+        log(f"{release} 已存在但不完整，清理后重建")
+        shutil.rmtree(release)
+    if not tarball.is_file():
+        raise DeployFailure(
+            f"找不到发布产物：{tarball}。CI 还没产出（推送 tag 后通常要等十几分钟），"
+            "稍后再 deploy 一次，或先 deploy_status 看状态"
+        )
+
+    releases = release_root(target)
+    releases.mkdir(parents=True, exist_ok=True)
+    staging = releases / f".staging-{version}"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
+    started = time.monotonic()
+    try:
+        log(f"解包产物 {tarball} → {staging}")
+        _extract_artifact(tarball, staging)
+        stamp = (staging / "VERSION").read_text(encoding="utf-8").strip()
+        if stamp != version:
+            raise DeployFailure(f"产物版本不符：产物写着 {stamp or '空'}，期望 {version}")
+        wheels = sorted(staging.glob("portico-*.whl"))
+        if not wheels:
+            raise DeployFailure(f"产物里没有 wheel：{staging}")
+
+        staging.rename(release)
+        # 改名后路径变了：wheel 要从最终目录重新取，不能再用 staging 下的旧 Path。
+        wheels = sorted(release.glob("portico-*.whl"))
+        if not wheels:
+            raise DeployFailure(f"产物里没有 wheel：{release}")
+
+        python = Path(str(target.get("python") or DEFAULT_HOST_PYTHON))
+        if not python.is_file():
+            raise DeployFailure(f"找不到宿主 Python：{python}（target 的 python 配置）")
+        venv = release / "venv"
+        log(f"创建 venv：{venv}")
+        run([str(python), "-m", "venv", str(venv)], timeout=300)
+
+        index = str(target.get("pip_index") or DEFAULT_PIP_INDEX)
+        log(f"安装 wheel：{wheels[0].name}（index {index}）")
+        run(
+            [
+                str(venv / "bin" / "pip"),
+                "install",
+                "--disable-pip-version-check",
+                "-q",
+                "-i",
+                index,
+                str(wheels[0]),
+            ],
+            timeout=float(target.get("install_timeout_s") or 600),
+        )
+        if not release_ready(release, version):
+            raise DeployFailure(f"版本目录构建后仍不完整：{release}（缺 venv/bin/portico 或 dist）")
+    except Exception:
+        # 清掉半成品：否则下一次会看到「目录存在」而误判为已就绪。
+        if release.exists():
+            shutil.rmtree(release, ignore_errors=True)
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+    return {
+        "prepared": True,
+        "reused": False,
+        "release": str(release),
+        "artifact": str(tarball),
+        "duration_s": round(time.monotonic() - started, 1),
+    }
+
+
 def switch_release(name: str, target: dict[str, Any], tag: str) -> dict[str, Any]:
     version = _version_of(tag)
-    releases = Path(str(target.get("releases") or "/opt/zportico/releases"))
+    releases = release_root(target)
     current = Path(str(target.get("current") or "/opt/zportico/current"))
     service = str(target.get("service") or "zportico")
     release = releases / version
-    if not release.is_dir():
-        raise DeployFailure(f"版本目录不存在：{release}")
+    if not release_ready(release, version):
+        raise DeployFailure(f"版本目录不存在或不完整：{release}")
     previous = os.path.realpath(current) if os.path.lexists(current) else None
     state = read_state(name) or {}
     started = time.monotonic()
@@ -450,15 +588,49 @@ def switch_release(name: str, target: dict[str, Any], tag: str) -> dict[str, Any
         os.replace(tmp, current)
 
     link(str(release))
-    run(["systemctl", "restart", service], timeout=180)
-    ok, detail = wait_health(target, expect_version=version)
+    try:
+        run(["systemctl", "restart", service], timeout=180)
+        ok, detail = wait_health(target, expect_version=version)
+    except DeployFailure as exc:
+        # 自部署是异步执行的：失败必须落到状态文件，否则 deploy_status 会一直停在 scheduled。
+        ok, detail = False, str(exc)
     if not ok and previous:
         log(f"{version} 健康检查失败（{detail}），切回 {previous}")
         link(previous)
         run(["systemctl", "restart", service], check=False, timeout=180)
-        wait_health(target)
+        restored, restore_detail = wait_health(target)
+        write_state(
+            name,
+            {
+                **state,
+                "target": name,
+                "kind": "release_dir",
+                "tag": tag,
+                "release": str(release),
+                "previous": previous,
+                "deployed_at": now(),
+                "status": "rolled_back" if restored else "failed",
+                "health": "ok" if restored else "fail",
+                "error": f"{detail}；回滚{'成功' if restored else '失败'}：{restore_detail}"[:1500],
+            },
+        )
         raise DeployFailure(f"部署 {tag} 失败：{detail}；已切回 {os.path.basename(previous)}")
     if not ok:
+        write_state(
+            name,
+            {
+                **state,
+                "target": name,
+                "kind": "release_dir",
+                "tag": tag,
+                "release": str(release),
+                "previous": previous,
+                "deployed_at": now(),
+                "status": "failed",
+                "health": "fail",
+                "error": detail[:1500],
+            },
+        )
         raise DeployFailure(f"部署 {tag} 失败：{detail}（没有可回滚的版本）")
 
     write_state(
@@ -522,7 +694,9 @@ def rollback_release(name: str, target: dict[str, Any]) -> dict[str, Any]:
 
 def deploy_release_dir(name: str, target: dict[str, Any], tag: str, *, dry_run: bool) -> dict[str, Any]:
     version = _version_of(tag)
-    release = Path(str(target.get("releases") or "/opt/zportico/releases")) / version
+    release = release_root(target) / version
+    tarball = artifact_path(target, version)
+    ready = release_ready(release, version)
     plan = {
         "kind": "release_dir",
         "release": str(release),
@@ -530,13 +704,31 @@ def deploy_release_dir(name: str, target: dict[str, Any], tag: str, *, dry_run: 
         "service": target.get("service"),
         "health": target.get("health"),
         "detach": bool(target.get("detach", True)),
+        "artifact": str(tarball),
+        "artifact_exists": tarball.is_file(),
+        "release_ready": ready,
+        "will_prepare": not ready,
     }
-    if not release.is_dir():
-        raise DeployFailure(f"版本目录不存在：{release}（产物还没构建好？）")
     if dry_run:
         return {"ok": True, "dry_run": True, "target": name, "tag": tag, "kind": "release_dir", "plan": plan}
+
+    prepared: dict[str, Any] = {
+        "prepared": False,
+        "reused": True,
+        "release": str(release),
+        "artifact": str(tarball),
+    }
+    if not ready:
+        # 建版本目录要 1-2 分钟，加锁避免两个部署同时往同一个目录里写。
+        with TargetLock(name):
+            prepared = prepare_release(name, target, tag)
+    self_deploy = bool(target.get("self_deploy"))
     if not target.get("detach", True):
-        return switch_release(name, target, tag)
+        with TargetLock(name):
+            result = switch_release(name, target, tag)
+        result["prepare"] = prepared
+        result["self_deploy"] = self_deploy
+        return result
     unit = f"portico-deploy-{re.sub(r'[^a-z0-9]+', '-', name.lower())}-{int(time.time())}"
     run(
         [
@@ -567,6 +759,8 @@ def deploy_release_dir(name: str, target: dict[str, Any], tag: str, *, dry_run: 
             "deployed_at": now(),
             "status": "scheduled",
             "unit": unit,
+            "artifact": str(tarball),
+            "prepare": prepared,
         },
     )
     return {
@@ -577,6 +771,13 @@ def deploy_release_dir(name: str, target: dict[str, Any], tag: str, *, dry_run: 
         "kind": "release_dir",
         "release": str(release),
         "unit": unit,
+        "prepare": prepared,
+        "self_deploy": self_deploy,
+        "note": (
+            "切版本与重启已排入宿主 transient unit；"
+            + ("本次会重启 zportico 自身，当前回合可能中断，重启后用 deploy_status 确认结果。"
+               if self_deploy else "稍后用 deploy_status 确认结果。")
+        ),
         "health": "已排入 systemd transient unit，稍后用 status 确认",
     }
 
@@ -610,20 +811,36 @@ def deploy(name: str, tag: str, *, dry_run: bool) -> dict[str, Any]:
 
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
-        print(json.dumps({"ok": False, "error": "用法：portico-deploy deploy|status|rollback <target> [tag]"}))
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "用法：portico-deploy deploy|prepare|status|rollback <target> [tag]",
+                }
+            )
+        )
         return 2
     action = argv[1]
     try:
         if action == "list":
             print(json.dumps({"ok": True, "targets": sorted(load_config())}, ensure_ascii=False))
             return 0
-        if action in ("deploy", "status", "rollback", "_switch") and len(argv) < 3:
+        if action in ("deploy", "prepare", "status", "rollback", "_switch") and len(argv) < 3:
             raise DeployFailure("缺少 target 参数")
         name = argv[2]
         if action == "deploy":
             if len(argv) < 4:
                 raise DeployFailure("缺少 tag 参数")
             result = deploy(name, argv[3], dry_run="--dry-run" in argv[4:])
+        elif action == "prepare":
+            if len(argv) < 4:
+                raise DeployFailure("缺少 tag 参数")
+            target = target_config(name)
+            kind = str(target.get("kind") or "")
+            if kind != "release_dir":
+                raise DeployFailure(f"target {name} 的 kind 不支持 prepare：{kind!r}")
+            with TargetLock(name):
+                result = prepare_release(name, target, check_tag(name, target, argv[3]))
         elif action == "status":
             result = status(name, target_config(name))
         elif action == "rollback":
