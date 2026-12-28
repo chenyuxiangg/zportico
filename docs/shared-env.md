@@ -316,20 +316,15 @@ rust/go/java/ruby/php/dotnet/deno 适配器；项目页「环境」卡片（版�
 
 配套的 HTML 方案见 `docs/shared-env.html`。
 
-## 14. 实现进度（Phase 1 + 2，2026-12-28）
+## 14. 上线状态（2026-12-28，v0.1.141）
 
-已落地：
+已部署并开启：
 
-- `src/portico/kernel/envs/`：`manifest`（解析/校验/指纹）、`adapters`（python / node / rust / go / java / cmake 探测 + 默认步骤）、`service`（布局/代际/flock/attach/build/doctor/GC/配额）；
-- `plugins/api_v1`：迁移 019（`sessions.env_json`）、能力 `project_env`、`_setup_worktree` 后 attach + 后台预构建、`GET /projects/{id}/env`、`POST /projects/{id}/env/repair`；
-- `plugins/env`：`env_status` / `env_step` / `env_repair`（锁内新代际 → 沙箱执行 → 冒烟 → 切 `current` → 重指调用方 → 落 `env.step` 审计），并提供 `env_runner` 给后台预构建复用同一套沙箱参数；
-- `tools.code` / `tools.jobs`：环境区进可写根（`read-only` 时只进只读根），PATH/缓存变量注入 bash 与后台任务；
-- `kernel/prompt.py`：`## Shared environment` 卡片；
-- `kernel/sandbox_exec.py`：bwrap 拼装上移 + 修正 `--ro-bind / /` 与 `--tmpfs /tmp` 的顺序；
-- 宿主工具链：python 3.13.18、node 22.20.0、rust 1.83.0、go 1.23.5、jdk 21.0.13.1、maven 3.9.16；
-- 前端：项目菜单「共享环境」卡片（模式/目录/工具链/步骤/磁盘/重建）；
-- 仓库新增 `.portico/env.toml`（python/node 版本）。
+- 线上配置：`env_mode: shared`、`env_build_on_attach: true`、`env_keep_generations: 3`、`env_max_gb: 20`，`env_pip_index` / `env_npm_registry` 指向国内镜像；health 返回 0.1.141，22 个插件 active、0 failed。
+- 宿主工具链：python 3.13.18、node 22.20.0、rust 1.83.0、go 1.23.5、jdk 21.0.13.1、maven 3.9.16（均在 `/opt/zportico/toolchain/`）。
+- zportico 项目共享环境已预构建：`/workspaces/.portico/envs/proj_949ca41f9b884650`，`python:deps` / `node:deps` 均 ready（约 860 MB），新会话 attach 直接复用。
+- 代码已合入 main、打 tag `v0.1.141`；宿主按 `scripts/update-rollback-host.sh` 发布，配置备份在 `/opt/zportico/config/portico.yaml.bak.20261228-*`。
 
-验证：新增 26 条用例；本机临时仓库跑通 python（venv + six）与 node（npm ci + 软链）端到端；全量 `pytest` 1729 passed / 1 skipped / 1 failed（既有 macOS zgraph-tool-exec 未注册 bash 的环境问题）。
+验证：新增 28 条用例；全量 `pytest` 1731 passed / 1 skipped / 1 failed（既有 macOS zgraph-tool-exec 环境问题）；前端 `tsc` / `vitest`（451）/`build` 全绿，CI E2E 76 passed。
 
-仍待部署：线上 `env_mode` 默认 `off`，需在配置里显式打开并重启；首次会话的后台预构建会自动完成。
+下一步（未做）：给 zos / riscv_sim 仓库补 `.portico/env.toml`（cmake / 交叉工具链版本）；Gradle 项目暂不支持；首次 attach 的预构建仍是串行单步，构建日志可从 `envs/<project>/logs/` 查。
