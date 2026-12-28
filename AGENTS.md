@@ -6,6 +6,15 @@
 - 提交信息用单行长消息：`类型：Feature|Fix 本次修改详细说明：… 测试用例说明：… 测试报告：… 遗留问题：…`。
 - 提交一定要使用 chenyuxiangg 身份
 
+## 共享环境
+
+- 依赖由仓库根的 `.portico/env.toml` 声明；`.venv` / `web/node_modules` 可能是指向项目共享环境的软链，
+  不要 `rm -rf`，也不要在 worktree 里重新 `npm ci`。
+- 装包先看 `env_status`；用 `env_step`（加锁、新代际、冒烟后切换）而不是直接 `pip install` / `npm install`。
+- 不要 `pip install -e .`：项目自身走 `PYTHONPATH`，console script 用 shim。
+- 改工具链版本只改 `.portico/env.toml` 的 `[toolchain]`；不要写死宿主路径或版本。
+- 每轮的 `## Shared environment` 卡片给出当前 root / 工具链 / pending，以它为准。
+
 ## 发布前检查（必须自己跑，不要跳过）
 
 在 worktree 根执行，任何一项失败都不要发布：
