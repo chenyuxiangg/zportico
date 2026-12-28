@@ -35,7 +35,7 @@ from .graph.capabilities import GRAPH_CONTROLLER_CAPABILITY
 from .hooks import DROP
 from .model_caps import capability_from_caps, effort_error
 from .text_quality import degenerate_output
-from .tool_markup import find_tool_markup
+from .tool_markup import find_tool_markup, parse_dsml_calls, redact_tool_markup
 from .tooling import TOOL_RUNTIME_CAPABILITY, ToolCall, pending_calls, tool_result_item
 from .types import (
     CanonicalRequest,
@@ -287,6 +287,8 @@ class _Turn:
     todo_reminded: bool = False
     #: 这一轮是不是以「悬空计划」收尾（正文停在「：」后面、没有任何工具调用）。
     suspicious_end: bool = False
+    #: 为「标记写调用」重试过几次（上限见 agent.markup_retry_limit）。
+    markup_retries: int = 0
     #: 已领取、尚未落定的插话领取号：下一步开始时落定，轮次提前结束时放回。
     pending_claim: str | None = None
 
@@ -416,6 +418,30 @@ def _looks_like_dangling_plan(text: str) -> bool:
     return stripped.endswith(_DANGLING_TAILS)
 
 
+def _markup_retry_nudge(marker: str) -> Item:
+    """纠正一次：别再输出标记，直接调用工具。
+
+    提示里**不复述标记原文**——线上已经出现过「上下文里有标记、下一轮照着写」
+    的传染，纠正文案只描述事实，不给可模仿的样例。
+    """
+    return Item(
+        type="message",
+        role="system",
+        content=[
+            ContentPart(
+                type="text",
+                text=(
+                    f"[格式纠正] 你上一条回复把工具调用写成了文本（识别为 {marker}），"
+                    "这一轮没有任何结构化工具调用，那段文字不会被执行，已从上下文里"
+                    "替换成占位。不要用文字描述或示例代替调用：直接调用工具（需要 bash "
+                    "就调用 bash），把参数放进调用里，把下一步真的做完；如果确实已经"
+                    "做完，请给出明确结论，不要留下悬空的句子。"
+                ),
+            )
+        ],
+    )
+
+
 def _repeat_reminders(turn: _Turn, calls: list[ToolCall]) -> list[str]:
     """按“连续相同工具+参数”计数，返回本轮要注入下一请求的提醒文本。"""
     notes: list[str] = []
@@ -538,6 +564,69 @@ class ChatPipeline:
                 if hit is not None:
                     return hit
         return None
+
+    @staticmethod
+    def _redact_markup(round_items: list[Item]) -> list[Item]:
+        """把这一轮助手正文里的调用标记换成占位（其余条目原样保留）。
+
+        坏范例不许进历史：线上 sess_2029c86c820842b0 就是 22:38 留下一段
+        闭标签残片、22:49 模型照着写整段标记，最后整轮被作废。原文只进事件
+        与日志，正文换成占位。
+        """
+        redacted: list[Item] = []
+        for item in round_items:
+            if item.type != "message" or item.role != "assistant" or not item.content:
+                redacted.append(item)
+                continue
+            parts = [
+                part.model_copy(update={"text": redact_tool_markup(part.text or "")})
+                if part.type == "text" and part.text
+                else part
+                for part in item.content
+            ]
+            redacted.append(item.model_copy(update={"content": parts}))
+        return redacted
+
+    def _markup_retry_limit(self) -> int:
+        """「标记写调用」每 turn 最多自动重试几次；0 = 直接判失败（旧行为）。"""
+        agent = getattr(self._k.config, "agent", None)
+        return max(0, int(getattr(agent, "markup_retry_limit", 1) or 0))
+
+    def _markup_parse_enabled(self) -> bool:
+        """完整标记块是否先尝试解析回真正的工具调用（默认开）。"""
+        agent = getattr(self._k.config, "agent", None)
+        return bool(getattr(agent, "markup_parse_recover", True))
+
+    def _recover_markup_calls(
+        self,
+        text: str,
+        bound: CanonicalRequest,
+        round_items: list[Item],
+    ) -> list[ToolCall]:
+        """把正文里的**完整**标记块复原成真正的工具调用（保守，失败就返回空）。
+
+        复原出来的调用与模型正常产出的 `function_call` 同形，后面照常走
+        `_tool_phase`：审批、沙箱、工具白名单一条不少——这里只解决「这段文字
+        到底是调用还是在讲调用」。
+        """
+        if not self._markup_parse_enabled():
+            return []
+        parsed = parse_dsml_calls(text, bound.tools)
+        if not parsed:
+            return []
+        calls: list[ToolCall] = []
+        for call in parsed:
+            call_id = f"call_markup_{uuid.uuid4().hex[:16]}"
+            round_items.append(
+                Item(
+                    type="function_call",
+                    call_id=call_id,
+                    name=call.name,
+                    arguments=call.arguments,
+                )
+            )
+            calls.append(ToolCall(call_id=call_id, name=call.name, arguments=call.arguments))
+        return calls
 
     async def route(self, req: CanonicalRequest) -> Deployment:
         """公开路由：手动压缩等旁路需要与正常请求一致的部署选择。"""
@@ -1867,18 +1956,58 @@ class ChatPipeline:
                     details={"reason": degraded, "round": round_no},
                 )
 
-            if not calls:
-                markup = self._tool_markup_in(round_items)
-                if markup is not None:
-                    # 模型把工具调用写成了文本标记：这一轮不能算完成。
-                    # 条目照样留（那是模型真的吐出来的东西），但整轮按失败收口，
-                    # 让用户看到「这一轮作废」而不是一坨标记被当成回答。
-                    turn.items.extend(round_items)
-                    raise ToolCallMarkup(
-                        f"模型把工具调用写成了文本标记（{markup}），这一轮作废："
-                        "本轮没有结构化工具调用，正文里的调用标记不会被执行。",
-                        details={"marker": markup, "round": round_no},
-                    )
+            # 模型把工具调用写成了文本标记（完整块、或只有闭标签的半截块）：
+            # 正文一律清洗（坏范例不进历史）；完整块能解析就直接复原成真正的
+            # 工具调用，解析不了再走下面的「重试一次」。
+            markup = self._tool_markup_in(round_items)
+            recovered: list[ToolCall] = []
+            if markup is not None:
+                round_items = self._redact_markup(round_items)
+                if not calls and runtime is not None:
+                    recovered = self._recover_markup_calls(assistant_text, bound, round_items)
+                    calls = recovered
+                    turn.tool_calls += len(recovered)
+                await self._k.events.publish(
+                    "turn.markup",
+                    {
+                        "request_id": req.id,
+                        "trace_id": req.trace_id,
+                        "conversation_id": req.conversation_id,
+                        "round": round_no,
+                        "marker": markup,
+                        "recovered": [call.name for call in recovered],
+                        "retry": turn.markup_retries,
+                        "tail": assistant_text[-400:],
+                    },
+                )
+                self._k.logger.warning(
+                    "模型把工具调用写成了文本标记（%s，第 %s 轮，复原 %s 个调用，已重试 %s 次）",
+                    markup,
+                    round_no,
+                    len(recovered),
+                    turn.markup_retries,
+                )
+
+            if not calls and markup is not None:
+                # 这一轮一个结构化调用都没有、也复原不出来：先救一次，救不回来再判死。
+                # 没有工具运行时（这一步压根没有工具）没法重试，直接判失败——把标记
+                # 当回答收下比判死更糟。
+                turn.items.extend(round_items)
+                if runtime is not None and turn.markup_retries < self._markup_retry_limit():
+                    turn.markup_retries += 1
+                    bound = _append_items(bound, [*round_items, _markup_retry_nudge(markup)])
+                    turn.bound = bound
+                    continue
+                raise ToolCallMarkup(
+                    f"模型把工具调用写成了文本标记（{markup}），这一轮作废："
+                    "本轮没有结构化工具调用，正文里的调用标记不会被执行。",
+                    details={
+                        "marker": markup,
+                        "round": round_no,
+                        "retries": turn.markup_retries,
+                        "tail": assistant_text[-400:],
+                    },
+                )
 
             if runtime is None or not calls:
                 turn.items.extend(round_items)
@@ -2148,6 +2277,7 @@ class ChatPipeline:
                 suspended=turn.suspended,
                 suspicious_end=turn.suspicious_end,
                 dangling_nudges=turn.dangling_nudges,
+                markup_retries=turn.markup_retries,
                 usage=turn.usage.model_dump(),
                 finish_reason=finish_reason,
             )

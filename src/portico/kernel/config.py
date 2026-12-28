@@ -186,6 +186,15 @@ class AgentConfig(BaseModel):
     #: 几次「继续，直接做」的催促；0 = 关闭。线上真实退化：flash 类模型在长上下文
     #: 下会停在「：」后面直接结束本轮，用户只能自己补一句「继续」。
     dangling_nudge_limit: int = 2
+    #: 模型把工具调用写成文本标记（DSML 等）时，同一 turn 里先自动重试几次：
+    #: 每次把命中标记的正文换成占位、注入一条格式纠正，再跑一轮。0 = 直接判失败
+    #: （0.1.143 的旧行为）。线上真实链条：22:38 的闭标签残片漏判后留在上下文，
+    #: 22:49 模型照抄，整轮被 ToolCallMarkup 判死。
+    markup_retry_limit: int = 1
+    #: 文本标记是**完整块**时，先尝试解析回真正的工具调用直接执行（零成本、确定性），
+    #: 解析失败才走上面的重试。解析门槛见 `kernel/tool_markup.parse_dsml_calls`
+    #: （配平、单一 invoke、工具名/参数在本次请求的 schema 内、块后无正文、不在围栏里）。
+    markup_parse_recover: bool = True
     #: 催促用尽后仍只回计划（finish_reason=dangling）：若没有 armed goal 但 todo
     #: 里还有未完成项，自动建一个最多这么多轮的 goal 把活接着做完；0 = 不自动续。
     dangling_auto_continue_rounds: int = 4
