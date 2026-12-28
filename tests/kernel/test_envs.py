@@ -254,3 +254,66 @@ def test_build_env_gets_toolchain_and_caches(tmp_path: Path) -> None:
     assert root.resolve() in [Path(item).resolve() for item in extra_write]
     assert worktree.resolve() in [Path(item).resolve() for item in extra_write]
     assert network is None
+
+
+# ---------- 非 python 生态 / GC / 配额 ----------
+
+
+def test_adapters_detect_rust_go_java(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / "Cargo.toml").write_text('[package]\nname="x"\n', encoding="utf-8")
+    (repo / "go.mod").write_text("module x\n", encoding="utf-8")
+    (repo / "pom.xml").write_text("<project/>", encoding="utf-8")
+    plan = build_plan(repo, parse_manifest(""))
+    assert plan.ecosystems == ["rust", "go", "java"]
+    assert any(step.name == "rust:fetch" for step in plan.steps)
+    assert any(step.name == "go:deps" for step in plan.steps)
+    assert any(step.name == "java:deps" for step in plan.steps)
+    assert plan.env["CARGO_HOME"] == "{env}/cache/cargo"
+    assert plan.env["GOMODCACHE"] == "{env}/cache/go/mod"
+    assert "maven.repo.local" in plan.env["MAVEN_OPTS"]
+
+
+def test_prune_keeps_current_and_latest_generations(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / ".portico").mkdir()
+    (repo / ".portico" / "env.toml").write_text(MANIFEST, encoding="utf-8")
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    service = ProjectEnvService(_agent(tmp_path, env_keep_generations=2))
+    for _ in range(5):
+        assert service.build(
+            project_id="proj", repo=repo, worktree=worktree, step_name="setup",
+            runner=_fake_runner(), force=True,
+        ).ok
+    root = Path(service.status(project_id="proj", repo=repo)["root"])
+    generations = sorted(
+        item.name for item in (root / "deps" / "setup").glob("g*") if item.is_dir()
+    )
+    assert generations == ["g4", "g5"]
+    assert (root / "deps" / "setup" / "current").resolve().name == "g5"
+
+
+def test_quota_blocks_build_unless_forced(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / ".portico").mkdir()
+    (repo / ".portico" / "env.toml").write_text(MANIFEST, encoding="utf-8")
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    service = ProjectEnvService(_agent(tmp_path, env_max_gb=1e-6))  # 约 1KB
+    root = service.root_for("proj", repo)
+    root.mkdir(parents=True)
+    (root / "big.bin").write_bytes(b"x" * 4096)
+    blocked = service.build(
+        project_id="proj", repo=repo, worktree=worktree, step_name="setup", runner=_fake_runner()
+    )
+    assert blocked.ok is False and "配额" in blocked.error
+    forced = service.build(
+        project_id="proj", repo=repo, worktree=worktree, step_name="setup",
+        runner=_fake_runner(), force=True,
+    )
+    assert forced.ok is True
+    status = service.status(project_id="proj", repo=repo)
+    assert status["disk_bytes"] > 0
+    assert status["quota_bytes"] > 0
+    assert status["keep_generations"] == 3

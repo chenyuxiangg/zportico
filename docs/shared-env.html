@@ -243,9 +243,9 @@
 
   <div class="callout ok">
     <div class="title">实现进度（Phase 1，2026-12-28）</div>
-    <p>已落地：内核 <code>portico.kernel.envs</code>（manifest / adapters / 布局 / 代际 / 锁 / attach / build / doctor）、api.v1 的 <code>project_env</code> 能力与迁移 019、<code>plugins/env</code> 的 <code>env_status</code> / <code>env_step</code> / <code>env_repair</code>、tools.code / tools.jobs 的可写根与环境变量接线、提示词环境卡片，以及 bwrap 的 <code>/tmp</code> 挂载顺序修复。</p>
-    <p>验证：新增 22 条用例；本机用临时仓库跑通 python（venv + six）与 node（npm ci + 软链）两条端到端；全量 pytest 1725 passed / 1 skipped / 1 failed（唯一失败是既有的 macOS zgraph-tool-exec 未注册 bash）。</p>
-    <p>未做：GC/配额、宿主机没有的生态（rust/go/java）真实工具链、项目页环境卡片。默认 <code>env_mode=off</code>，需部署方显式开启。</p>
+    <p>已落地：内核 <code>portico.kernel.envs</code>（manifest / adapters / 布局 / 代际 / 锁 / attach / build / doctor / GC / 配额）、api.v1 的 <code>project_env</code> 能力与迁移 019、<code>plugins/env</code> 的 <code>env_status</code> / <code>env_step</code> / <code>env_repair</code>、tools.code / tools.jobs 的可写根与环境变量接线、提示词环境卡片、bwrap 的 <code>/tmp</code> 挂载顺序修复；rust / go / java 适配器 + 宿主工具链（rust 1.83 / go 1.23.5 / jdk 21 / maven 3.9.16）；首次 attach 后台预构建；项目菜单「共享环境」卡片（状态/磁盘/重建）。</p>
+    <p>验证：新增 26 条用例；本机用临时仓库跑通 python（venv + six）与 node（npm ci + 软链）两条端到端；全量 pytest 1729 passed / 1 skipped / 1 failed（唯一失败是既有的 macOS zgraph-tool-exec 未注册 bash）。</p>
+    <p>仍待部署：<code>env_mode=off</code> 是默认值，需在线上配置显式打开并重启；首次会话由后台预构建自动完成，不再需要人工点一次。</p>
   </div>
 
   <!-- ============================================================ -->

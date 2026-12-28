@@ -276,8 +276,12 @@ class AgentConfig(BaseModel):
     #: 显式指定解释器/运行时（开发机没有 toolchain 目录时用）；空 = 按版本解析或 PATH。
     env_python_bin: str = ""
     env_node_bin: str = ""
-    #: 每个生态保留最近几代环境（GC 用；当前只记录，不自动删）。
+    #: 每个生态保留最近几代环境（GC 时保留 current + 最近 N 代）。
     env_keep_generations: int = 3
+    #: 每个项目环境区的软上限（GB）；超了拒新构建（force 可越过），只告警不硬杀进程。
+    env_max_gb: float = 20.0
+    #: 会话首次 attach 发现环境缺步骤时，后台自动构建（不阻塞本轮）。
+    env_build_on_attach: bool = True
     #: `env_step` 是否要人工确认；默认不额外打断，但会落审计事件。
     env_step_requires_approval: bool = False
     #: 允许项目级覆盖（`projects.agent_json`）把沙箱改得比全局**更宽**。

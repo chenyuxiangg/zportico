@@ -158,6 +158,40 @@ export interface ProjectSandboxPolicy {
   fields: string[]
 }
 
+/** 项目共享环境：GET /projects/{id}/env（docs/shared-env.md）。 */
+export interface ProjectEnvStep {
+  name: string
+  ecosystem: string
+  ready: boolean
+  generation: string
+}
+
+export interface ProjectEnvStatus {
+  enabled: boolean
+  mode: string
+  root: string
+  exists?: boolean
+  disk_bytes?: number
+  quota_bytes?: number
+  keep_generations?: number
+  ecosystems?: string[]
+  toolchains?: Record<string, string>
+  bins?: Record<string, string>
+  steps?: ProjectEnvStep[]
+  warnings?: string[]
+  issues?: string[]
+  error?: string
+}
+
+export interface ProjectEnvRepairResult {
+  ok: boolean
+  step: string
+  generation?: string
+  duration_ms?: number
+  output?: string
+  error?: string
+}
+
 export interface ProjectsResponse {
   items: Project[]
 }

@@ -54,6 +54,12 @@ def detect(repo: Path) -> list[str]:
         found.append("python")
     if _node_dirs(repo):
         found.append("node")
+    if (repo / "Cargo.toml").is_file():
+        found.append("rust")
+    if (repo / "go.mod").is_file():
+        found.append("go")
+    if (repo / "pom.xml").is_file():
+        found.append("java")
     if (repo / "CMakeLists.txt").is_file():
         found.append("cmake")
     return found
@@ -185,6 +191,59 @@ def _plan_node(repo: Path, plan: Plan, manifest: Manifest) -> None:
         )
 
 
+def _plan_rust(repo: Path, plan: Plan, manifest: Manifest) -> None:
+    plan.ecosystems.append("rust")
+    plan.env.setdefault("CARGO_HOME", "{env}/cache/cargo")
+    plan.env.setdefault("CARGO_TARGET_DIR", "{worktree}/target")
+    if not any(step.name == "rust:fetch" for step in plan.steps):
+        locked = (repo / "Cargo.lock").is_file()
+        plan.steps.append(
+            StepSpec(
+                name="rust:fetch",
+                run="cargo fetch --locked" if locked else "cargo fetch",
+                cwd="{worktree}",
+                fingerprint=("Cargo.toml", "Cargo.lock"),
+                smoke="cargo metadata --no-deps --format-version 1 >/dev/null",
+                timeout_s=1200.0,
+            )
+        )
+
+
+def _plan_go(repo: Path, plan: Plan, manifest: Manifest) -> None:
+    plan.ecosystems.append("go")
+    plan.env.setdefault("GOMODCACHE", "{env}/cache/go/mod")
+    plan.env.setdefault("GOCACHE", "{env}/cache/go/build")
+    plan.env.setdefault("GOPATH", "{env}/cache/go")
+    plan.env.setdefault("GOFLAGS", "-mod=readonly")
+    if not any(step.name == "go:deps" for step in plan.steps):
+        plan.steps.append(
+            StepSpec(
+                name="go:deps",
+                run="go mod download",
+                cwd="{worktree}",
+                fingerprint=("go.mod", "go.sum"),
+                smoke="go list -m all >/dev/null",
+                timeout_s=1200.0,
+            )
+        )
+
+
+def _plan_java(repo: Path, plan: Plan, manifest: Manifest) -> None:
+    plan.ecosystems.append("java")
+    plan.env.setdefault("MAVEN_OPTS", "-Dmaven.repo.local={env}/cache/m2")
+    if not any(step.name == "java:deps" for step in plan.steps):
+        plan.steps.append(
+            StepSpec(
+                name="java:deps",
+                run="mvn -q -DskipTests dependency:go-offline",
+                cwd="{worktree}",
+                fingerprint=("pom.xml",),
+                smoke="mvn -q -DskipTests validate",
+                timeout_s=1800.0,
+            )
+        )
+
+
 def _plan_cmake(repo: Path, plan: Plan, manifest: Manifest) -> None:
     plan.ecosystems.append("cmake")
     plan.env.setdefault("CCACHE_DIR", "{env}/cache/ccache")
@@ -207,6 +266,12 @@ def build_plan(repo: Path, manifest: Manifest) -> Plan:
             _plan_python(repo, plan, manifest)
         elif eco == "node":
             _plan_node(repo, plan, manifest)
+        elif eco == "rust":
+            _plan_rust(repo, plan, manifest)
+        elif eco == "go":
+            _plan_go(repo, plan, manifest)
+        elif eco == "java":
+            _plan_java(repo, plan, manifest)
         elif eco == "cmake":
             _plan_cmake(repo, plan, manifest)
 

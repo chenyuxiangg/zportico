@@ -209,6 +209,22 @@ class ProjectEnvService:
                 bins["cmake"] = self._resolve_bin("cmake", plan.toolchains.get("cmake", ""), ("cmake",))
             except EnvError as exc:
                 warnings.append(str(exc))
+        if "rust" in plan.ecosystems:
+            try:
+                bins["cargo"] = self._resolve_bin("rust", plan.toolchains.get("rust", ""), ("cargo",))
+            except EnvError as exc:
+                warnings.append(str(exc))
+        if "go" in plan.ecosystems:
+            try:
+                bins["go"] = self._resolve_bin("go", plan.toolchains.get("go", ""), ("go",))
+            except EnvError as exc:
+                warnings.append(str(exc))
+        if "java" in plan.ecosystems:
+            for kind, name, key in (("jdk", "java", "jdk"), ("maven", "mvn", "maven")):
+                try:
+                    bins[key] = self._resolve_bin(kind, plan.toolchains.get(kind, ""), (name,))
+                except EnvError as exc:
+                    warnings.append(str(exc))
         return bins, warnings
 
     def _resolve_python(self, version: str) -> str:
@@ -336,6 +352,9 @@ class ProjectEnvService:
             "mode": self.mode,
             "root": str(root),
             "exists": root.is_dir(),
+            "disk_bytes": self.disk_bytes(root) if root.is_dir() else 0,
+            "quota_bytes": self.quota_bytes(),
+            "keep_generations": int(getattr(self._agent, "env_keep_generations", 3) or 0),
             "ecosystems": detect(repo),
             "toolchains": plan.toolchains,
             "bins": bins,
@@ -379,6 +398,7 @@ class ProjectEnvService:
         if not self.writable:
             return BuildResult(False, step_name, "", error=f"环境区当前是 {self.mode}，不允许写入")
         root = self.root_for(project_id, repo)
+        root.mkdir(parents=True, exist_ok=True)
         plan = self.plan(repo)
         step = plan.step(step_name)
         if step is None:
@@ -386,8 +406,26 @@ class ProjectEnvService:
             return BuildResult(False, step_name, "", error=f"清单里没有步骤 {step_name}；可用：{known}")
         eco = plan.ecosystem_of(step_name)
         bins, warnings = self.resolve_toolchains(plan)
-        if eco in ("python", "node", "cmake") and eco not in bins:
+        required = {
+            "python": ("python",),
+            "node": ("node",),
+            "cmake": ("cmake",),
+            "rust": ("cargo",),
+            "go": ("go",),
+            "java": ("jdk", "maven"),
+        }.get(eco, ())
+        missing = [key for key in required if key not in bins]
+        if missing:
             return BuildResult(False, step_name, eco, error="；".join(warnings) or f"缺少 {eco} 工具链")
+        quota = self.quota_bytes()
+        usage = self.disk_bytes(root)
+        if quota > 0 and usage > quota and not force:
+            return BuildResult(
+                False,
+                step_name,
+                eco,
+                error=f"环境区已用 {usage / 1024**3:.1f} GB，超过配额 {quota / 1024**3:.0f} GB；先清理旧代际或 force 重建",
+            )
         started = time.monotonic()
         with self.lock(root):
             gen_dir = self._new_generation(root, eco)
@@ -440,6 +478,9 @@ class ProjectEnvService:
             current = root / "deps" / eco / "current"
             _swap_symlink(current, gen_dir)
             self._write_log(root, step.name, gen_dir.name, output)
+            pruned = self.prune(root)
+            if pruned:
+                output = output.rstrip() + "\n[env] pruned: " + ", ".join(pruned[-6:])
         return BuildResult(
             True, step_name, eco, generation=gen_dir.name,
             output=output[-2000:], duration_ms=int((time.monotonic() - started) * 1000),
@@ -463,6 +504,65 @@ class ProjectEnvService:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
         return _locked()
+
+    def quota_bytes(self) -> int:
+        try:
+            gb = float(getattr(self._agent, "env_max_gb", 20.0) or 0)
+        except (TypeError, ValueError):
+            gb = 20.0
+        return int(gb * 1024**3) if gb > 0 else 0
+
+    def disk_bytes(self, root: Path) -> int:
+        """环境区实际占用（不跟随软链，避免把宿主 venv 重复计进来）。"""
+        total = 0
+        for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+            for name in filenames:
+                try:
+                    total += (Path(dirpath) / name).lstat().st_size
+                except OSError:
+                    continue
+        return total
+
+    def prune(self, root: Path) -> list[str]:
+        """每个生态保留 current + 最近 N 代；返回被删的目录名。"""
+        try:
+            keep = int(getattr(self._agent, "env_keep_generations", 3) or 0)
+        except (TypeError, ValueError):
+            keep = 3
+        if keep <= 0:
+            return []
+        removed: list[str] = []
+        deps = root / "deps"
+        if not deps.is_dir():
+            return removed
+        for eco_dir in sorted(p for p in deps.iterdir() if p.is_dir()):
+            generations = sorted(
+                (
+                    item
+                    for item in eco_dir.iterdir()
+                    if item.is_dir() and item.name.startswith("g") and item.name[1:].isdigit()
+                ),
+                key=lambda item: int(item.name[1:]),
+            )
+            if len(generations) <= keep:
+                continue
+            current = eco_dir / "current"
+            pinned = current.resolve() if current.exists() else None
+            protected = set(generations[-keep:])
+            if pinned is not None:
+                protected.add(pinned)
+            for item in generations:
+                if item in protected:
+                    continue
+                shutil.rmtree(item, ignore_errors=True)
+                removed.append(f"{eco_dir.name}/{item.name}")
+        return removed
+
+    def _inject_toolchain_env(self, env: dict[str, str], bins: dict[str, str]) -> None:
+        """JDK 的 JAVA_HOME 由解析到的 java 反推，清单不用写死宿主路径。"""
+        jdk = bins.get("jdk") or bins.get("java")
+        if jdk:
+            env.setdefault("JAVA_HOME", str(Path(jdk).parent.parent))
 
     def _placeholders(
         self,
@@ -490,6 +590,7 @@ class ProjectEnvService:
         bins, _ = self.resolve_toolchains(plan)
         placeholders = self._placeholders(root, worktree, repo, bins)
         values = {key: expand(value, placeholders) for key, value in plan.env.items()}
+        self._inject_toolchain_env(values, bins)
         values.setdefault("PORTICO_ENV", str(root))
         values.setdefault("PIP_CACHE_DIR", str(root / "cache" / "pip"))
         values.setdefault("npm_config_cache", str(root / "cache" / "npm"))
@@ -505,6 +606,7 @@ class ProjectEnvService:
         placeholders: dict[str, str],
     ) -> dict[str, str]:
         env = {key: expand(value, placeholders) for key, value in plan.env.items()}
+        self._inject_toolchain_env(env, bins)
         env["PORTICO_ENV"] = str(root)
         env["PIP_CACHE_DIR"] = env.get("PIP_CACHE_DIR") or str(root / "cache" / "pip")
         env["npm_config_cache"] = env.get("npm_config_cache") or str(root / "cache" / "npm")

@@ -24,6 +24,7 @@ interface SessionSidebarProps {
   onSyncProject: (projectId: string) => Promise<void>
   onEditProjectAgents: (project: Project) => void
   onEditProjectSandbox: (project: Project) => void
+  onEditProjectEnv: (project: Project) => void
   onEditProjectTokens: (project: Project) => void
   onDelete: (id: string) => void
   onRename: (id: string, title: string) => void
@@ -158,6 +159,7 @@ export function SessionSidebar({
   onSyncProject,
   onEditProjectAgents,
   onEditProjectSandbox,
+  onEditProjectEnv,
   onEditProjectTokens,
   onDelete,
   onRename,
@@ -340,6 +342,7 @@ export function SessionSidebar({
                       project={project}
                       onEditAgents={() => onEditProjectAgents(project)}
                       onEditSandbox={() => onEditProjectSandbox(project)}
+                      onEditEnv={() => onEditProjectEnv(project)}
                       onEditTokens={() => onEditProjectTokens(project)}
                       onSync={() => void syncProject(project.id)}
                       syncing={syncingProject !== null}

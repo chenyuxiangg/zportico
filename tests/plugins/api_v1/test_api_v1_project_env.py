@@ -117,3 +117,13 @@ async def test_failed_step_reports_error_and_keeps_env(setup) -> None:
     assert result["ok"] is False
     assert "2" in result["error"]
     assert capability.session_env("sess_1")["pending"] == ["setup"]
+
+
+@pytest.mark.asyncio
+async def test_build_step_skips_already_ready(setup) -> None:
+    capability, _store, _repo, _worktree = setup
+    capability.attach_session("sess_1")
+    first = await capability.build_step("sess_1", "setup", _runner())
+    assert first["ok"] is True
+    again = await capability.build_step("sess_1", "setup", _runner())
+    assert again.get("skipped") is True

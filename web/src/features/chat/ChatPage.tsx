@@ -56,6 +56,7 @@ import { useTransientNotice } from './useTransientNotice'
 import { RightPanel } from './RightPanel'
 import { ResizeHandle } from './ResizeHandle'
 import { ProjectAgentsDialog } from './ProjectAgentsDialog'
+import { ProjectEnvDialog } from './ProjectEnvDialog'
 import { ProjectSandboxDialog } from './ProjectSandboxDialog'
 import { ProjectTokensDialog } from './ProjectTokensDialog'
 import { ProjectDialog } from './ProjectDialog'
@@ -140,6 +141,7 @@ export function ChatPage() {
   const [projectDialogOpen, setProjectDialogOpen] = useState(false)
   const [agentsProject, setAgentsProject] = useState<Project | null>(null)
   const [sandboxProject, setSandboxProject] = useState<Project | null>(null)
+  const [envProject, setEnvProject] = useState<Project | null>(null)
   const [authzOpen, setAuthzOpen] = useState(false)
   const [tokensProject, setTokensProject] = useState<Project | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(() =>
@@ -1529,6 +1531,10 @@ export function ChatPage() {
                 setSandboxProject(project)
                 toggleSidebar()
               }}
+              onEditProjectEnv={(project) => {
+                setEnvProject(project)
+                toggleSidebar()
+              }}
               onEditProjectTokens={(project) => {
                 setTokensProject(project)
                 toggleSidebar()
@@ -1569,6 +1575,7 @@ export function ChatPage() {
             onSyncProject={handleSyncProject}
             onEditProjectAgents={setAgentsProject}
             onEditProjectSandbox={setSandboxProject}
+            onEditProjectEnv={setEnvProject}
             onEditProjectTokens={setTokensProject}
             onOpenSettings={() => setSettingsOpen(true)}
             workspaceLabel={workspaceLabel}
@@ -1838,6 +1845,8 @@ export function ChatPage() {
           onSaved={() => void projectsQuery.refetch()}
         />
       ) : null}
+
+      {envProject ? <ProjectEnvDialog project={envProject} onClose={() => setEnvProject(null)} /> : null}
 
       {authzOpen && activeSessionId ? (
         <SessionAuthzDialog

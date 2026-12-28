@@ -36,6 +36,8 @@ class ProjectEnvCapability:
         self._agent_config = agent_config
         self._logger = logger or LOGGER
         self._cache: dict[str, dict[str, Any]] = {}
+        #: 同一项目同一步骤只允许一个构建（后台预构建与手动 env_step 可能撞车）。
+        self._building: set[tuple[str, str]] = set()
 
     # ---------- 构造 ----------
 
@@ -152,6 +154,33 @@ class ProjectEnvCapability:
         service = self._service()
         if not service.enabled:
             return {"ok": False, "error": f"共享环境未开启（env_mode={service.mode}）"}
+        key = (project_id, step_name)
+        if key in self._building:
+            return {"ok": False, "step": step_name, "error": "该步骤正在构建，稍后用 env_status 查看"}
+        self._building.add(key)
+        try:
+            return await self._build_locked(
+                service, session_id, project_id, repo, worktree, step_name, runner, force
+            )
+        finally:
+            self._building.discard(key)
+
+    async def _build_locked(
+        self,
+        service: Any,
+        session_id: str,
+        project_id: str,
+        repo: str,
+        worktree: str,
+        step_name: str,
+        runner: Callable[..., tuple[int, str]],
+        force: bool,
+    ) -> dict[str, Any]:
+        if not force:
+            status = service.status(project_id=project_id, repo=Path(repo))
+            for item in status.get("steps") or []:
+                if item.get("name") == step_name and item.get("ready"):
+                    return {"ok": True, "step": step_name, "generation": item.get("generation"), "skipped": True}
         result = await asyncio.to_thread(
             service.build,
             project_id=project_id,

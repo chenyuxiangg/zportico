@@ -279,6 +279,11 @@ class EnvProvider:
 
     # ---------- 执行器 ----------
 
+    def make_runner(self) -> SandboxRunner:
+        """给 api.v1 的后台预构建用：执行器与 env_step 完全同一套沙箱参数。"""
+        return self._runner("")
+
+
     def _runner(self, session_id: str) -> SandboxRunner:
         agent = getattr(self._config, "agent", None)
         required, optional = secret_mask_paths(self._config)
@@ -311,6 +316,8 @@ class Plugin(PluginBase):
             cfg=ctx.config,
         )
         ctx.capabilities.provide("tool_provider", self._provider, priority=55)
+        # 后台预构建（api.v1 attach 之后）复用同一个执行器，避免两套沙箱口径。
+        ctx.capabilities.provide("env_runner", self._provider, priority=10)
 
     async def teardown(self) -> None:
         self._provider = None

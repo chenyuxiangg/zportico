@@ -316,17 +316,20 @@ rust/go/java/ruby/php/dotnet/deno 适配器；项目页「环境」卡片（版�
 
 配套的 HTML 方案见 `docs/shared-env.html`。
 
-## 14. 实现进度（Phase 1，2026-12-28）
+## 14. 实现进度（Phase 1 + 2，2026-12-28）
 
 已落地：
 
-- `src/portico/kernel/envs/`：`manifest`（解析/校验/指纹）、`adapters`（python/node/cmake 探测 + 默认步骤）、`service`（布局/代际/flock/attach/build/doctor）；
-- `plugins/api_v1`：迁移 019（`sessions.env_json`）、能力 `project_env`、`_setup_worktree` 后 attach、`GET /projects/{id}/env`；
-- `plugins/env`：`env_status` / `env_step` / `env_repair`（锁内新代际 → 沙箱执行 → 冒烟 → 切 `current` → 重指调用方 → 落 `env.step` 审计）；
+- `src/portico/kernel/envs/`：`manifest`（解析/校验/指纹）、`adapters`（python / node / rust / go / java / cmake 探测 + 默认步骤）、`service`（布局/代际/flock/attach/build/doctor/GC/配额）；
+- `plugins/api_v1`：迁移 019（`sessions.env_json`）、能力 `project_env`、`_setup_worktree` 后 attach + 后台预构建、`GET /projects/{id}/env`、`POST /projects/{id}/env/repair`；
+- `plugins/env`：`env_status` / `env_step` / `env_repair`（锁内新代际 → 沙箱执行 → 冒烟 → 切 `current` → 重指调用方 → 落 `env.step` 审计），并提供 `env_runner` 给后台预构建复用同一套沙箱参数；
 - `tools.code` / `tools.jobs`：环境区进可写根（`read-only` 时只进只读根），PATH/缓存变量注入 bash 与后台任务；
 - `kernel/prompt.py`：`## Shared environment` 卡片；
-- `kernel/sandbox_exec.py`：bwrap 拼装上移 + 修正 `--ro-bind / /` 与 `--tmpfs /tmp` 的顺序（线上 `Errno 30` 的根因）。
+- `kernel/sandbox_exec.py`：bwrap 拼装上移 + 修正 `--ro-bind / /` 与 `--tmpfs /tmp` 的顺序；
+- 宿主工具链：python 3.13.18、node 22.20.0、rust 1.83.0、go 1.23.5、jdk 21.0.13.1、maven 3.9.16；
+- 前端：项目菜单「共享环境」卡片（模式/目录/工具链/步骤/磁盘/重建）；
+- 仓库新增 `.portico/env.toml`（python/node 版本）。
 
-验证：新增 22 条用例；本机临时仓库跑通 python（venv + six）与 node（npm ci + 软链）端到端；全量 `pytest` 1725 passed / 1 skipped / 1 failed（既有 macOS zgraph-tool-exec 未注册 bash 的环境问题）。
+验证：新增 26 条用例；本机临时仓库跑通 python（venv + six）与 node（npm ci + 软链）端到端；全量 `pytest` 1729 passed / 1 skipped / 1 failed（既有 macOS zgraph-tool-exec 未注册 bash 的环境问题）。
 
-未做：GC/配额、rust/go/java（宿主未提供工具链）、项目页环境卡片。默认 `env_mode=off`，部署方显式打开后才生效。
+仍待部署：线上 `env_mode` 默认 `off`，需在配置里显式打开并重启；首次会话的后台预构建会自动完成。
