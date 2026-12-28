@@ -43,6 +43,7 @@ from portico_api_v1_attachments import (
     expand_items,
     has_attachment_refs,
 )
+from portico_api_v1_env import PROJECT_ENV_CAPABILITY, ProjectEnvCapability
 from portico_api_v1_graph import register_graph_routes
 from portico_api_v1_inbox import (
     EVENT_CLAIMED,
@@ -75,6 +76,7 @@ from portico.kernel.auth import (
 )
 from portico.kernel.compaction import CHECKPOINT_KIND
 from portico.kernel.config import normalize_extensions
+from portico.kernel.envs import ProjectEnvService
 from portico.kernel.errors import (
     AuthError,
     ClientOutdated,
@@ -2454,6 +2456,14 @@ class Plugin(PluginBase):
             ),
             priority=10,
         )
+        # 项目共享环境区（docs/shared-env.md）：tools.code/jobs、plugins.env 按会话问它。
+        self._project_env = ProjectEnvCapability(
+            self._store,
+            agent_config=lambda: getattr(
+                getattr(getattr(ctx, "runtime", None), "config", None), "agent", None
+            ),
+        )
+        ctx.capabilities.provide(PROJECT_ENV_CAPABILITY, self._project_env, priority=10)
         # 收件箱：正在生成时排队的消息 + step 边界的插话
         ctx.capabilities.provide("session_inbox", SessionInboxService(self), priority=50)
         # 压缩句柄的还原入口：tools.recall 按 call_id 取回原始工具结果
@@ -2544,6 +2554,7 @@ class Plugin(PluginBase):
                 self._conn.close()
             self._conn = None
         self._store = None
+        self._project_env: ProjectEnvCapability | None = None
         self._router = None
 
     def _close_running_turns(self, *, reason: str) -> None:
@@ -3266,13 +3277,23 @@ class Plugin(PluginBase):
                 base_ref=base_ref,
                 worktree_status="degraded",
             )  # type: ignore[return-value]
-        return self.store.set_worktree(  # type: ignore[return-value]
+        session = self.store.set_worktree(  # type: ignore[return-value]
             session_id,
             workspace=info.worktree,
             branch=info.branch,
             base_ref=info.base_ref,
             worktree_status="active",
         )
+        # 共享环境：只做链接与变量注入，不安装、不阻断；失败记一条事件。
+        provider = self._project_env
+        if provider is not None and session is not None and session.get("project_id"):
+            try:
+                # 同步调用：attach 只做软链与变量注入（毫秒级），且 store 的连接是
+                # 线程绑定的，不能丢进线程池。
+                provider.attach_session(session_id)
+            except Exception:  # noqa: BLE001 - 环境接不上不能拖垮建会话
+                LOGGER.exception("共享环境 attach 失败（%s）", session_id)
+        return session
 
     # ---------- 助手消息落库 ----------
 
@@ -3503,6 +3524,17 @@ class Plugin(PluginBase):
             if project is None:
                 raise NotFound(f"未知项目：{project_id}")
             return ProjectOut(**project)
+
+        @router.get("/projects/{project_id}/env", summary="项目共享环境状态")
+        async def project_env_status(request: Request, project_id: str) -> dict[str, Any]:
+            project = self.store.get_project(project_id)
+            if project is None:
+                raise NotFound(f"未知项目：{project_id}")
+            service = ProjectEnvService(runtime.config.agent)
+            try:
+                return service.status(project_id=project_id, repo=Path(project["workspace"]))
+            except Exception as exc:  # noqa: BLE001 - 状态接口不把整页拖挂
+                return {"enabled": False, "error": str(exc)}
 
         @router.post(
             "/projects",
@@ -6289,12 +6321,18 @@ class Plugin(PluginBase):
                 )
                 for spec in tool_specs
             ]
+            env_info = None
+            provider = getattr(self, "_project_env", None)
+            if provider is not None:
+                with contextlib.suppress(Exception):
+                    env_info = provider.session_env(session_id)
             prompt_plan = build_prompt_plan(
                 workspace=str(session["workspace"]) if session.get("workspace") else None,
                 tools=tool_names,
                 instruction_root=self._instruction_root(session),
                 approval_mode=resolve_approval_mode(self._ctx.runtime, session_id),
                 approval_tools=[spec.name for spec in tool_specs if spec.requires_approval],
+                env=env_info,
             )
             registry = getattr(self._ctx.runtime, "system_prompt", None)
             if registry is not None:

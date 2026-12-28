@@ -50,8 +50,9 @@ def test_argv_is_readonly_root_workspace_rw_and_shares_network_by_default(ws: Pa
     assert "--die-with-parent" in argv
     assert argv[argv.index("--ro-bind") : argv.index("--ro-bind") + 3] == ["--ro-bind", "/", "/"]
     assert argv[argv.index("--bind") : argv.index("--bind") + 3] == ["--bind", str(ws), str(ws)]
-    # /tmp 是 tmpfs，且必须在工作区 bind 之前（工作区可能就在 /tmp 下）
-    assert argv.index("--tmpfs") < argv.index("--bind")
+    # /tmp 是 tmpfs，且必须在工作区 bind 之前（工作区可能就在 /tmp 下）；
+    # 更关键的是必须在 `--ro-bind / /` 之后，否则只读根会把 /tmp 盖回只读。
+    assert argv.index("--ro-bind") < argv.index("--tmpfs") < argv.index("--bind")
     assert "--clearenv" in argv
     assert "--setenv" in argv
     assert "--proc" in argv

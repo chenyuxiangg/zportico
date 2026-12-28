@@ -465,6 +465,32 @@ def resolve_approval_mode(runtime: Any, session_id: str = "") -> str | None:
     return str(override) if override else mode
 
 
+def _shared_env_lines(env: dict[str, Any] | None) -> list[str]:
+    """共享环境卡片：只陈述事实（路径/就绪状态/禁止事项），不替用户做决定。"""
+    if not isinstance(env, dict) or not env.get("enabled"):
+        return []
+    root = str(env.get("root") or "")
+    if not root:
+        return []
+    lines = [f"- Project shared environment: {root}"]
+    toolchains = {str(k): str(v or "") for k, v in (env.get("toolchains") or {}).items()}
+    if toolchains:
+        lines.append(
+            "- Toolchains: " + ", ".join(f"{name} {version or 'system'}" for name, version in sorted(toolchains.items()))
+        )
+    steps = [item for item in (env.get("steps") or []) if isinstance(item, dict) and item.get("name")]
+    if steps:
+        ready = [str(item["name"]) for item in steps if item.get("ready")]
+        pending = [str(item["name"]) for item in steps if not item.get("ready")]
+        if ready:
+            lines.append("- Ready: " + ", ".join(ready))
+        if pending:
+            lines.append("- Pending (build once with env_step): " + ", ".join(pending))
+    lines.append("- .venv / node_modules are symlinks into this shared environment; do not recreate them.")
+    lines.append("- Install packages with env_step (locked, new generation). Do not run `pip install -e .`.")
+    return lines
+
+
 def build_runtime_context(
     workspace: str | Path | None,
     tools: list[str] | None = None,
@@ -472,6 +498,7 @@ def build_runtime_context(
     approval_mode: str | None = None,
     approval_tools: list[str] | None = None,
     now: _dt.datetime | None = None,
+    env: dict[str, Any] | None = None,
 ) -> Item | None:
     """运行目录/worktree/沙箱/审批/日期快照，作为 user 消息，而不是 system block。
 
@@ -546,6 +573,13 @@ def build_runtime_context(
             "## Sandbox policy",
             "- File reads/writes are rooted at the working directory; paths outside it are rejected.",
             "- bash runs in the OS sandbox; network egress follows agent.sandbox_network (default on).",
+        ]
+    )
+    env_lines = _shared_env_lines(env)
+    if env_lines:
+        lines.extend(["", "## Shared environment", *env_lines])
+    lines.extend(
+        [
             "",
             "## Approval policy",
             approval_text,
@@ -579,6 +613,7 @@ def build_runtime_context_block(
     approval_mode: str | None = None,
     approval_tools: list[str] | None = None,
     now: _dt.datetime | None = None,
+    env: dict[str, Any] | None = None,
 ) -> SystemBlock | None:
     """DSH 式运行事实放 system 段；不把工作区信息作为 user 消息。"""
     item = build_runtime_context(
@@ -587,6 +622,7 @@ def build_runtime_context_block(
         approval_mode=approval_mode,
         approval_tools=approval_tools,
         now=now,
+        env=env,
     )
     if item is None:
         return None
@@ -601,6 +637,7 @@ def build_prompt_plan(
     instruction_root: str | Path | None = None,
     approval_mode: str | None = None,
     approval_tools: list[str] | None = None,
+    env: dict[str, Any] | None = None,
 ) -> PromptPlan:
     """组装 system sections + user context items。"""
     plan = PromptPlan(system_blocks=build_system_blocks(workspace=workspace, tools=tools))
@@ -610,6 +647,7 @@ def build_prompt_plan(
         approval_mode=approval_mode,
         approval_tools=approval_tools,
         now=now,
+        env=env,
     )
     if runtime is not None:
         plan.context_items.append(runtime)

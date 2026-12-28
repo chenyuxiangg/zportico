@@ -1,0 +1,829 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZPortico 项目共享环境区：方案 v3</title>
+<style>
+  :root {
+    --bg: #f5f6f7;
+    --surface: #ffffff;
+    --surface-2: #fafbfc;
+    --line: rgb(0 0 0 / 0.08);
+    --ink: #1a1b1e;
+    --ink-2: #555b63;
+    --ink-3: #767c85;
+    --accent: #4176e6;
+    --accent-soft: #eef4ff;
+    --ok: #1a7f4b;
+    --ok-soft: #e9f6ee;
+    --warn: #9a5b00;
+    --warn-soft: #fdf3dd;
+    --bad: #b62f2f;
+    --bad-soft: #fdecec;
+    --violet: #6d4db3;
+    --violet-soft: #f1ecfb;
+    --teal: #0f766e;
+    --teal-soft: #e6f5f3;
+    --radius: 12px;
+    --shadow: 0 1px 2px rgb(16 24 40 / 0.04), 0 2px 10px rgb(16 24 40 / 0.03);
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; scroll-padding-top: 20px; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 400 15px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .page { max-width: 1040px; margin: 0 auto; padding: 40px 24px 96px; }
+  a { color: var(--accent); text-decoration: none; }
+  .eyebrow {
+    font: 600 11px/1 var(--mono); letter-spacing: .1em; text-transform: uppercase;
+    color: var(--accent);
+  }
+  h1 { font-size: clamp(26px, 3.4vw, 36px); line-height: 1.25; letter-spacing: -.015em; margin: 12px 0 12px; }
+  .lede { font-size: 16px; color: var(--ink-2); margin: 0 0 8px; max-width: 800px; }
+  .lede strong { color: var(--ink); }
+  .meta { color: var(--ink-3); font-size: 13px; margin-top: 10px; }
+  .meta code { font: 12px/1.5 var(--mono); }
+
+  nav.toc { display: flex; flex-wrap: wrap; gap: 8px; margin: 24px 0 8px; }
+  nav.toc a {
+    font-size: 13px; padding: 6px 11px; border-radius: 999px; background: var(--surface);
+    border: 1px solid var(--line); color: var(--ink-2); box-shadow: var(--shadow);
+  }
+  nav.toc a:hover { color: var(--accent); border-color: #c9d8f8; text-decoration: none; }
+
+  section { margin-top: 44px; }
+  h2 { font-size: 22px; letter-spacing: -.01em; margin: 0 0 6px; display: flex; align-items: baseline; gap: 10px; }
+  h2 .num { font: 600 12px/1 var(--mono); color: var(--accent); background: var(--accent-soft); padding: 5px 7px; border-radius: 6px; }
+  h3 { font-size: 16px; margin: 26px 0 8px; }
+  p { margin: 10px 0; }
+  .muted { color: var(--ink-3); }
+  .small { font-size: 13px; }
+
+  .callout {
+    background: var(--surface); border: 1px solid var(--line); border-left: 3px solid var(--accent);
+    border-radius: var(--radius); padding: 14px 16px; box-shadow: var(--shadow); margin: 18px 0;
+  }
+  .callout.warn { border-left-color: var(--warn); background: var(--warn-soft); }
+  .callout.bad { border-left-color: var(--bad); background: var(--bad-soft); }
+  .callout.ok { border-left-color: var(--ok); background: var(--ok-soft); }
+  .callout p { margin: 6px 0; }
+  .callout .title { font-weight: 650; margin-bottom: 4px; }
+
+  table {
+    width: 100%; border-collapse: collapse; margin: 14px 0; background: var(--surface);
+    border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden;
+    box-shadow: var(--shadow); font-size: 14px;
+  }
+  th, td { padding: 10px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
+  th { background: var(--surface-2); font-weight: 600; font-size: 13px; color: var(--ink-2); }
+  tr:last-child td { border-bottom: none; }
+  td code, p code, li code { font: 12.5px/1.5 var(--mono); background: rgb(0 0 0 / .045); padding: 1px 5px; border-radius: 5px; }
+
+  pre {
+    background: #0f1115; color: #e6e8eb; padding: 15px 17px; border-radius: 10px;
+    overflow: auto; font: 12.5px/1.62 var(--mono); margin: 14px 0;
+    box-shadow: var(--shadow);
+  }
+  pre .c { color: #8b949e; }
+  pre .k { color: #79c0ff; }
+  pre .s { color: #a5d6ff; }
+
+  .flow { display: grid; gap: 0; margin: 16px 0; }
+  .step { display: grid; grid-template-columns: 34px 1fr; gap: 12px; padding: 12px 0; border-bottom: 1px dashed var(--line); }
+  .step:last-child { border-bottom: none; }
+  .step .n {
+    font: 600 13px/1 var(--mono); color: #fff; background: var(--accent);
+    width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; margin-top: 2px;
+  }
+  .step .h { font-weight: 650; }
+  .step .d { color: var(--ink-2); font-size: 14px; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin-top: 16px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 16px 16px 14px; box-shadow: var(--shadow);
+  }
+  .card .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+  .card h4 { font-size: 15px; margin: 0; }
+  .card p { margin: 6px 0; font-size: 13.5px; color: var(--ink-2); }
+  .card .ev { font-size: 12.5px; color: var(--ink-3); border-top: 1px solid var(--line); padding-top: 8px; margin-top: 10px; }
+
+  .badge { font: 600 11px/1 var(--mono); padding: 4px 7px; border-radius: 999px; white-space: nowrap; display: inline-block; }
+  .badge.bad { color: var(--bad); background: var(--bad-soft); }
+  .badge.warn { color: var(--warn); background: var(--warn-soft); }
+  .badge.ok { color: var(--ok); background: var(--ok-soft); }
+  .badge.info { color: var(--accent); background: var(--accent-soft); }
+  .badge.violet { color: var(--violet); background: var(--violet-soft); }
+
+  .decisions { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin: 20px 0 4px; }
+  .decision {
+    background: var(--surface); border: 1px solid var(--line); border-top: 3px solid var(--accent);
+    border-radius: 10px; padding: 13px 14px; box-shadow: var(--shadow);
+  }
+  .decision .q { font: 600 11px/1 var(--mono); color: var(--ink-3); letter-spacing: .05em; }
+  .decision .a { font-weight: 650; margin: 6px 0 4px; font-size: 14.5px; }
+  .decision .n { font-size: 12.5px; color: var(--ink-2); }
+
+  .layers { display: grid; gap: 8px; margin: 16px 0; }
+  .layer { display: grid; grid-template-columns: 92px 1fr auto; gap: 12px; align-items: center;
+    background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 11px 14px; box-shadow: var(--shadow); }
+  .layer .tag { font: 600 12px/1.3 var(--mono); color: var(--ink-3); }
+  .layer .desc { font-size: 13.5px; color: var(--ink-2); }
+  .layer .desc b { color: var(--ink); }
+
+  .matrix td:first-child { font-weight: 600; }
+  .tick { color: var(--ok); font-weight: 700; }
+  .cross { color: var(--bad); font-weight: 700; }
+
+  .timeline { display: grid; gap: 10px; margin: 14px 0; }
+  .phase {
+    display: grid; grid-template-columns: 96px 1fr; gap: 14px; background: var(--surface);
+    border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; box-shadow: var(--shadow);
+  }
+  .phase .tag { font: 600 12px/1.4 var(--mono); color: var(--ink-3); }
+  .phase.now .tag { color: var(--accent); }
+  .phase ul { margin: 4px 0 0; padding-left: 18px; }
+  .phase li { margin: 3px 0; font-size: 14px; }
+
+  footer { margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--line); color: var(--ink-3); font-size: 12.5px; }
+
+
+  .diagram {
+    background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 14px 14px 10px; box-shadow: var(--shadow); overflow-x: auto; margin: 16px 0;
+  }
+  .diagram svg { display: block; width: 100%; height: auto; min-width: 760px; }
+  .diagram .cap { font-size: 12.5px; color: var(--ink-3); margin: 8px 2px 2px; }
+  .dg-box { fill: #fff; stroke: #d5dbe4; stroke-width: 1.2; }
+  .dg-k { fill: #eef4ff; stroke: #b9cdf3; }
+  .dg-a { fill: #e9f6ee; stroke: #b9e0c9; }
+  .dg-w { fill: #fdf3dd; stroke: #e8cf9e; }
+  .dg-x { fill: #fdecec; stroke: #e7b9b9; }
+  .dg-t { font: 600 12.5px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; fill: #1a1b1e; }
+  .dg-s { font: 11.5px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; fill: #555b63; }
+  .dg-lbl { font: 11px var(--mono); fill: #6b7480; }
+  .dg-l { stroke: #8b98a8; stroke-width: 1.3; fill: none; }
+
+  @media (max-width: 640px) {
+    .phase { grid-template-columns: 1fr; gap: 6px; }
+    .layer { grid-template-columns: 1fr; }
+    .layer .tag { display: none; }
+  }
+  @media print {
+    body { background: #fff; }
+    nav.toc { display: none; }
+    .card, table, .callout, .phase, .decision { box-shadow: none; }
+    pre { background: #f3f4f6; color: #111; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header>
+    <div class="eyebrow">ZPortico · 项目共享环境区</div>
+    <h1>每个项目一个共享环境区：方案 v3</h1>
+    <p class="lede">
+      线上「归档格式」会话在 23:17–00:22 反复装 python 环境，最后靠软链宿主生产 venv 才跑通。
+      根因不是 python，而是<strong>每个会话的 worktree 都是全新的，环境没有复用点</strong>。
+      本方案把「环境区」做成<strong>生态无关</strong>的通用层：工具链只读引用宿主，依赖与缓存按项目共享，
+      <strong>python / node 只是两个适配器</strong>，CMake、Rust、Go、Java 用同一套机制。
+    </p>
+    <p class="meta">2026-12-28 · 设计稿（未实现）· 依据 <code>docs/shared-env.md</code> 与线上 <code>ali_hy</code> 实测</p>
+  </header>
+
+  <nav class="toc">
+    <a href="#decisions">四个决定</a>
+    <a href="#why">为什么</a>
+    <a href="#model">资源模型</a>
+    <a href="#layout">目录布局</a>
+    <a href="#manifest">项目清单</a>
+    <a href="#adapters">适配器</a>
+    <a href="#boundary">共享边界</a>
+    <a href="#toolchain">工具链</a>
+    <a href="#write">写权限与并发</a>
+    <a href="#editable">-e 禁止</a>
+    <a href="#wire">会话接线</a>
+    <a href="#code">代码落点</a>
+    <a href="#plan">分期验收</a>
+    <a href="#risk">风险</a>
+  </nav>
+
+  <!-- ============================================================ -->
+  <section id="decisions">
+    <h2><span class="num">00</span>四个决定（已定）</h2>
+    <div class="decisions">
+      <div class="decision">
+        <div class="q">清单放哪</div>
+        <div class="a">仓库里 <code>.portico/env.toml</code></div>
+        <div class="n">跟着代码走、可 review、可复现；宿主只能禁用或收紧，不能放宽。</div>
+      </div>
+      <div class="decision">
+        <div class="q">工具链</div>
+        <div class="a">只用宿主提供的</div>
+        <div class="n">只引用 <code>/opt/zportico/toolchain</code>；清单只能写名字+版本，不写 URL/路径；缺了 doctor 明确报错。</div>
+      </div>
+      <div class="decision">
+        <div class="q">写权限</div>
+        <div class="a">项目内所有会话可写</div>
+        <div class="n">flock 串行、代际隔离、全量审计；敏感项目可单独设 <code>read-only</code>。</div>
+      </div>
+      <div class="decision">
+        <div class="q">-e / 装项目自身</div>
+        <div class="a">默认禁止</div>
+        <div class="n">共享环境只装第三方；项目自身走 <code>PYTHONPATH</code>；需要 entry point 时用会话私有 overlay（默认关闭）。</div>
+      </div>
+    </div>
+  </section>
+
+  <div class="callout ok">
+    <div class="title">实现进度（Phase 1，2026-12-28）</div>
+    <p>已落地：内核 <code>portico.kernel.envs</code>（manifest / adapters / 布局 / 代际 / 锁 / attach / build / doctor）、api.v1 的 <code>project_env</code> 能力与迁移 019、<code>plugins/env</code> 的 <code>env_status</code> / <code>env_step</code> / <code>env_repair</code>、tools.code / tools.jobs 的可写根与环境变量接线、提示词环境卡片，以及 bwrap 的 <code>/tmp</code> 挂载顺序修复。</p>
+    <p>验证：新增 22 条用例；本机用临时仓库跑通 python（venv + six）与 node（npm ci + 软链）两条端到端；全量 pytest 1725 passed / 1 skipped / 1 failed（唯一失败是既有的 macOS zgraph-tool-exec 未注册 bash）。</p>
+    <p>未做：GC/配额、宿主机没有的生态（rust/go/java）真实工具链、项目页环境卡片。默认 <code>env_mode=off</code>，需部署方显式开启。</p>
+  </div>
+
+  <!-- ============================================================ -->
+  <section id="why">
+    <h2><span class="num">01</span>为什么每个会话都在重装</h2>
+    <p class="muted">会话 <code>sess_f5c5603d695e40be</code>（项目 zportico，标题「归档格式」），12-27 23:09 创建、5 轮、263 步的大轮次。</p>
+
+    <div class="grid">
+      <div class="card">
+        <div class="head"><h4>现象一：默认解释器不对</h4><span class="badge bad">阻断</span></div>
+        <p>宿主 <code>python3</code> = Ubuntu 22.04 的 3.10.12，且没装 <code>python3.10-venv</code>；第一次 <code>python3 -m venv</code> 在 ensurepip 处直接失败。</p>
+        <div class="ev">仓库要求 <code>requires-python &gt;= 3.11</code>，本来就不该用 3.10。</div>
+      </div>
+      <div class="card">
+        <div class="head"><h4>现象二：重试不清坏 venv</h4><span class="badge bad">阻断</span></div>
+        <p>换成 toolchain 的 3.13 重跑 <code>venv</code>，但没删上一次的坏 <code>.venv</code>：解释器软链还是 3.10，ensurepip 又失败。</p>
+        <div class="ev">复现：先 3.10 建 venv（失败），再 3.13 建 → <code>bin/python3 -&gt; /usr/bin/python3</code>，仍是 3.10.12。</div>
+      </div>
+      <div class="card">
+        <div class="head"><h4>现象三：/tmp 只读</h4><span class="badge warn">连带</span></div>
+        <p><code>pip download -d /tmp/pipdl</code> 报 <code>Errno 30</code>；沙箱里 <code>--tmpfs /tmp</code> 被后面的 <code>--ro-bind / /</code> 盖掉。</p>
+        <div class="ev"><code>tools_code_linux.py:86</code> 的挂载顺序要修，单测只覆盖了一半。</div>
+      </div>
+      <div class="card">
+        <div class="head"><h4>现象四：ensurepip 只出 pip3</h4><span class="badge warn">连带</span></div>
+        <p><code>--without-pip</code> + <code>ensurepip</code> 后 <code>.venv/bin</code> 只有 <code>pip3</code>，随后 <code>.venv/bin/pip install -e .[dev]</code> 报 “No such file or directory”。</p>
+        <div class="ev">宿主复现一致；之后只能改用 <code>pip3</code>。</div>
+      </div>
+    </div>
+
+    <div class="callout bad">
+      <div class="title">真正的根因：环境没有复用点</div>
+      <p>每个会话一个全新 <code>git worktree</code>，没有 <code>.venv</code>、没有 <code>node_modules</code>；模型每次都要从零摸索。生产库里用 <code>%ensurepip%</code> 检索，<b>至少 5 个会话</b>踩过同一个坑（12-23 至今）。</p>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="model">
+    <h2><span class="num">02</span>资源模型：四类资源，三块地盘</h2>
+    <p>先把「环境」拆成与语言无关的四类资源，再决定各自放哪、能不能共享。</p>
+
+    <table>
+      <thead><tr><th style="width:16%">资源</th><th>例子</th><th style="width:16%">共享</th><th style="width:30%">放哪</th></tr></thead>
+      <tbody>
+        <tr><td>工具链 / SDK</td><td>python 3.13、node 22、riscv-none-elf、cmake、JDK</td><td><span class="tick">全项目</span>，只读</td><td>宿主 <code>/opt/zportico/toolchain/&lt;name&gt;-&lt;version&gt;</code></td></tr>
+        <tr><td>依赖仓库</td><td>venv、node_modules、CARGO_HOME、GOMODCACHE、m2、BUNDLE_PATH</td><td><span class="tick">项目内</span>，可写</td><td>环境区 <code>deps/&lt;adapter&gt;/…</code></td></tr>
+        <tr><td>缓存</td><td>pip/npm、ccache、GOCACHE、gradle、composer</td><td><span class="tick">跨项目</span>，可写</td><td>全局 <code>.portico/cache/</code></td></tr>
+        <tr><td>构建产物</td><td><code>build/</code>、<code>target/</code>、<code>dist/</code>、<code>*.o</code></td><td><span class="cross">不共享</span></td><td>各会话 worktree 内</td></tr>
+      </tbody>
+    </table>
+
+    <div class="layers">
+      <div class="layer">
+        <div class="tag">只读层</div>
+        <div class="desc"><b>宿主 toolchain</b>：部署方安装、所有项目共用；清单只能按名字+版本引用，不能写路径或下载 URL。</div>
+        <div><span class="badge info">ro</span></div>
+      </div>
+      <div class="layer">
+        <div class="tag">缓存层</div>
+        <div class="desc"><b>跨项目缓存</b>：pip / npm / ccache / go / gradle / m2 …… 丢了只是变慢，不会让环境坏。</div>
+        <div><span class="badge ok">rw</span></div>
+      </div>
+      <div class="layer">
+        <div class="tag">环境层</div>
+        <div class="desc"><b>每项目一份</b>：依赖仓库 + 代际 + 软链 + env.sh；项目内所有会话可写、按锁串行、可审计。</div>
+        <div><span class="badge warn">rw · 主要战场</span></div>
+      </div>
+    </div>
+  </section>
+
+
+    <h3>模块怎么拼（架构总览）</h3>
+    <div class="diagram">
+      <svg viewBox="0 0 960 340" role="img" aria-label="模块依赖图">
+        <defs><marker id="ahA" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8b98a8"/></marker></defs>
+        <rect class="dg-box dg-k" x="20" y="46" width="250" height="228" rx="10"/>
+        <text class="dg-t" x="38" y="74">kernel/envs（新）</text>
+        <text class="dg-s" x="38" y="100">manifest 解析 / 校验 / 指纹</text>
+        <text class="dg-s" x="38" y="122">layout · 代际 · flock</text>
+        <text class="dg-s" x="38" y="144">adapters（detect → plan）</text>
+        <text class="dg-s" x="38" y="166">attach / status / doctor</text>
+        <text class="dg-s" x="38" y="188">step 计划（执行交给插件）</text>
+        <text class="dg-s" x="38" y="214" fill="#767c85">纯逻辑 · 不碰 DB / HTTP / 工具</text>
+        <text class="dg-s" x="38" y="236" fill="#767c85">安全边界：写权限只在这里推导</text>
+
+        <rect class="dg-box dg-a" x="350" y="46" width="260" height="150" rx="10"/>
+        <text class="dg-t" x="368" y="74">plugins/api_v1</text>
+        <text class="dg-s" x="368" y="100">_setup_worktree → attach</text>
+        <text class="dg-s" x="368" y="122">能力 project_env(session)</text>
+        <text class="dg-s" x="368" y="144">REST /projects/{id}/env</text>
+        <text class="dg-s" x="368" y="166">迁移 019（sessions.env_json）</text>
+        <text class="dg-s" x="368" y="188" fill="#767c85">唯一有 DB 与会话生命周期的地方</text>
+
+        <rect class="dg-box dg-w" x="700" y="26" width="240" height="52" rx="8"/>
+        <text class="dg-t" x="714" y="47">tools.code</text>
+        <text class="dg-s" x="714" y="65">可写根 + PATH / 缓存变量</text>
+        <rect class="dg-box dg-w" x="700" y="88" width="240" height="52" rx="8"/>
+        <text class="dg-t" x="714" y="109">tools.jobs</text>
+        <text class="dg-s" x="714" y="127">后台命令同上（与前台一致）</text>
+        <rect class="dg-box dg-w" x="700" y="150" width="240" height="52" rx="8"/>
+        <text class="dg-t" x="714" y="171">plugins/env（新）</text>
+        <text class="dg-s" x="714" y="189">env_status / env_step / repair</text>
+        <rect class="dg-box dg-w" x="700" y="212" width="240" height="52" rx="8"/>
+        <text class="dg-t" x="714" y="233">kernel/prompt</text>
+        <text class="dg-s" x="714" y="251">## Shared environment 卡片</text>
+
+        <path class="dg-l" marker-end="url(#ahA)" d="M270,120 L342,120"/>
+        <text class="dg-lbl" x="274" y="110">构造 + attach / status</text>
+        <path class="dg-l" marker-end="url(#ahA)" d="M610,120 L692,120"/>
+        <text class="dg-lbl" x="612" y="110">能力查询</text>
+        <path class="dg-l" d="M610,140 L660,140 L660,64 L692,64" marker-end="url(#ahA)"/>
+        <path class="dg-l" d="M610,150 L660,150 L660,238 L692,238" marker-end="url(#ahA)"/>
+        <text class="dg-lbl" x="614" y="300">每个消费方只拿「这个会话能读/写哪些目录、PATH 怎么摆」，不读别人的 DB</text>
+      </svg>
+      <div class="cap">环境引擎在内核、能力由 api.v1 提供、工具面是插件、沙箱与提示词只做接线。</div>
+    </div>
+
+  <!-- ============================================================ -->
+  <section id="layout">
+    <h2><span class="num">03</span>环境区目录布局</h2>
+    <p>放在工作区卷上、<b>不放进仓库</b>：<code>git clean -fdx</code> 清不掉、<code>git status</code> 看不见、换 release 不丢。目录名用 <code>project_id</code>，改名不串。</p>
+
+<pre><span class="c"># /workspaces/.portico/</span>
+├── cache/                              <span class="c"># 跨项目共享缓存（可写）</span>
+│   ├── pip/  npm/  ccache/  go/  gradle/  m2/  nuget/  composer/
+└── envs/
+    └── &lt;project_id&gt;/
+        ├── env.json                    <span class="c"># 解析后的 plan（工具/提示词读它）</span>
+        ├── env.sh                      <span class="c"># source 即得 PATH / 变量 / 缓存</span>
+        ├── bin/                        <span class="c"># shim：python/pip/node/npm/cmake/riscv-none-elf-gcc…</span>
+        ├── toolchains/                 <span class="c"># 只读引用宿主工具链（软链）</span>
+        ├── deps/
+        │   ├── python/&lt;pyver&gt;-&lt;dephash&gt;/g1/{venv,freeze.txt,READY}
+        │   ├── node/&lt;lockhash&gt;/{node_modules,READY}
+        │   ├── rust/&lt;cargo-hash&gt;/READY   <span class="c"># 依赖在共享 CARGO_HOME，这里只放标记</span>
+        │   └── generic/&lt;step&gt;-&lt;hash&gt;/READY
+        ├── locks/write.lock            <span class="c"># flock：安装/修复/GC 串行</span>
+        ├── logs/                       <span class="c"># 每次 step 的完整输出</span>
+        └── state.json                  <span class="c"># 代际 → 引用它的会话；健康检查；最后使用</span>
+</pre>
+
+    <p class="small muted">每个 <code>READY</code> 都是一次冒烟测试的产物；<b>没有 READY 的环境不允许 attach</b>。</p>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="manifest">
+    <h2><span class="num">04</span>项目清单：一个文件描述任何生态</h2>
+    <p>清单进仓库：<code>&lt;repo&gt;/.portico/env.toml</code>。它是<b>数据不是代码</b>——适配器只是帮你生成它；没有适配器的生态，手写十几行也能接进来。</p>
+
+<pre><span class="c"># zportico（python + node）</span>
+[<span class="k">toolchain</span>]
+python = <span class="s">"3.13.18"</span>
+node   = <span class="s">"22.20.0"</span>
+
+[<span class="k">env</span>]
+PYTHONPATH = <span class="s">"{worktree}/src"</span>          <span class="c"># 项目自身不装进共享环境</span>
+NODE_ENV   = <span class="s">"development"</span>
+
+[<span class="k">path</span>]
+prepend = [<span class="s">"{env}/bin"</span>]
+
+[[<span class="k">link</span>]]
+target = <span class="s">".venv"</span>
+source = <span class="s">"deps/python/current/venv"</span>
+
+[[<span class="k">step</span>]]
+name        = <span class="s">"python:deps"</span>
+fingerprint = [<span class="s">"pyproject.toml"</span>]
+run         = <span class="s">"pip install -r {env}/generated/requirements.txt"</span>  <span class="c"># 只装第三方</span>
+smoke       = <span class="s">"python -c 'import pytest, fastapi'"</span>
+
+[[<span class="k">step</span>]]
+name        = <span class="s">"node:deps"</span>
+fingerprint = [<span class="s">"web/package-lock.json"</span>]
+run         = <span class="s">"npm ci --prefix web"</span>
+smoke       = <span class="s">"node -e 'require.resolve(\"vite\", {paths:[\"web\"]})'"</span>
+</pre>
+
+    <h3>其他生态：同一套字段</h3>
+<pre><span class="c"># Rust：依赖在共享 CARGO_HOME，target 留 worktree</span>
+[<span class="k">env</span>]
+CARGO_HOME        = <span class="s">"{env}/cache/cargo"</span>
+RUSTUP_HOME       = <span class="s">"{env}/toolchains/rustup"</span>
+CARGO_TARGET_DIR  = <span class="s">"{worktree}/target"</span>
+[[<span class="k">step</span>]]
+name        = <span class="s">"rust:fetch"</span>
+fingerprint = [<span class="s">"Cargo.toml"</span>, <span class="s">"Cargo.lock"</span>]
+run         = <span class="s">"cargo fetch --locked"</span>
+</pre>
+
+<pre><span class="c"># C/CMake（zos、riscv_sim 这类）：工具链只读引用，ccache 共享，build 不共享</span>
+[<span class="k">toolchain</span>]
+cmake = <span class="s">"4.0.3"</span>
+cross = <span class="s">"riscv-none-elf"</span>
+
+[<span class="k">env</span>]
+CCACHE_DIR = <span class="s">"{env}/cache/ccache"</span>
+CC         = <span class="s">"ccache gcc"</span>
+
+[[<span class="k">step</span>]]
+name        = <span class="s">"cmake:configure"</span>
+fingerprint = [<span class="s">"CMakeLists.txt"</span>, <span class="s">"construct/**"</span>]
+run         = <span class="s">"cmake -S . -B build -G Ninja"</span>
+</pre>
+
+<pre><span class="c"># Go / Java：很多生态不需要软链，环境变量指到共享缓存即可</span>
+[<span class="k">env</span>]
+GOMODCACHE = <span class="s">"{env}/cache/go/mod"</span>
+GOCACHE    = <span class="s">"{env}/cache/go/build"</span>
+GOFLAGS    = <span class="s">"-mod=readonly"</span>
+[[<span class="k">step</span>]]
+name        = <span class="s">"go:deps"</span>
+fingerprint = [<span class="s">"go.mod"</span>, <span class="s">"go.sum"</span>]
+run         = <span class="s">"go mod download"</span>
+</pre>
+
+    <div class="callout">
+      <div class="title">兜底：完全未知的生态</div>
+      <p>没有适配器也能用——写一句 <code>setup.sh</code> 就行。它仍然<b>共享、加锁、按指纹跳过、可审计、可修复</b>：</p>
+<pre>[<span class="k">env</span>]
+PATH_PREPEND = <span class="s">"{env}/bin"</span>
+[[<span class="k">step</span>]]
+name        = <span class="s">"setup"</span>
+run         = <span class="s">"./scripts/setup.sh"</span>
+fingerprint = [<span class="s">"scripts/setup.sh"</span>]
+[[<span class="k">link</span>]]
+target = <span class="s">"vendor/sdk"</span>
+source = <span class="s">"deps/sdk/current"</span>
+</pre>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="adapters">
+    <h2><span class="num">05</span>内置适配器（自动探测）</h2>
+    <table>
+      <thead><tr><th style="width:24%">探测文件</th><th style="width:12%">适配器</th><th>共享什么</th><th style="width:24%">每会话保留</th></tr></thead>
+      <tbody>
+        <tr><td><code>pyproject.toml</code> / <code>requirements.txt</code></td><td>python</td><td>venv + pip cache</td><td><code>.venv</code> 软链</td></tr>
+        <tr><td><code>package-lock.json</code> / <code>pnpm-lock.yaml</code></td><td>node</td><td>node_modules（按 lockhash）+ npm cache</td><td><code>node_modules</code> 软链</td></tr>
+        <tr><td><code>Cargo.lock</code></td><td>rust</td><td>CARGO_HOME + sccache</td><td><code>target/</code></td></tr>
+        <tr><td><code>go.sum</code></td><td>go</td><td>GOMODCACHE + GOCACHE</td><td>—</td></tr>
+        <tr><td><code>pom.xml</code> / <code>build.gradle</code></td><td>java</td><td>m2 / gradle</td><td><code>build/</code></td></tr>
+        <tr><td><code>CMakeLists.txt</code></td><td>cmake</td><td>ccache + toolchain</td><td><code>build/</code></td></tr>
+        <tr><td><code>Gemfile.lock</code></td><td>ruby</td><td>BUNDLE_PATH</td><td>—</td></tr>
+        <tr><td><code>composer.lock</code></td><td>php</td><td>composer cache</td><td><code>vendor/</code>（可软链）</td></tr>
+        <tr><td><code>*.csproj</code> / <code>*.sln</code></td><td>dotnet</td><td>NUGET_PACKAGES</td><td><code>bin/</code> <code>obj/</code></td></tr>
+        <tr><td><code>deno.json</code></td><td>deno</td><td>DENO_DIR</td><td>—</td></tr>
+        <tr><td>都没有</td><td>generic</td><td>清单声明</td><td>清单声明</td></tr>
+      </tbody>
+    </table>
+    <p class="small muted">多生态 monorepo：一个环境区并存多个 <code>deps/&lt;adapter&gt;/</code>，<code>env.sh</code> 合并，提示词里逐个列出。</p>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="boundary">
+    <h2><span class="num">06</span>共享边界：哪些绝对不能共享</h2>
+    <table class="matrix">
+      <thead><tr><th style="width:40%">东西</th><th style="width:12%">共享</th><th>原因</th></tr></thead>
+      <tbody>
+        <tr><td>纯第三方 venv</td><td><span class="tick">能</span></td><td>路径稳定；项目自身不装进去</td></tr>
+        <tr><td>node_modules（按 lockhash）</td><td><span class="tick">能</span></td><td>解析稳定；但要防 worktree 里 <code>npm ci</code> 把软链换真目录</td></tr>
+        <tr><td>cargo registry / go mod cache / m2 / gradle / ccache / sccache</td><td><span class="tick">能</span></td><td>内容寻址或按 key 命中</td></tr>
+        <tr><td><code>target/</code>、<code>build/</code>、<code>obj/</code>、测试库、覆盖率</td><td><span class="cross">不能</span></td><td>绝对路径 + 增量状态，跨目录会串</td></tr>
+        <tr><td><code>.env</code> / secrets / 本机数据库</td><td><span class="cross">不能</span></td><td>安全</td></tr>
+        <tr><td>项目自身（<code>pip install -e .</code> / <code>pip install .</code>）</td><td><span class="cross">不能</span></td><td>会把路径钉到某个 worktree（见 §09 实测）</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+
+    <h3>写权限面：只多开两个目录</h3>
+    <div class="diagram">
+      <svg viewBox="0 0 960 250" role="img" aria-label="沙箱写权限面">
+        <rect class="dg-box" x="20" y="20" width="920" height="190" rx="10"/>
+        <text class="dg-t" x="36" y="44">宿主根 /（--ro-bind，整根只读）</text>
+        <rect class="dg-box dg-a" x="46" y="72" width="286" height="112" rx="8"/>
+        <text class="dg-t" x="62" y="96">worktree（--bind，rw）</text>
+        <text class="dg-s" x="62" y="120">会话私有：源码、build/、target/</text>
+        <text class="dg-s" x="62" y="142">测试产物、临时文件（TMPDIR）</text>
+        <text class="dg-s" x="62" y="164" fill="#767c85">删掉即回收，不影响别人</text>
+        <rect class="dg-box dg-w" x="356" y="72" width="286" height="112" rx="8"/>
+        <text class="dg-t" x="372" y="96">env root（--bind，rw）</text>
+        <text class="dg-s" x="372" y="120">项目共享：deps / cache / bin</text>
+        <text class="dg-s" x="372" y="142">flock 串行、写操作可审计</text>
+        <text class="dg-s" x="372" y="164" fill="#767c85">路径必须落在 env_root + allowed_roots 内</text>
+        <rect class="dg-box dg-x" x="666" y="72" width="250" height="112" rx="8"/>
+        <text class="dg-t" x="682" y="96">tmpfs 遮蔽</text>
+        <text class="dg-s" x="682" y="120">data/（SQLite、secrets）</text>
+        <text class="dg-s" x="682" y="142">config/、~/.ssh</text>
+        <text class="dg-s" x="682" y="164" fill="#767c85">与现状一致，环境区不碰</text>
+      </svg>
+      <div class="cap">相对现状只多开一个目录：项目环境区。worktree 与遮蔽逻辑不变。</div>
+    </div>
+
+  <!-- ============================================================ -->
+  <section id="toolchain">
+    <h2><span class="num">07</span>工具链：只从宿主来</h2>
+    <p>决定：<b>环境区不下载工具链</b>。清单只能写「名字 + 版本」，由宿主解析到 <code>/opt/zportico/toolchain/&lt;name&gt;-&lt;version&gt;</code>；解析不到就 <code>env doctor</code> 明确报错，由部署方补装。</p>
+
+    <div class="callout warn">
+      <div class="title">宿主现状（ali_hy，2026-12-28 实测）</div>
+      <p>编译基础工具只有 <code>gcc</code> / <code>g++</code> / <code>make</code>（连 <code>pkg-config</code> 都没有）；<b>没有</b> cmake / ninja / ccache / rust / go / java / maven / gradle / dotnet / ruby / php。</p>
+      <p>但 <code>/workspaces/toolchain/osz</code> 里已有 <b>1.7G</b> 的 RISC-V 交叉工具链 + QEMU + CMake 4.0.3（<code>bin/cmake</code> 是包装脚本），靠手工 <code>source env.sh</code>；<code>/opt/toolchains/zos</code> 下还有一份。</p>
+    </div>
+
+    <h3>这意味着什么</h3>
+    <table>
+      <thead><tr><th style="width:22%">生态</th><th>现在能不能用</th><th>要补什么（部署方）</th></tr></thead>
+      <tbody>
+        <tr><td>python / node</td><td><span class="badge ok">能</span> toolchain 已有 3.13.18 / 22.20.0</td><td>—</td></tr>
+        <tr><td>CMake / RISC-V</td><td><span class="badge ok">能</span> osz 工具链已含 cmake 4.0.3 + 交叉链 + QEMU</td><td>把 osz 工具链登记成 <code>toolchain/cmake-4.0.3</code>、<code>toolchain/riscv-none-elf</code></td></tr>
+        <tr><td>rust / go / java</td><td><span class="badge bad">暂时不能</span></td><td>装到 <code>/opt/zportico/toolchain/</code> 后写清单即可，不用改代码</td></tr>
+      </tbody>
+    </table>
+
+    <div class="callout">
+      <div class="title">为什么不在环境区里下载</div>
+      <p>下载 = 引入网络依赖、版本漂移、sha256 维护、离线部署不可用；当前是单机自用网关，<b>部署方装一次、所有项目共享</b>更省心、更可复现。以后要做，也只需放开 <code>agent.env_allow_toolchain_download</code>，目录布局不变。</p>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="write">
+    <h2><span class="num">08</span>写权限与并发：所有会话可写，但按代际走</h2>
+    <p>决定：项目内所有会话可写。为了保证「A 装包」不会把「B 正在跑的测试」半路搞崩，写操作按下面的流程走：</p>
+
+    <div class="flow">
+      <div class="step"><div class="n">1</div><div>
+        <div class="h">拿锁</div>
+        <div class="d"><code>flock(&lt;env&gt;/locks/write.lock)</code>。PATH 里的 <code>pip</code>/<code>npm</code> 包装器与 <code>env_step</code> 工具都先拿锁；模型直接敲命令也绕不过去。</div>
+      </div></div>
+      <div class="step"><div class="n">2</div><div>
+        <div class="h">新建代际</div>
+        <div class="d">硬链接复制 <code>current</code> → <code>gN+1</code>（秒级，磁盘几乎不涨），在副本里安装；<code>current</code> 全程不动。</div>
+      </div></div>
+      <div class="step"><div class="n">3</div><div>
+        <div class="h">冒烟</div>
+        <div class="d">跑清单里的 <code>smoke</code>（如 <code>python -c 'import pytest'</code>、<code>cargo metadata</code>、<code>cmake --build --target help</code>）。失败就删掉 <code>gN+1</code>，保留 <code>current</code>。</div>
+      </div></div>
+      <div class="step"><div class="n">4</div><div>
+        <div class="h">原子切换 + 重指调用方</div>
+        <div class="d">写 <code>READY</code>，原子换 <code>current</code>，只把<b>发起安装的会话</b>指到新代际；其他会话继续钉在旧代际，下一轮不受影响。</div>
+      </div></div>
+      <div class="step"><div class="n">5</div><div>
+        <div class="h">审计 + 回收</div>
+        <div class="d">落 <code>env.step</code> 事件（谁、什么命令、结果、耗时、代际）；保留最近 3 代，无引用且超 14 天的删。</div>
+      </div></div>
+    </div>
+
+
+    <div class="diagram">
+      <svg viewBox="0 0 960 190" role="img" aria-label="env_step 时序">
+        <defs><marker id="ahC" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8b98a8"/></marker></defs>
+        <g>
+          <rect class="dg-box dg-k" x="20" y="55" width="135" height="80" rx="8"/>
+          <text class="dg-t" x="32" y="80">env_step</text>
+          <text class="dg-s" x="32" y="100">flock 串行</text>
+          <text class="dg-s" x="32" y="118">审计开始</text>
+
+          <rect class="dg-box dg-k" x="170" y="55" width="135" height="80" rx="8"/>
+          <text class="dg-t" x="182" y="80">新代际</text>
+          <text class="dg-s" x="182" y="100">cp -al current</text>
+          <text class="dg-s" x="182" y="118">→ gN+1（秒级）</text>
+
+          <rect class="dg-box dg-a" x="320" y="55" width="135" height="80" rx="8"/>
+          <text class="dg-t" x="332" y="80">执行 step</text>
+          <text class="dg-s" x="332" y="100">沙箱内（bwrap）</text>
+          <text class="dg-s" x="332" y="118">输出进 logs/</text>
+
+          <rect class="dg-box dg-a" x="470" y="55" width="135" height="80" rx="8"/>
+          <text class="dg-t" x="482" y="80">冒烟</text>
+          <text class="dg-s" x="482" y="100">清单里的 smoke</text>
+          <text class="dg-s" x="482" y="118">失败则删 gN+1</text>
+
+          <rect class="dg-box dg-w" x="620" y="55" width="150" height="80" rx="8"/>
+          <text class="dg-t" x="632" y="80">切 current</text>
+          <text class="dg-s" x="632" y="100">原子换软链</text>
+          <text class="dg-s" x="632" y="118">重指发起会话</text>
+
+          <rect class="dg-box dg-w" x="785" y="55" width="150" height="80" rx="8"/>
+          <text class="dg-t" x="797" y="80">落审计</text>
+          <text class="dg-s" x="797" y="100">env.step 事件</text>
+          <text class="dg-s" x="797" y="118">谁 / 命令 / 结果</text>
+        </g>
+        <path class="dg-l" marker-end="url(#ahC)" d="M155,95 L166,95"/>
+        <path class="dg-l" marker-end="url(#ahC)" d="M305,95 L316,95"/>
+        <path class="dg-l" marker-end="url(#ahC)" d="M455,95 L466,95"/>
+        <path class="dg-l" marker-end="url(#ahC)" d="M605,95 L616,95"/>
+        <path class="dg-l" marker-end="url(#ahC)" d="M770,95 L781,95"/>
+      </svg>
+      <div class="cap">其他会话钉在旧代际，只有发起安装的会话切到 gN+1；读不加锁。</div>
+    </div>
+
+    <p class="small muted">读不加锁：运行中的会话只读它钉住的代际。<code>env_mode: read-only</code> 可按项目收紧（写只落到会话私有 overlay）。</p>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="editable">
+    <h2><span class="num">09</span><code>-e</code> 默认禁止，以及替代路径</h2>
+
+    <div class="callout bad">
+      <div class="title">为什么禁止装项目自身</div>
+      <p><b>实测</b>：经 <code>worktree/.venv/bin/python -m pip install</code> 装的 <code>uvicorn</code>，首行 shebang 是 <code>#!/…/worktrees/sess_x/.venv/bin/python</code>。worktree 一删，共享环境里所有会话的脚本全坏。可编辑安装还会把 <code>direct_url</code>/<code>__editable__</code> 指到某个会话的源码目录。</p>
+    </div>
+
+    <h3>共享环境里只装第三方</h3>
+    <table>
+      <thead><tr><th style="width:32%">需求</th><th>做法</th></tr></thead>
+      <tbody>
+        <tr><td>测试要 import 本仓库代码</td><td><code>PYTHONPATH=&lt;worktree&gt;/src</code>（attach 时注入；zportico 的 <code>pytest</code> 本来就配了 <code>pythonpath=["src"]</code>）</td></tr>
+        <tr><td>命令行入口（<code>[project.scripts]</code>）</td><td>不装包，生成 <code>env/bin/&lt;name&gt;</code> shim：<code>exec python -m &lt;module&gt; "$@"</code>；依赖 <code>PYTHONPATH</code> 找到工作区源码</td></tr>
+        <tr><td>确实需要 dist metadata / 编译扩展</td><td>会话私有 overlay：<code>&lt;worktree&gt;/.venv-local</code>，从宿主 python 建，<code>.pth</code> 指共享 site-packages，再 <code>pip install -e . --no-deps</code>；<b>默认关闭</b>，项目清单写 <code>env_overlay = true</code> 才允许</td></tr>
+        <tr><td>CI / 发布构建</td><td>保持现状（镜像里 <code>pip install .</code>），与共享环境无关</td></tr>
+      </tbody>
+    </table>
+
+    <p>工具侧兜底：<code>env_step</code> 检测到 <code>-e</code>/<code>--editable</code> 直接拒绝并给出上面三条替代；<code>env doctor</code> 扫描共享 venv 的 <code>*.dist-info/direct_url.json</code>，发现被可编辑安装污染就告警。</p>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="wire">
+    <h2><span class="num">10</span>会话接线与提示词</h2>
+    <p>会话启动（<code>_setup_worktree</code> 之后）做一次 <code>attach</code>：只链接、注入变量，不安装、不阻塞。</p>
+    <table>
+      <thead><tr><th style="width:26%">注入项</th><th>值</th></tr></thead>
+      <tbody>
+        <tr><td><code>PATH</code></td><td><code>&lt;env&gt;/bin:&lt;env&gt;/python/current/venv/bin:$PATH</code></td></tr>
+        <tr><td><code>PYTHONPATH</code> / 清单变量</td><td><code>&lt;worktree&gt;/src</code> 等，来自 <code>[env]</code>，<code>{env}</code>/<code>{worktree}</code> 在 attach 时展开</td></tr>
+        <tr><td>缓存变量</td><td><code>PIP_CACHE_DIR</code>、<code>npm_config_cache</code>、<code>CCACHE_DIR</code>、<code>GOMODCACHE</code>…</td></tr>
+        <tr><td>软链</td><td><code>.venv</code>、<code>web/node_modules</code> 等，来自 <code>[[link]]</code></td></tr>
+      </tbody>
+    </table>
+
+
+    <h3>一次 attach 的时序</h3>
+    <div class="diagram">
+      <svg viewBox="0 0 960 190" role="img" aria-label="attach 时序">
+        <defs><marker id="ahB" markerWidth="9" markerHeight="9" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#8b98a8"/></marker></defs>
+        <rect class="dg-box" x="20" y="55" width="160" height="80" rx="8"/>
+        <text class="dg-t" x="34" y="80">创建会话 / 首轮</text>
+        <text class="dg-s" x="34" y="102">project + repo</text>
+        <text class="dg-s" x="34" y="122">（或已有会话恢复）</text>
+
+        <rect class="dg-box dg-a" x="200" y="55" width="160" height="80" rx="8"/>
+        <text class="dg-t" x="214" y="80">_setup_worktree</text>
+        <text class="dg-s" x="214" y="102">git worktree add</text>
+        <text class="dg-s" x="214" y="122">失败降级 degraded</text>
+
+        <rect class="dg-box dg-k" x="380" y="55" width="160" height="80" rx="8"/>
+        <text class="dg-t" x="394" y="80">project_env.attach</text>
+        <text class="dg-s" x="394" y="102">按 pyproject / lock</text>
+        <text class="dg-s" x="394" y="122">算指纹 → 选代际</text>
+
+        <rect class="dg-box dg-w" x="560" y="55" width="180" height="80" rx="8"/>
+        <text class="dg-t" x="574" y="80">链接 + 注入变量</text>
+        <text class="dg-s" x="574" y="102">.venv · node_modules</text>
+        <text class="dg-s" x="574" y="122">PATH / PYTHONPATH / cache</text>
+
+        <rect class="dg-box dg-a" x="760" y="55" width="175" height="80" rx="8"/>
+        <text class="dg-t" x="774" y="80">本轮开始</text>
+        <text class="dg-s" x="774" y="102">零安装</text>
+        <text class="dg-s" x="774" y="122">提示词里已有环境卡片</text>
+
+        <path class="dg-l" marker-end="url(#ahB)" d="M180,95 L196,95"/>
+        <path class="dg-l" marker-end="url(#ahB)" d="M360,95 L376,95"/>
+        <path class="dg-l" marker-end="url(#ahB)" d="M540,95 L556,95"/>
+        <path class="dg-l" marker-end="url(#ahB)" d="M740,95 L756,95"/>
+      </svg>
+      <div class="cap">attach 只做链接与变量注入，不安装、不阻塞；环境缺失时降级为本会话自建，并记事件。</div>
+    </div>
+
+    <p>提示词里加一小段（<code>build_runtime_context</code>）：</p>
+<pre><span class="c">## Shared environment</span>
+- 本项目共享环境：/workspaces/.portico/envs/&lt;project_id&gt;
+  （toolchain: python 3.13.18 / node 22.20.0 / cmake 4.0.3）
+- 直接用 PATH 里的 python / pytest / node / cmake；.venv 是共享环境软链，不要重建。
+- 装包用 env_step（会加锁、生成新代际、冒烟后切换）；不要 pip install -e .
+- 构建产物（build/、target/）留在当前 worktree，不要指到共享目录。</pre>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="code">
+    <h2><span class="num">11</span>代码落点</h2>
+    <table>
+      <thead><tr><th style="width:38%">位置</th><th>改动</th></tr></thead>
+      <tbody>
+        <tr><td><code>src/portico/kernel/envs/__init__.py</code>（新）</td><td><code>ProjectEnvService</code>：resolve / attach / step / doctor / gc / env_vars</td></tr>
+        <tr><td><code>src/portico/kernel/envs/manifest.py</code>（新）</td><td><code>env.toml</code> 解析、占位符展开、指纹、plan 校验（禁止绝对路径 / URL）</td></tr>
+        <tr><td><code>src/portico/kernel/envs/adapters/</code>（新）</td><td><code>python.py</code> <code>node.py</code> <code>rust.py</code> <code>go.py</code> <code>java.py</code> <code>cmake.py</code> <code>ruby.py</code> <code>php.py</code> <code>dotnet.py</code> <code>deno.py</code> <code>generic.py</code></td></tr>
+        <tr><td><code>src/portico/kernel/config.py</code></td><td><code>agent.shared_env</code>、<code>env_root</code>、<code>env_cache_root</code>、<code>env_generations</code>、<code>env_mode</code></td></tr>
+        <tr><td><code>plugins/api_v1/portico_api_v1.py</code></td><td><code>_setup_worktree</code> 后 attach；<code>GET /projects/{id}/env</code>、<code>POST .../env/repair</code></td></tr>
+        <tr><td><code>plugins/api_v1/portico_api_v1_policy.py</code></td><td>新能力 <code>project_env</code>：<code>session_env(session_id)</code> 返回 root/bin/vars/links/steps</td></tr>
+        <tr><td><code>plugins/tools_code/portico_tools_code.py</code></td><td>env root 进 <code>extra_write</code>；<code>_build_env</code> 注入清单变量与 PATH</td></tr>
+        <tr><td><code>plugins/tools_jobs/portico_tools_jobs.py</code></td><td>后台命令同上（与前台一致）</td></tr>
+        <tr><td><code>plugins/env/</code>（新插件）</td><td><code>env_status</code> / <code>env_step</code> / <code>env_repair</code></td></tr>
+        <tr><td><code>src/portico/kernel/prompt.py</code></td><td><code>build_runtime_context</code> 增加 <code>## Shared environment</code></td></tr>
+        <tr><td><code>plugins/api_v1/migrations/019_session_env.sql</code></td><td><code>sessions.env_json</code>：记录钉住的代际；旧行为 NULL = 不共享</td></tr>
+        <tr><td>顺手修</td><td><code>tools_code_linux.py:86</code>：<code>--ro-bind / /</code> 提到 <code>--tmpfs /tmp</code> 之前，补单测</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="plan">
+    <h2><span class="num">12</span>分期与验收</h2>
+    <div class="timeline">
+      <div class="phase now">
+        <div class="tag">Phase 1<br>2–3 天</div>
+        <div>
+          <b>通用核心 + python/node</b>
+          <ul>
+            <li>环境区骨架、<code>env.toml</code> 解析、指纹/步骤/锁</li>
+            <li>python、node 两个适配器 + attach + PATH/变量/提示词</li>
+            <li>验收（zportico）：新会话 2 秒内可用 <code>python -m pytest</code> 与 <code>npm run build</code>，不再触发 ensurepip</li>
+          </ul>
+        </div>
+      </div>
+      <div class="phase">
+        <div class="tag">Phase 2<br>3–4 天</div>
+        <div>
+          <b>非 python 验证</b>
+          <ul>
+            <li>cmake 适配器 + 宿主工具链引用 + ccache；代际/钉住/GC</li>
+            <li>验收（zos / riscv_sim）：不 source 任何 env.sh，<code>cmake --build</code> 通过；第二次构建 ccache 有命中</li>
+          </ul>
+        </div>
+      </div>
+      <div class="phase">
+        <div class="tag">Phase 3<br>按需</div>
+        <div>
+          <b>铺开</b>
+          <ul>
+            <li>rust/go/java/ruby/php/dotnet/deno 适配器</li>
+            <li>项目页「环境」卡片（版本/代际/磁盘/修复）；清单编辑与校验</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <h3>硬验收</h3>
+    <table>
+      <thead><tr><th style="width:34%">检查</th><th>标准</th></tr></thead>
+      <tbody>
+        <tr><td>复用</td><td>同一项目第二个会话 attach 后直接可用，0 次安装</td></tr>
+        <tr><td>并发</td><td>两个会话同时 <code>env_step</code>，串行完成、互不破坏；运行中的会话不被换依赖</td></tr>
+        <tr><td>隔离</td><td>删除发起安装的 worktree 后，共享环境里的脚本仍可执行（shebang 指向规范路径）</td></tr>
+        <tr><td>围栏</td><td>会话只能写 env root + 自己的 worktree，越界仍被拒绝</td></tr>
+        <tr><td>磁盘</td><td>每项目 env 默认上限 20G，GC 后保留最近 3 代</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- ============================================================ -->
+  <section id="risk">
+    <h2><span class="num">13</span>风险与回退</h2>
+    <table>
+      <thead><tr><th style="width:30%">风险</th><th style="width:10%">等级</th><th>处置</th></tr></thead>
+      <tbody>
+        <tr><td>共享可写 → 投毒 / 持久化</td><td><span class="badge warn">中</span></td><td>按项目隔离、全量审计、敏感项目 <code>read-only</code>；单用户网关接受同信任域</td></tr>
+        <tr><td>仓库清单被 agent 改写</td><td><span class="badge warn">中</span></td><td>清单只能写名字/版本/命令，路径必须落在 env 与 allowed_roots 内；宿主可禁用清单；所有 step 落审计</td></tr>
+        <tr><td>node_modules 被 <code>npm ci</code> 换真目录</td><td><span class="badge info">低</span></td><td><code>env doctor</code> 检测并提示；最多退化成该会话私有</td></tr>
+        <tr><td>工具链只从宿主来 → 新生态上线慢</td><td><span class="badge info">低</span></td><td>部署清单写清要装什么；缺了 doctor 明确报错，不静默降级</td></tr>
+        <tr><td>共享缓存被污染</td><td><span class="badge info">低</span></td><td>缓存可整体删除重建；不存 secrets</td></tr>
+      </tbody>
+    </table>
+
+    <div class="callout ok">
+      <div class="title">回退开关</div>
+      <p><code>agent.shared_env: false</code> 一键退回现状（每会话自建），环境区目录保留、不再 attach；项目级只能收紧不能放宽。</p>
+    </div>
+  </section>
+
+  <footer>
+    ZPortico · 项目共享环境区方案 v3 · 2026-12-28 · 设计稿未实现。
+    事实依据：线上 <code>ali_hy</code> 生产库会话 <code>sess_f5c5603d695e40be</code>、宿主工具链盘点、venv 软链 shebang 实测。
+  </footer>
+
+</div>
+</body>
+</html>

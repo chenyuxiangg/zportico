@@ -64,7 +64,9 @@ def test_upgrade_adds_archive_columns_and_keeps_sessions(tmp_path: Path) -> None
 
     applied = migrate(conn, "api.v1", MIGRATIONS)
 
-    assert applied == [MIGRATION_017, MIGRATION_018]
+    # 017/018 必须按序应用；019（sessions.env_json）及以后的迁移跟着排后面。
+    assert applied[:2] == [MIGRATION_017, MIGRATION_018]
+    assert "019_session_env" in applied
     assert {"folder_id", "archived_at"} <= set(_columns(conn, "sessions"))
     # 老会话默认是活跃的：不会因为升级突然从列表里消失
     row = conn.execute(
@@ -84,5 +86,5 @@ def test_upgrade_adds_archive_columns_and_keeps_sessions(tmp_path: Path) -> None
 def test_upgrade_is_not_reapplied(tmp_path: Path) -> None:
     """第二次 migrate 不该重放 017（ALTER 重放会抛错，等于插件起不来）。"""
     conn = _legacy_db(tmp_path)
-    assert migrate(conn, "api.v1", MIGRATIONS) == [MIGRATION_017, MIGRATION_018]
+    assert migrate(conn, "api.v1", MIGRATIONS)[:2] == [MIGRATION_017, MIGRATION_018]
     assert migrate(conn, "api.v1", MIGRATIONS) == []

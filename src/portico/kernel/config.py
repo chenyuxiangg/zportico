@@ -262,6 +262,24 @@ class AgentConfig(BaseModel):
     #: 部署在宿主上时，data_dir 与配置文件目录由内核自动推导并遮蔽；
     #: 这里用于补上内核不知道的敏感目录（如另一个实例的密钥目录）。
     secret_masks: list[str] = Field(default_factory=list)
+    #: 项目共享环境区（docs/shared-env.md）：off=关闭；shared=所有会话可写；
+    #: read-only=只读复用、装包只能进会话私有 overlay。默认关闭，部署方显式开启。
+    env_mode: Literal["off", "shared", "read-only"] = "off"
+    #: 环境区根目录：空 = `<仓库父目录>/.portico/envs/<project_id>`；相对路径按仓库父目录解析。
+    #: 必须在 `allowed_roots` 内，且不能落在仓库工作树里（git clean 会清掉）。
+    env_root: str = ""
+    #: 跨项目缓存根目录：空 = `<仓库父目录>/.portico/cache`。
+    env_cache_root: str = ""
+    #: 宿主工具链根目录（只读引用）；manifest 只写「名字+版本」，在这里解析成真实路径。
+    #: 按约定环境区不自行下载工具链，缺了就让 doctor 报错。
+    env_toolchain_root: str = "/opt/zportico/toolchain"
+    #: 显式指定解释器/运行时（开发机没有 toolchain 目录时用）；空 = 按版本解析或 PATH。
+    env_python_bin: str = ""
+    env_node_bin: str = ""
+    #: 每个生态保留最近几代环境（GC 用；当前只记录，不自动删）。
+    env_keep_generations: int = 3
+    #: `env_step` 是否要人工确认；默认不额外打断，但会落审计事件。
+    env_step_requires_approval: bool = False
     #: 允许项目级覆盖（`projects.agent_json`）把沙箱改得比全局**更宽**。
     #: 默认 False：项目只能收紧（bwrap、断网、审批改成 always），不能放宽。
     #: 被管对象（仓库里的代码、模型写出的配置）不该能拆掉自己头顶的墙；

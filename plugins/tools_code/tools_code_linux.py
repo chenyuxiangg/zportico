@@ -1,131 +1,17 @@
-"""Linux bash 沙箱：用 bubblewrap 把命令关进命名空间。
+"""Linux bash 沙箱（兼容导出）。
 
-约束与 macOS 的 Seatbelt（zgraph-tool-exec）对齐：
-
-- 根文件系统只读挂载（能读工具链，不能改系统文件）；
-- 只有会话工作区可写；
-- 独立 PID/IPC/UTS/Cgroup 命名空间，`--die-with-parent`；
-- 网络由 `allow_network` 控制（对齐 DSH：沙箱只管文件效果，网络默认共享）；
-- 环境变量清空后只注入 PATH/HOME/TMPDIR/LANG 等最小集合；
-- 宿主敏感路径（数据目录、配置目录、~/.ssh）以空 tmpfs 遮蔽。
-
-遮蔽路径由 `portico.kernel.sandbox.secret_mask_paths` 从运行期配置推导：
-必须遮蔽的路径不存在时直接报错（fail-closed），不再「不存在就跳过」——那会让
-遮蔽在换部署形态后静默失效，agent 的 bash 就能读到密钥。
-
-bwrap 依赖内核 unprivileged user namespace；容器里通常还要放开 seccomp
-或加 SYS_ADMIN（见 docs/docker.md）。找不到 bwrap 时由调用方 fail-closed。
+实现已上移到 `portico.kernel.sandbox_exec`：环境区（`plugins/env`）、tools.code、
+tools.jobs 都要用同一份 bwrap 拼装逻辑，放在插件里会形成插件互相 import。
+这里保留同名导出，历史 import 路径与测试不受影响。
 """
 
 from __future__ import annotations
 
-import os
-import shutil
-from collections.abc import Iterable
-from pathlib import Path
+from portico.kernel.sandbox_exec import (
+    LINUX_SANDBOX_MODES,
+    build_bwrap_argv,
+    find_bwrap,
+    in_container,
+)
 
-LINUX_SANDBOX_MODES = ("auto", "bwrap", "none")
-
-
-def find_bwrap(preferred: str = "") -> str | None:
-    """返回可执行的 bwrap 路径；`preferred` 用于自定义安装位置/测试。"""
-    if preferred:
-        path = Path(preferred).expanduser()
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path)
-        return None
-    return shutil.which("bwrap")
-
-
-def in_container() -> bool:
-    """是否运行在容器里：容器内嵌套命名空间通常不允许重新挂载 /proc。"""
-    if Path("/.dockerenv").exists():
-        return True
-    try:
-        cgroup = Path("/proc/1/cgroup").read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return False
-    return any(marker in cgroup for marker in ("docker", "kubepods", "containerd", "podman"))
-
-
-def build_bwrap_argv(
-    *,
-    bwrap: str,
-    workspace: Path,
-    command: str,
-    env: dict[str, str],
-    mask_paths: Iterable[str],
-    optional_mask_paths: Iterable[str] = (),
-    extra_write_roots: Iterable[str] = (),
-    bash: str = "/bin/bash",
-    mount_proc: bool = True,
-    allow_network: bool = True,
-) -> list[str]:
-    """拼出 bwrap 命令行（参数顺序有讲究，见下方注释）。
-
-    `mask_paths` 是**必须**遮蔽的宿主敏感路径：路径不存在就抛错（fail-closed），
-    不能跳过——跳过等于遮蔽失效。`optional_mask_paths` 允许不存在（如容器里
-    根本没有 ~/.ssh），存在才覆盖为空 tmpfs。
-
-    `extra_write_roots` 是项目级额外授权可写的目录：上面的 `--ro-bind / /`
-    已经让整个根只读可见（额外**只读**根因此天然可读），可写的那些要再
-    `--bind` 成读写。遮蔽优先：落在遮蔽路径里的额外根不会因为 `--bind`
-    又被打开——遮蔽在上面先挂了 tmpfs，后挂的 bind 会盖住，所以这里显式跳过。
-    """
-    root = str(workspace)
-    masked = {str(Path(raw).expanduser()) for raw in mask_paths}
-    masked |= {str(Path(raw).expanduser()) for raw in optional_mask_paths}
-    argv = [
-        bwrap,
-        "--die-with-parent",
-        "--new-session",
-        "--unshare-all",
-        # bwrap 按参数顺序生效：--unshare-all 含 net，随后的 --share-net 把它还原。
-        # 网络在 DSH 里不属于沙箱策略（只有文件效果），这里对齐同一个边界。
-        *(["--share-net"] if allow_network else []),
-        # 先把 /tmp 换成 tmpfs，再 bind 工作区：工作区若在 /tmp 下也不会被盖住
-        "--tmpfs",
-        "/tmp",
-        "--ro-bind",
-        "/",
-        "/",
-    ]
-    for raw in mask_paths:
-        target = Path(raw).expanduser()
-        if not target.exists():
-            raise ValueError(f"必须遮蔽的路径不存在：{target}")
-        argv += ["--tmpfs", str(target)]
-    for raw in optional_mask_paths:
-        target = Path(raw).expanduser()
-        if target.exists():
-            argv += ["--tmpfs", str(target)]
-    argv += [
-        "--bind",
-        root,
-        root,
-    ]
-    # 项目级额外授权可写的根：只读根不用管（`--ro-bind / /` 已可读），
-    # 可写的要显式再 bind 一次；落在遮蔽路径下的跳过，遮蔽优先。
-    for raw in extra_write_roots:
-        target = Path(raw).expanduser()
-        text = str(target)
-        if not target.is_dir():
-            continue  # 不存在的路径没有可写的东西，跳过比报错更安全
-        if any(text == masked_path or text.startswith(masked_path + "/") for masked_path in masked):
-            continue
-        if text == root:
-            continue
-        argv += ["--bind", text, text]
-    if mount_proc:
-        argv += ["--proc", "/proc"]
-    argv += [
-        "--dev",
-        "/dev",
-        "--chdir",
-        root,
-        "--clearenv",
-    ]
-    for key in sorted(env):
-        argv += ["--setenv", key, env[key]]
-    argv += ["--", bash, "--noprofile", "--norc", "-c", command]
-    return argv
+__all__ = ["LINUX_SANDBOX_MODES", "build_bwrap_argv", "find_bwrap", "in_container"]

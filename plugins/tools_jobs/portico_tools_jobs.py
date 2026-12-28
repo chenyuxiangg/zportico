@@ -125,6 +125,7 @@ class JobProvider:
         optional_mask_paths: Sequence[str] = (),
         project_policy: Any = None,
         access: Any = None,
+        project_env: Any = None,
     ) -> None:
         self._cfg = config
         self._store = store
@@ -132,6 +133,8 @@ class JobProvider:
         #: 取项目级沙箱覆盖的解析服务（能力 `project_policy`）；拿不到 = 全继承全局。
         self._project_policy = project_policy
         self._access = access
+        #: 取项目共享环境（能力 `project_env`）；拿不到 = 不注入环境变量。
+        self._project_env = project_env
         # 与 tools.code 同一套遮蔽清单：后台命令同样不能读到宿主密钥目录。
         self._mask_paths = list(mask_paths)
         self._optional_mask_paths = list(optional_mask_paths)
@@ -167,6 +170,36 @@ class JobProvider:
             return [str(item) for item in path_policy(policy).get("extra_write_roots") or []]
         except Exception:  # noqa: BLE001 - 解析失败就退回「只有工作区」
             return []
+
+    def _session_env(self, session_id: str) -> dict[str, Any] | None:
+        getter = self._project_env
+        if getter is None or not session_id:
+            return None
+        try:
+            service = getter()
+            if service is None:
+                return None
+            data = service.session_env(session_id)
+        except Exception:  # noqa: BLE001 - 环境接不上不能拖垮后台任务
+            return None
+        return data if isinstance(data, dict) and data.get("enabled") else None
+
+    def _env_write_roots(self, session_id: str) -> list[str]:
+        data = self._session_env(session_id)
+        if not data or not data.get("root"):
+            return []
+        return [] if str(data.get("mode") or "shared") == "read-only" else [str(data["root"])]
+
+    def _env_overrides(self, session_id: str) -> dict[str, str]:
+        data = self._session_env(session_id)
+        if not data:
+            return {}
+        out = {str(k): str(v) for k, v in (data.get("env") or {}).items() if str(k) != "PATH"}
+        prepend = [str(item) for item in (data.get("path_prepend") or []) if str(item).strip()]
+        if prepend:
+            base = os.environ.get("PATH", "/usr/bin:/bin")
+            out["PATH"] = ":".join([*prepend, base])
+        return out
 
     def _authz_network_off(self, session_id: str) -> bool:
         getter = self._access
@@ -343,6 +376,7 @@ class JobProvider:
         stdout_path = job_dir / "stdout.log"
         stderr_path = job_dir / "stderr.log"
         env = _build_env(root)
+        env.update(self._env_overrides(session_id))
         bash_bin = shutil.which("bash") or "/bin/bash"
         argv = [bash_bin, "--noprofile", "--norc", "-c", command]
         sandbox = "none"
@@ -364,6 +398,7 @@ class JobProvider:
                     extra_write_roots=[
                         *self._project_extra_write_roots(session_id),
                         *self._authz_extra_write_roots(session_id, root),
+                        *self._env_write_roots(session_id),
                     ],
                     bash=bash_bin,
                     mount_proc=not in_container(),
@@ -517,6 +552,7 @@ class Plugin(PluginBase):
             # 项目级沙箱覆盖：现取能力（api.v1 提供），拿不到就全继承全局。
             project_policy=lambda: ctx.capabilities.get("project_policy"),
             access=lambda: ctx.capabilities.get(ACCESS_CONTROL_CAPABILITY),
+            project_env=lambda: ctx.capabilities.get("project_env"),
         )
         ctx.capabilities.provide("tool_provider", self._provider, priority=50)
 
