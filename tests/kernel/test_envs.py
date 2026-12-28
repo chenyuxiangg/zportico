@@ -369,3 +369,21 @@ def test_smoke_runs_in_step_cwd(tmp_path: Path) -> None:
     ).ok
     assert len(calls) == 2
     assert Path(calls[1][1]).resolve() == worktree.resolve()
+
+
+def test_attach_adds_toolchain_bin_to_path(tmp_path: Path) -> None:
+    """rust/go/java 的 cargo/go/mvn 不在宿主 PATH 上，attach 必须把工具链 bin 加进 PATH。"""
+    repo = _repo(tmp_path)
+    (repo / "Cargo.toml").write_text("[package]\nname=\"x\"\n", encoding="utf-8")
+    (repo / ".portico").mkdir()
+    (repo / ".portico" / "env.toml").write_text('[toolchain]\nrust = "1.83.0"\n', encoding="utf-8")
+    toolchain = tmp_path / "toolchain"
+    cargo = toolchain / "rust-1.83.0" / "bin" / "cargo"
+    cargo.parent.mkdir(parents=True)
+    cargo.write_text("#!/bin/sh\n", encoding="utf-8")
+    cargo.chmod(0o755)
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    service = ProjectEnvService(_agent(tmp_path, env_toolchain_root=str(toolchain)))
+    data = service.attach(session_id="s", project_id="p", repo=repo, worktree=worktree)
+    assert str(cargo.parent) in data["path_prepend"]

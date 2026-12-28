@@ -316,6 +316,16 @@ class ProjectEnvService:
             if not ready:
                 pending.append(step.name)
 
+        path_prepend = [
+            expand(item, self._placeholders(root, worktree, repo, bins))
+            for item in plan.path_prepend
+        ]
+        # 工具链二进制目录也要进 PATH：rust/go/java 的 cargo/go/mvn 不在宿主 PATH 上，
+        # 只给构建进程加不够，会话里的 bash 同样要能直接敲到。
+        for binary in bins.values():
+            parent = str(Path(binary).parent)
+            if parent not in path_prepend:
+                path_prepend.append(parent)
         result = {
             "enabled": True,
             "mode": self.mode,
@@ -325,7 +335,7 @@ class ProjectEnvService:
             "toolchains": plan.toolchains,
             "bins": bins,
             "env": vars_map,
-            "path_prepend": [expand(item, self._placeholders(root, worktree, repo, bins)) for item in plan.path_prepend],
+            "path_prepend": path_prepend,
             "links": links,
             "steps": steps,
             "pending": pending,
