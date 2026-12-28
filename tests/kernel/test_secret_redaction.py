@@ -97,3 +97,18 @@ def test_batch_redaction_keeps_order_and_identity():
     assert [item.role for item in cleaned] == ["user", "assistant"]
     assert "github_pat_" not in cleaned[0].text()
     assert cleaned[1].text() == "好"
+
+
+def test_code_and_config_values_that_look_like_secrets_are_not_masked():
+    """读源码时不能把代码行遮坏：值里有括号/引号/空格、纯数字的都放行。"""
+    for text in (
+        'password = os.environ.get("E2E_PASSWORD", "")',
+        "token = page.goto('/')",
+        '"input_cost_per_token": 0.28',
+        "PASSWORD_FIELD = 1024",
+        "secret_masks = [str(path) for path in paths]",
+    ):
+        assert redact_secrets(text) == (text, 0), text
+    # 真口令（字母 + 数字 + 口令字符集）照遮
+    cleaned, hits = redact_secrets("PORTICO_AUTH_PASSWORD=NYM71iPRabc123xyz")
+    assert hits == 1 and cleaned == "PORTICO_AUTH_PASSWORD=***"
