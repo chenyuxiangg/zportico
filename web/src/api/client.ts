@@ -16,6 +16,8 @@ import type {
   ProjectsResponse,
   ProjectInstructions,
   PendingResponse,
+  ProjectEnvRepairResult,
+  ProjectEnvStatus,
   ProjectSandboxOverrides,
   ProjectSandboxPolicy,
   ApiErrorBody,
@@ -302,6 +304,16 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ agent }),
     }),
+  /** 项目共享环境状态（只读）。 */
+  getProjectEnv: (id: string) =>
+    request<ProjectEnvStatus>(`/projects/${encodeURIComponent(id)}/env`),
+
+  /** 重建项目共享环境：留空 step = 清单里全部步骤；force = 新代际强制重建。 */
+  repairProjectEnv: (id: string, body: { step?: string; force?: boolean } = {}) =>
+    request<{ results: ProjectEnvRepairResult[]; message?: string }>(
+      `/projects/${encodeURIComponent(id)}/env/repair`,
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
 
   syncProject: (id: string) =>
     request<ProjectSyncResponse>(`/projects/${encodeURIComponent(id)}/sync`, { method: 'POST' }),

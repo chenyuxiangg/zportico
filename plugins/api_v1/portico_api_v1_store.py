@@ -473,6 +473,27 @@ class SessionStore:
                 self._conn.execute(f"UPDATE sessions SET {', '.join(fields)} WHERE id = ?", params)
         return self.get_session(session_id)
 
+    def set_session_env(self, session_id: str, payload: dict[str, Any] | None) -> None:
+        """记录会话接到的共享环境（root/代际/变量）；None = 清除。"""
+        with self._conn:
+            self._conn.execute(
+                "UPDATE sessions SET env_json = ? WHERE id = ?",
+                (None if payload is None else json.dumps(payload, ensure_ascii=False, default=str), session_id),
+            )
+
+    def session_env(self, session_id: str) -> dict[str, Any] | None:
+        """读会话的共享环境快照；没有 / 解析失败都返回 None。"""
+        row = self._conn.execute(
+            "SELECT env_json FROM sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        if row is None or not row["env_json"]:
+            return None
+        try:
+            data = json.loads(row["env_json"])
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+
     def set_worktree(
         self,
         session_id: str,

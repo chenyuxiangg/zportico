@@ -615,6 +615,7 @@ async def _bash(
     cfg: Config,
     mask_paths: Sequence[str],
     optional_mask_paths: Sequence[str] = (),
+    env_overrides: dict[str, str] | None = None,
 ) -> ToolResult:
     root = fs.root
     command = str(arguments.get("command") or "")
@@ -628,6 +629,8 @@ async def _bash(
     )
     bash_bin = shutil.which("bash") or "/bin/bash"
     env = _build_env(root)
+    if env_overrides:
+        env.update({str(k): str(v) for k, v in env_overrides.items()})
     mode = cfg.bash_sandbox
     sandbox = "none"
     argv: list[str] = []
@@ -1482,6 +1485,7 @@ class CodeTools:
         backend: ZgraphBackend | None = None,
         project_policy: Callable[[], Any] | None = None,
         access: Callable[[], Any] | None = None,
+        project_env: Callable[[], Any] | None = None,
     ) -> None:
         self._cfg = cfg
         self._logger = logger
@@ -1490,6 +1494,8 @@ class CodeTools:
         self._project_policy = project_policy
         #: 取工作令牌鉴权服务（能力 `access_control`）；拿不到 = 旧行为。
         self._access = access
+        #: 取项目共享环境（能力 `project_env`）；拿不到 = 不注入环境变量、不解锁环境区。
+        self._project_env = project_env
         # 宿主敏感路径的遮蔽清单：必须遮蔽的路径不存在时沙箱直接不可用，
         # 不允许「不存在就跳过」——那会让遮蔽在换部署形态后静默失效。
         self._mask_paths = list(mask_paths)
@@ -1570,6 +1576,34 @@ class CodeTools:
                 self._logger.warning("解析项目可访问目录失败（%s）：%s", session_id, exc)
             return {}
 
+    def _session_env(self, session_id: str) -> dict[str, Any] | None:
+        """取会话的共享环境快照；能力缺失 / 出错都当作没有（不阻断工具）。"""
+        getter = self._project_env
+        if getter is None or not session_id:
+            return None
+        try:
+            service = getter()
+            if service is None:
+                return None
+            data = service.session_env(session_id)
+        except Exception as exc:  # noqa: BLE001 - 环境接不上不能把 bash 弄挂
+            if self._logger is not None:
+                self._logger.warning("读共享环境失败（%s）：%s", session_id, exc)
+            return None
+        return data if isinstance(data, dict) and data.get("enabled") else None
+
+    def _env_overrides(self, session_id: str) -> dict[str, str]:
+        """共享环境要求注入的变量（PATH 前置拼在这里，其余原样）。"""
+        data = self._session_env(session_id)
+        if not data:
+            return {}
+        out = {str(k): str(v) for k, v in (data.get("env") or {}).items() if str(k) != "PATH"}
+        prepend = [str(item) for item in (data.get("path_prepend") or []) if str(item).strip()]
+        if prepend:
+            base = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+            out["PATH"] = ":".join([*prepend, base])
+        return out
+
     def _workspace_fs(self, context: dict[str, Any], workspace: str) -> WorkspaceFS:
         """按会话项目算出围栏：工作区 + 项目额外授权的只读/可写根。
 
@@ -1579,6 +1613,15 @@ class CodeTools:
         policy = self._project_path_policy(session_id)
         extra_read: list[str] = list(policy.get("extra_read_roots") or ())
         extra_write: list[str] = list(policy.get("extra_write_roots") or ())
+        # 项目共享环境：部署级可写根（不在项目权限里，因此不走 allow_project_relax）。
+        env = self._session_env(session_id)
+        if env is not None and env.get("root"):
+            target = str(env["root"])
+            if str(env.get("mode") or "shared") == "read-only":
+                if target not in extra_read:
+                    extra_read.append(target)
+            elif target not in extra_write:
+                extra_write.append(target)
         guard = None
         access = self._access() if self._access is not None and session_id else None
         if access is not None:
@@ -1731,7 +1774,12 @@ class CodeTools:
                 self._require_workspace_write(ctx, workspace)
                 bash_cfg, mask_paths = self._effective_sandbox(ctx)
                 return await _bash(
-                    arguments, fs, bash_cfg, mask_paths, self._optional_mask_paths
+                    arguments,
+                    fs,
+                    bash_cfg,
+                    mask_paths,
+                    self._optional_mask_paths,
+                    self._env_overrides(str(ctx.get("session_id") or "")),
                 )
             if name == "git_commit":
                 self._require_workspace_write(ctx, workspace)
@@ -1909,6 +1957,8 @@ class Plugin(PluginBase):
             project_policy=lambda: ctx.capabilities.get("project_policy"),
             # 工作令牌鉴权：同样现取，插件停用后回退旧行为。
             access=lambda: ctx.capabilities.get(ACCESS_CONTROL_CAPABILITY),
+            # 项目共享环境：现取能力，拿不到就完全退回旧行为。
+            project_env=lambda: ctx.capabilities.get("project_env"),
         )
         ctx.capabilities.provide(TOOL_PROVIDER_CAPABILITY, self._provider, priority=20)
         # 读去重的边界：新的一轮开始、或压缩把上文换掉之后，旧内容不能再算

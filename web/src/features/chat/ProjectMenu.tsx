@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { FileText, KeyRound, MoreHorizontal, Plus, RefreshCw, ShieldCheck } from 'lucide-react'
+import { FileText, KeyRound, MoreHorizontal, Package, Plus, RefreshCw, ShieldCheck } from 'lucide-react'
 
 import type { Project } from '../../api/types'
 
@@ -7,6 +7,7 @@ interface ProjectMenuProps {
   project: Project
   onEditAgents: () => void
   onEditSandbox: () => void
+  onEditEnv: () => void
   onEditTokens: () => void
   onSync: () => void
   syncing: boolean
@@ -23,6 +24,7 @@ export function ProjectMenu({
   project,
   onEditAgents,
   onEditSandbox,
+  onEditEnv,
   onEditTokens,
   onSync,
   syncing,
@@ -65,6 +67,12 @@ export function ProjectMenu({
       label: '沙箱权限',
       icon: ShieldCheck,
       run: onEditSandbox,
+    },
+    {
+      key: 'env',
+      label: '共享环境',
+      icon: Package,
+      run: onEditEnv,
     },
     {
       key: 'tokens',

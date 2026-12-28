@@ -470,3 +470,31 @@ async def test_download_deliverable_file(client, tmp_path: Path):
     resp = await http.get(f"/api/v1/sessions/{session['id']}/download?path=report.md")
     assert resp.status_code == 200
     assert "delivered" in resp.text
+
+
+def test_runtime_context_renders_shared_environment(tmp_path: Path):
+    item = build_runtime_context(
+        tmp_path,
+        tools=["read", "bash"],
+        env={
+            "enabled": True,
+            "root": "/workspaces/.portico/envs/proj_x",
+            "toolchains": {"python": "3.13.18", "node": "22.20.0"},
+            "steps": [
+                {"name": "python:deps", "ready": True},
+                {"name": "node:deps", "ready": False},
+            ],
+        },
+    )
+    assert item is not None
+    text = item.text()
+    assert "## Shared environment" in text
+    assert "/workspaces/.portico/envs/proj_x" in text
+    assert "python 3.13.18" in text
+    assert "Pending (build once with env_step): node:deps" in text
+    assert "Do not run `pip install -e .`" in text
+
+    # 关闭时不出现这一段，避免模型以为有共享环境可复用。
+    plain = build_runtime_context(tmp_path, tools=["read"], env={"enabled": False})
+    assert plain is not None
+    assert "## Shared environment" not in plain.text()
