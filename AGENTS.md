@@ -68,9 +68,4 @@ E2E 一律走部署机上的便携 Chrome：
 
 ## 发布
 
-- 只有用户明确要求发布时才调用 `ship` 工具（需要审批）；它会：`merge --no-ff` 合入 main → push origin → 打下一个 `vX.Y.Z` tag 并推送。
-- `ship` 打的 tag 号来自现有 tag 序列，**不会**自动改 `src/portico/version.py`：发布前先
-  `python3 scripts/bump-version.py` 把版本改到与将要打的 tag 一致，否则 CI 校验不通过。
-- 打完 tag 后 CI 构建镜像；部署由部署方执行 `update-rollback.sh <版本>`，不要自动重启线上。
-- 用户明确授权时可以用 `git_push` 直接推 main，但默认仍走「特性分支 + `merge --no-ff`」，
-  推 main 前必须确认本地 `main` 已包含要发布的提交、工作区干净、发布前检查全绿。
+- 用户明确说“发布”时，意思是：回合到main + 推送main + 打tag，当有冲突时先解决冲突；
