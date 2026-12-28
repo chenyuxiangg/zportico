@@ -40,6 +40,7 @@ _NOT_A_SECRET_SUFFIX = (
     "_TTL",
     "_EXPIRES",
     "_HEADER",
+    "_COST",
 )
 
 _SAFE_VALUES = frozenset(
@@ -183,6 +184,9 @@ def _is_secret_key(key: str) -> bool:
     if upper.endswith(_NOT_A_SECRET_SUFFIX):
         return False
     segments = re.split(r"[._\-]", upper)
+    # 价格/计费类字段（`output_cost_per_token`）不是凭据。
+    if "COST" in segments or "PRICE" in segments:
+        return False
     return any(segment in _SENSITIVE_SEGMENTS for segment in segments)
 
 

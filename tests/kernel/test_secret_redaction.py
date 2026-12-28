@@ -106,6 +106,8 @@ def test_code_and_config_values_that_look_like_secrets_are_not_masked():
         "token = page.goto('/')",
         '"input_cost_per_token": 0.28',
         "PASSWORD_FIELD = 1024",
+        "output_cost_per_token: 1.32e-05",
+        "input_cost_per_token: 3.0000000000000004e-06",
         "secret_masks = [str(path) for path in paths]",
     ):
         assert redact_secrets(text) == (text, 0), text
