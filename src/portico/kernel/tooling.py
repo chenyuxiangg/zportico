@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from .redaction import redact_secrets
 from .types import ContentPart, Item
 
 #: 工具运行时的能力名：管线靠它找到「谁来判定与执行」。
@@ -412,11 +413,16 @@ def tool_result_item(outcome: ToolOutcome) -> Item:
         vendor["error"] = outcome.error.model_dump(exclude_none=True)
     if outcome.meta:
         vendor["meta"] = outcome.meta
+    # 工具输出是凭据进上下文的头号入口（线上：`cat deploy/.env`、`docker inspect`）。
+    # 在变成条目的这一刻就把值遮掉——界面、模型、压缩摘要看到的是同一份脱敏文本。
+    output, redacted = redact_secrets(outcome.output)
+    if redacted:
+        vendor["redacted"] = redacted
     return Item(
         type="function_call_output",
         call_id=outcome.call_id,
         name=outcome.name,
-        content=[ContentPart(type="text", text=outcome.output)],
+        content=[ContentPart(type="text", text=output)],
         vendor=vendor,
     )
 

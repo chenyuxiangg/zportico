@@ -308,7 +308,8 @@ async def test_bash_reports_files_written_by_heredoc(tools: CodeTools, ws: Path)
     )
     assert result.meta["created_files"] == ["made.txt"]
     assert result.meta["changed_files"] == []
-    assert "新增 1" in result.value
+    # 文件增删改只走 meta（给界面）：正文里不再有「[文件变化] 新增 1」这种记账噪声
+    assert "文件变化" not in result.value
 
 
 # ---------- 运行时契约 ----------

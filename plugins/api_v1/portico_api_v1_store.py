@@ -27,6 +27,8 @@ from portico_api_v1_log import (
 )
 
 from portico.kernel.errors import InvalidRequest
+from portico.kernel.redaction import redact_item_secrets
+from portico.kernel.types import Item
 
 ROLES = ("system", "user", "assistant", "tool")
 
@@ -232,15 +234,34 @@ def _first_text(content: list[Any]) -> str:
     return ""
 
 
+#: 允许从 `meta_json` 还原到条目上的字段。其余 meta 键（`synthesized` / `reason` /
+#: `error` / `markup_redacted` …）只是给人看的，不能覆盖 `type` / `role` / `content`。
+_ITEM_META_FIELDS = ("call_id", "name", "arguments", "vendor")
+
+
 def _item_dict(row: sqlite3.Row) -> dict[str, Any]:
-    """一行 → 规范条目的字典（`Item(**d)` 能直接吃）。"""
+    """一行 → 规范条目的字典（`Item(**d)` 能直接吃）。
+
+    历史实现是 `{type, role, content, **meta}`：任何写入方只要在 meta 里放一个
+    `content` / `role`，就会静默改写回放给模型的历史。这里改成白名单展开。
+    """
     meta = json.loads(row["meta_json"] or "{}") if "meta_json" in row.keys() else {}
-    return {
+    entry: dict[str, Any] = {
         "type": row["item_type"] if "item_type" in row.keys() else "message",
         "role": row["role"],
         "content": json.loads(row["content_json"] or "[]"),
-        **meta,
     }
+    if isinstance(meta, dict):
+        for field in _ITEM_META_FIELDS:
+            if field in meta:
+                entry[field] = meta[field]
+    return entry
+
+
+def _is_ephemeral_model_item(item: Item) -> bool:
+    """只该给人看、不该回灌模型的条目（单轮预算账单）。"""
+    kind = (item.vendor or {}).get("portico.kind")
+    return kind == "budget_report"
 
 
 def _is_empty_assistant_message(row: sqlite3.Row) -> bool:
@@ -1547,9 +1568,17 @@ class SessionStore:
             params.append(after_seq)
         sql += " ORDER BY seq ASC, id ASC"
         rows = self._conn.execute(sql, params).fetchall()
-        return [
-            _item_dict(row) for row in rows if not _is_empty_assistant_message(row)
-        ]
+        history: list[dict[str, Any]] = []
+        for row in rows:
+            if _is_empty_assistant_message(row):
+                continue
+            item = Item(**_item_dict(row))
+            # 账单这类「只给人看」的条目：留在界面与库里，但不回灌模型。
+            if _is_ephemeral_model_item(item):
+                continue
+            # 读侧兜底脱敏：历史里已有的凭据（代码修复之前落库的）也不再发给厂商。
+            history.append(redact_item_secrets(item).model_dump(mode="json"))
+        return history
 
     def turn_items(self, session_id: str, turn_id: str) -> list[dict[str, Any]]:
         """某一轮落库的消息条目（按 seq 升序；对账用）。"""

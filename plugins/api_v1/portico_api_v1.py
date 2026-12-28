@@ -3408,6 +3408,10 @@ class Plugin(PluginBase):
                     )
                     if index == suspicious_tail:
                         item_meta = {**item_meta, **suspicious_meta}
+                    # 条目的 vendor 标记要落库：预算账单靠 `portico.kind` 在回放时
+                    # 被过滤（只给人看），丢了标记就会被当成助手说过的话再发回模型。
+                    if raw.get("vendor"):
+                        item_meta = {**item_meta, "vendor": raw["vendor"]}
                     self.store.add_item(
                         session_id=pending["session_id"],
                         item_type="message",

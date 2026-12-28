@@ -305,6 +305,10 @@ def item_to_message(item: Item) -> dict[str, Any]:
         content = "".join(texts)
     message: dict[str, Any] = {"role": role, "content": content}
     for key, value in (item.vendor or {}).items():
+        # `portico.*` 是网关自己的记账标记（压缩 checkpoint、预算账单…），
+        # 只用于内部判断，不该出现在发给厂商的 message 里。
+        if key.startswith("portico."):
+            continue
         message.setdefault(key, value)
     return message
 

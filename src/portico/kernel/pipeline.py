@@ -1758,7 +1758,9 @@ class ChatPipeline:
                 request_id=req.id,
                 call_id=outcome.call_id,
                 name=outcome.name,
-                output=outcome.output,
+                # 用条目里那份（已脱敏）的正文：事件流也是会被人看见、还会被
+                # 崩溃恢复当成工具结果回灌历史的，不能留明文凭据。
+                output=item.text(),
                 status=outcome.status,
                 meta=outcome.meta or None,
                 error=outcome.error.model_dump(exclude_none=True) if outcome.error else None,
@@ -1819,6 +1821,9 @@ class ChatPipeline:
                         Item(
                             type="message",
                             role="assistant",
+                            # 账单只给人看：打上标记，回放历史时被过滤掉，不能当成
+                            # 「助手说过的话」再发回模型（里面是 token/费用/文件清单）。
+                            vendor={"portico.kind": "budget_report"},
                             content=[ContentPart(type="text", text=report)],
                         )
                     )

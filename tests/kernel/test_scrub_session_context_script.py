@@ -1,0 +1,74 @@
+"""存量清洗脚本：标记与凭据都洗，未命中行一个字不动，并且先备份。"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sqlite3
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+MARKUP = "这两处都需要修正：</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ calls>"
+SECRET = "PORTICO_GIT_TOKEN=github_pat_11AFU53TA0q0tFxVr315RR_Rw6TxS0jmgtHPHgOkN"
+
+
+def _load_script():
+    path = ROOT / "scripts" / "scrub_session_context.py"
+    spec = importlib.util.spec_from_file_location("scrub_session_context_script", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _row(text: str) -> str:
+    return json.dumps([{"type": "text", "text": text}], ensure_ascii=False)
+
+
+def _make_db(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "CREATE TABLE messages (id TEXT, session_id TEXT, content_json TEXT, meta_json TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO messages VALUES (?,?,?,?)",
+            [
+                ("m1", "s1", _row(MARKUP), "{}"),
+                ("m2", "s1", _row(f"$ cat .env\n{SECRET}\n"), "{}"),
+                ("m3", "s1", _row("正常回答"), "{}"),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_scrubs_markup_and_secrets_and_backs_up(tmp_path: Path):
+    module = _load_script()
+    db = tmp_path / "api_v1.db"
+    _make_db(db)
+
+    # dry-run 不改文件
+    assert module.main(["--db", str(db)]) == 0
+    rows = sqlite3.connect(db).execute("SELECT content_json FROM messages ORDER BY id").fetchall()
+    assert "DSML" in rows[0][0] and "github_pat_" in rows[1][0]
+
+    assert module.main(["--db", str(db), "--apply"]) == 0
+
+    conn = sqlite3.connect(db)
+    try:
+        rows = conn.execute("SELECT content_json, meta_json FROM messages ORDER BY id").fetchall()
+    finally:
+        conn.close()
+
+    assert "DSML" not in rows[0][0] and "已丢弃" in rows[0][0]
+    assert json.loads(rows[0][1])["markup_redacted"] is True
+    assert "github_pat_" not in rows[1][0] and "PORTICO_GIT_TOKEN=***" in rows[1][0]
+    assert json.loads(rows[1][1])["secrets_redacted"] is True
+    # 没命中的消息一个字都不动
+    assert rows[2][0] == _row("正常回答")
+    assert json.loads(rows[2][1]) == {}
+    # 备份留着
+    assert list(tmp_path.glob("api_v1.db.bak-*"))
