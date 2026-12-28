@@ -316,15 +316,19 @@ rust/go/java/ruby/php/dotnet/deno 适配器；项目页「环境」卡片（版�
 
 配套的 HTML 方案见 `docs/shared-env.html`。
 
-## 14. 上线状态（2026-12-28，v0.1.141）
+## 14. 上线状态（2026-12-28，v0.1.142）
 
 已部署并开启：
 
-- 线上配置：`env_mode: shared`、`env_build_on_attach: true`、`env_keep_generations: 3`、`env_max_gb: 20`，`env_pip_index` / `env_npm_registry` 指向国内镜像；health 返回 0.1.141，22 个插件 active、0 failed。
-- 宿主工具链：python 3.13.18、node 22.20.0、rust 1.83.0、go 1.23.5、jdk 21.0.13.1、maven 3.9.16（均在 `/opt/zportico/toolchain/`）。
-- zportico 项目共享环境已预构建：`/workspaces/.portico/envs/proj_949ca41f9b884650`，`python:deps` / `node:deps` 均 ready（约 860 MB），新会话 attach 直接复用。
-- 代码已合入 main、打 tag `v0.1.141`；宿主按 `scripts/update-rollback-host.sh` 发布，配置备份在 `/opt/zportico/config/portico.yaml.bak.20261228-*`。
+- 线上配置：`env_mode: shared`、`env_build_on_attach: true`、`env_keep_generations: 3`、`env_max_gb: 20`，`env_pip_index` / `env_npm_registry` 指向国内镜像；health 返回 0.1.142，22 个插件 active、0 failed。
+- 宿主工具链：python 3.13.18、node 22.20.0、rust 1.83.0 / 1.101.0（riscv_sim 的 Cargo.lock 已要求 edition2024，用 1.101）、go 1.23.5、jdk 21.0.13.1、maven 3.9.16、cmake 4.0.3（包装 osz 自带 cmake）。
+- 三个项目的共享环境均已构建并通过冒烟：
+  - zportico：`proj_949ca41f9b884650`，python/node ready，约 860 MB；
+  - zos：`proj_1f591453dd5f4929`，`cmake:configure` ready（交叉工具链经 `OSZ_CROSS_*` 指向 `/workspaces/toolchain/osz`，QEMU 走 `QEMU_PATH`）；
+  - riscv_sim：`proj_820c367c36ed4fda`，`rust:fetch` ready（CARGO_HOME 共享，约 117 MB）。
+- 仓库清单：zportico、zos、riscv-sim 的 `.portico/env.toml` 均已提交并推送；zos 的清单用 cmake 4.0.3 + osz 交叉工具链，riscv-sim 用 rust 1.101.0。
+- 代码已合入 main、tag `v0.1.142`；宿主按 `scripts/update-rollback-host.sh` 发布，配置备份在 `/opt/zportico/config/portico.yaml.bak.20261228-*`。
 
-验证：新增 28 条用例；全量 `pytest` 1731 passed / 1 skipped / 1 failed（既有 macOS zgraph-tool-exec 环境问题）；前端 `tsc` / `vitest`（451）/`build` 全绿，CI E2E 76 passed。
+验证：新增 29 条用例；全量 `pytest` 1732 passed / 1 skipped / 1 failed（既有 macOS zgraph-tool-exec 环境问题）；CI 全量 pytest 与 E2E 76 passed。
 
-下一步（未做）：给 zos / riscv_sim 仓库补 `.portico/env.toml`（cmake / 交叉工具链版本）；Gradle 项目暂不支持；首次 attach 的预构建仍是串行单步，构建日志可从 `envs/<project>/logs/` 查。
+下一步（未做）：Gradle 项目暂不支持；首次构建仍是串行单步，日志在 `envs/<project>/logs/`；宿主没有 cmake 的 pkg-config 等辅助工具，CMake 项目需要时再补。
