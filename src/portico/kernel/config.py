@@ -296,6 +296,14 @@ class AgentConfig(BaseModel):
         default_factory=lambda: list(DEFAULT_DELIVERABLE_EXTENSIONS)
     )
 
+    @field_validator("env_mode", mode="before")
+    @classmethod
+    def _normalize_env_mode(cls, value: Any) -> Any:
+        """YAML 里 `off`/`on` 会被解析成布尔值；别让部署写 `env_mode: off` 直接把服务写挂。"""
+        if isinstance(value, bool):
+            return "shared" if value else "off"
+        return value
+
     @field_validator("deliverable_extensions", mode="after")
     @classmethod
     def _normalize_deliverable_extensions(cls, value: list[str]) -> list[str]:

@@ -317,3 +317,11 @@ def test_quota_blocks_build_unless_forced(tmp_path: Path) -> None:
     assert status["disk_bytes"] > 0
     assert status["quota_bytes"] > 0
     assert status["keep_generations"] == 3
+
+
+def test_env_mode_tolerates_yaml_booleans() -> None:
+    """YAML 把 `off`/`on` 解析成布尔值；配置校验要兜住，不能因此起不来。"""
+    from portico.kernel.config import AgentConfig
+
+    assert AgentConfig(env_mode=False).env_mode == "off"
+    assert AgentConfig(env_mode=True).env_mode == "shared"

@@ -27,7 +27,7 @@ from portico.kernel.sandbox_exec import build_bwrap_argv, find_bwrap
 from portico.kernel.tooling import ToolResult, ToolSpec
 from portico.sdk.plugin import PluginBase
 
-PLUGIN_ID = "env"
+PLUGIN_ID = "tools.env"
 LOGGER = logging.getLogger("portico.plugin.env")
 
 MAX_OUTPUT = 12000
