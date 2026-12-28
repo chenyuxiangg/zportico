@@ -12,7 +12,7 @@ git_tag` 之后的最后一步。设计目标是项目无关：riscv-sim 只是�
                     /opt/zportico/scripts/portico-deploy（root 所有）
                                      │ 读 /etc/portico-deploy.json 白名单
                                      ▼
-                 docker pull + 重建容器 / 切 releases 软链 + restart
+       docker pull + 重建容器 /（缺版本目录时从 CI 产物构建）+ 切 releases 软链 + restart
                                      │
                                      ▼
                           健康检查失败 → 自动回滚
@@ -124,7 +124,15 @@ deploy_rollback` 默认不在旧令牌里，表现为「模型说没有部署工
 带完整 `grants` 和 `expected_version`），或直接给该项目的令牌补上。授权是显式的：
 不要为了省事把 `deploy_*` 塞进全局 `enforced_allowlist`。
 
-## release_dir（zportico 自己）示例
+## release_dir（zportico 自己）
+
+CI 在推 tag 后把发布包落在部署机（runner 就是这台机器）：
+
+```
+/opt/zportico/artifacts/<版本>/portico-release-<版本>.tar.gz   # CI 产出，root 所有
+/opt/zportico/releases/<版本>/{VERSION,venv,plugins,dist}      # 部署脚本按需构建
+/opt/zportico/current -> releases/<版本>                        # 原子切换
+```
 
 ```json
 "zportico": {
@@ -133,16 +141,47 @@ deploy_rollback` 默认不在旧令牌里，表现为「模型说没有部署工
   "releases": "/opt/zportico/releases",
   "current": "/opt/zportico/current",
   "service": "zportico",
+  "artifacts": "/opt/zportico/artifacts",
+  "python": "/opt/zportico/toolchain/python-3.13.18/bin/python3",
+  "pip_index": "https://pypi.tuna.tsinghua.edu.cn/simple",
   "health": "http://127.0.0.1:8787/api/v1/health",
-  "expect_version": true,
+  "health_timeout_s": 240,
   "detach": true,
+  "delay_s": 8,
+  "self_deploy": true,
   "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
 }
 ```
 
-`detach: true` 时工具只负责 `systemd-run` 排一个 2 秒后的 oneshot；真正的切软链 +
-restart 在 portico 重启后由 transient unit 完成（`_switch` 子命令），所以调用方不会
-被自己重启掐断。部署完用 `deploy_status` 看 `state.status`（`deployed` / `failed`）。
+`artifacts` / `python` / `pip_index` 都有与部署机一致的默认值，一般只写
+`project_id / kind / releases / current / service / health / detach` 即可。
+
+> `health_timeout_s` 建议给到 240：`systemctl restart` 是优雅停服，浏览器还开着
+> 会话 SSE 时旧进程会等到 systemd 的 `TimeoutStopSec`（默认 90s）才被收掉，加上
+> 新进程启动，实测一次自部署约 100s。用默认 120s 会在边缘上误判失败。
+
+部署 `v0.1.138` 时脚本做三件事：
+
+1. **准备版本目录**（`releases/<版本>` 不存在或不完整时）：解包 CI 产物到
+   `releases/.staging-<版本>` → 核对 `VERSION` → 改名为最终目录 → 在最终路径创建
+   venv 并装 wheel。venv 必须在最终路径创建，否则 pip 的 shebang 会指向不存在的
+   staging 路径（`update-rollback-host.sh` 踩过）。产物还没出来会直接报错并提示等
+   CI；构建失败会清掉半成品，不会留下「看起来已就绪」的目录。
+2. **排异步切换**：`systemd-run --on-active delay_s` 跑 `_switch`（切软链 →
+   `systemctl restart zportico` → 健康检查，版本必须等于 tag）。调用方不会被自己
+   的重启掐断。
+3. **失败落状态**：健康检查不过就切回旧版本，并把 `status=rolled_back` / `failed`
+   与错误写进状态文件；`deploy_status` 能看到（异步失败不会只留在 journal 里）。
+
+`self_deploy: true` 时工具输出会提示「本次会重启 zportico 自身，当前回合可能中断」；
+`delay_s` 默认 8 秒，给调用方留出把工具结果写回会话的时间。部署完用 `deploy_status`
+看 `state.status`（`scheduled` / `deployed` / `rolled_back` / `failed`）。
+
+手动预建版本目录（只解包 + 建 venv，不切版本，用来提前验证产物）：
+
+```bash
+sudo /opt/zportico/scripts/portico-deploy prepare zportico v0.1.138
+```
 
 ## 已知边界
 
@@ -150,3 +189,10 @@ restart 在 portico 重启后由 transient unit 完成（`_switch` 子命令）�
   不是硬边界；硬边界是 root 白名单脚本 + 工作令牌授权。
 - 部署超时不会自动重试：先用 `deploy_status` 确认线上状态，避免重复重建容器。
 - `deploy_docker` 的「已是当前版本」会跳过重建（只做健康检查），要强制重建就换一个 tag。
+- 自部署会重启 zportico：`deploy_release` 返回后 `delay_s` 秒服务重启，当前 agent
+  回合可能被截断；有浏览器 SSE 连接时优雅停服会等到 `TimeoutStopSec`（默认 90s），
+  实测整轮约 100s，所以 `health_timeout_s` 要留足。重启后用 `deploy_status` 确认
+  `status`，不要盲目重试。
+- `release_dir` 首次部署在部署机上建 venv 并 `pip install`（走 `pip_index`，约 1–2
+  分钟），版本目录约 400 MB；旧版本目录不会自动清理，与 `update-rollback-host.sh`
+  的行为保持一致（保留最近几版方便回滚）。

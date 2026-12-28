@@ -146,6 +146,9 @@ class DeployTools:
                 description=(
                     "把本会话项目的一个已发布 tag 部署到线上（宿主编排：拉镜像/切版本 → 健康检查 → "
                     "失败自动回滚）。只能部署本项目、只能部署已经打过的 tag；执行前需要人工审批。"
+                    "宿主原生的 release_dir target 会先用部署机上的 CI 产物建出版本目录（解包 + venv，"
+                    "约 1–2 分钟），再切软链；部署 zportico 自己会重启服务，当前回合可能中断，"
+                    "重启后用 deploy_status 确认结果。"
                     "若用户只是要发布（合 main / 打 tag），那一步用 git_* 工具，不要用这个。"
                 ),
                 parameters={
@@ -314,10 +317,22 @@ class DeployTools:
                 f"kind={payload.get('kind')}\n{json.dumps(payload.get('plan'), ensure_ascii=False, indent=2)}"
             )
         if action == "deploy":
-            lines = [
-                f"已部署 {target_name} {payload.get('tag') or tag}"
-                f"（kind={payload.get('kind')}, 耗时 {payload.get('duration_s', '?')}s）",
-            ]
+            if payload.get("scheduled"):
+                head = (
+                    f"已排入部署 {target_name} {payload.get('tag') or tag}"
+                    f"（kind={payload.get('kind')}）"
+                )
+            else:
+                head = (
+                    f"已部署 {target_name} {payload.get('tag') or tag}"
+                    f"（kind={payload.get('kind')}, 耗时 {payload.get('duration_s', '?')}s）"
+                )
+            lines = [head]
+            prepare = payload.get("prepare") or {}
+            if prepare.get("prepared"):
+                lines.append(
+                    f"版本目录：{prepare.get('release')}（解包 + venv，{prepare.get('duration_s', '?')}s）"
+                )
             if payload.get("image"):
                 lines.append(f"镜像：{payload['image']}")
             if payload.get("container"):
@@ -330,20 +345,22 @@ class DeployTools:
                 lines.append(f"回滚点：{payload['previous']}")
             if payload.get("rollback_hint"):
                 lines.append(f"回滚命令：{payload['rollback_hint']}")
-            if payload.get("scheduled"):
-                lines.append("（已交由宿主的 transient unit 异步执行；稍后用 deploy_status 确认结果）")
             return "\n".join(lines)
         if action == "status":
             state = payload.get("state") or {}
             if not state:
                 return f"{target_name} 还没有部署记录。"
-            return (
+            text = (
                 f"{target_name} 当前部署：tag={state.get('tag')} "
-                f"kind={state.get('kind')} 时间={state.get('deployed_at')}\n"
+                f"kind={state.get('kind')} 状态={state.get('status') or '?'} "
+                f"时间={state.get('deployed_at')}\n"
                 f"容器/服务状态：{payload.get('container_status') or '?'}\n"
                 f"健康检查：{payload.get('health') or '?'}\n"
                 f"回滚点：{state.get('previous') or '无'}"
             )
+            if state.get("error"):
+                text += f"\n错误：{state['error']}"
+            return text
         if action == "rollback":
             return (
                 f"已回滚 {target_name} 到 {payload.get('tag')}"

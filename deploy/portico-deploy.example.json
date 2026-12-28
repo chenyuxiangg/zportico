@@ -12,6 +12,22 @@
       "health": "http://127.0.0.1:8876/healthz",
       "health_timeout_s": 120,
       "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "zportico": {
+      "project_id": "proj_949ca41f9b884650",
+      "kind": "release_dir",
+      "releases": "/opt/zportico/releases",
+      "current": "/opt/zportico/current",
+      "service": "zportico",
+      "artifacts": "/opt/zportico/artifacts",
+      "python": "/opt/zportico/toolchain/python-3.13.18/bin/python3",
+      "pip_index": "https://pypi.tuna.tsinghua.edu.cn/simple",
+      "health": "http://127.0.0.1:8787/api/v1/health",
+      "health_timeout_s": 240,
+      "detach": true,
+      "delay_s": 8,
+      "self_deploy": true,
+      "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
     }
   }
 }
