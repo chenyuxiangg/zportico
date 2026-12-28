@@ -104,21 +104,30 @@ agent:
 ## 每周自动归档
 
 会话列表按**最后对话时间**（`updated_at`）倒序；每周日 23:00（北京时间
-`Asia/Shanghai`）系统把还没归档的会话按「最后对话所在的 ISO 周」放进周目录：
+`Asia/Shanghai`）系统把还没归档的会话按「最后对话所在的 ISO 周」归档成
+**周（第一层）→ 项目（第二层）→ 会话（第三层）**：
 
 ```bash
-GET /api/v1/session-folders          # 只读：系统建的目录，没有新建/改名/删除接口
+GET /api/v1/session-folders          # 只读：两层目录一次给全，前端自己拼树
+GET /api/v1/session-folders?level=week        # 只要周目录（第一层）
+GET /api/v1/session-folders?parent_id=fold_x  # 只要这一周下的项目目录（第二层）
 GET /api/v1/sessions?archived=true   # 归档会话（活跃列表 GET /sessions 默认不含它们）
 GET /api/v1/sessions?folder_id=fold_xxx
 ```
 
-- 目录**只能由系统创建**：用户既没有 API 也没有界面入口；同一「项目 + 周」只有一个
-  目录，归档重跑、停机补跑都幂等（`UNIQUE(scope, key)`）。
-- 目录挂在项目下（`scope` = 项目 id）；不属于任何项目的普通对话进 `scope = ''`
-  的系统级周目录。
+- 目录**只能由系统创建**：用户既没有 API 也没有界面入口。两层各自幂等：同一周只有
+  一个周目录（`key` = `2026-W10`），同一周里同一项目只有一个子目录
+  （`(parent_id, scope)` 唯一，均为部分唯一索引），归档重跑、停机补跑都不会造出重复目录。
+- 第一层是周目录（`parent_id` 为空，名字如「2026 年第 10 周」，`session_count` 只数
+  直接挂在上面的会话，通常是 0）；第二层是项目目录（`parent_id` = 周目录 id，
+  `scope` = 项目 id，名字是项目名；无项目的普通对话进 `scope = ''` 的「普通对话」）。
+- 会话只挂在**第二层**：`sessions.folder_id` 指向项目目录，所以点开某周能看到这一周
+  有哪几个项目、每个项目几条对话。
 - 归档**不是删除**：只写 `folder_id` + `archived_at`，会话内容、worktree、项目归属都不变。
-- 用户重新对话（新的用户消息落库后）会话自动移出归档，回到活跃列表；搬空了周目录
-  会被顺手清掉，不留空壳。正在生成的会话本轮跳过，下一次归档再处理。
+- 用户重新对话（新的用户消息落库后）会话自动移出归档，回到活跃列表；搬空的项目目录
+  与因此变空的周目录会被自底向上清掉，不留空壳。正在生成的会话本轮跳过，下一次归档再处理。
+- 017 → 018 的迁移会把旧的一层「周 × 项目」目录原地拆成「周父目录 + 项目子目录」，
+  子目录沿用原来的 id，已归档会话的 `folder_id` 不变（不需要改数据就能直接打开）。
 - 停机错过的那一次在启动时补跑（marker 存在 `auto_resume_meta` 的
   `session_archive.last_run`；首次启动无 marker 不补跑）。
 - 可配（插件配置）：`archive_enabled`（默认 true）、`archive_weekday`（默认 6 = 周日）、

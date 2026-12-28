@@ -7,7 +7,7 @@ import { formatTime } from '../../lib/format'
 import { APP_VERSION } from '../../lib/version'
 import { ProjectMenu } from './ProjectMenu'
 import { SessionMenu } from './SessionMenu'
-import { archiveSummary, type ArchiveGroup } from './archiveGroups'
+import { archiveSummary, type ArchiveWeekGroup } from './archiveGroups'
 import { hasWorktree } from './worktreeState'
 
 interface SessionSidebarProps {
@@ -41,10 +41,10 @@ interface SessionSidebarProps {
   loadingMore?: boolean
   onLoadMore?: () => void
   /**
-   * 归档（系统按周建的目录）：归档会话不在 `sessions` 里，
-   * 由 ChatPage 单独拉取后按目录分好组传进来。
+   * 归档：**周（第一层）→ 项目（第二层）→ 会话（第三层）**，都是系统按周建的目录。
+   * 归档会话不在 `sessions` 里，由 ChatPage 单独拉取后按目录分好组传进来。
    */
-  archiveGroups?: ArchiveGroup[]
+  archiveGroups?: ArchiveWeekGroup[]
   archiveLoading?: boolean
 }
 
@@ -220,6 +220,11 @@ export function SessionSidebar({
     setCollapsed((current) => ({ ...current, [projectId]: !current[projectId] }))
   // 归档默认收起：活跃会话是主视图，归档只是「翻旧账」的入口。
   const [archiveOpen, setArchiveOpen] = useState(false)
+  // 归档里的周/项目默认展开：多数时候是来找某一条旧对话，不该多点两下才看得见会话。
+  // 折叠状态按目录 id 记（周目录与项目目录的 id 不会撞）。
+  const [archiveCollapsed, setArchiveCollapsed] = useState<Record<string, boolean>>({})
+  const toggleArchiveFolder = (folderId: string) =>
+    setArchiveCollapsed((current) => ({ ...current, [folderId]: !current[folderId] }))
 
   const empty =
     !loading &&
@@ -405,39 +410,85 @@ export function SessionSidebar({
                 归档
               </span>
               <span className="tnum shrink-0 text-11 text-ink-3">
-                {archiveLoading ? '…' : archiveGroups.length}
+                {archiveLoading
+                  ? '…'
+                  : archiveGroups.reduce((total, group) => total + group.sessionCount, 0)}
               </span>
             </button>
             {archiveOpen ? (
               <div className="mt-0.5 space-y-0.5">
-                {archiveGroups.map(({ folder, sessions: items }) => {
-                  // 目录挂在项目下：给归档区标出归属，免得「2026 年第 10 周」重复出现时分不清。
-                  const scopeName =
-                    folder.scope && projects.find((item) => item.id === folder.scope)?.name
+                {archiveGroups.map(({ folder: week, projects: weekProjects, sessionCount }) => {
+                  const weekOpen = !archiveCollapsed[week.id]
                   return (
-                    <div key={folder.id}>
-                      <p
-                        className="flex items-center gap-1.5 px-2 py-1 text-11 text-ink-3"
+                    <div key={week.id}>
+                      {/* 第一层：周 */}
+                      <button
+                        type="button"
+                        onClick={() => toggleArchiveFolder(week.id)}
+                        aria-expanded={weekOpen}
                         title="每周日 23:00（北京时间）自动归档；重新对话后回到活跃列表"
+                        className="flex h-7 w-full items-center gap-1 rounded-[7px] px-2 text-left hover:bg-surface"
                       >
-                        <span className="truncate">
-                          {scopeName ? `${scopeName} · ${folder.label}` : folder.label}
+                        <ChevronIcon
+                          className={`h-3 w-3 shrink-0 text-ink-3 transition-transform duration-150 ${
+                            weekOpen ? 'rotate-90' : ''
+                          }`}
+                        />
+                        <span className="min-w-0 flex-1 truncate text-12 font-medium text-ink-2">
+                          {week.label}
                         </span>
-                        <span className="tnum shrink-0">{items.length}</span>
-                      </p>
-                      <ul className="space-y-0.5 border-l border-line pl-1.5">
-                        {items.map((session) => (
-                          <SessionRow
-                            key={session.id}
-                            session={session}
-                            indented
-                            active={session.id === activeId}
-                            onSelect={onSelect}
-                            onDelete={onDelete}
-                            onRename={onRename}
-                          />
-                        ))}
-                      </ul>
+                        <span className="tnum shrink-0 text-11 text-ink-3">{sessionCount}</span>
+                      </button>
+                      {weekOpen ? (
+                        <div className="space-y-0.5 border-l border-line pl-1.5">
+                          {weekProjects.map(({ folder: projectFolder, sessions: items }) => {
+                            const projectOpen = !archiveCollapsed[projectFolder.id]
+                            return (
+                              <div key={projectFolder.id}>
+                                {/* 第二层：项目（普通对话也算一个桶） */}
+                                <button
+                                  type="button"
+                                  onClick={() => toggleArchiveFolder(projectFolder.id)}
+                                  aria-expanded={projectOpen}
+                                  className="flex h-7 w-full items-center gap-1 rounded-[7px] px-1.5 text-left hover:bg-surface"
+                                >
+                                  <ChevronIcon
+                                    className={`h-2.5 w-2.5 shrink-0 text-ink-3 transition-transform duration-150 ${
+                                      projectOpen ? 'rotate-90' : ''
+                                    }`}
+                                  />
+                                  <span
+                                    className={`min-w-0 flex-1 truncate text-12 ${
+                                      projectFolder.scope ? 'text-ink-2' : 'text-ink-3'
+                                    }`}
+                                  >
+                                    {projectFolder.label}
+                                  </span>
+                                  <span className="tnum shrink-0 text-11 text-ink-3">
+                                    {items.length}
+                                  </span>
+                                </button>
+                                {projectOpen ? (
+                                  // 第三层：会话
+                                  <ul className="space-y-0.5 border-l border-line pl-1.5">
+                                    {items.map((session) => (
+                                      <SessionRow
+                                        key={session.id}
+                                        session={session}
+                                        indented
+                                        active={session.id === activeId}
+                                        onSelect={onSelect}
+                                        onDelete={onDelete}
+                                        onRename={onRename}
+                                      />
+                                    ))}
+                                  </ul>
+                                ) : null}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      ) : null}
                     </div>
                   )
                 })}
