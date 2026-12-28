@@ -558,6 +558,15 @@ class ProjectEnvService:
                 removed.append(f"{eco_dir.name}/{item.name}")
         return removed
 
+    def _inject_package_mirrors(self, env: dict[str, str]) -> None:
+        """部署方配置的包索引（空 = 不干预）。pip/npm 都从环境变量读，不用改项目文件。"""
+        index = str(getattr(self._agent, "env_pip_index", "") or "").strip()
+        if index:
+            env.setdefault("PIP_INDEX_URL", index)
+        registry = str(getattr(self._agent, "env_npm_registry", "") or "").strip()
+        if registry:
+            env.setdefault("npm_config_registry", registry)
+
     def _inject_toolchain_env(self, env: dict[str, str], bins: dict[str, str]) -> None:
         """JDK 的 JAVA_HOME 由解析到的 java 反推，清单不用写死宿主路径。"""
         jdk = bins.get("jdk") or bins.get("java")
@@ -591,6 +600,7 @@ class ProjectEnvService:
         placeholders = self._placeholders(root, worktree, repo, bins)
         values = {key: expand(value, placeholders) for key, value in plan.env.items()}
         self._inject_toolchain_env(values, bins)
+        self._inject_package_mirrors(values)
         values.setdefault("PORTICO_ENV", str(root))
         values.setdefault("PIP_CACHE_DIR", str(root / "cache" / "pip"))
         values.setdefault("npm_config_cache", str(root / "cache" / "npm"))
@@ -607,6 +617,7 @@ class ProjectEnvService:
     ) -> dict[str, str]:
         env = {key: expand(value, placeholders) for key, value in plan.env.items()}
         self._inject_toolchain_env(env, bins)
+        self._inject_package_mirrors(env)
         env["PORTICO_ENV"] = str(root)
         env["PIP_CACHE_DIR"] = env.get("PIP_CACHE_DIR") or str(root / "cache" / "pip")
         env["npm_config_cache"] = env.get("npm_config_cache") or str(root / "cache" / "npm")

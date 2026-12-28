@@ -276,6 +276,10 @@ class AgentConfig(BaseModel):
     #: 显式指定解释器/运行时（开发机没有 toolchain 目录时用）；空 = 按版本解析或 PATH。
     env_python_bin: str = ""
     env_node_bin: str = ""
+    #: 构建/安装使用的包索引（留空 = pip / npm 自己的默认源）。国内部署建议指向镜像，
+    #: 否则首次装依赖可能跑到几十分钟。
+    env_pip_index: str = ""
+    env_npm_registry: str = ""
     #: 每个生态保留最近几代环境（GC 时保留 current + 最近 N 代）。
     env_keep_generations: int = 3
     #: 每个项目环境区的软上限（GB）；超了拒新构建（force 可越过），只告警不硬杀进程。

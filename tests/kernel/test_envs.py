@@ -325,3 +325,26 @@ def test_env_mode_tolerates_yaml_booleans() -> None:
 
     assert AgentConfig(env_mode=False).env_mode == "off"
     assert AgentConfig(env_mode=True).env_mode == "shared"
+
+
+def test_package_mirrors_are_injected(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    (repo / ".portico").mkdir()
+    (repo / ".portico" / "env.toml").write_text(MANIFEST, encoding="utf-8")
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    calls: list = []
+    service = ProjectEnvService(
+        _agent(
+            tmp_path,
+            env_pip_index="https://mirror.example/simple",
+            env_npm_registry="https://npm.example",
+        )
+    )
+    assert service.build(
+        project_id="proj", repo=repo, worktree=worktree, step_name="setup",
+        runner=_fake_runner(calls=calls),
+    ).ok
+    env = calls[0][2]
+    assert env["PIP_INDEX_URL"] == "https://mirror.example/simple"
+    assert env["npm_config_registry"] == "https://npm.example"
