@@ -1,0 +1,1814 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ZPortico 权限管理架构 &amp; 「修改 agent 说明」只读复盘</title>
+<style>
+  :root {
+    --bg: #f5f6f7;
+    --surface: #ffffff;
+    --surface-2: #fafbfc;
+    --line: rgb(0 0 0 / 0.07);
+    --line-strong: #dfe2e6;
+    --ink: #1a1b1e;
+    --ink-2: #5b6168;
+    --ink-3: #71767f;
+    --accent: #4176e6;
+    --accent-soft: #eef4ff;
+    --ok: #1a7f4b;
+    --ok-soft: #e9f6ee;
+    --warn: #9a5b00;
+    --warn-soft: #fdf3dd;
+    --bad: #b62f2f;
+    --bad-soft: #fdecec;
+    --violet: #6d4db3;
+    --violet-soft: #f1ecfb;
+    --teal: #0f766e;
+    --teal-soft: #e6f5f3;
+    --radius-card: 12px;
+    --radius-control: 8px;
+    --shadow: 0 1px 2px rgb(16 24 40 / 0.04), 0 2px 10px rgb(16 24 40 / 0.03);
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; scroll-padding-top: 24px; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 400 15px/1.68 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .page { max-width: 1080px; margin: 0 auto; padding: 34px 24px 88px; }
+
+  .hero { padding: 6px 0 20px; border-bottom: 1px solid var(--line); }
+  .eyebrow {
+    font: 600 11px/1 var(--mono);
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+  h1 {
+    font-size: clamp(26px, 3.2vw, 35px);
+    line-height: 1.22;
+    letter-spacing: -0.015em;
+    margin: 12px 0 10px;
+  }
+  h1 span { display: block; color: var(--ink-2); font-weight: 500; font-size: 0.62em; letter-spacing: 0; margin-top: 8px; }
+  .lede { max-width: 82ch; color: var(--ink-2); font-size: 16px; margin: 0; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 16px; }
+  .chip {
+    font-size: 12px;
+    color: var(--ink-2);
+    background: var(--surface);
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    padding: 4px 10px;
+    white-space: nowrap;
+  }
+  .chip.accent { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+  .chip.bad { color: var(--bad); background: var(--bad-soft); border-color: transparent; }
+  .chip.ok { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
+
+  .toc {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 7px 20px;
+    margin: 24px 0 0;
+    padding: 16px 18px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    box-shadow: var(--shadow);
+  }
+  .toc a { color: var(--ink-2); font-size: 13px; }
+  .toc a:hover { color: var(--accent); }
+  .toc b { color: var(--ink); font-weight: 600; margin-right: 6px; font-variant-numeric: tabular-nums; }
+
+  section { margin-top: 42px; }
+  h2 {
+    font-size: 23px;
+    line-height: 1.3;
+    letter-spacing: -0.01em;
+    margin: 0 0 14px;
+  }
+  h2 .n { color: var(--accent); display: inline-block; min-width: 2.1em; margin-right: 0.2em; font-variant-numeric: tabular-nums; }
+  h3 { font-size: 16px; line-height: 1.4; margin: 26px 0 8px; }
+  h4 { font-size: 14px; margin: 18px 0 6px; }
+  p { margin: 10px 0; }
+  ul, ol { margin: 10px 0; padding-left: 1.35em; }
+  li { margin: 5px 0; }
+  .muted { color: var(--ink-3); }
+  .small { font-size: 13px; }
+  .nowrap { white-space: nowrap; }
+
+  code {
+    font-family: var(--mono);
+    font-size: 0.88em;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 0.06em 0.34em;
+    overflow-wrap: anywhere;
+  }
+  pre {
+    margin: 12px 0;
+    padding: 13px 16px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    overflow-x: auto;
+    font: 12.5px/1.62 var(--mono);
+    color: #26282c;
+    tab-size: 2;
+  }
+  pre code { background: none; border: 0; padding: 0; font-size: inherit; }
+  pre.evidence { border-left: 3px solid var(--line-strong); }
+  pre.evidence.bad { border-left-color: var(--bad); }
+  pre.evidence.ok { border-left-color: var(--ok); }
+  pre .c { color: #8a9099; }
+  pre .r { color: var(--bad); }
+  pre .g { color: var(--ok); }
+  pre .y { color: var(--warn); }
+
+  .table-wrap {
+    margin: 14px 0;
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    box-shadow: var(--shadow);
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 560px; }
+  caption {
+    text-align: left;
+    padding: 12px 16px 0;
+    color: var(--ink-3);
+    font-size: 12px;
+    caption-side: top;
+  }
+  thead th {
+    text-align: left;
+    padding: 10px 14px;
+    background: var(--surface-2);
+    color: var(--ink-2);
+    font-weight: 600;
+    font-size: 12px;
+    border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  tbody td { padding: 10px 14px; border-top: 1px solid var(--line); vertical-align: top; }
+  tbody tr:first-child td { border-top: 0; }
+  tbody td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  tbody code { white-space: nowrap; }
+
+  .callout {
+    display: flex;
+    gap: 12px;
+    margin: 16px 0;
+    padding: 13px 16px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--ink-3);
+    border-radius: var(--radius-control);
+  }
+  .callout .mark { flex: 0 0 auto; font-weight: 700; color: var(--ink-3); }
+  .callout > div { min-width: 0; }
+  .callout.accent { border-left-color: var(--accent); background: var(--accent-soft); }
+  .callout.accent .mark { color: var(--accent); }
+  .callout.ok { border-left-color: var(--ok); background: var(--ok-soft); }
+  .callout.ok .mark { color: var(--ok); }
+  .callout.warn { border-left-color: var(--warn); background: var(--warn-soft); }
+  .callout.warn .mark { color: var(--warn); }
+  .callout.bad { border-left-color: var(--bad); background: var(--bad-soft); }
+  .callout.bad .mark { color: var(--bad); }
+  .callout p:first-child { margin-top: 0; }
+  .callout p:last-child { margin-bottom: 0; }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin: 14px 0 18px; }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+    padding: 14px 16px;
+    box-shadow: var(--shadow);
+  }
+  .kpi .v { font-size: 25px; line-height: 1.1; font-weight: 650; letter-spacing: -0.02em; }
+  .kpi .v.bad { color: var(--bad); }
+  .kpi .v.warn { color: var(--warn); }
+  .kpi .v.ok { color: var(--ok); }
+  .kpi .k { margin-top: 5px; color: var(--ink-3); font-size: 12px; }
+
+  .tag {
+    display: inline-block;
+    font: 600 10.5px/1 var(--mono);
+    letter-spacing: 0.02em;
+    border-radius: 4px;
+    padding: 4px 6px;
+    white-space: nowrap;
+  }
+  .tag.ok { color: var(--ok); background: var(--ok-soft); }
+  .tag.bad { color: var(--bad); background: var(--bad-soft); }
+  .tag.warn { color: var(--warn); background: var(--warn-soft); }
+  .tag.info { color: var(--accent); background: var(--accent-soft); }
+  .tag.mute { color: var(--ink-3); background: var(--surface-2); }
+
+  .gate-flow { margin: 16px 0 10px; }
+  .gate {
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--line-strong);
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    padding: 12px 15px;
+    box-shadow: var(--shadow);
+  }
+  .gate .gh { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .gate .gn {
+    font: 700 11px/1 var(--mono);
+    color: var(--ink-3);
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 4px 6px;
+  }
+  .gate b { font-size: 14px; }
+  .gate p { margin: 5px 0 0; color: var(--ink-2); font-size: 13px; }
+  .gate.fail { border-left-color: var(--bad); background: #fffafa; }
+  .gate.pass { border-left-color: var(--ok); }
+  .gate.fail .tag { color: var(--bad); background: var(--bad-soft); }
+  .gate.pass .tag { color: var(--ok); background: var(--ok-soft); }
+  .arrow {
+    height: 22px;
+    margin-left: 22px;
+    border-left: 2px solid var(--line-strong);
+    position: relative;
+  }
+  .arrow::after {
+    content: "";
+    position: absolute;
+    left: -5px;
+    bottom: 0;
+    border-left: 5px solid transparent;
+    border-right: 5px solid transparent;
+    border-top: 7px solid var(--line-strong);
+  }
+
+  .stack { display: grid; gap: 6px; margin: 16px 0; }
+  .layer {
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr) 150px;
+    gap: 14px;
+    align-items: start;
+    padding: 12px 14px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-control);
+  }
+  .layer .ln {
+    font: 700 12px/1 var(--mono);
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-radius: 6px;
+    padding: 6px 0;
+    text-align: center;
+  }
+  .layer .lt { font-weight: 650; font-size: 14px; }
+  .layer .ld { color: var(--ink-2); font-size: 13px; margin-top: 2px; }
+  .layer .who { color: var(--ink-3); font-size: 12px; text-align: right; }
+  .layer.hot { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-soft); }
+  .layer.danger { border-color: #f0c9c9; background: #fffafa; }
+
+  .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin: 14px 0; }
+  .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-card); padding: 14px 16px; box-shadow: var(--shadow); }
+  .panel h4 { margin-top: 0; }
+  .panel.ok { border-top: 3px solid var(--ok); }
+  .panel.bad { border-top: 3px solid var(--bad); }
+  .panel ul { margin-bottom: 0; }
+
+  .steps { counter-reset: step; list-style: none; padding: 0; margin: 14px 0; }
+  .steps li {
+    counter-increment: step;
+    position: relative;
+    margin: 0;
+    padding: 12px 14px 12px 54px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-control);
+  }
+  .steps li + li { margin-top: 6px; }
+  .steps li::before {
+    content: counter(step);
+    position: absolute;
+    left: 14px;
+    top: 12px;
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font: 700 12px/26px var(--mono);
+    text-align: center;
+  }
+  .steps li b { display: block; font-size: 14px; }
+  .steps li span { color: var(--ink-2); font-size: 13px; }
+  .steps li .where { display: block; margin-top: 3px; color: var(--ink-3); font: 11.5px/1.5 var(--mono); }
+
+  .risk {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--warn);
+    border-radius: var(--radius-card);
+    padding: 13px 16px;
+    margin: 10px 0;
+    box-shadow: var(--shadow);
+  }
+  .risk.p0 { border-left-color: var(--bad); }
+  .risk.p1 { border-left-color: var(--warn); }
+  .risk.p2 { border-left-color: var(--ink-3); }
+  .risk .rh { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .risk .rh b { font-size: 14px; }
+  .risk p { margin: 6px 0 0; color: var(--ink-2); font-size: 13.5px; }
+  .risk .fix { color: var(--ink-2); font-size: 13px; margin-top: 6px; }
+  .risk .fix b { color: var(--ink); }
+
+  .footer {
+    margin-top: 54px;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+    color: var(--ink-3);
+    font-size: 12px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 18px;
+    justify-content: space-between;
+  }
+
+  @media (max-width: 720px) {
+    .page { padding: 22px 16px 64px; }
+    body { font-size: 14.5px; }
+    h1 { font-size: 24px; }
+    h1 span { font-size: 0.56em; }
+    .layer { grid-template-columns: 40px minmax(0, 1fr); }
+    .layer .who { grid-column: 2; text-align: left; }
+    .toc { grid-template-columns: 1fr 1fr; }
+  }
+  @media print {
+    body { background: #fff; font-size: 11pt; }
+    .page { max-width: none; padding: 0; }
+    .toc { display: none; }
+    .table-wrap, .kpi, .panel, .gate, .risk, .layer { box-shadow: none; }
+    a { color: inherit; text-decoration: none; }
+    pre { white-space: pre-wrap; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+<header class="hero">
+  <div class="eyebrow">ZPortico · 权限与安全 · 只读分析</div>
+  <h1>权限管理架构
+    <span>兼「修改 agent 说明」会话为什么写不进目标文件</span>
+  </h1>
+  <p class="lede">
+    线上会话 <code>sess_2ec39a60e5f646cb</code>《修改 agent 说明》要把
+    <code>/workspaces/zportico/AGENTS.md</code> 补上 E2E 的浏览器路径，先后试了
+    <code>write</code>、<code>read</code>、bash 重定向、<code>git checkout</code>、
+    项目配置 API 与 <code>sudo</code>，全部失败。本文先把「为什么」逐层拆开，
+    再把当前 Portico 的权限管理架构、判定顺序、线上配置、风险与改法画完整。
+  </p>
+  <div class="chips">
+    <span class="chip accent">线上 0.1.128</span>
+    <span class="chip">2026-12-26</span>
+    <span class="chip">只读分析 · 未改配置</span>
+    <span class="chip">sess_2ec39a60e5f646cb</span>
+    <span class="chip">sess_c23d2adb62814b6d</span>
+  </div>
+</header>
+
+<nav class="toc" aria-label="目录">
+  <a href="#summary"><b>0</b>结论先行</a>
+  <a href="#incident"><b>1</b>现场与证据</a>
+  <a href="#why"><b>2</b>为什么写不进去</a>
+  <a href="#design"><b>3</b>设计意图与缺口</a>
+  <a href="#architecture"><b>4</b>权限架构总览</a>
+  <a href="#flow"><b>5</b>一次 write 的判定顺序</a>
+  <a href="#matrix"><b>6</b>谁能改什么</a>
+  <a href="#live"><b>7</b>线上现状</a>
+  <a href="#risks"><b>8</b>风险与缺口</a>
+  <a href="#recommend"><b>9</b>建议与目标形态</a>
+  <a href="#appendix"><b>10</b>附录与代码索引</a>
+</nav>
+
+<main>
+
+<!-- ============================================================ 0 -->
+<section id="summary">
+  <h2><span class="n">0</span>结论先行</h2>
+
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="v bad">3 层</div>
+      <div class="k">独立拦截：围栏、令牌路径、只读挂载。任何一层单独就足够拒绝。</div>
+    </div>
+    <div class="kpi">
+      <div class="v warn">1 个</div>
+      <div class="k">设计缺口：生效的 AGENTS.md 在项目根，而工具只能写 worktree。</div>
+    </div>
+    <div class="kpi">
+      <div class="v bad">2 个</div>
+      <div class="k">安全发现：<code>.env</code> 可读；父目录 rw 覆盖子目录遮蔽。</div>
+    </div>
+    <div class="kpi">
+      <div class="v ok">0 行</div>
+      <div class="k">本次分析对线上配置与仓库文件的改动。</div>
+    </div>
+  </div>
+
+  <div class="callout accent">
+    <span class="mark">结论</span>
+    <div>
+      <p><strong>不是文件权限位，也不是 <code>allowed_roots</code> 没配。</strong>
+      目标文件在<strong>项目主 checkout</strong>，而这个会话的工作区是
+      <strong>worktree</strong>；工具与沙箱只把 worktree（以及令牌明确授权的
+      <code>/opt/zportico</code>）当作可写根。目标路径不在任何可写集合里，
+      所以三套互相独立的机制同时说「不」。</p>
+    </div>
+  </div>
+
+  <ol>
+    <li><strong><code>allowed_roots</code> 不是写授权。</strong>它回答「agent 可以碰哪些顶层目录」，
+      是部署级上限（会话/项目建在哪、令牌绝对路径能指到哪、项目额外根不能越出哪），
+      不带 ro/rw 档位。真正决定写不写得到的是<strong>令牌 <code>fs</code> 规则</strong>、
+      <strong>项目额外根</strong>（可选）与 <strong>bwrap 实际 bind 的挂载点</strong>。</li>
+    <li><strong>会话工作区 = worktree，目标文件 = 项目根。</strong>
+      <code>/workspaces/zportico/.ade/worktrees/sess_2ec…</code> 与
+      <code>/workspaces/zportico/AGENTS.md</code> 是两个目录、两个 inode。
+      项目会话按设计在 worktree 里开发，主 checkout 由所有会话共享。</li>
+    <li><strong>三道锁彼此独立。</strong>
+      ① <code>WorkspaceFS</code> 先做词法/真实路径围栏（绝对路径不在工作区 → <code>path_escape</code>）；
+      ② 即使围栏放行，工作令牌的 <code>fs</code> 里没有 <code>$project</code> 或
+      <code>/workspaces/zportico</code>，<code>check_path</code> 仍会拒；
+      ③ 即使令牌放行，bash 里的 <code>/workspaces</code> 是 <code>ro</code> 挂载，
+      写文件得到 <code>EROFS</code>。</li>
+    <li><strong>写 worktree 那份不生效。</strong>每轮提示词按
+      <code>_instruction_root()</code> 优先读<strong>项目根</strong>的 AGENTS.md；
+      worktree 副本只是另一份文件。会话确实写成功过 worktree 副本，但随后自己发现并还原了。</li>
+    <li><strong>唯一能写项目根的现成入口是人的 API。</strong>
+      <code>PUT /api/v1/projects/{id}/instructions</code> 会原子替换项目根 AGENTS.md，
+      但所有 <code>/api/</code> 都要登录；agent 没有 Cookie，密码在
+      <code>/opt/zportico/.env</code>，它没有读（也不该读）。</li>
+  </ol>
+</section>
+
+<!-- ============================================================ 1 -->
+<section id="incident">
+  <h2><span class="n">1</span>现场与证据</h2>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>项</th><th>值</th><th>说明</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>会话</td><td><code>sess_2ec39a60e5f646cb</code></td><td>标题《修改 agent 说明》，模型 <code>minimax/MiniMax-M4</code></td></tr>
+        <tr><td>项目</td><td><code>proj_949ca41f9b884650</code> / <code>zportico</code></td><td>项目根 <code>/workspaces/zportico</code></td></tr>
+        <tr><td>会话工作区</td><td><code>/workspaces/zportico/.ade/worktrees/sess_2ec39a60e5f646cb</code></td><td>分支 <code>ade/sess_2ec39a60e5f646cb</code>，基于 main</td></tr>
+        <tr><td>目标文件</td><td><code>/workspaces/zportico/AGENTS.md</code></td><td>2876 字节，mtime <code>2026-12-15 17:43:16</code>，sha1 <code>60eabe85…</code></td></tr>
+        <tr><td>任务</td><td>把跑 E2E 的命令补上 <code>PLAYWRIGHT_CHROMIUM</code>，并新增「E2E 用哪只浏览器」一节</td><td>最终稿 4692 字节，已写到 worktree 的 <code>.tmp/AGENTS.final.md</code></td></tr>
+        <tr><td>结果</td><td><span class="tag bad">未落地</span></td><td>用户选择「面板手动贴」；线上文件仍是 2876 字节</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>1.1 八次尝试与各自的拦截层</h3>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th class="num">#</th><th>做法</th><th>结果</th><th>拦在哪</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="num">1</td>
+          <td><code>write</code> 到 worktree 的 <code>AGENTS.md</code></td>
+          <td><span class="tag ok">成功</span> <code>更新 AGENTS.md：2876 字节（+3 −27）</code></td>
+          <td>无——但改的是 worktree 副本，不是生效的那份</td>
+        </tr>
+        <tr>
+          <td class="num">2</td>
+          <td><code>read /workspaces/zportico/AGENTS.md</code></td>
+          <td><code>[path_escape] 路径越界：/workspaces/zportico/AGENTS.md</code></td>
+          <td>WorkspaceFS 文件围栏</td>
+        </tr>
+        <tr>
+          <td class="num">3</td>
+          <td><code>write</code> 到同一绝对路径</td>
+          <td><code>[path_escape]</code>（工具层，根本没到 OS）</td>
+          <td>WorkspaceFS 文件围栏</td>
+        </tr>
+        <tr>
+          <td class="num">4</td>
+          <td><code>printf … &gt; /workspaces/zportico/AGENTS.md</code></td>
+          <td><code>Read-only file system</code>；sha1 未变</td>
+          <td>bwrap 只读根挂载</td>
+        </tr>
+        <tr>
+          <td class="num">5</td>
+          <td><code>touch /workspaces/zportico/.ade-probe</code></td>
+          <td><code>Read-only file system</code></td>
+          <td>bwrap 只读根挂载</td>
+        </tr>
+        <tr>
+          <td class="num">6</td>
+          <td><code>git checkout -- AGENTS.md</code></td>
+          <td><code>.git/worktrees/…/index.lock: Read-only file system</code></td>
+          <td>bwrap：<code>.git</code> 在只读根里</td>
+        </tr>
+        <tr>
+          <td class="num">7</td>
+          <td><code>PUT /api/v1/projects/{id}/instructions</code></td>
+          <td><code>401</code>（<code>{"enabled":true,"authenticated":false}</code>）</td>
+          <td>登录鉴权中间件</td>
+        </tr>
+        <tr>
+          <td class="num">8</td>
+          <td>沙箱内 <code>sudo tee</code></td>
+          <td>宿主账号有免密 sudo，但 bwrap 里 <code>no_new_privs</code>，必然失败</td>
+          <td>bwrap 进程隔离</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>1.2 关键证据</h3>
+
+  <pre class="evidence bad"><code><span class="c"># 权限位：属主就是 agent 自己，模式 644，不存在 immutable。</span>
+$ stat -c '%A %U:%G %n' /workspaces/zportico/AGENTS.md
+-rw-r--r-- portico:portico /workspaces/zportico/AGENTS.md
+$ id
+uid=1000(portico) gid=1000(portico) groups=1000(portico)
+
+<span class="c"># 写：不是 EACCES，是只读文件系统。</span>
+$ printf '%s\n' probe &gt; /workspaces/zportico/AGENTS.md
+bash: /workspaces/zportico/AGENTS.md: <span class="r">Read-only file system</span>
+$ touch /workspaces/zportico/.ade-probe
+touch: cannot touch '/workspaces/zportico/.ade-probe': <span class="r">Read-only file system</span></code></pre>
+
+  <pre class="evidence bad"><code><span class="c"># 挂载表：/workspaces 整棵只读，只有这个会话的 worktree 是 rw。</span>
+$ grep ' /workspaces' /proc/self/mountinfo
+1235 1190 252:3 /workspaces /workspaces <span class="r">ro</span>,nosuid,nodev,relatime master:413 - ext4 /dev/vda3 rw
+1240 1235 252:3 /workspaces/zportico/.ade/worktrees/sess_2ec39a60e5f646cb \
+  /workspaces/zportico/.ade/worktrees/sess_2ec39a60e5f646cb <span class="g">rw</span>,nosuid,nodev,relatime master:413 - ext4 /dev/vda3 rw</code></pre>
+
+  <pre class="evidence bad"><code><span class="c"># 工具 read 也读不到（bash 反而能读，见 §2.7）。</span>
+工具 read 执行失败：<span class="r">[path_escape] 路径越界：/workspaces/zportico/AGENTS.md</span>
+
+<span class="c"># 写项目根的现成 API 需要登录。</span>
+GET  /api/v1/projects                    → 401
+POST /api/v1/auth/login  {"password":"x"} → 401
+GET  /api/v1/auth/status                 → {"enabled":true,"authenticated":false}</code></pre>
+
+  <h3>1.3 这个会话的权限快照</h3>
+
+  <p>会话属于项目 <code>zportico</code>，项目绑定了两把工作令牌。授权模式是默认的
+  <code>bound</code>（有令牌 → 令牌说了算），不是 <code>legacy</code>（无令牌 → 沿用部署默认），
+  也不是 <code>enforced</code>（无令牌 → 只允许白名单）。两把令牌按<strong>并集</strong>生效：</p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>令牌</th><th>目录授权</th><th>工具</th><th>网络</th><th>仓库</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>wt_2b46…</code><br><span class="muted small">default</span></td>
+          <td><code>$workspace</code> = <span class="tag ok">rw</span>（worktree）</td>
+          <td>38 个（除 skill/MCP 类）</td>
+          <td><code>any</code></td>
+          <td><code>github.com/chenyuxiangg/*</code> read+push</td>
+        </tr>
+        <tr>
+          <td><code>wt_aff0…</code><br><span class="muted small">opt 目录权限</span></td>
+          <td><code>/opt/zportico</code> = <span class="tag ok">rw</span></td>
+          <td>空（但并集仍拿到 38 个）</td>
+          <td><code>none</code>（并集被 default 的 any 覆盖）</td>
+          <td>—</td>
+        </tr>
+        <tr>
+          <td><strong>并集</strong></td>
+          <td><code>$workspace</code> + <code>/opt/zportico</code></td>
+          <td>38 个</td>
+          <td><code>any</code></td>
+          <td>同上</td>
+        </tr>
+        <tr>
+          <td><strong>目标</strong></td>
+          <td><code>/workspaces/zportico</code>：<span class="tag bad">不在任何一项</span></td>
+          <td>—</td>
+          <td>—</td>
+          <td>—</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout warn">
+    <span class="mark">注意</span>
+    <div>
+      <p>「opt 目录权限」这把令牌本身 <code>tools.allow</code> 为空、<code>network: none</code>，
+      看起来很小；但令牌是<strong>并集</strong>语义，只要同一会话还绑着 default 令牌，
+      它实际拿到的是「default 的全部工具 + 两个可写根 + 任意出网」。
+      这是后面 §8 的风险之一。</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ 2 -->
+<section id="why">
+  <h2><span class="n">2</span>为什么写不进去</h2>
+
+  <p>把文件写入拆成「工具层 → 围栏层 → 令牌层 → 系统挂载层」：<code>write</code> 工具会撞
+  G4/G5；<code>bash</code> 会撞 G6（入口先对工作区做一次 G5）。三道门机制上独立，
+  目标路径在每一道都不在允许集合里；任意一道单独就足够拒绝，所以它们给出的错误也各不相同
+  （<code>path_escape</code> / 令牌拒绝 / <code>EROFS</code>）。</p>
+
+  <figure style="margin:18px 0 6px">
+    <div style="overflow-x:auto; -webkit-overflow-scrolling:touch; border-radius:12px">
+    <svg viewBox="0 0 900 392" width="100%" role="img" aria-label="一次写入经过的三道独立锁" style="display:block;min-width:760px;background:var(--surface);border:1px solid var(--line);border-radius:12px">
+      <defs>
+        <marker id="ar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 0 L 10 5 L 0 10 z" fill="#b8bec7"/>
+        </marker>
+      </defs>
+      <!-- start -->
+      <rect x="210" y="18" width="480" height="62" rx="10" fill="#fafbfc" stroke="#dfe2e6"/>
+      <text x="230" y="43" font-family="ui-monospace,Menlo,monospace" font-size="12.5" fill="#1a1b1e">write("/workspaces/zportico/AGENTS.md")</text>
+      <text x="230" y="63" font-size="11.5" fill="#5b6168">会话 sess_2ec… · worktree 在 /workspaces/zportico/.ade/worktrees/sess_2ec…</text>
+
+      <!-- G3 -->
+      <rect x="285" y="106" width="330" height="52" rx="9" fill="#f2fbf6" stroke="#bfe3cd"/>
+      <text x="303" y="128" font-size="12" font-weight="700" fill="#1a7f4b">G3 工具授权</text>
+      <text x="303" y="146" font-size="11.5" fill="#5b6168">write 在 default 令牌 tools.allow 里 · 通过</text>
+      <line x1="330" y1="80" x2="330" y2="106" stroke="#b8bec7" stroke-width="1.5" marker-end="url(#ar)"/>
+
+      <!-- distribute -->
+      <line x1="450" y1="158" x2="450" y2="184" stroke="#b8bec7" stroke-width="1.5"/>
+      <line x1="150" y1="184" x2="750" y2="184" stroke="#b8bec7" stroke-width="1.5"/>
+      <line x1="150" y1="184" x2="150" y2="204" stroke="#b8bec7" stroke-width="1.5" marker-end="url(#ar)"/>
+      <line x1="450" y1="184" x2="450" y2="204" stroke="#b8bec7" stroke-width="1.5" marker-end="url(#ar)"/>
+      <line x1="750" y1="184" x2="750" y2="204" stroke="#b8bec7" stroke-width="1.5" marker-end="url(#ar)"/>
+
+      <!-- G4 -->
+      <rect x="16" y="206" width="268" height="116" rx="10" fill="#fffafa" stroke="#efc9c9"/>
+      <text x="32" y="228" font-size="12" font-weight="700" fill="#b62f2f">G4 WorkspaceFS 围栏</text>
+      <text x="32" y="248" font-size="11.5" fill="#5b6168">工作区 = worktree</text>
+      <text x="32" y="265" font-size="11.5" fill="#5b6168">绝对路径不在根内 → path_escape</text>
+      <text x="32" y="287" font-size="10.5" fill="#71767f">fs.py:177 / 185</text>
+      <text x="32" y="306" font-size="11" font-weight="700" fill="#b62f2f">拒绝：read / write 工具</text>
+
+      <!-- G5 -->
+      <rect x="316" y="206" width="268" height="116" rx="10" fill="#fffafa" stroke="#efc9c9"/>
+      <text x="332" y="228" font-size="12" font-weight="700" fill="#b62f2f">G5 令牌 fs 授权</text>
+      <text x="332" y="248" font-size="11.5" fill="#5b6168">只有 $workspace 与 /opt</text>
+      <text x="332" y="265" font-size="11.5" fill="#5b6168">无 $project、无 /workspaces/zportico</text>
+      <text x="332" y="287" font-size="10.5" fill="#71767f">authz_worktoken:769 / 839</text>
+      <text x="332" y="306" font-size="11" font-weight="700" fill="#b62f2f">拒绝：路径不在任何令牌授权内</text>
+
+      <!-- G6 -->
+      <rect x="616" y="206" width="268" height="116" rx="10" fill="#fffafa" stroke="#efc9c9"/>
+      <text x="632" y="228" font-size="12" font-weight="700" fill="#b62f2f">G6 bwrap 挂载</text>
+      <text x="632" y="248" font-size="11.5" fill="#5b6168">--ro-bind / /</text>
+      <text x="632" y="265" font-size="11.5" fill="#5b6168">只有 worktree 与 /opt/zportico 被 bind rw</text>
+      <text x="632" y="287" font-size="10.5" fill="#71767f">tools_code_linux.py:89 / 109</text>
+      <text x="632" y="306" font-size="11" font-weight="700" fill="#b62f2f">拒绝：Read-only file system</text>
+
+      <!-- note -->
+      <text x="16" y="352" font-size="11.5" fill="#5b6168">三道锁机制上独立：write 走 G4→G5，bash 走 G6（入口只查工作区）。任一道单独就能拒绝。</text>
+      <text x="16" y="372" font-size="11.5" fill="#5b6168">而「改 worktree 副本」连这三道门都不用碰——它成功，但改的不是生效文件。</text>
+    </svg>
+    </div>
+    <figcaption class="small muted" style="margin-top:6px">
+      图 1：write 工具在 G4/G5 被拒，bash 在 G6 被拒；G3 工具授权反而是通过的。
+    </figcaption>
+  </figure>
+
+  <h3>2.1 第一层：会话工作区不是项目根</h3>
+  <p>项目会话的创建逻辑会为每个会话在项目仓库里开一个 worktree：
+  <code>&lt;repo&gt;/.ade/worktrees/&lt;session_id&gt;</code>，分支 <code>ade/&lt;session_id&gt;</code>。
+  这次会话的工作区就是 worktree；项目根 <code>/workspaces/zportico</code> 是所有会话共享的主 checkout。
+  两个路径在文件系统上是不同目录，<code>AGENTS.md</code> 是两个不同 inode 的独立文件——
+  会话自己量过 sha1 与 inode，确认 worktree 副本和项目根副本不是同一份。</p>
+
+  <p>为什么工具不去项目根？因为<strong>工具的工作区由会话记录决定</strong>，不是由调用参数决定：
+  管线把 <code>session.workspace</code> 传给工具，<code>tools.code</code> 以它为
+  <code>WorkspaceFS</code> 的根。模型在参数里写绝对路径也改变不了这个根。</p>
+
+  <h3>2.2 第二层：WorkspaceFS 的围栏</h3>
+  <p><code>WorkspaceFS.resolve()</code> 是纯 Python 的路径围栏，顺序是：先<strong>词法拒绝 <code>..</code></strong>，
+  再 <code>realpath</code> 解析符号链接，然后做组件级前缀校验，最后判敏感文件与特殊文件。
+  绝对路径只有在「等于根或在根之下」时才放行；否则抛
+  <code>PermissionDenied(..., code="path_escape")</code>，工具的对外文本就是
+  <code>[path_escape] 路径越界：…</code>。</p>
+
+  <p>注意这一步发生在<strong>任何令牌检查之前</strong>：<code>WorkspaceFS</code> 连
+  <code>access.check_path</code> 的 guard 都还没调用，所以它给出的错误里不会出现
+  「令牌」「授权」「allowed_roots」这些词。这也是为什么这次事故在审计表里没有留下记录（见 §8）。</p>
+
+  <pre class="evidence"><code><span class="c"># src/portico/kernel/fs.py:175-186（节选）</span>
+candidate = Path(raw).expanduser()
+<span class="c"># 词法层：`..` 一律拒绝，不给「解析完还在里面」的侥幸机会。</span>
+if ".." in candidate.parts:
+    raise PermissionDenied(f"路径越界（含 ..）：{raw}", code="path_escape")
+if candidate.is_absolute():
+    target = candidate
+else:
+    target = self._root / candidate
+<span class="c"># realpath：解析任何一级已存在的符号链接；不存在部分按字面拼。</span>
+resolved = target.resolve()
+if not self._within(resolved, write):
+    raise PermissionDenied(f"路径越界：{raw}", code="path_escape")</code></pre>
+
+  <h3>2.3 第三层：工作令牌的 fs 授权</h3>
+  <p>即使把围栏放宽（例如项目额外授权了 <code>/workspaces/zportico</code>），
+  <code>_workspace_fs()</code> 还会给围栏挂一个 <code>guard</code>：
+  <code>WorkspaceFS.resolve()</code> 末尾会调用 <code>access.path_guard()</code>，
+  最终进 <code>check_path()</code>。这个函数<strong>只查令牌的 <code>grants.fs</code></strong>，
+  不认 <code>allowed_roots</code>，也不认项目额外根（这是 §8 的另一个缺口）。</p>
+
+  <p>会话的两把令牌里，可写根只有 <code>$workspace</code>（worktree）与
+  <code>/opt/zportico</code>；<code>/workspaces/zportico</code> 既不是 <code>$workspace</code>，
+  也不是 <code>$project</code>，更不是绝对路径规则。遍历完所有令牌，没有一条
+  <code>path_match</code> 命中，于是拒绝。</p>
+
+  <h3>2.4 第四层：bwrap 的只读根</h3>
+  <p>bash 的命令内容不经过 <code>WorkspaceFS</code> 的逐路径围栏（入口只检查工作区本身），
+  它直接进沙箱。Linux 上的 argv 顺序是：</p>
+
+  <pre class="evidence"><code>bwrap --die-with-parent --new-session --unshare-all --share-net \
+  --tmpfs /tmp \
+  <span class="r">--ro-bind / /</span> \
+  --tmpfs /opt/zportico/data --tmpfs /opt/zportico/config --tmpfs /home/portico/.ssh \
+  --bind  .../worktrees/sess_2ec…  .../worktrees/sess_2ec… \
+  --bind  /opt/zportico /opt/zportico \
+  --proc /proc --dev /dev --chdir .../worktrees/sess_2ec… --clearenv ...
+<span class="c"># 结果：/ 整棵只读；只有 worktree 与 /opt/zportico 是 rw。</span></code></pre>
+
+  <p>所以 bash 里的 <code>printf &gt; /workspaces/zportico/AGENTS.md</code> 得到的是内核的
+  <code>EROFS</code>，不是 Portico 的业务错误。同理，<code>.git</code> 也在只读根里，
+  <code>git checkout</code> 写 <code>index.lock</code> 失败——这解释了为什么连「还原 worktree 改动」
+  都得退化成用 <code>write</code> 重写文件。</p>
+
+  <h3>2.5 为什么 <code>allowed_roots</code> 不算授权</h3>
+
+  <p>线上 <code>agent.allowed_roots</code> 是 <code>[/workspaces, /opt, /workspaces/zportico]</code>，
+  目标路径确实在其中。但它的语义是「agent 可以碰哪些顶层目录」，用于三件事：</p>
+  <ul>
+    <li>新建会话/项目时，<code>workspace</code> 必须落在某一个根内；</li>
+    <li>令牌里的绝对路径 <code>fs.root</code> 必须落在某个根内（硬上限，<code>_check_absolute_roots</code>）；</li>
+    <li>项目级 <code>extra_read_roots</code> / <code>extra_write_roots</code> 也必须落在某个根内，且按 realpath 比较。</li>
+  </ul>
+  <p>它<strong>没有 ro/rw 档位</strong>，也不会自动变成 bwrap 的 <code>--bind</code>。
+  设置页里的目录下拉把它列出来，只是告诉你「这些目录可以被选为授权对象」，
+  不表示「这些目录现在都可写」。</p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>机制</th><th>回答的问题</th><th>是否直接授权写</th><th>本次是否命中目标</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>agent.allowed_roots</code></td>
+          <td>agent 可以碰哪些顶层目录</td>
+          <td><span class="tag bad">否</span> 只是上限</td>
+          <td class="muted">包含 <code>/workspaces/zportico</code>，但不产生写权限</td>
+        </tr>
+        <tr>
+          <td>令牌 <code>fs[]</code></td>
+          <td>这个会话能读/写哪些根</td>
+          <td><span class="tag ok">是</span>（ro/rw）</td>
+          <td><span class="tag bad">否</span> 只有 <code>$workspace</code> 与 <code>/opt/zportico</code></td>
+        </tr>
+        <tr>
+          <td>项目 <code>extra_read/write_roots</code></td>
+          <td>这个项目额外能碰哪些目录</td>
+          <td><span class="tag warn">半是</span> 还受令牌 guard 二次检查</td>
+          <td><span class="tag mute">未配置</span> 项目 <code>agent_json</code> 为空</td>
+        </tr>
+        <tr>
+          <td><code>agent.readonly_roots</code></td>
+          <td>哪些目录禁止令牌申请 rw</td>
+          <td><span class="tag bad">否</span> 只否决</td>
+          <td><span class="tag mute">未配置</span> 为空</td>
+        </tr>
+        <tr>
+          <td>bwrap <code>--bind</code></td>
+          <td>沙箱里哪些路径实际可写</td>
+          <td><span class="tag bad">否</span> 只是把上面的授权兑现</td>
+          <td><span class="tag bad">否</span> <code>/workspaces</code> 是 ro</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>2.6 为什么改 worktree 那份不生效</h3>
+
+  <p>会话先写了 worktree 的 <code>AGENTS.md</code>，工具返回成功；但下一轮提示词里仍然写着
+  <code>Instructions from: /workspaces/zportico/AGENTS.md</code>。原因是
+  <code>build_instruction_context()</code> 的查找顺序是：</p>
+
+  <ol>
+    <li><code>~/.portico/AGENTS.md</code>（用户全局，没有）；</li>
+    <li><strong>项目根</strong>：<code>_instruction_root()</code> 返回项目的 <code>workspace</code>，即 <code>/workspaces/zportico</code>；</li>
+    <li>会话工作区（worktree）——只有前两个都没有时才轮到。</li>
+  </ol>
+
+  <p>本项目命中了第 2 条，所以 worktree 副本永远排在后面，不会被读。更麻烦的是：
+  这个「改了但不生效」的动作<strong>不会报错</strong>，工具还会返回「更新 AGENTS.md：2876 字节」，
+  只有对提示词来源足够敏感的模型才会自己发现。会话确实发现了，并用 <code>write</code>
+  按 HEAD 内容还原了 worktree 副本。</p>
+
+  <h3>2.7 读也不行：read 工具与 bash 的不对称</h3>
+
+  <p>同一个路径，<code>bash</code> 里 <code>head -3 /workspaces/zportico/AGENTS.md</code> 成功，
+  <code>read</code> 工具却报 <code>path_escape</code>。这不是矛盾，而是两条执行路径：</p>
+
+  <ul>
+    <li><code>bash</code>：读路径上只受 bwrap 挂载约束（写入口仍先检查工作区）。
+      <code>--ro-bind / /</code> 让整个根可读，
+      所以项目根、<code>/opt/zportico/.env</code> 都能读（后者是 §8 的安全问题）。</li>
+    <li><code>read</code>：走 <code>WorkspaceFS</code> + 令牌 guard。工作区是 worktree，
+      令牌只授权 <code>$workspace</code>，于是读也被拒。</li>
+  </ul>
+
+  <p>这个不对称会让模型很困惑：它明明能用 <code>bash</code> 看到内容，却不能用
+  <code>read</code> 读；而 <code>read</code> 的错误文本只说「路径越界」，没有说
+  「目标在项目根、你只有 worktree、要改请走面板或专用工具」。这是本次事故里
+  最值得修的用户体验缺口。</p>
+
+  <h3>2.8 为什么没有「绕过去」</h3>
+
+  <p>会话最后确认了两条可能的旁路，都不通：</p>
+  <ul>
+    <li><strong>项目配置 API</strong>：<code>PUT /api/v1/projects/{id}/instructions</code>
+      能原子写项目根，但所有 <code>/api/</code> 都要登录 Cookie；agent 没有，也不该拿密码。</li>
+    <li><strong>sudo</strong>：宿主上用户有免密 sudo，但 bwrap 的 <code>no_new_privs</code>
+      让沙箱内提权必然失败。这是平台层隔离，不是配置问题。</li>
+  </ul>
+
+  <p>最终只剩三条人工路径：面板「项目 Agent 配置」、用户授权 <code>sudo tee</code>、
+  或用户在宿主终端自己 <code>cp</code>。会话把三条都摆出来了，用户选了第一条。</p>
+</section>
+
+<!-- ============================================================ 3 -->
+<section id="design">
+  <h2><span class="n">3</span>设计意图与真正的缺口</h2>
+
+  <div class="two-col">
+    <div class="panel ok">
+      <h4>设计上成立的部分</h4>
+      <ul>
+        <li><strong>项目根是所有会话共享的主 checkout</strong>，worktree 是每会话隔离的开发副本。
+          让某个会话直接写主 checkout，会绕过 git 评审、影响其他会话、并让 worktree 与主仓状态漂移。</li>
+        <li><strong>项目 AGENTS.md 是人维护的配置</strong>，不是 agent 的运行产物。
+          Portico 提供了面板入口与登录保护的写入 API，方向是「人改配置，agent 读配置」。</li>
+        <li><strong>多层拒绝</strong>本身是对的：工具围栏防误写、令牌授权防越权、
+          沙箱挂载防绕过；三层独立，任何一层失效都还有下一层。</li>
+      </ul>
+    </div>
+    <div class="panel bad">
+      <h4>真正的缺口</h4>
+      <ul>
+        <li><strong>agent 最需要改的文件，恰好没有可用的写工具。</strong>
+          说明文件由项目根提供，但工具只能写 worktree；面板是人的入口，agent 够不到。</li>
+        <li><strong>「写 worktree 副本」是静默陷阱。</strong>
+          写入成功、内容正确，但下一轮不生效；错误信息为零。</li>
+        <li><strong>读也不对称。</strong> <code>bash</code> 能读、<code>read</code> 不能；
+          错误文本不解释层级与补救。</li>
+        <li><strong>拒绝不可诊断。</strong> 围栏拒绝不进 <code>authz_audit</code>，
+          用户与模型都只能看到 <code>path_escape</code>。</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="callout accent">
+    <span class="mark">一句话</span>
+    <div>
+      <p>这次不是「权限配错了」，而是<strong>权限模型没有为「agent 维护自己的说明文件」设计一条合法路径</strong>。
+      三道锁都在正确工作；缺的是一条<strong>经过审批、可审计、写项目根</strong>的专用通道，
+      以及让 <code>read</code> 至少能读到它。</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ 4 -->
+<section id="architecture">
+  <h2><span class="n">4</span>权限架构总览</h2>
+
+  <p>Portico 的权限不是一套 RBAC，而是<strong>三层平面叠加</strong>：
+  <strong>人的控制面</strong>（登录、设置页、项目策略）、<strong>会话的能力面</strong>
+  （工作令牌 + 授权包）、<strong>执行面</strong>（工具门、文件围栏、进程沙箱、审计）。
+  人的身份只决定「能不能改配置」；agent 的身份是<strong>绑定到会话/项目的能力令牌</strong>，
+  不是 bearer token，也不交给模型。</p>
+
+  <div class="stack">
+    <div class="layer">
+      <div class="ln">L0</div>
+      <div>
+        <div class="lt">接入与登录</div>
+        <div class="ld"><code>AuthMiddleware</code> + 单密码 + HMAC Cookie；所有 <code>/api/</code> 默认要登录，
+        健康检查/登录/状态除外。设置与令牌写入再叠一层同源 / 回环校验。</div>
+      </div>
+      <div class="who">部署方 / 人</div>
+    </div>
+    <div class="layer">
+      <div class="ln">L1</div>
+      <div>
+        <div class="lt">会话身份与绑定</div>
+        <div class="ld">会话 → 项目 → 工作区；工作令牌绑定在<strong>会话</strong>或<strong>项目</strong>上，
+        项目绑定被项目内会话继承；派生会话（子 Agent / workflow）沿 <code>/</code> 回溯到父会话。</div>
+      </div>
+      <div class="who">人（UI）</div>
+    </div>
+    <div class="layer hot">
+      <div class="ln">L2</div>
+      <div>
+        <div class="lt">工作令牌与授权包</div>
+        <div class="ld">每把令牌一份 <code>Grants</code>：工具、目录、仓库、网络、凭证、技能、限额。
+        多令牌按<strong>并集</strong>求值；<code>mode</code> 决定「没绑令牌时怎么办」。</div>
+      </div>
+      <div class="who">令牌 / 人</div>
+    </div>
+    <div class="layer">
+      <div class="ln">L3</div>
+      <div>
+        <div class="lt">工具门</div>
+        <div class="ld"><code>tool.runtime</code> 先 <code>filter_tools</code> 隐藏未授权工具，
+        执行前 <code>check_tool</code> 再判一次；拒绝返回 <code>PERMISSION_DENIED</code> 并写审计。
+        审批是另一条正交的「问不问人」通道。</div>
+      </div>
+      <div class="who">内核</div>
+    </div>
+    <div class="layer hot">
+      <div class="ln">L4</div>
+      <div>
+        <div class="lt">文件围栏与令牌路径</div>
+        <div class="ld"><code>WorkspaceFS</code> 管路径形状（<code>..</code>、realpath、敏感名、符号链接）；
+        <code>access.check_path</code> 管「这个会话有没有授权这个根」。两层都过才拿到真实路径。</div>
+      </div>
+      <div class="who">内核</div>
+    </div>
+    <div class="layer">
+      <div class="ln">L5</div>
+      <div>
+        <div class="lt">进程沙箱</div>
+        <div class="ld">Linux 用 bwrap：只读根 + 工作区 rw + 额外可写根 + 敏感路径 tmpfs 遮蔽 + 独立命名空间；
+        macOS 走 zgraph-tool-exec 的 Seatbelt。bash 的边界由挂载兑现，不由工具围栏兑现。</div>
+      </div>
+      <div class="who">内核 / 宿主</div>
+    </div>
+    <div class="layer">
+      <div class="ln">L6</div>
+      <div>
+        <div class="lt">宿主边界</div>
+        <div class="ld"><code>allowed_roots</code>、<code>default_workspace</code>、<code>readonly_roots</code>、
+        <code>grantable_*</code>、<code>max_tokens_*</code>、文件权限与系统用户。这一层回答
+        「agent 最多能碰哪里」，不是「现在准不准写哪里」。</div>
+      </div>
+      <div class="who">部署方</div>
+    </div>
+  </div>
+
+  <h3>4.1 七道门</h3>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>门</th><th>代码位置</th><th>判什么</th><th>拒绝表现</th><th>谁能改</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><b>G1</b> 登录</td>
+          <td><code>kernel/app.py:42</code><br><code>kernel/auth.py:19</code></td>
+          <td>Cookie 签名与有效期（默认 24h）</td>
+          <td><code>401</code> / 登录页</td>
+          <td>部署方（环境变量）</td>
+        </tr>
+        <tr>
+          <td><b>G2</b> 令牌模式</td>
+          <td><code>authz_worktoken.py:681</code></td>
+          <td><code>off</code> / <code>bound</code> / <code>enforced</code>；绑定与过期</td>
+          <td><code>no_token</code> 或静默回退 legacy</td>
+          <td>人（绑定）、部署方（mode）</td>
+        </tr>
+        <tr>
+          <td><b>G3</b> 工具授权</td>
+          <td><code>tool_runtime.py:861</code></td>
+          <td>令牌 <code>tools.allow/deny</code></td>
+          <td><code>PERMISSION_DENIED</code> + 审计</td>
+          <td>令牌</td>
+        </tr>
+        <tr>
+          <td><b>G4</b> 文件围栏</td>
+          <td><code>fs.py:152</code></td>
+          <td><code>..</code>、realpath、前缀、敏感名、符号链接</td>
+          <td><code>path_escape</code> / <code>sensitive</code></td>
+          <td>工作区 + 额外根（部署/项目/令牌）</td>
+        </tr>
+        <tr>
+          <td><b>G5</b> 令牌路径</td>
+          <td><code>authz_worktoken.py:769</code></td>
+          <td><code>fs[].root/mode/include/exclude</code></td>
+          <td><code>路径不在任何令牌授权范围内</code></td>
+          <td>令牌</td>
+        </tr>
+        <tr>
+          <td><b>G6</b> 沙箱挂载</td>
+          <td><code>tools_code_linux.py:89</code></td>
+          <td>只读根、rw bind、tmpfs 遮蔽</td>
+          <td><code>Read-only file system</code>（OS）</td>
+          <td>部署方（间接）</td>
+        </tr>
+        <tr>
+          <td><b>G7</b> 审批</td>
+          <td><code>tool_runtime.py:577</code></td>
+          <td><code>manual</code> / <code>auto</code> / <code>partition</code> / <code>always</code></td>
+          <td>挂起等待确认</td>
+          <td>会话 / 项目 / 部署方</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout warn">
+    <span class="mark">关键</span>
+    <div>
+      <p><strong>G3 是「准不准用」，G7 是「要不要问人」。</strong>两者不是一回事。
+      线上 <code>approval_mode: auto</code>，所以 G7 不拦任何工具；真正的门是 G3–G6。
+      不要把「没有弹审批」误当成「没有权限检查」。</p>
+    </div>
+  </div>
+
+  <h3>4.2 身份：单用户登录 + 服务端工作令牌</h3>
+
+  <p>登录层只有<strong>一个密码</strong>，没有用户表。环境变量
+  <code>PORTICO_AUTH_PASSWORD</code> 非空即开启；Cookie 是 <code>expiry.signature</code>，
+  签名密钥由密码派生，默认 24 小时（<code>PORTICO_AUTH_SESSION_HOURS</code>），
+  改密码让所有旧 Cookie 立即失效。登录失败按 IP 限速 10 次/分钟。
+  公开路径只有健康检查、登录/登出/状态；其余 <code>/api/</code> 全部要 Cookie。</p>
+
+  <p>agent 的身份不是这个密码，而是<strong>工作令牌</strong>。令牌是服务端的记录，
+  不是发给模型的 bearer 字符串；模型只会在工具调用里遇到
+  <code>AccessDecision</code> 的结果。令牌可以绑定在会话或项目上，项目绑定会被项目内会话继承；
+  一个会话最多 8 把、一个项目最多 16 把（默认值，可配）。</p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>字段</th><th>语义</th><th>默认 / 线上</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>enabled</code></td><td>是否生效</td><td>新建默认 <strong>false</strong>；线上两把都 true</td></tr>
+        <tr><td><code>expires_at</code></td><td>过期时间；过期后忽略并告警</td><td>空 = 不过期</td></tr>
+        <tr><td><code>grants</code></td><td>授权包（见 4.3）</td><td>严格校验，未知字段 400</td></tr>
+        <tr><td><code>version</code></td><td>乐观锁</td><td>更新时带 <code>expected_version</code></td></tr>
+        <tr><td><code>created_by</code></td><td>审计用；不做用户隔离</td><td><code>local</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th><code>mode</code></th><th>会话没绑令牌时</th><th>绑了令牌时</th><th>用途</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>off</code></td><td>legacy（沿用部署默认）</td><td>legacy</td><td>完全关闭令牌鉴权</td></tr>
+        <tr><td><code>bound</code>（默认）</td><td><strong>legacy（不拒绝）</strong></td><td>bound（令牌说了算）</td><td>渐进启用；普通对话不受影响</td></tr>
+        <tr><td><code>enforced</code></td><td>enforced：只允许 <code>enforced_allowlist</code> + 工作区</td><td>bound</td><td>强制所有会话都走令牌/白名单</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p class="small muted">「没绑令牌」在默认 mode 下<strong>不是拒绝</strong>，而是回到部署默认（工具全开、工作区围栏、bwrap）。
+  只有 <code>enforced</code> 才会把「无令牌」判成拒绝。这是渐进式设计，也容易让人误以为「令牌是总开关」。</p>
+
+  <h3>4.3 授权包：一张令牌能做什么</h3>
+
+  <pre><code>{
+  "version": 1,
+  "tools":   { "allow": ["read", "write", "bash", "..."], "deny": [] },
+  "fs":      [{ "root": "$workspace", "mode": "rw", "include": [], "exclude": [] }],
+  "repos":   [{ "remote": "github.com/org/*", "actions": ["read", "push"],
+                "branches": ["*"], "credential_secret": null }],
+  "network": { "mode": "none | allowlist | any", "hosts": [] },
+  "secrets": ["github_pat_ci"],
+  "skills":  [],
+  "limits":  { "max_bash_seconds": null, "max_jobs": null }
+}</code></pre>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>字段</th><th>匹配 / 语义</th><th>空值的含义</th><th>陷阱</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>tools.allow</code> / <code>tools.deny</code></td>
+          <td>工具名，支持通配；<code>deny</code> 在<strong>同一张令牌内</strong>优先于 allow</td>
+          <td><code>allow: []</code> = 没有工具</td>
+          <td>多令牌并集：另一张令牌 allow 就能盖过这张的 deny</td>
+        </tr>
+        <tr>
+          <td><code>fs[].root</code></td>
+          <td><code>$workspace</code>（会话工作区）、<code>$project</code>（项目根）或绝对路径</td>
+          <td><code>fs: []</code> = 没有目录</td>
+          <td>绝对路径必须在 <code>allowed_roots</code> 内；<code>readonly_roots</code> 会拒 rw</td>
+        </tr>
+        <tr>
+          <td><code>fs[].mode</code></td>
+          <td><code>ro</code> / <code>rw</code></td>
+          <td>缺省 <code>ro</code></td>
+          <td>写请求只命中 rw；最具体的根优先</td>
+        </tr>
+        <tr>
+          <td><code>fs[].include/exclude</code></td>
+          <td>相对根的 glob</td>
+          <td>空 = 不限制</td>
+          <td>先 include 后 exclude；exclude 命中即拒</td>
+        </tr>
+        <tr>
+          <td><code>repos[].remote</code></td>
+          <td>归一成 <code>host/owner/repo</code>，支持 glob</td>
+          <td><code>repos: []</code> = 没有仓库</td>
+          <td>SSH/HTTPS 两种写法都归一；只允许配置的 host</td>
+        </tr>
+        <tr>
+          <td><code>repos[].actions</code></td>
+          <td><code>read</code> / <code>push</code></td>
+          <td>缺省 <code>read</code></td>
+          <td>push 还要匹配 <code>branches</code>；main 仍会被 git 工具拒绝</td>
+        </tr>
+        <tr>
+          <td><code>network.mode</code></td>
+          <td><code>none</code> / <code>allowlist</code> / <code>any</code></td>
+          <td>缺省 <code>none</code></td>
+          <td>并集里只要有一张 <code>any</code>，网络就放开</td>
+        </tr>
+        <tr>
+          <td><code>secrets</code></td>
+          <td>凭证名；必须已登记或命中部署白名单</td>
+          <td><code>[]</code> = 没有凭证</td>
+          <td>值在 <code>secrets.yaml</code>（0600），只在宿主侧代理，不进沙箱环境</td>
+        </tr>
+        <tr>
+          <td><code>skills</code></td>
+          <td>技能名，支持通配</td>
+          <td><strong><code>[]</code> = 不限制</strong>（兼容旧令牌）</td>
+          <td>与其他字段的「空 = 无」相反，最容易误读</td>
+        </tr>
+        <tr>
+          <td><code>limits</code></td>
+          <td>bash 单次秒数、并发 job 数</td>
+          <td>空 = 不额外限制</td>
+          <td>仍受全局上限约束</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>4.4 项目级沙箱覆盖：只能更严</h3>
+
+  <p>项目可以覆盖全局 <code>agent</code> 段的一个<strong>白名单子集</strong>，入口是侧栏项目行的盾牌按钮
+  或 <code>GET/PUT /api/v1/projects/{id}/agent</code>。规则有三条：</p>
+
+  <ol>
+    <li><strong>只认白名单字段。</strong><code>allowed_roots</code>、<code>default_workspace</code>、
+      预算、worktree 根是部署级边界，项目改不了（400）。</li>
+    <li><strong>默认只能更严。</strong>收紧（bwrap、断网、审批改 <code>always</code>、白名单收窄、遮蔽加长）可以；
+      放宽要被 <code>agent.allow_project_relax: true</code> 明确放行。线上这个开关是 <code>true</code>。</li>
+    <li><strong>没设的字段继承全局，读取时现算。</strong>全局事后收紧，会让库里旧的放宽覆盖<strong>退化成继承</strong>，
+      而不是继续生效。</li>
+  </ol>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>可覆盖字段</th><th>收紧方向</th><th>放宽条件</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>bash_sandbox</code></td><td><code>none &lt; auto &lt; bwrap</code></td><td>需要 <code>allow_project_relax</code></td></tr>
+        <tr><td><code>sandbox_network</code></td><td>全局断网时项目不能再开</td><td>需要 <code>allow_project_relax</code></td></tr>
+        <tr><td><code>approval_mode</code></td><td><code>auto &lt; partition &lt; manual &lt; always</code></td><td>需要 <code>allow_project_relax</code></td></tr>
+        <tr><td><code>auto_approve</code></td><td>只能收窄成全局列表的子集</td><td>多放行 = 放宽</td></tr>
+        <tr><td><code>secret_masks</code></td><td>只能加，不能少</td><td>少遮蔽 = 放宽</td></tr>
+        <tr><td><code>extra_read_roots</code></td><td>非空即越出「只碰工作区」</td><td>需要 <code>allow_project_relax</code>，且必须在 <code>allowed_roots</code> 内</td></tr>
+        <tr><td><code>extra_write_roots</code></td><td>同上，且隐含可读</td><td>同上，且写路径仍被令牌 guard 二次检查</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>4.5 执行侧：谁在什么位置兑现这些规则</h3>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>插件 / 工具</th><th>接的层</th><th>行为</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>tool.runtime</code></td><td>G2 / G3 / G7</td><td><code>filter_tools</code> 隐藏工具；<code>check_tool</code> 拒绝并审计；<code>_needs_approval</code> 决定挂不挂起</td></tr>
+        <tr><td><code>tools.code</code></td><td>G4 / G5 / G6</td><td><code>_workspace_fs()</code> 按会话/项目/令牌拼围栏；<code>read/write/edit/glob/grep</code> 走围栏；<code>bash</code> 走 bwrap；<code>git_*</code> 另查仓库/分支</td></tr>
+        <tr><td><code>tools.jobs</code></td><td>G4 / G5 / G6</td><td>后台任务复用同一套工作区与额外可写根挂载</td></tr>
+        <tr><td><code>tools.web</code></td><td>资源门</td><td><code>check_host</code> 按令牌网络白名单；默认拒绝内网/回环</td></tr>
+        <tr><td><code>tools.present</code></td><td>G4 / G5</td><td>展示文件前先过路径围栏</td></tr>
+        <tr><td><code>tools.subagent</code> / <code>workflow</code></td><td>G3 继承</td><td>按父会话过滤工具；派生会话沿 <code>/</code> 回溯父项目边界</td></tr>
+        <tr><td><code>auth.worktoken</code></td><td>控制面</td><td>令牌 CRUD、绑定、生效快照、审计、凭证登记/探测</td></tr>
+        <tr><td><code>api.v1</code></td><td>控制面</td><td>登录、设置写入、项目 AGENTS.md 读写、会话/项目创建</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>bash 的挂载表可以单独记成一张「哪些路径可写」的速查表：</p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>路径</th><th>模式</th><th>来源</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>/</code></td><td><span class="tag bad">ro</span></td><td><code>--ro-bind / /</code></td></tr>
+        <tr><td><code>/tmp</code></td><td><span class="tag ok">rw</span></td><td><code>--tmpfs /tmp</code></td></tr>
+        <tr><td>数据目录 / 配置目录 / <code>~/.ssh</code></td><td><span class="tag mute">tmpfs 空目录</span></td><td><code>secret_mask_paths()</code> + <code>agent.secret_masks</code></td></tr>
+        <tr><td>会话工作区（worktree）</td><td><span class="tag ok">rw</span></td><td><code>--bind &lt;workspace&gt;</code></td></tr>
+        <tr><td>令牌 / 项目的额外可写根</td><td><span class="tag ok">rw</span></td><td><code>--bind &lt;root&gt;</code>（在遮蔽之后追加）</td></tr>
+        <tr><td><code>/proc</code>、<code>/dev</code></td><td><span class="tag mute">独立挂载</span></td><td>容器内跳过 <code>/proc</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>4.6 审计</h3>
+
+  <p>授权判定写入同库的 <code>authz_audit</code> 表：时间、会话、根会话、request/call、
+  资源类型与资源、动作、<code>allow/deny</code>、原因、命中的规则、令牌 id。
+  默认保留 90 天（<code>audit_retention_days</code>），启动时按保留期清理。</p>
+
+  <p>当前<strong>会</strong>写审计的点：<code>tool.runtime</code> 的工具拒绝、
+  <code>tools.code._require_workspace_write</code> 的工作区写拒绝、绑定变更、
+  显式 <code>check_*</code> 的拒绝。<strong>不会</strong>写审计的点：
+  <code>WorkspaceFS</code> 在 guard 之前的词法/真实路径拒绝（本次事故就是这一类），
+  以及 bwrap 里内核返回的 <code>EROFS</code>。这就是为什么事后在
+  <code>authz_audit</code> 里找不到这次失败。</p>
+</section>
+
+<!-- ============================================================ 5 -->
+<section id="flow">
+  <h2><span class="n">5</span>一次 write 的判定顺序</h2>
+
+  <ol class="steps">
+    <li>
+      <b>会话上下文</b>
+      <span>管线从会话记录取 <code>workspace</code>（worktree）与 <code>project_id</code>；
+      模型不能通过参数改工作区。</span>
+      <span class="where">api_v1 / pipeline</span>
+    </li>
+    <li>
+      <b>登录门</b>
+      <span>浏览器请求带 <code>portico_session</code> Cookie；<code>AuthMiddleware</code> 验签与过期。</span>
+      <span class="where">kernel/auth.py:19 · kernel/app.py:42</span>
+    </li>
+    <li>
+      <b>工具清单过滤</b>
+      <span>模型看到的工具已经按令牌 <code>tools.allow/deny</code> 过滤；未授权的工具不会出现在请求里。</span>
+      <span class="where">tool_runtime.py:555</span>
+    </li>
+    <li>
+      <b>模型发出 <code>write</code></b>
+      <span>参数只有 <code>path</code> / <code>content</code>；路径如何解析由工具决定，不由模型决定。</span>
+      <span class="where">tools.code</span>
+    </li>
+    <li>
+      <b>G3 工具授权</b>
+      <span><code>check_tool(session_id, "write")</code>；拒绝则回 <code>PERMISSION_DENIED</code>，
+      写 <code>authz_audit</code>，不执行。</span>
+      <span class="where">tool_runtime.py:861 · authz_worktoken.py:719</span>
+    </li>
+    <li>
+      <b>G7 审批</b>
+      <span>按 <code>approval_mode</code> 决定要不要挂起；<code>auto</code> 直接放行。
+      审批不改变「准不准」，只改变「问不问」。</span>
+      <span class="where">tool_runtime.py:577</span>
+    </li>
+    <li>
+      <b>G4 路径围栏</b>
+      <span><code>WorkspaceFS.resolve(path, write=True)</code>：<code>..</code> → realpath → 前缀 →
+      敏感名 → 符号链接 → 普通文件。绝对路径只在工作区/额外根内放行。</span>
+      <span class="where">fs.py:152</span>
+    </li>
+    <li>
+      <b>G5 令牌路径</b>
+      <span>围栏末尾的 <code>guard</code> 调 <code>check_path</code>，遍历令牌 <code>fs</code> 规则；
+      最具体的根优先，写请求必须命中 <code>rw</code>。</span>
+      <span class="where">authz_worktoken.py:769 · authz_grants.py:279</span>
+    </li>
+    <li>
+      <b>G6 沙箱（仅 bash / 后台任务）</b>
+      <span>文件工具在宿主侧直接读写；<code>bash</code> 才进 bwrap。挂载表决定命令能写哪里，
+      与 G4/G5 是两套边界。</span>
+      <span class="where">tools_code_linux.py:51</span>
+    </li>
+    <li>
+      <b>落盘</b>
+      <span>写入成功；<code>write</code> 走同目录临时文件 + <code>os.replace</code> 的原子替换
+      （<code>WorkspaceFS.write_text</code>）。</span>
+      <span class="where">fs.py:252</span>
+    </li>
+  </ol>
+
+  <div class="callout accent">
+    <span class="mark">旁路</span>
+    <div>
+      <p><strong><code>read</code></strong> 走 1–8，不走 9；<strong><code>bash</code></strong>
+      走 1–6 后只对<strong>工作区本身</strong>做一次 G5，然后进 9 的沙箱——命令里的具体路径
+      不再逐条过 G4/G5。这就是「bash 能读、read 不能读」的根源。
+      <strong><code>git_commit/git_push/git_sync</code></strong> 是宿主侧工具，走 G4 + 仓库/分支检查，
+      但不在 bwrap 里，所以能碰 <code>.git</code> 的宿主侧操作（仍受工作区围栏限制）。</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ 6 -->
+<section id="matrix">
+  <h2><span class="n">6</span>谁能改什么</h2>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>角色</th><th>能改</th><th>不能改 / 边界</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>部署方</strong></td>
+          <td><code>portico.yaml</code> 的 <code>agent.*</code>；<code>allowed_roots</code>、
+            <code>default_workspace</code>、<code>readonly_roots</code>、<code>secret_masks</code>；
+            auth 插件配置（mode、grantable、上限、repo host）；环境变量密码</td>
+          <td>不能替用户决定每个会话的令牌；改配置要重启或触发 <code>apply_settings</code></td>
+        </tr>
+        <tr>
+          <td><strong>项目</strong></td>
+          <td>7 个沙箱字段 + <code>extra_read/write_roots</code>（要 relax）；项目 AGENTS.md 由人通过面板/API 改</td>
+          <td>不能改 <code>allowed_roots</code>、预算、worktree 根；默认不能放宽；不能替 agent 写文件</td>
+        </tr>
+        <tr>
+          <td><strong>令牌</strong></td>
+          <td><code>grants</code> 全字段；enable/disable；过期；绑定到会话/项目</td>
+          <td>绝对路径受 <code>allowed_roots</code> 硬上限；rw 受 <code>readonly_roots</code> 否决；
+            不能越过沙箱挂载</td>
+        </tr>
+        <tr>
+          <td><strong>会话</strong></td>
+          <td>绑定哪些令牌；单会话工具 <code>tool_grants</code>（「全放行」）；审批决定</td>
+          <td>不能改令牌内容；不能改项目策略；不能改工作区</td>
+        </tr>
+        <tr>
+          <td><strong>Agent / 模型</strong></td>
+          <td>只能发工具调用；可以 <code>ask_user</code></td>
+          <td><strong>不能改自己的令牌、绑定、审批模式或沙箱</strong>；不能读 <code>secrets.yaml</code> 的值（除 §8 的漏洞）</td>
+        </tr>
+        <tr>
+          <td><strong>宿主 / OS</strong></td>
+          <td>文件权限、挂载、systemd 用户</td>
+          <td>不是 Portico 的授权层；Portico 只能尽量把边界收在挂载与令牌里</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout">
+    <span class="mark">方向</span>
+    <div>
+      <p>三条收紧关系：<strong>项目 ≤ 全局</strong>（默认只能更严）、
+      <strong>令牌 ≤ 部署上限</strong>（绝对根不越 <code>allowed_roots</code>、rw 不越 <code>readonly_roots</code>）、
+      <strong>沙箱 ≤ 授权</strong>（没有授权的路径不会被 bind 成 rw）。</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ 7 -->
+<section id="live">
+  <h2><span class="n">7</span>线上现状（0.1.128）</h2>
+
+  <p class="small muted">以下数字来自宿主 <code>ali_hy</code> 的只读查询：<code>GET /api/v1/health</code>、
+  <code>/auth/status</code>、<code>sqlite3 ...?mode=ro</code> 与 <code>portico.yaml</code>。
+  没有读取或打印任何密钥值。</p>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>项</th><th>值</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>进程</td><td>host-native systemd <code>zportico.service</code>，用户 <code>portico</code>，<code>/opt/zportico/current → releases/0.1.128</code></td></tr>
+        <tr><td>健康</td><td><code>{"status":"ok","version":"0.1.128","plugins":{"active":21,"failed":0}}</code></td></tr>
+        <tr><td>登录</td><td><code>{"enabled":true,"authenticated":false}</code></td></tr>
+        <tr><td><code>agent.allowed_roots</code></td><td><code>[/workspaces, /opt, /workspaces/zportico]</code></td></tr>
+        <tr><td><code>agent.default_workspace</code></td><td><code>/workspaces</code></td></tr>
+        <tr><td>沙箱</td><td><code>bash_sandbox: bwrap</code>，<code>sandbox_network: true</code></td></tr>
+        <tr><td>审批</td><td><code>approval_mode: auto</code>，<code>auto_approve: []</code></td></tr>
+        <tr><td>项目放宽</td><td><code>allow_project_relax: true</code></td></tr>
+        <tr><td>全局遮蔽</td><td><code>secret_masks: []</code>（内核自动遮蔽 data/config/~/.ssh）</td></tr>
+        <tr><td>只读目录</td><td><code>readonly_roots</code> 未配置（空）</td></tr>
+        <tr><td>auth 插件</td><td>配置段未显式写，走默认：<code>mode: bound</code>、<code>max_tokens_per_session: 8</code>、
+          <code>max_tokens_per_project: 16</code>、<code>allowed_repo_hosts: [github.com]</code>、
+          <code>audit_retention_days: 90</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>7.1 令牌与绑定</h3>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>令牌</th><th>目录</th><th>工具</th><th>网络</th><th>绑定</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>wt_2b46e7d7…</code><br><span class="muted small">default</span></td>
+          <td><code>$workspace</code> rw</td>
+          <td>38 个（allow）</td>
+          <td><code>any</code></td>
+          <td>项目 zportico / zos / riscv_sim</td>
+        </tr>
+        <tr>
+          <td><code>wt_aff0e8a7…</code><br><span class="muted small">opt 目录权限</span></td>
+          <td><code>/opt/zportico</code> rw</td>
+          <td>空</td>
+          <td><code>none</code></td>
+          <td>项目 zportico</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>两个项目会话都因此处于 <code>bound</code>，fs 并集是 <code>$workspace</code> +
+  <code>/opt/zportico</code>；<code>/workspaces/zportico</code> 不在其中。
+  普通对话（没有绑定任何令牌）则是 <code>legacy</code>——令牌层不介入，只剩工作区围栏与 bwrap。</p>
+
+  <h3>7.2 项目与会话</h3>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>项目</th><th>工作区</th><th>项目 agent 覆盖</th><th>会话</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>zportico</code></td><td><code>/workspaces/zportico</code></td><td>空</td><td>共 25 个；相关的是 <code>sess_2ec39a…</code>《修改 agent 说明》与 <code>sess_c23d2a…</code>《为什么 AGENTS.md 只读》</td></tr>
+        <tr><td><code>zos</code></td><td><code>/workspaces/zos</code></td><td>空</td><td>1 个会话（本次未展开）</td></tr>
+        <tr><td><code>riscv_sim</code></td><td><code>/workspaces/rsim</code></td><td>空</td><td>无</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>会话的 <code>workspace</code> 都是 <code>/workspaces/&lt;repo&gt;/.ade/worktrees/&lt;session_id&gt;</code>。
+  项目根与 worktree 的 AGENTS.md 当前 sha1 相同（都是 <code>60eabe85…</code>），
+  因为这次改动没有落地；worktree 已被会话还原干净。</p>
+</section>
+
+<!-- ============================================================ 8 -->
+<section id="risks">
+  <h2><span class="n">8</span>风险与缺口</h2>
+
+  <p>下面按「会不会直接造成越权」排序。P0 是这次分析顺带发现的，不是「修改 agent 说明」
+  这个任务的直接原因，但比该任务更值得先处理。</p>
+
+  <div class="risk p0">
+    <div class="rh"><span class="tag bad">P0</span><b>R1 · 沙箱可读 <code>/opt/zportico/.env</code>：登录密码与 Git Token 暴露</b></div>
+    <p><code>secret_mask_paths()</code> 的必须遮蔽项只有 <code>data_dir</code> 与
+    <code>source_path.parent</code>（即 <code>/opt/zportico/data</code> 与
+    <code>/opt/zportico/config</code>），可选遮蔽是 <code>~/.ssh</code> 与
+    <code>agent.secret_masks</code>（线上为空）。<code>.env</code> 在
+    <code>/opt/zportico/.env</code>，既不在 data 也不在 config，因而不被遮蔽；
+    <code>--ro-bind / /</code> 让整个根只读可见，而 agent 的 uid 就是
+    <code>1000(portico)</code>，属于文件所属组。会话在 seq 418 实际执行了
+    <code>sed -E 's/=.*/=&lt;hidden&gt;/' /opt/zportico/.env</code>，打印出 3 个键名——
+    证明读取路径成立（它自己隐藏了值）。更严重的是：拿到密码后可以登录并调用
+    <code>PUT /api/v1/projects/{id}/instructions</code>，从而绕过 §2 的全部文件边界；
+    <code>PORTICO_GIT_TOKEN</code> 也在一起。</p>
+    <pre class="evidence bad"><code>$ ls -la /opt/zportico/.env
+-rw-r----- 1 root portico 190 ... /opt/zportico/.env
+$ sed -E 's/=.*/=&lt;hidden&gt;/' /opt/zportico/.env
+PORTICO_AUTH_PASSWORD=&lt;hidden&gt;
+PORTICO_GIT_TOKEN=&lt;hidden&gt;
+PORTICO_WORKSPACES=&lt;hidden&gt;</code></pre>
+    <p class="fix"><b>先止血：</b>在线上 <code>portico.yaml</code> 的 <code>agent.secret_masks</code>
+    加上 <code>/opt/zportico/.env</code>（这是必须存在的路径，写错会 fail-closed）；
+    再在 <code>secret_mask_paths()</code> 里默认带上服务环境文件，或把环境文件放进
+    data/config 目录。长期看，单密码不应与 agent 同 uid 可读。</p>
+  </div>
+
+  <div class="risk p0">
+    <div class="rh"><span class="tag bad">P0</span><b>R2 · 父目录 rw 覆盖子目录 tmpfs：<code>data/secrets.yaml</code> 暴露</b></div>
+    <p>令牌 <code>wt_aff0…</code> 授权 <code>/opt/zportico</code> rw。bwrap 先挂
+    <code>--tmpfs /opt/zportico/data</code>、<code>--tmpfs /opt/zportico/config</code>，
+    再为额外可写根追加 <code>--bind /opt/zportico /opt/zportico</code>。后挂的父 bind
+    会覆盖先挂的子 tmpfs；会话 seq 43 的
+    <code>findmnt -T /opt/zportico/config</code> 显示三层挂载，最后一层是 rw 的 ext4。
+    于是 <code>data/secrets.yaml</code>（0600，同 uid）在沙箱内可读写，模型密钥不再被遮蔽。</p>
+    <pre class="evidence bad"><code>$ findmnt -T /opt/zportico/config -o TARGET,SOURCE,FSTYPE,OPTIONS
+/opt/zportico/config /dev/vda3[/opt/zportico/config] ext4 ro,...
+/opt/zportico/config tmpfs                            tmpfs rw,...
+/opt/zportico/config /dev/vda3[/opt/zportico/config] ext4 <span class="r">rw</span>,...  ← 最后这层生效</code></pre>
+    <p class="fix"><b>修法：</b>把遮蔽挂载放到所有 bind 之后（遮蔽优先），或当额外可写根
+    <strong>包含</strong>任何遮蔽路径时拒绝 bind（当前只检查了「额外根在遮蔽之下」这个反方向）。
+    补一条单测：<code>extra_write_root_containing_mask_is_not_bound</code>。
+    在修之前，别把 <code>/opt/zportico</code> 这类父目录作为 token rw 根。</p>
+  </div>
+
+  <div class="risk p1">
+    <div class="rh"><span class="tag warn">P1</span><b>R3 · 项目额外根被令牌 guard 二次拒绝</b></div>
+    <p><code>_workspace_fs()</code> 把项目 <code>extra_read/write_roots</code> 并进
+    <code>WorkspaceFS</code>，但随后仍设置 <code>guard = access.path_guard(...)</code>；
+    <code>check_path</code> 只遍历令牌 <code>grants.fs</code>，不认项目额外根。
+    线上所有项目会话都绑定了令牌，所以项目级额外根实际上会被令牌门再拒一次——
+    两套「放宽」机制没有合并语义。写了项目额外根却没给令牌，表现会像「配置没生效」。</p>
+    <p class="fix"><b>修法：</b>明确优先级：要么 <code>check_path</code> 接受项目额外根
+    （并审计来源），要么在文档/界面里明说「令牌是最终授权，项目额外根只在无令牌时生效」。</p>
+  </div>
+
+  <div class="risk p1">
+    <div class="rh"><span class="tag warn">P1</span><b>R4 · 令牌并集：一把宽令牌会盖过另一把的收窄意图</b></div>
+    <p><code>check_tool</code> 遍历所有令牌，<strong>任一允许即允许</strong>；
+    <code>token_allows_tool</code> 的 <code>deny</code> 只在该令牌内优先。
+    线上 default 令牌允许 38 个工具、网络 <code>any</code>；「opt 目录权限」令牌
+    <code>tools.allow=[]</code>、<code>network=none</code>，但因为并集，它实际拿到的是
+    「全部工具 + 任意网络 + /opt rw」。用户以为加了一把受限令牌，实际是加了一个可写根。</p>
+    <p class="fix"><b>修法：</b>界面显示「生效并集」并提示新增令牌不会收窄；
+    或者引入显式 deny 的全局优先级 / 令牌组。至少要避免把「小令牌」当成限制手段。</p>
+  </div>
+
+  <div class="risk p1">
+    <div class="rh"><span class="tag warn">P1</span><b>R5 · 围栏拒绝不进审计，失败不可诊断</b></div>
+    <p>本次事故的三次工具失败都发生在 <code>WorkspaceFS.resolve()</code> 内，
+    在 <code>guard</code> 之前，因此没有任何 <code>authz_audit</code> 记录；
+    bash 的 <code>EROFS</code> 是内核错误，也不会有 Portico 事件。用户只能看到
+    <code>path_escape</code>，模型也只能猜。事后复盘只能翻消息里的原始输出。</p>
+    <p class="fix"><b>修法：</b>在 <code>PermissionDenied</code> 的路径上补一条
+    <code>resource_type=path</code> 的审计（含 code、相对/绝对路径、工作区、允许根）；
+    错误文本里带「允许的根」与补救入口。</p>
+  </div>
+
+  <div class="risk p1">
+    <div class="rh"><span class="tag warn">P1</span><b>R6 · 读写不对称：bash 能读，read 不能读</b></div>
+    <p>同一个项目根文件，<code>bash</code> 能 <code>head</code>，<code>read</code> 却
+    <code>path_escape</code>；模型会反复尝试、误判「文件不可读」。这不是安全问题，
+    是可用性问题，但它直接造成了这次会话的困惑与多轮试错。</p>
+    <p class="fix"><b>修法：</b>至少允许只读访问项目根的说明文件（例如令牌加
+    <code>$project</code> ro，或给说明文件一个专用只读工具）；并在 <code>read</code>
+    的错误里说明「项目根 / worktree」的区别。</p>
+  </div>
+
+  <div class="risk p1">
+    <div class="rh"><span class="tag warn">P1</span><b>R7 · 写 worktree 副本是静默陷阱</b></div>
+    <p><code>write</code> 对 worktree 的 AGENTS.md 返回成功，但提示词读的是项目根；
+    没有告警、没有「这不是生效文件」的提示。模型只有在对
+    <code>Instructions from:</code> 足够敏感时才会发现。</p>
+    <p class="fix"><b>修法：</b>当写目标文件名是 <code>AGENTS.md</code>/<code>CLAUDE.md</code>
+    且会话有项目根时，工具结果追加一句「项目根同名的说明文件才是生效来源」；
+    或直接提供 §9 的专用工具。</p>
+  </div>
+
+  <div class="risk p2">
+    <div class="rh"><span class="tag mute">P2</span><b>R8 · <code>skills: []</code> 是「不限制」而不是「没有」</b></div>
+    <p><code>token_allows_skill</code> 对空列表返回 True（兼容旧令牌）。default 令牌的
+    描述写着「除 skill 与 mcp 外全部工具」，但 <code>skills: []</code> 实际表示所有技能可用。
+    这与其他字段的「空 = 无」相反，容易在审计时误判。</p>
+    <p class="fix"><b>修法：</b>新令牌默认 <code>skills: []</code> 仍兼容，但界面明确写
+    「留空 = 不限制」；或在下一个大版本改成 deny-all 并提供迁移。</p>
+  </div>
+
+  <div class="risk p2">
+    <div class="rh"><span class="tag mute">P2</span><b>R9 · 单用户模型，没有按用户隔离</b></div>
+    <p>登录只有一个密码，没有用户表；令牌的 <code>created_by</code> 只记录不隔离。
+    对「只给自己用」的网关这是合理取舍，但一旦要多人共用，所有令牌、凭证、审计都共享一个平面。</p>
+    <p class="fix"><b>修法：</b>多用户需要引入 <code>user_id</code> 维度（令牌、绑定、凭证、审计），
+    不属于当前范围。</p>
+  </div>
+
+  <div class="risk p2">
+    <div class="rh"><span class="tag mute">P2</span><b>R10 · <code>approval_mode: auto</code> 让高风险工具不弹审批</b></div>
+    <p><code>_needs_approval</code> 在 <code>auto/never</code> 下直接返回 False，
+    早于 <code>access.requires_approval</code>。线上就是 <code>auto</code>，
+    所以 <code>bash</code>/<code>job_start</code> 的「高风险强制审批」不会出现。
+    这是用户明确拍板的「全放行就是全放行」，但意味着审批不能当作安全门，
+    只能当交互摩擦。</p>
+    <p class="fix"><b>修法：</b>保持现状即可，但文档与界面要写清「auto = 不询问」；
+    若需要高风险确认，用 <code>manual</code>/<code>always</code>/<code>partition</code>。</p>
+  </div>
+</section>
+
+<!-- ============================================================ 9 -->
+<section id="recommend">
+  <h2><span class="n">9</span>建议与目标形态</h2>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>优先级</th><th>动作</th><th>为什么</th><th>落点</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><span class="tag bad">P0</span></td>
+          <td>遮蔽 <code>/opt/zportico/.env</code></td>
+          <td>登录密码与 Git Token 对每个 bash 会话可读</td>
+          <td><code>agent.secret_masks</code> + <code>secret_mask_paths()</code></td>
+        </tr>
+        <tr>
+          <td><span class="tag bad">P0</span></td>
+          <td>修正 bwrap 遮蔽顺序（或拒绝包含遮蔽路径的额外可写根）</td>
+          <td>父目录 rw 覆盖子 tmpfs，<code>secrets.yaml</code> 暴露</td>
+          <td><code>tools_code_linux.build_bwrap_argv</code></td>
+        </tr>
+        <tr>
+          <td><span class="tag bad">P0</span></td>
+          <td>新增审批型工具 <code>update_project_instructions</code></td>
+          <td>给「agent 维护自己的说明文件」一条合法、可审计的路径</td>
+          <td><code>tools_code</code> 或独立工具插件 + prompt 工具说明</td>
+        </tr>
+        <tr>
+          <td><span class="tag warn">P1</span></td>
+          <td>允许只读访问项目根的说明文件</td>
+          <td>消除 <code>bash</code> 能读、<code>read</code> 不能读的困惑</td>
+          <td>令牌 <code>$project</code> ro 或专用 <code>read_project_instructions</code></td>
+        </tr>
+        <tr>
+          <td><span class="tag warn">P1</span></td>
+          <td>围栏拒绝写审计 + 错误文本带补救</td>
+          <td>现在无法从审计解释「为什么不能写」</td>
+          <td><code>WorkspaceFS.resolve</code> + <code>authz_audit</code></td>
+        </tr>
+        <tr>
+          <td><span class="tag warn">P1</span></td>
+          <td>统一项目额外根与令牌 guard 的优先级</td>
+          <td>两套放宽机制语义冲突</td>
+          <td><code>check_path</code> / 文档 / 界面</td>
+        </tr>
+        <tr>
+          <td><span class="tag warn">P1</span></td>
+          <td>界面显示「生效并集」并提示并集风险</td>
+          <td>窄令牌不会收窄宽令牌</td>
+          <td>工作令牌设置页</td>
+        </tr>
+        <tr>
+          <td><span class="tag mute">P2</span></td>
+          <td>skills 空值语义与多用户隔离</td>
+          <td>安全默认与长期演进</td>
+          <td>后续设计</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>9.1 「修改 agent 说明」的目标形态</h3>
+
+  <p>不建议把 <code>$project</code> rw 默认塞给每个会话——那会让任意会话改所有共享文件、
+  绕过 git 评审，并重新打开「worktree 隔离」这个口子。更合适的是一条<strong>窄接口</strong>：</p>
+
+  <ol>
+    <li>新增工具 <code>update_project_instructions</code>，只接受<strong>整份文本</strong>
+      （不接受任意路径；目标固定为 <code>project.workspace/AGENTS.md</code>）。</li>
+    <li>工具由 <code>tool.runtime</code> 的 G3 检查，<code>requires_approval=true</code>；
+      在 <code>manual</code>/<code>always</code>/<code>partition</code> 下会问人，
+      在 <code>auto</code> 下按用户当前选择直接执行。</li>
+    <li>写入在<strong>宿主侧</strong>完成（与 <code>PUT /projects/{id}/instructions</code>
+      共用同一段原子替换逻辑），不经过 bwrap；大小上限沿用
+      <code>INSTRUCTION_MAX_BYTES</code>（64 KiB）。</li>
+    <li>结果里带 <code>diff</code> 与 sha1；写 <code>authz_audit</code>
+      （<code>resource_type=instruction</code>，<code>action=write</code>）；
+      下一次 <code>build_instruction_context()</code> 自然读到新内容，无需重启。</li>
+    <li>同时提供 <code>read_project_instructions</code> 只读工具（或允许
+      <code>$project</code> ro），让模型能先读后改，不必用 bash 绕过。</li>
+  </ol>
+
+  <pre><code>model
+  └─ update_project_instructions(text)
+       ├─ G3 工具授权：令牌 tools.allow 必须包含它
+       ├─ G7 审批：requires_approval=true（manual/always/partition）
+       ├─ 宿主执行：读旧文 → 大小校验 → 同目录临时文件 → os.replace
+       ├─ 审计：authz_audit(resource_type=instruction, action=write, decision=allow)
+       └─ 下一轮：build_instruction_context() 重新读项目根，digest 更新
+</code></pre>
+
+  <div class="callout ok">
+    <span class="mark">不要做</span>
+    <div>
+      <ul>
+        <li>不要把 <code>$project</code> rw 默认给所有令牌——共享主 checkout 会被任意会话改。</li>
+        <li>不要靠 <code>allowed_roots</code> 当写授权；它只是上限。</li>
+        <li>不要让 agent 改自己的令牌、绑定或审批模式——那等于让它拆自己头顶的墙。</li>
+        <li>不要把「没有弹审批」当成「没有权限检查」；G3–G6 才是门。</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ 10 -->
+<section id="appendix">
+  <h2><span class="n">10</span>附录与代码索引</h2>
+
+  <h3>10.1 复现查询</h3>
+
+  <pre><code><span class="c"># 线上健康与登录状态</span>
+curl -s http://127.0.0.1:8787/api/v1/health
+curl -s http://127.0.0.1:8787/api/v1/auth/status
+
+<span class="c"># 会话、项目、工作区</span>
+sqlite3 'file:/opt/zportico/data/api_v1.db?mode=ro' "
+  select id,title,project_id,workspace,repo,branch
+  from sessions where id in ('sess_2ec39a60e5f646cb','sess_c23d2adb62814b6d');"
+
+<span class="c"># 令牌与绑定</span>
+sqlite3 'file:/opt/zportico/data/api_v1.db?mode=ro' "
+  select id,name,enabled,expires_at,grants_json from work_tokens;
+  select token_id,scope_type,scope_id from work_token_bindings;"
+
+<span class="c"># 审计（本次事故没有记录，正好印证 §8 R5）</span>
+sqlite3 'file:/opt/zportico/data/api_v1.db?mode=ro' "
+  select at,session_id,resource_type,resource,action,decision,reason
+  from authz_audit order by at desc limit 20;"</code></pre>
+
+  <h3>10.2 代码索引</h3>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>文件</th><th>行</th><th>职责</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>src/portico/kernel/auth.py</code></td><td>19 / 63</td><td>Cookie 名、默认 24h、HMAC 签发</td></tr>
+        <tr><td><code>src/portico/kernel/app.py</code></td><td>42</td><td>全局 <code>AuthMiddleware</code></td></tr>
+        <tr><td><code>plugins/api_v1/portico_api_v1.py</code></td><td>3212</td><td>密码登录</td></tr>
+        <tr><td><code>plugins/api_v1/portico_api_v1.py</code></td><td>620</td><td>设置/令牌写入的本机-同源校验</td></tr>
+        <tr><td><code>plugins/api_v1/portico_api_v1.py</code></td><td>2854</td><td><code>_instruction_root()</code>：项目根优先</td></tr>
+        <tr><td><code>plugins/api_v1/portico_api_v1.py</code></td><td>3374</td><td><code>PUT /projects/{id}/instructions</code></td></tr>
+        <tr><td><code>src/portico/kernel/prompt.py</code></td><td>386</td><td><code>build_instruction_context()</code></td></tr>
+        <tr><td><code>src/portico/kernel/fs.py</code></td><td>152 / 177 / 185 / 252</td><td>围栏解析、<code>..</code>、前缀、原子写</td></tr>
+        <tr><td><code>src/portico/kernel/config.py</code></td><td>155 / 223 / 238 / 243</td><td><code>allowed_roots</code>、沙箱、遮蔽、relax 开关</td></tr>
+        <tr><td><code>src/portico/kernel/sandbox.py</code></td><td>33</td><td><code>secret_mask_paths()</code></td></tr>
+        <tr><td><code>src/portico/kernel/sandbox_policy.py</code></td><td>34 / 104</td><td>项目可覆盖字段、allowed_roots 硬上限</td></tr>
+        <tr><td><code>plugins/tool_runtime/portico_tool_runtime.py</code></td><td>577 / 861</td><td>审批判定、工具授权门</td></tr>
+        <tr><td><code>plugins/tools_code/portico_tools_code.py</code></td><td>1283 / 1367 / 1429</td><td>会话围栏、工作区写检查、bash 入口</td></tr>
+        <tr><td><code>plugins/tools_code/tools_code_linux.py</code></td><td>51 / 89 / 109</td><td>bwrap argv、只读根、额外写根</td></tr>
+        <tr><td><code>plugins/auth_worktoken/portico_auth_worktoken.py</code></td><td>105 / 681 / 719 / 769 / 839</td><td>mode、生效快照、工具门、路径门、fs roots</td></tr>
+        <tr><td><code>plugins/auth_worktoken/authz_grants.py</code></td><td>61 / 252 / 279 / 307</td><td>Grants、工具匹配、路径匹配、最具体根</td></tr>
+        <tr><td><code>plugins/auth_worktoken/authz_store.py</code></td><td>330 / 395</td><td>审计写入与保留期清理</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>10.3 术语</h3>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>词</th><th>本文含义</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>项目根 / project root</strong></td><td>项目 <code>workspace</code> 指向的主 checkout，例如 <code>/workspaces/zportico</code>；所有会话共享，项目 AGENTS.md 在这里</td></tr>
+        <tr><td><strong>会话工作区 / worktree</strong></td><td>每个项目会话独立的 git worktree，例如 <code>…/.ade/worktrees/sess_2ec…</code>；工具围栏与 bwrap 的可写根</td></tr>
+        <tr><td><strong>工作令牌</strong></td><td>服务端的能力包，绑定到会话/项目；不是模型持有的 bearer token</td></tr>
+        <tr><td><strong>授权包 / Grants</strong></td><td>tools / fs / repos / network / secrets / skills / limits</td></tr>
+        <tr><td><strong>生效并集</strong></td><td>多令牌按「任一允许即允许」求值后的结果</td></tr>
+        <tr><td><strong>围栏 / WorkspaceFS</strong></td><td>纯 Python 的路径解析与禁区检查</td></tr>
+        <tr><td><strong>遮蔽 / mask</strong></td><td>用空 tmpfs 盖住宿主敏感路径，让沙箱读不到</td></tr>
+        <tr><td><strong>审批</strong></td><td>「要不要问人」，不是「准不准」；与授权正交</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout">
+    <span class="mark">口径</span>
+    <div>
+      <p>线上版本 0.1.128、host-native systemd、数据在 <code>/opt/zportico/data</code>；
+      本文的行号按当前 checkout 核对。两处安全发现只对「当前部署形态 + 当前令牌」
+      成立；如果 <code>/opt/zportico</code> 没有被授予 rw，R2 不成立；如果
+      <code>.env</code> 被加到 <code>secret_masks</code>，R1 关闭。</p>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<div class="footer">
+  <span>ZPortico 权限管理架构 · 只读分析</span>
+  <span>线上 0.1.128 · 2026-12-26 · 未修改任何配置或仓库文件</span>
+</div>
+
+</div>
+</body>
+</html>

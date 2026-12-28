@@ -1,0 +1,23 @@
+root: /Users/zyzs/lczyzs/code/zportico
+data_dir: /Users/zyzs/lczyzs/code/zportico/.tmp-portico
+models_file: /Users/zyzs/lczyzs/code/zportico/.tmp-portico/models.yaml
+server:
+  host: 127.0.0.1
+  port: 8787
+web:
+  dist: web/dist
+vendors: []
+plugins:
+  llm.litellm:
+    config:
+      timeout_s: 120
+  context.compaction:
+    config:
+      pressure_ratio: 0.75
+      context_windows:
+        minimax/MiniMax-M4: 1000000
+        minimax/MiniMax-M3.1-Flash: 1000000
+        minimax/MiniMax-M3: 1000000
+agent:
+  graph_paths:
+  - examples/graphs
