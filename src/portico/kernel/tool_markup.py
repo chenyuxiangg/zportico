@@ -1,27 +1,114 @@
-"""识别「模型把工具调用写成了文本标记」。
+"""识别、清洗并尽量还原「模型把工具调用写成了文本标记」。
 
 DSH 靠 host 按步骤捕获工具集、并在 header 里记录活跃工具来避免这种退化；
-Portico 侧仍然可能遇到——线上真实案例：收件箱派发的一轮没带工具定义，
-DeepSeek 在正文里吐了一整段 `<｜｜DSML｜｜ calls>`，内核把它当正常正文收下，
-这一轮还报了 `completed`。
+Portico 侧仍然可能遇到——线上真实案例有两类：
 
-命中时这一轮不能算完成：要么解析成真正的 tool_call，要么判失败并写明原因。
-本批先做后者（见 `ToolCallMarkup`）。
+- 收件箱派发的一轮没带工具定义，DeepSeek 在正文里吐了一整段
+  `<｜｜DSML｜｜ calls>`；
+- 更隐蔽的一类：只吐了闭标签（`</｜｜DSML｜｜ parameter>`）就被当成正常
+  回答收下，残片留在上下文里，下一轮模型照着写，整轮作废
+  （sess_2029c86c820842b0，2026-12-28 22:38 → 22:49）。
+
+三条职责，逐级降低要求：
+- `find_tool_markup`：命中返回标记名（判据用，开/闭标签都算）；
+- `parse_dsml_calls`：完整的块能解析就还原成真正的工具调用（零成本、确定性）；
+- `redact_tool_markup`：把标记换成占位（清洗用）——**坏范例不许进历史**。
+
+解析刻意保守：判据（配平、单一 invoke、工具名在白名单、参数在 schema 里、
+块内除了已识别的标签只剩空白、块后面没有正文、不在代码围栏里、引子里没有
+元语言）任意一条不满足就返回 None，由调用方退回「清洗 + 重试」。
 """
 
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
 
-# 全角竖线（U+FF5C）是 DeepSeek 的 DSML 标记；半角变体与旧式 tool▁calls 标记
-# 一并覆盖。`<tool_call>` 只在后面紧跟 JSON 载荷时才算命中，避免把正文里
-# 提到的标签当缺陷。
+from .types import ToolDef
+
+#: 引号：半角单双 + 全角单双（线上真实输出用的是全角 `“bash”`，且开闭不成对）。
+_QUOTE = r"[\"'“”]"
+
+#: 命中即判「这一轮不是正常回答」。开标签与闭标签都要认：只认 `<｜｜DSML`
+#: 会把「只有闭标签」的半截输出漏成 completed（线上漏判案例）。
 _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("dsml-fullwidth", re.compile(r"<｜\s*｜\s*DSML\s*｜\s*｜")),
-    ("dsml-halfwidth", re.compile(r"<\|DSML\|>")),
-    ("deepseek-tool-calls", re.compile(r"<｜tool▁calls▁begin｜>")),
+    ("dsml-fullwidth", re.compile(r"</?｜\s*｜\s*DSML\s*｜\s*｜")),
+    ("dsml-halfwidth", re.compile(r"</?\|DSML\|>")),
+    ("deepseek-tool-calls", re.compile(r"</?｜tool▁calls▁(?:begin|end)｜>")),
     ("tool_call-json", re.compile(r"<tool_call>\s*\{", re.IGNORECASE)),
 )
+
+#: 整块（开标签 … 闭标签）：清洗时连参数正文一起换掉，别把命令留在上下文里。
+_BLOCK = re.compile(
+    r"<｜\s*｜\s*DSML\s*｜\s*｜\s*(?:tool_?)?calls?\s*>"
+    r".*?"
+    r"</｜\s*｜\s*DSML\s*｜\s*｜\s*(?:tool_?)?calls?\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+#: 零散标记：半截块里残留的开/闭标签（参数正文由 `_OPEN` 截断处理）。
+_TOKEN = re.compile(
+    r"</?｜\s*｜\s*DSML\s*｜\s*｜\s*[A-Za-z_]*\s*>"
+    r"|</?\|DSML\|>"
+    r"|</?｜tool▁calls▁(?:begin|end)｜>",
+    re.IGNORECASE,
+)
+#: 只有开标签（没有闭标签）时，从它往后都是调用载荷。
+_OPEN = re.compile(r"<｜\s*｜\s*DSML\s*｜\s*｜", re.IGNORECASE)
+
+#: 占位文案：明确「没执行」，但不提供可模仿的标记形态。
+REDACTED = "［工具调用标记已丢弃：模型把调用写成了文本，本段未执行］"
+
+#: 解析用：整块 / invoke / parameter。
+_CALLS_BLOCK = re.compile(
+    r"<｜\s*｜\s*DSML\s*｜\s*｜\s*tool_?calls?\s*>(?P<body>.*?)"
+    r"</｜\s*｜\s*DSML\s*｜\s*｜\s*tool_?calls?\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_INVOKE = re.compile(
+    r"<｜\s*｜\s*DSML\s*｜\s*｜\s*invoke\s+name\s*=\s*"
+    + _QUOTE
+    + r"(?P<name>[^\"'“”]+)"
+    + _QUOTE
+    + r"\s*>(?P<body>.*?)</｜\s*｜\s*DSML\s*｜\s*｜\s*invoke\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_PARAM = re.compile(
+    r"<｜\s*｜\s*DSML\s*｜\s*｜\s*parameter\s+name\s*=\s*"
+    + _QUOTE
+    + r"(?P<name>[^\"'“”]+)"
+    + _QUOTE
+    + r"(?P<attrs>[^>]*)>(?P<value>.*?)</｜\s*｜\s*DSML\s*｜\s*｜\s*parameter\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+#: `string="true"`：这一项即使长得像 JSON 也按字符串原样收。
+_FORCED_STRING = re.compile(r"string\s*=\s*[\"'“”]?\s*true", re.IGNORECASE)
+
+#: 引子里的元语言：说明它是在「讲」标记，不是在「用」标记。
+_META_WORDS = (
+    "示例",
+    "例子",
+    "举例",
+    "文档",
+    "格式",
+    "写法",
+    "这种",
+    "这类",
+    "标记",
+    "长这样",
+    "quote",
+    "example",
+)
+
+
+@dataclass(frozen=True)
+class ParsedCall:
+    """从文本标记里复原出来的一次工具调用。"""
+
+    name: str
+    arguments: dict[str, Any]
 
 
 def find_tool_markup(text: str) -> str | None:
@@ -32,3 +119,106 @@ def find_tool_markup(text: str) -> str | None:
         if pattern.search(text):
             return name
     return None
+
+
+def redact_tool_markup(text: str) -> str:
+    """把正文里的调用标记换成占位说明，保留正常正文。
+
+    - 完整块：整块替换（含参数正文）；
+    - 只有开标签：从开标签往后截断（后面是工具名/参数）；
+    - 只有闭标签：只删标签并补一句占位，避免句子悬空。
+    """
+    if not text or find_tool_markup(text) is None:
+        return text
+    cleaned = _BLOCK.sub(REDACTED, text)
+    opening = _OPEN.search(cleaned)
+    if opening is not None:
+        cleaned = cleaned[: opening.start()] + REDACTED
+    if _TOKEN.search(cleaned):
+        cleaned = _TOKEN.sub("", cleaned).rstrip()
+        cleaned = f"{cleaned}\n\n{REDACTED}" if cleaned else REDACTED
+    return cleaned
+
+
+def parse_dsml_calls(text: str, tools: Sequence[ToolDef]) -> list[ParsedCall] | None:
+    """把**完整**的文本标记块解析成工具调用；任何一条判据不满足就返回 None。
+
+    调用方（管线）在拿到结果后仍走正常的工具阶段：审批、沙箱、白名单一条不少。
+    这里的保守只解决「这段文字到底是调用还是在讲调用」。
+    """
+    if not text or not tools:
+        return None
+    blocks = list(_CALLS_BLOCK.finditer(text))
+    if len(blocks) != 1:
+        return None
+    block = blocks[0]
+    # 块必须是消息的最后一段：后面还跟着解释，说明这是在讲标记，不是要用它。
+    if text[block.end() :].strip():
+        return None
+    lead = text[: block.start()]
+    if _inside_code_fence(text, block.start()):
+        return None
+    if lead.rstrip().endswith("`"):
+        return None
+    if any(word in lead for word in _META_WORDS):
+        return None
+
+    body = block.group("body")
+    invokes = list(_INVOKE.finditer(body))
+    if len(invokes) != 1:
+        return None
+    if _INVOKE.sub("", body).strip():
+        # 块里除了这一个 invoke 还有别的东西（多余正文 / 伪造标签）：不猜。
+        return None
+    invoke = invokes[0]
+    name = invoke.group("name").strip()
+    by_name = {tool.name: tool for tool in tools}
+    tool = by_name.get(name)
+    if tool is None:
+        return None
+    schema = tool.parameters or {}
+    properties = schema.get("properties") or {}
+    required = schema.get("required") or []
+    if not properties and invoke.group("body").strip():
+        return None
+
+    arguments: dict[str, Any] = {}
+    param_body = invoke.group("body")
+    params = list(_PARAM.finditer(param_body))
+    if _PARAM.sub("", param_body).strip():
+        return None
+    for param in params:
+        key = param.group("name").strip()
+        if key not in properties:
+            return None
+        arguments[key] = _coerce(param.group("value"), param.group("attrs"), properties.get(key))
+    if any(key not in arguments for key in required):
+        return None
+    return [ParsedCall(name=name, arguments=arguments)]
+
+
+def _inside_code_fence(text: str, index: int) -> bool:
+    """`index` 处是否落在 ``` 代码围栏里（围栏数奇偶判断）。"""
+    return text.count("```", 0, index) % 2 == 1
+
+
+def _coerce(raw: str, attrs: str, spec: Any) -> Any:
+    """parameter 的正文 → 参数值；`string="true"` 或被 schema 要求字符串时原样保留。"""
+    value = raw
+    if value.startswith("\n"):
+        value = value[1:]
+    if value.endswith("\n"):
+        value = value[:-1]
+    expected = str((spec or {}).get("type") or "") if isinstance(spec, dict) else ""
+    if expected == "string" or _FORCED_STRING.search(attrs):
+        return value
+    try:
+        decoded = json.loads(value)
+    except (TypeError, ValueError):
+        return value
+    if isinstance(decoded, (dict, list)):
+        return decoded
+    if isinstance(decoded, (bool, int, float)) or decoded is None:
+        # 命令里出现裸数字不该被当成 JSON 数字：schema 没说是 number 就按原文收。
+        return value if expected not in ("integer", "number", "boolean") else decoded
+    return value

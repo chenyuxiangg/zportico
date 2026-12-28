@@ -709,11 +709,8 @@ async def _bash(
         sections.append("[stderr]\n" + _head_tail(stderr).decode("utf-8", errors="replace"))
     if timed_out:
         sections.append(f"[超时] 命令超过 {timeout:g} 秒，进程组已被终止。")
-    if changed_files or created_files or deleted_files:
-        sections.append(
-            f"[文件变化] 修改 {len(changed_files)} / 新增 {len(created_files)} / "
-            f"删除 {len(deleted_files)}"
-        )
+    # 文件增删改的计数只在 meta 里给界面用（`changed_files` 等），不进正文：
+    # 模型不需要记账口径，长回合里还会反复占上下文。
     exit_code: int | None = proc.returncode
     meta: dict[str, Any] = {
         "command": command,

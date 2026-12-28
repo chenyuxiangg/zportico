@@ -162,8 +162,9 @@ class ToolSetInconsistent(GatewayError):
 class ToolCallMarkup(GatewayError):
     """模型把工具调用写成了文本标记，这一轮不能算完成。
 
-    解析成真正的 tool_call 是后续的事；本批先判失败并写明原因，让用户看到
-    「这一轮作废」而不是一坨标记被当成回答。
+    走到这里之前已经做过两级挽救：完整块先解析回真正的 tool_call 直接执行
+    （`markup_parse_recover`），解析不了再清洗正文并自动重试一次
+    （`markup_retry_limit`）。标记原文只进事件/日志，不进模型历史。
     """
 
     code = "tool_call_markup"

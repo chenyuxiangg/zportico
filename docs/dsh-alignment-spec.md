@@ -194,7 +194,7 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
 
 ### 2.10 兜底（DSH 没有、但本批必须留）
 
-- 模型输出里的工具调用标记（DSML 等）**不得算 `completed`**：解析成 tool_call，或判失败并写明原因。DSH 靠 host 捕获工具 + header 记录活跃工具来避免，但 Portico 侧模型会退化成文本标记，必须有独立判据。
+- 模型输出里的工具调用标记（DSML 等）**不得算 `completed`**，按三级处理：①完整块先解析回真正的 `tool_call` 直接执行（`agent.markup_parse_recover`，判据见 `kernel/tool_markup.parse_dsml_calls`）；②解析不了就清洗正文（标记换占位，**坏范例不进历史**）并自动重试一次（`agent.markup_retry_limit`）；③重试用尽才判失败并写明原因。DSH 靠 host 捕获工具 + header 记录活跃工具来避免，但 Portico 侧模型会退化成文本标记，必须有独立判据；标记原文只进 `turn.markup` 事件与日志。
 - 内核断言：`tool:*` 提示块与 `req.tools` 必须同源一致，不一致直接失败（**绝不发出「提示词说有、请求里没有」的请求**）。
 
 ---
@@ -247,7 +247,7 @@ Portico 现在有**两份真相**：`messages` 业务表行（模型历史）+ `
 | 5 | 插话以 `role=user` 落库，不占用助手气泡 id，不带 usage | 落库行 + 前端气泡 id 匹配 |
 | 6 | 带附件的插话不丢图 | 派发轮次的 items |
 | 7 | `MessageId` 跨两队列唯一；重建遇越界坐标/重复 id 报错并给出出错事件 seq | 重建函数返回值 |
-| 8 | 模型输出工具调用标记（DSML 等）时该轮不得 `completed` | 轮次状态 + 落库正文 |
+| 8 | 模型输出工具调用标记（DSML 等）时该轮不得 `completed`：能解析就复原执行，否则清洗 + 重试一次，仍命中才失败 | 轮次状态 + 落库正文（占位）+ `turn.markup` 事件 |
 | 9 | 审批挂起期间 turn 仍打开；`approval/asked` 与 `approval/decided` 成对 | 日志事件配对检查 |
 | 10 | 审批结果 fail-closed：缺失/不负责/异常/不合规 → `unavailable` | 审批结果枚举 |
 | 11 | 工具错误带结构化 `{ name, code }`，码表与 DSH 对齐 | `ToolOutcome` 字段 |

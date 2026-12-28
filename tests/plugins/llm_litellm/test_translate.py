@@ -247,3 +247,31 @@ async def test_complete_passes_kwargs_to_litellm(
     assert captured[0]["messages"] == [{"role": "user", "content": "你好"}]
     assert response.items[0].text() == "ok"
     assert response.usage.input_tokens == 1
+
+
+def test_internal_portico_vendor_keys_do_not_reach_the_provider():
+    """`portico.*` 是网关记账标记（压缩 checkpoint、预算账单），不能出站。"""
+    provider = LiteLLMProvider(Config(), {"openai": "sk-test-key"})
+    req = make_req(
+        items=[
+            Item(
+                type="message",
+                role="user",
+                content=[ContentPart(type="text", text="摘要…")],
+                vendor={"portico.kind": "compaction_checkpoint"},
+            )
+        ]
+    )
+    messages = provider.build_messages(req)
+    assert messages, "至少要有一条 message"
+    assert all(not key.startswith("portico.") for message in messages for key in message)
+    # 其他 vendor 键照旧透传（厂商私有字段走这里）
+    passthrough = Item(
+        type="message",
+        role="user",
+        content=[ContentPart(type="text", text="hi")],
+        vendor={"cache_control": {"type": "ephemeral"}},
+    )
+    assert provider.build_messages(make_req(items=[passthrough]))[-1]["cache_control"] == {
+        "type": "ephemeral"
+    }

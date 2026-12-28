@@ -46,6 +46,7 @@ from portico.kernel.heat import (
     pin_indexes,
     render_handles,
 )
+from portico.kernel.redaction import redact_items_secrets, redact_secrets
 from portico.kernel.types import CanonicalRequest, ContentPart, Deployment, Item
 from portico.sdk import PluginBase, UsageRecord
 
@@ -394,9 +395,12 @@ class ContextCompactor:
         # `_summary_blocks()` 摘掉宣传工具的块——那条路会整段重建缓存。
         tools = list(req.tools) if (replay and self._cfg.summary_replay_tools) else []
         blocks = list(req.system_blocks) if replay else self._summary_blocks(req.system_blocks)
+        # 摘要模型看到的也不该是明文凭据：历史里可能有代码修复前落库的值，
+        # 一旦被摘要「洗」进去，就会作为 checkpoint 长期留在上下文里。
+        safe_items = redact_items_secrets(old_items)
         summary_req = req.model_copy(
             update={
-                "items": [*old_items, instruction],
+                "items": [*safe_items, instruction],
                 "tools": tools,
                 # 冷前缀时摘要这一轮不要工具：请求里 tools=[]，提示词里宣传工具的块
                 # 必须一起去掉（同源不变量）。热前缀时 tools 原样回放，靠 SUMMARY_INSTRUCTION
@@ -422,6 +426,7 @@ class ContextCompactor:
             return None, f"request-failed: {type(exc).__name__}: {exc}"[:200]
         await self._record_summary_usage(req, deployment, response)
         text = self._response_text(response)
+        text, _redacted = redact_secrets(text)
         if not self._valid_summary(text):
             LOGGER.warning("压缩摘要结构无效（chars=%d），回退裁剪", len(text))
             return None, f"invalid-structure ({len(text)} chars)"
@@ -800,6 +805,8 @@ class ContextCompactor:
         if handles_text:
             parts.append(handles_text)
 
+        checkpoint_text = f"{SUMMARY_PREAMBLE}\n\n" + "\n\n".join(parts) if parts else ""
+        checkpoint_text, _redacted = redact_secrets(checkpoint_text)
         checkpoint: Item | None = None
         if parts and dropped_indexes:
             checkpoint = Item(
@@ -808,7 +815,7 @@ class ContextCompactor:
                 content=[
                     ContentPart(
                         type="text",
-                        text=f"{SUMMARY_PREAMBLE}\n\n" + "\n\n".join(parts),
+                        text=checkpoint_text,
                     )
                 ],
                 vendor={"portico.kind": CHECKPOINT_KIND},
