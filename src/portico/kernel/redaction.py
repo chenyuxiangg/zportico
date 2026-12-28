@@ -186,6 +186,11 @@ def _is_secret_key(key: str) -> bool:
     return any(segment in _SENSITIVE_SEGMENTS for segment in segments)
 
 
+#: 明文凭据的形状：字母数字加 base64/URL-safe 的几个符号，8~200 字符。
+#: 代码片段（`os.environ.get(`、`page.goto('/')`）会被字符集挡掉。
+_VALUE_SHAPE = re.compile(r"[A-Za-z0-9_\-+/=.~]{8,200}")
+
+
 def _looks_like_secret(value: str) -> bool:
     text = value.strip()
     if not text or text.lower() in _SAFE_VALUES:
@@ -193,12 +198,7 @@ def _looks_like_secret(value: str) -> bool:
     # 引用、占位、模板、已遮过：都不是明文
     if text[0] in "$<{(" or text.startswith("%"):
         return False
-    if len(text) < 6:
+    if not _VALUE_SHAPE.fullmatch(text):
         return False
-    if re.fullmatch(r"[\d.,:_\-]+", text):
-        return False
-    if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://", text):
-        return False
-    if text.startswith("/") or text.startswith("./"):
-        return False
-    return True
+    # 代码与配置值通常只含字母（`partition`）或只含数字（`4096`）；真凭据两者都有。
+    return any(char.isdigit() for char in text) and any(char.isalpha() for char in text)
