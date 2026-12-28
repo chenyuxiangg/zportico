@@ -67,6 +67,13 @@ def _vendors(writer: SettingsWriter) -> list[dict]:
     return [v.model_dump() for v in load_config(writer._config_path).vendors]
 
 
+def test_server_shutdown_timeout_is_bounded_by_default(writer: SettingsWriter) -> None:
+    """默认必须有界：SSE 长连接不能把 SIGTERM 拖到 systemd 的 90s 强杀。"""
+
+    config = load_config(writer._config_path)
+    assert config.server.shutdown_timeout_s == 10.0
+
+
 # ---------- 厂商表 ----------
 
 

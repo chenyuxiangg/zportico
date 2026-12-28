@@ -54,6 +54,11 @@ class ServerConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 8787
     workers: int = 1
+    #: 优雅停机等待连接关闭的上限（秒）。0 表示不设上限（旧行为）。
+    #: 自部署重启时浏览器 SSE 会一直挂着，不设上限就会被 systemd 的
+    #: TimeoutStopSec（默认 90s）SIGKILL——跳过关机收口和写者租约释放，
+    #: 新进程的启动对账/收件箱派发会被残留租约挡住。
+    shutdown_timeout_s: float = 10.0
 
 
 class StorageConfig(BaseModel):
