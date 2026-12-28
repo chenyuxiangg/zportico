@@ -450,7 +450,9 @@ class ProjectEnvService:
                 if step.smoke:
                     code2, out2 = runner(
                         expand(step.smoke, placeholders),
-                        cwd=Path(expand("{gen}", placeholders)),
+                        # 冒烟与 step 同一个工作目录：cmake 这类步骤的产物在
+                        # {worktree}/build，不在 {gen}。
+                        cwd=Path(expand(step.cwd, placeholders)),
                         env=env,
                         extra_write=[root, worktree],
                         network=step.network,

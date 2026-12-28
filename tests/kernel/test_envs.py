@@ -348,3 +348,24 @@ def test_package_mirrors_are_injected(tmp_path: Path) -> None:
     env = calls[0][2]
     assert env["PIP_INDEX_URL"] == "https://mirror.example/simple"
     assert env["npm_config_registry"] == "https://npm.example"
+
+
+def test_smoke_runs_in_step_cwd(tmp_path: Path) -> None:
+    """cmake 这类步骤的产物在 worktree/build，冒烟不能跑在 {gen} 里。"""
+    repo = _repo(tmp_path)
+    (repo / ".portico").mkdir()
+    (repo / ".portico" / "env.toml").write_text(
+        '[[step]]\nname = "test:smoke"\nrun = "true"\n'
+        'cwd = "{worktree}"\nsmoke = "true"\n',
+        encoding="utf-8",
+    )
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    calls: list = []
+    service = ProjectEnvService(_agent(tmp_path))
+    assert service.build(
+        project_id="proj", repo=repo, worktree=worktree, step_name="test:smoke",
+        runner=_fake_runner(calls=calls),
+    ).ok
+    assert len(calls) == 2
+    assert Path(calls[1][1]).resolve() == worktree.resolve()
