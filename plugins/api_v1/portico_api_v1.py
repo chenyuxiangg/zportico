@@ -2106,6 +2106,11 @@ class SessionRunner:
     - `pause()`（停止按钮）之后不再自动派发，直到用户再次触发（入队或直接发消息）。
     """
 
+    #: 派发失败后的退避（秒）。次数用完就停，等下一次用户动作或启动扫描再试。
+    #: 典型失败是 `WriterConflict`（上一进程残留的写者租约还没过期）：不重试的话
+    #: 条目会一直躺在队列里，直到有人再发消息或某一轮结束才可能被领走。
+    RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 15.0)
+
     def __init__(self, plugin: Plugin) -> None:
         self._plugin = plugin
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -2136,6 +2141,7 @@ class SessionRunner:
 
     async def _loop(self, session_id: str) -> None:
         plugin = self._plugin
+        failures = 0
         try:
             while True:
                 running = plugin._running.get(session_id)
@@ -2149,6 +2155,7 @@ class SessionRunner:
                     return
                 try:
                     await plugin._run_inbox_turn(session_id, claim)
+                    failures = 0
                 except asyncio.CancelledError:
                     plugin._release_inbox_claim(session_id, claim.claim_id, "cancelled")  # noqa: SLF001
                     raise
@@ -2156,7 +2163,18 @@ class SessionRunner:
                     LOGGER.warning("收件箱派发失败（%s）：%s", session_id, exc, exc_info=True)
                     # 幂等：_run_inbox_turn 已经放回过的话这里什么也不做。
                     plugin._release_inbox_claim(session_id, claim.claim_id, "dispatch_failed")  # noqa: SLF001
-                    return
+                    if plugin._stopping or self.paused(session_id):  # noqa: SLF001
+                        return
+                    if failures >= len(self.RETRY_DELAYS):
+                        LOGGER.warning(
+                            "收件箱派发连续失败（%s），暂停自动派发，等下一次用户动作",
+                            session_id,
+                        )
+                        return
+                    delay = self.RETRY_DELAYS[failures]
+                    failures += 1
+                    await asyncio.sleep(delay)
+                    continue
         finally:
             self._tasks.pop(session_id, None)
 
@@ -2485,6 +2503,8 @@ class Plugin(PluginBase):
             enabled=bool(getattr(ctx.config, "archive_enabled", True)),
         )
         await self._archive.startup()
+        # setup 全部完成后再派发：库里已经排队的收件箱条目（SIGKILL 后不会自己动）。
+        self._kick_queued_inboxes()
 
     async def teardown(self) -> None:
         self._stopping = True
@@ -2573,6 +2593,11 @@ class Plugin(PluginBase):
             if self.store.get_session(session_id) is None:
                 continue
             try:
+                # 上一进程若被 SIGKILL（自部署重启打满 systemd TimeoutStopSec 就会），
+                # 正常停机的 force_release 没机会跑，session_writers 会留一行到
+                # 30 分钟租约过期。不先释放，下面收口自己的写入也会被 WriterConflict
+                # 拒绝，会话就一直带着「上一轮还在跑」的假状态。
+                self.store.log.force_release(session_id)
                 self._close_open_turn(session_id, turn_id, reason="startup_reconcile")
             except Exception as exc:  # noqa: BLE001 - 单轮失败不影响其他轮
                 LOGGER.warning("启动对账写入失败 %s/%s：%s", session_id, turn_id, exc)
@@ -2889,6 +2914,25 @@ class Plugin(PluginBase):
                     LOGGER.info("收件箱重启恢复：%s 放回 %s 条", row["session_id"], released)
         except Exception as exc:  # noqa: BLE001 - 启动期不能因坏历史整体失败
             LOGGER.warning("收件箱重启恢复失败：%s", exc, exc_info=True)
+
+    def _kick_queued_inboxes(self) -> None:
+        """启动时把还有排队条目的会话重新交给 runner。
+
+        排队条目只会在「入队」或「某一轮结束」时被 kick。进程被 SIGKILL 后，
+        库里已经排队、但还没派发的条目不会自己动；启动时补一次 kick，否则要等
+        用户下一次发消息才会被领走。
+        """
+        if self._inbox is None or self._store is None:
+            return
+        try:
+            sessions = self._inbox.queued_sessions()
+        except Exception as exc:  # noqa: BLE001 - 启动期不能因坏历史整体失败
+            LOGGER.warning("启动时读取收件箱队列失败：%s", exc, exc_info=True)
+            return
+        for session_id in sessions:
+            if self._store.get_session(session_id) is None:
+                continue
+            self._runner.kick(session_id)
 
     @property
     def attachments(self) -> AttachmentStore:

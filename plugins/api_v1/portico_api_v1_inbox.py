@@ -311,6 +311,15 @@ class SessionInbox:
     def claimed_entries(self, session_id: str) -> list[Entry]:
         return list(self.state(session_id).claimed.values())
 
+    def queued_sessions(self) -> list[str]:
+        """还有排队条目的会话（启动时据投影重新 kick，避免崩溃后队列停摆）。"""
+
+        with self._store.connection() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT session_id FROM inbox_projection WHERE state = 'queued'"
+            ).fetchall()
+        return [str(row["session_id"]) for row in rows]
+
     # ---- 写 ----
 
     def _append(self, session_id: str, etype: str, payload: dict[str, Any]) -> None:

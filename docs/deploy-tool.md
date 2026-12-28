@@ -190,9 +190,10 @@ sudo /opt/zportico/scripts/portico-deploy prepare zportico v0.1.138
 - 部署超时不会自动重试：先用 `deploy_status` 确认线上状态，避免重复重建容器。
 - `deploy_docker` 的「已是当前版本」会跳过重建（只做健康检查），要强制重建就换一个 tag。
 - 自部署会重启 zportico：`deploy_release` 返回后 `delay_s` 秒服务重启，当前 agent
-  回合可能被截断；有浏览器 SSE 连接时优雅停服会等到 `TimeoutStopSec`（默认 90s），
-  实测整轮约 100s，所以 `health_timeout_s` 要留足。重启后用 `deploy_status` 确认
-  `status`，不要盲目重试。
+  回合可能被截断。0.1.138 起 `server.shutdown_timeout_s` 默认 10s，有浏览器 SSE
+  也会在 10s 内停服并正常收口；0.1.137 及更早没有这个上限，会等
+  `TimeoutStopSec`（默认 90s）后 SIGKILL，所以跨版本第一次部署仍建议
+  `health_timeout_s: 240`。重启后用 `deploy_status` 确认 `status`，不要盲目重试。
 - `release_dir` 首次部署在部署机上建 venv 并 `pip install`（走 `pip_index`，约 1–2
   分钟），版本目录约 400 MB；旧版本目录不会自动清理，与 `update-rollback-host.sh`
   的行为保持一致（保留最近几版方便回滚）。

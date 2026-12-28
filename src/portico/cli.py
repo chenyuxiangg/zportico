@@ -101,12 +101,16 @@ def main(argv: list[str] | None = None) -> int:
             config.server.host = args.host
         if args.port:
             config.server.port = args.port
+        # 有界优雅停机：SSE 长连接不会无限期把 SIGTERM 拖到 systemd 的
+        # TimeoutStopSec（90s）SIGKILL，进而跳过关机收口与写者租约释放。
+        shutdown_timeout = float(config.server.shutdown_timeout_s or 0.0)
         uvicorn.run(
             create_app(config, config_path=args.config),
             host=config.server.host,
             port=config.server.port,
             log_level=config.log_level.lower(),
             workers=1,
+            timeout_graceful_shutdown=shutdown_timeout or None,
         )
         return 0
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -940,6 +941,152 @@ async def test_startup_reconcile_marks_interrupted_turn(make_harness):
                 event["type"] == "tool_result" and event["payload"]["call_id"] == "call_started"
                 for event in turn["events"]
             )
+    await harness.stop()
+
+
+async def test_startup_reconcile_clears_stale_writer_lease(make_harness):
+    """上一进程被 SIGKILL 留下的写者租约不能挡住启动对账。
+
+    自部署重启会打满 systemd 的 TimeoutStopSec 直接 SIGKILL，停机收口没机会
+    跑，`session_writers` 会留一行到 30 分钟租约过期。对账自己也要写库；不先
+    释放这行，`_close_open_turn` 会被 WriterConflict 拒绝，会话就一直带着
+    「上一轮还在跑」的假状态，收件箱派发也会跟着失败。
+    """
+
+    harness = make_harness()
+    harness.register_fakes()
+    app = create_app(kernel=harness.kernel)
+    async with app.router.lifespan_context(app):
+        await harness.load(SSE_DIR)
+        await harness.load(PLUGIN_DIR)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            session_id = (await http.post("/api/v1/sessions", json={})).json()["id"]
+            turn_id = f"{session_id}:req_crashed"
+            plugin = harness.kernel.plugins.get("api.v1").instance
+            plugin.store.add_message(
+                session_id=session_id,
+                role="user",
+                content=[{"type": "text", "text": "做到一半"}],
+                status="completed",
+                turn_id=turn_id,
+            )
+            plugin.store.append_event(
+                session_id=session_id,
+                turn_id=turn_id,
+                seq=0,
+                type="turn.context",
+                payload={"session_id": session_id, "turn_id": turn_id},
+            )
+            now = datetime.now(UTC)
+            with plugin.store.connection() as conn:
+                conn.execute(
+                    "INSERT INTO session_writers"
+                    " (session_id, owner, acquired_at, expires_at)"
+                    " VALUES (?, ?, ?, ?)",
+                    (
+                        session_id,
+                        "dead-process",
+                        now.isoformat(),
+                        (now + timedelta(minutes=30)).isoformat(),
+                    ),
+                )
+            assert plugin.store.log.current_writer(session_id) == "dead-process"
+
+            await harness.kernel.reload_plugin("api.v1")
+            plugin = harness.kernel.plugins.get("api.v1").instance
+
+            assert plugin.store.log.current_writer(session_id) is None
+            turn = (await http.get(f"/api/v1/sessions/{session_id}/turns/{turn_id}")).json()
+            ends = [event for event in turn["events"] if event["type"] == "turn.end"]
+            assert ends and ends[-1]["payload"]["reason"] == "startup_reconcile"
+    await harness.stop()
+
+
+async def test_startup_dispatches_queued_inbox(make_harness):
+    """重启前已经排队、但没派发的消息，启动后要自己跑起来。"""
+
+    harness = make_harness()
+    harness.register_fakes()
+    app = create_app(kernel=harness.kernel)
+    async with app.router.lifespan_context(app):
+        await harness.load(SSE_DIR)
+        await harness.load(PLUGIN_DIR)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            session_id = (await http.post("/api/v1/sessions", json={})).json()["id"]
+            plugin = harness.kernel.plugins.get("api.v1").instance
+            # 模拟 SIGKILL：条目已入队，但没有人 kick。
+            plugin.inbox.enqueue(session_id, target="next_turn", text="重启前排队")
+
+            await harness.kernel.reload_plugin("api.v1")
+
+            inbox: list[dict[str, Any]] = [{"state": "queued"}]
+            status: dict[str, Any] = {"running": True}
+            for _ in range(300):
+                inbox = (await http.get(f"/api/v1/sessions/{session_id}/inbox")).json()["items"]
+                status = (await http.get(f"/api/v1/sessions/{session_id}/status")).json()
+                if not inbox and not status["running"]:
+                    break
+                await asyncio.sleep(0.02)
+            assert inbox == []
+            assert status["running"] is False
+            items = (await http.get(f"/api/v1/sessions/{session_id}/messages")).json()["items"]
+            texts = [
+                part.get("text", "")
+                for item in items
+                for part in (item.get("content") or [])
+            ]
+            assert any("重启前排队" in text for text in texts)
+    await harness.stop()
+
+
+async def test_inbox_dispatch_retries_after_transient_failure(make_harness):
+    """派发失败一次不能把队列永久留在原地：退避后要重试。"""
+
+    harness = make_harness()
+    harness.register_fakes()
+    app = create_app(kernel=harness.kernel)
+    async with app.router.lifespan_context(app):
+        await harness.load(SSE_DIR)
+        await harness.load(PLUGIN_DIR)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            session_id = (await http.post("/api/v1/sessions", json={})).json()["id"]
+            plugin = harness.kernel.plugins.get("api.v1").instance
+            plugin._runner.RETRY_DELAYS = (0.0,)
+            original = plugin._run_inbox_turn
+            attempts = {"n": 0}
+
+            async def flaky(session_id_: str, claim: Any) -> None:
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise RuntimeError("writer conflict (transient)")
+                await original(session_id_, claim)
+
+            plugin._run_inbox_turn = flaky
+            response = await http.post(
+                f"/api/v1/sessions/{session_id}/inbox", json={"text": "重试一次"}
+            )
+            assert response.status_code == 201
+
+            inbox: list[dict[str, Any]] = [{"state": "queued"}]
+            status: dict[str, Any] = {"running": True}
+            for _ in range(300):
+                inbox = (await http.get(f"/api/v1/sessions/{session_id}/inbox")).json()["items"]
+                status = (await http.get(f"/api/v1/sessions/{session_id}/status")).json()
+                if attempts["n"] >= 2 and not inbox and not status["running"]:
+                    break
+                await asyncio.sleep(0.02)
+            assert attempts["n"] >= 2
+            assert inbox == []
+            items = (await http.get(f"/api/v1/sessions/{session_id}/messages")).json()["items"]
+            texts = [
+                part.get("text", "")
+                for item in items
+                for part in (item.get("content") or [])
+            ]
+            assert any("重试一次" in text for text in texts)
     await harness.stop()
 
 
