@@ -162,6 +162,11 @@ async def test_dangling_plan_is_nudged_and_turn_continues(client):
     assert llm.rounds == 4
     assert not has_nudge(llm.requests[1])
     assert has_nudge(llm.requests[2])
+    # 催办请求必须带上模型刚说的那句话；否则模型看不到自己停在哪里，会重说一遍。
+    assert any(
+        item.role == "assistant" and "我先把 fs.py 改造一下" in item.text()
+        for item in llm.requests[2].items
+    )
 
     done = [frame["data"] for frame in frames if frame.get("event") == "done"]
     assert done[-1]["finish_reason"] == "stop"

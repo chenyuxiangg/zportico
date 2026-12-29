@@ -1522,15 +1522,16 @@ class ChatPipeline:
                 f"[收尾提醒] 你正在等用户回答：不要因为这条提醒继续动手，也不要改动你要问的问题。"
                 f"但这一轮你动过手，todo 里还有未完成项：{shown}{tail}。"
                 "如果其中有些其实已经做完（代码改了、测试过了、tag 推了），请只调用一次 "
-                "todo_write 把这些项标成 completed，然后不要再重复一遍你的问题，直接收尾；"
+                "todo_write 把这些项标成 completed，然后直接收尾：不要再重复一遍你的问题，"
+                "也不要重复、改写或重新总结你刚才的结论；"
                 "如果确实没做完，就保持原样、直接收尾。"
             )
         else:
             body = (
                 f"[收尾提醒] 这一轮你动过手，但 todo 里还有未完成项：{shown}{tail}。"
                 "如果它们其实已经做完（代码改了、测试过了），请立刻调用 todo_write "
-                "把这些项标成 completed，再给结论；如果确实没做完，直接继续做，"
-                "不要只给结论。"
+                "把这些项标成 completed，然后直接收尾：不要重复、改写或重新总结你刚才的结论；"
+                "如果确实没做完，直接继续做，不要只给结论。"
             )
         return Item(
             type="message",
@@ -2046,14 +2047,18 @@ class ChatPipeline:
                 nudge = self._dangling_nudge(turn, assistant_text) if dangling else None
                 if nudge is not None:
                     turn.dangling_nudges += 1
-                    bound = _append_items(bound, [nudge])
+                    # 把这一轮刚生成的正文一并带进下一请求：只给工具结果 + 系统提醒，
+                    # 模型会把自己刚才说过的话当成没说过，重新计划/重写一遍。
+                    bound = _append_items(bound, [*round_items, nudge])
                     turn.bound = bound
                     continue
                 # 「做完了但没勾」：收尾前提醒一次，让模型自己把 todo 收干净。
                 # 不接在 dangling 之前：悬空计划先催「去动手」，催完再谈收尾。
                 todo_nudge = self._todo_close_nudge(turn, req, assistant_text)
                 if todo_nudge is not None:
-                    bound = _append_items(bound, [todo_nudge])
+                    # 同上：带上这一轮的正文。否则模型看不到自己刚给出的结论，
+                    # 收尾提醒会让它把整段结论再写一遍（线上 zos 开发环境检查会话）。
+                    bound = _append_items(bound, [*round_items, todo_nudge])
                     turn.bound = bound
                     continue
                 if dangling:

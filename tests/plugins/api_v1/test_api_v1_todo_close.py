@@ -169,6 +169,21 @@ async def test_finished_todos_are_closed_before_the_turn_ends(client):
     assert "改 fs.py" in text and "补测试" in text
     # 普通收尾用的仍是「没做完就继续做」那一套说法（与提问收尾那一支可判别）。
     assert "直接继续做" in text
+    # 提醒只让勾 todo，不再要求「再给结论」；模型也不会因为看不到上一句而重写一遍。
+    assert "再给结论" not in text
+    assert "不要重复、改写或重新总结" in text
+    prior_at = [
+        index
+        for index, item in enumerate(reminder.items)
+        if item.role == "assistant" and "全部完成" in item.text()
+    ]
+    reminder_at = [
+        index
+        for index, item in enumerate(reminder.items)
+        if item.role == "system" and "[收尾提醒]" in item.text()
+    ]
+    assert prior_at and reminder_at
+    assert prior_at[-1] < reminder_at[0]
 
     todos = state.list_todos(session["id"])
     assert todos and all(todo.status == "completed" for todo in todos)
@@ -239,6 +254,8 @@ async def test_todo_reminder_on_question_only_asks_to_tick(client):
     assert "改 fs.py" in text and "todo_write" in text
     assert "不要因为这条提醒继续动手" in text
     assert "不要改动你要问的问题" in text
+    assert "再给结论" not in text
+    assert "不要重复、改写或重新总结" in text
     # 绝不出现催它「继续做」的那套说法——那会把用户的决策点冲掉。
     assert "直接继续做" not in text
     assert "不要只给结论" not in text
