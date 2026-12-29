@@ -13,7 +13,7 @@ test('设置 → 沙箱与 agent：子代理模型可编辑并落盘', async ({ 
   await page.getByRole('button', { name: '设置', exact: true }).first().click()
   await page.getByRole('button', { name: '沙箱与 agent', exact: true }).click()
 
-  const field = page.getByLabel('子代理模型')
+  const field = page.getByLabel('子代理模型', { exact: true })
   await expect(field).toBeVisible()
   const original = await field.inputValue()
 
@@ -22,13 +22,22 @@ test('设置 → 沙箱与 agent：子代理模型可编辑并落盘', async ({ 
       subagent_model: string
     }
 
-  await field.fill('fake/fake-model')
+  // 列表是分组下拉：别名 / provider/model / 裸模型名，直接选，不用手输。
+  await expect(field.locator('option[value="fake/fake-model"]')).toHaveCount(1)
+  await expect(field.locator('option[value="fake-model"]')).toHaveCount(1)
+  await field.selectOption('__custom__')
+  const custom = page.getByLabel('子代理模型（自定义）', { exact: true })
+  await expect(custom).toBeVisible()
+  await custom.fill('catalog-only-model')
+  await field.selectOption('')
+  await expect(custom).toHaveCount(0)
+  await field.selectOption('fake/fake-model')
   await page.getByRole('button', { name: '保存 agent 配置' }).click()
   await expect(page.getByRole('status')).toContainText('已写入')
   await expect.poll(async () => (await saved()).subagent_model).toBe('fake/fake-model')
 
   // 复位，避免影响其它用例（留空 = 跟随 routing.default）。
-  await field.fill(original)
+  await field.selectOption(original)
   await page.getByRole('button', { name: '保存 agent 配置' }).click()
   await expect.poll(async () => (await saved()).subagent_model).toBe(original)
 })
