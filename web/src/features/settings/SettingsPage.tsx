@@ -269,6 +269,8 @@ export function SettingsPage({
   const [secretName, setSecretName] = useState('')
   const [secretValue, setSecretValue] = useState('')
   const [agentDraft, setAgentDraft] = useState<AgentDraft | null>(null)
+  /** 子代理模型选了「自定义」：显示输入框，允许填注册表之外的型号。 */
+  const [customSubagentModel, setCustomSubagentModel] = useState(false)
 
   const snapshot = settingsQuery.data
   const isMobile = useMediaQuery(MOBILE_QUERY)
@@ -280,23 +282,54 @@ export function SettingsPage({
   )
 
   /**
-   * 子代理模型的下拉候选：别名在前，`provider/model` 与裸模型名在后。
-   * 只是建议，不做白名单——注册表也能按目录里发现的型号直接路由。
+   * 子代理模型的下拉候选，按「别名 / provider/model / 裸模型名」分组。
+   * 三组都是 models.yaml 里已配置的部署；只是选择器，不做写入白名单——
+   * 注册表也能按目录里发现的型号直接路由。
    */
-  const subagentModelOptions = useMemo(() => {
+  const subagentModelGroups = useMemo(() => {
     const models = settingsQuery.data?.models ?? {}
-    const aliases = Object.keys(models).sort()
     const deployments = Object.values(models).flat()
-    const keys = deployments.map((item) => `${item.provider}/${item.model}`)
-    const bare = deployments.map((item) => item.model)
-    return [...new Set([...aliases, ...keys, ...bare])]
+    const aliases = Object.keys(models).sort()
+    const keys = [...new Set(deployments.map((item) => `${item.provider}/${item.model}`))].sort()
+    const bare = [...new Set(deployments.map((item) => item.model))].sort()
+
+    // 同一个值只出现一次：别名 > provider/model > 裸模型名。
+    const seen = new Set(aliases)
+    const keyOptions: string[] = []
+    for (const key of keys) {
+      if (seen.has(key)) continue
+      seen.add(key)
+      keyOptions.push(key)
+    }
+    const bareOptions: string[] = []
+    for (const model of bare) {
+      // 带斜杠的型号无法和 provider/model 区分，放在「具体部署」组里。
+      if (seen.has(model) || model.includes('/')) continue
+      seen.add(model)
+      bareOptions.push(model)
+    }
+    return [
+      { label: '别名', options: aliases },
+      { label: '具体部署（provider/model）', options: keyOptions },
+      { label: '裸模型名', options: bareOptions },
+    ].filter((group) => group.options.length > 0)
   }, [settingsQuery.data])
+
+  const subagentModelOptions = useMemo(
+    () => subagentModelGroups.flatMap((group) => group.options),
+    [subagentModelGroups],
+  )
+  const subagentModelValue = agentDraft?.subagentModel.trim() ?? ''
+  /** 已保存/已填写的值不在列表里（目录里发现的型号）时也进自定义模式，避免被下拉吞掉。 */
+  const subagentModelIsCustom =
+    customSubagentModel ||
+    (subagentModelValue !== '' && !subagentModelOptions.includes(subagentModelValue))
 
   /** 路由表里没有的写法仍然允许（目录发现的型号能直接路由），只做提示。 */
   const subagentModelUnknown =
-    (agentDraft?.subagentModel.trim() ?? '') !== '' &&
+    subagentModelValue !== '' &&
     settingsQuery.data !== undefined &&
-    !subagentModelOptions.includes(agentDraft?.subagentModel.trim() ?? '')
+    !subagentModelOptions.includes(subagentModelValue)
 
   // 快照第一次到达时把草稿填上；之后以用户编辑为准，不被轮询覆盖
   useEffect(() => {
@@ -1035,33 +1068,61 @@ export function SettingsPage({
                   <div className="flex flex-col gap-3 rounded-[var(--radius-card)] border border-line bg-surface p-3">
                     <div className="rounded-md border border-line bg-surface-2 p-2.5">
                       <div className="grid grid-cols-1 items-end gap-2 sm:grid-cols-2">
-                        <Field
-                          label="子代理模型"
-                          list="subagent-model-options"
-                          value={agentDraft.subagentModel}
-                          placeholder={
-                            settingsQuery.data?.routing?.default
-                              ? `留空 = 跟随路由默认（${settingsQuery.data.routing.default}）`
-                              : '留空 = 跟随路由默认'
-                          }
-                          onChange={(value) =>
-                            setAgentDraft({ ...agentDraft, subagentModel: value })
-                          }
-                        />
+                        <div className="flex flex-col gap-1 text-12 text-ink-3">
+                          <label htmlFor="subagent-model-select">子代理模型</label>
+                          <select
+                            id="subagent-model-select"
+                            value={subagentModelIsCustom ? '__custom__' : agentDraft.subagentModel}
+                            onChange={(event) => {
+                              const value = event.target.value
+                              if (value === '__custom__') {
+                                setCustomSubagentModel(true)
+                                return
+                              }
+                              setCustomSubagentModel(false)
+                              setAgentDraft({ ...agentDraft, subagentModel: value })
+                            }}
+                            className="h-8 rounded-md border border-line-strong bg-surface px-2 text-13 text-ink focus:outline-none"
+                          >
+                            <option value="">
+                              跟随模型路由默认
+                              {settingsQuery.data?.routing?.default
+                                ? `（${settingsQuery.data.routing.default}）`
+                                : ''}
+                            </option>
+                            {subagentModelGroups.map((group) => (
+                              <optgroup key={group.label} label={group.label}>
+                                {group.options.map((option) => (
+                                  <option key={option} value={option}>
+                                    {option}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            ))}
+                            <option value="__custom__">自定义（手动输入）…</option>
+                          </select>
+                          {subagentModelIsCustom ? (
+                            <input
+                              aria-label="子代理模型（自定义）"
+                              className={INPUT}
+                              value={agentDraft.subagentModel}
+                              placeholder="别名 / provider/model / 裸模型名"
+                              onChange={(event) =>
+                                setAgentDraft({ ...agentDraft, subagentModel: event.target.value })
+                              }
+                            />
+                          ) : null}
+                        </div>
                         <p className="text-11 leading-5 text-ink-3">
                           主 Agent 调用 <code>subagent</code> 且没有显式传 <code>model</code> 时使用。
-                          可以填别名、<code>provider/model</code> 或裸模型名；留空 = 跟随模型路由默认
+                          下拉里可以直接选别名、<code>provider/model</code> 或裸模型名；留空 = 跟随模型路由默认
                           {settingsQuery.data?.routing?.default
                             ? `（${settingsQuery.data.routing.default}）`
                             : ''}
-                          。单次调用显式传的 <code>model</code> 仍然优先。
+                          。目录里发现、但没写进 models.yaml 的型号选「自定义」手填。单次调用显式传的
+                          <code>model</code> 仍然优先。
                         </p>
                       </div>
-                      <datalist id="subagent-model-options">
-                        {subagentModelOptions.map((option) => (
-                          <option key={option} value={option} />
-                        ))}
-                      </datalist>
                       {subagentModelUnknown ? (
                         <p className="mt-1 text-11 text-warn">
                           这个标识不在当前模型注册表里；调用子代理时会按路由失败。请从候选里选，
