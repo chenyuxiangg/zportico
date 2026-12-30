@@ -347,6 +347,7 @@ export function SettingsPage({
       gitMirror: agent.git_mirror ?? '',
       maxTurnTokens: String(agent.max_turn_input_tokens ?? 0),
       maxTurnCost: String(agent.max_turn_cost ?? 0),
+      maxTurnRounds: String(agent.max_turn_rounds ?? 0),
       detachedTurnTokens: String(agent.detached_max_turn_input_tokens ?? 0),
       detachedTurnCost: String(agent.detached_max_turn_cost ?? 0),
       allowBash: agent.allow_bash_sandbox,
@@ -991,6 +992,11 @@ export function SettingsPage({
                         setError('单轮费用预算必须是 0（不限制）或正数')
                         return
                       }
+                      const turnRounds = Number(agentDraft.maxTurnRounds || 0)
+                      if (!Number.isInteger(turnRounds) || turnRounds < 0) {
+                        setError('单轮轮次上限必须是 0（不限制）或正整数')
+                        return
+                      }
                       const detachedTokens = Number(agentDraft.detachedTurnTokens || 0)
                       if (!Number.isInteger(detachedTokens) || detachedTokens < 0) {
                         setError('掉线 token 预算必须是 0（不额外限制）或正整数')
@@ -1035,6 +1041,7 @@ export function SettingsPage({
                           git_mirror: agentDraft.gitMirror.trim(),
                           max_turn_input_tokens: turnTokens,
                           max_turn_cost: turnCost,
+                          max_turn_rounds: turnRounds,
                           detached_max_turn_input_tokens: detachedTokens,
                           detached_max_turn_cost: detachedCost,
                           allow_bash_sandbox: agentDraft.allowBash,
@@ -1177,6 +1184,16 @@ export function SettingsPage({
                         step="0.01"
                         value={agentDraft.maxTurnCost}
                         onChange={(value) => setAgentDraft({ ...agentDraft, maxTurnCost: value })}
+                      />
+                      <Field
+                        label="单轮轮次上限（0 = 不限制；建议 300）"
+                        type="number"
+                        min={0}
+                        step="1"
+                        value={agentDraft.maxTurnRounds}
+                        onChange={(value) =>
+                          setAgentDraft({ ...agentDraft, maxTurnRounds: value })
+                        }
                       />
                       <Field
                         label="掉线 token 预算（0 = 不额外限制）"

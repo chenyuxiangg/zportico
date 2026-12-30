@@ -724,3 +724,15 @@ def test_budgets_path_defaults_next_to_config(tmp_path: Path) -> None:
 
     # 连配置文件位置都没有：不猜路径（写进没人读的地方比不写更糟）
     assert KernelConfig(root=tmp_path, data_dir=tmp_path / "data").budgets_path is None
+
+
+def test_write_agent_rejects_negative_round_budget(writer: SettingsWriter, tmp_path: Path) -> None:
+    payload = _agent_payload(tmp_path) | {"max_turn_rounds": -3}
+    with pytest.raises(SettingsError, match="max_turn_rounds"):
+        writer.write_agent(payload)
+
+
+def test_write_agent_round_budget_round_trip(writer: SettingsWriter, tmp_path: Path) -> None:
+    payload = _agent_payload(tmp_path) | {"max_turn_rounds": 300}
+    writer.write_agent(payload)
+    assert writer._load_config().agent.max_turn_rounds == 300

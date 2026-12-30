@@ -334,6 +334,9 @@ class SettingsWriter:
         turn_cost = float(cleaned.get("max_turn_cost") or 0.0)
         if turn_cost < 0:
             raise SettingsError("max_turn_cost 必须是 0（不限制）或正数")
+        turn_rounds = int(cleaned.get("max_turn_rounds") or 0)
+        if turn_rounds < 0:
+            raise SettingsError("max_turn_rounds 必须是 0（不限制）或正整数")
 
         detached_tokens = int(cleaned.get("detached_max_turn_input_tokens") or 0)
         if detached_tokens < 0:

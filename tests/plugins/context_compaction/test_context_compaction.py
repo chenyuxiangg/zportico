@@ -507,6 +507,10 @@ async def test_compaction_uses_dsh_style_summary_checkpoint(tmp_path):
         assert result.summary_text
         assert result.request.items[0].text().startswith("This is an automatically generated checkpoint")
         assert "<compacted-summary>" in result.request.items[0].text()
+        # 落库诊断：结果里带一份「模型真正看到的 checkpoint」全文。
+        assert result.checkpoint_text
+        assert result.checkpoint_text.startswith("This is an automatically generated checkpoint")
+        assert "<compacted-summary>" in result.checkpoint_text
         assert result.estimated_tokens_after < result.estimated_tokens_before
         # 原始任务是锚点：现在它不再被裁掉，而是逐字留在请求里（比塞进摘要更强）。
         kept_texts = [item.text() for item in result.request.items]

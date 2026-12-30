@@ -31,6 +31,7 @@ function savedAgent(overrides: Partial<AgentSettingsResponse> = {}): AgentSettin
     git_mirror: '',
     max_turn_input_tokens: 1024,
     max_turn_cost: 0.5,
+    max_turn_rounds: 0,
     detached_max_turn_input_tokens: 0,
     detached_max_turn_cost: 0,
     dangling_nudge_limit: 2,
@@ -67,6 +68,7 @@ function draftFromSaved(saved: AgentSettingsResponse): AgentDraft {
     gitMirror: saved.git_mirror ?? '',
     maxTurnTokens: String(saved.max_turn_input_tokens ?? 0),
     maxTurnCost: String(saved.max_turn_cost ?? 0),
+    maxTurnRounds: String(saved.max_turn_rounds ?? 0),
     detachedTurnTokens: String(saved.detached_max_turn_input_tokens ?? 0),
     detachedTurnCost: String(saved.detached_max_turn_cost ?? 0),
     allowBash: saved.allow_bash_sandbox,
@@ -147,6 +149,9 @@ describe('agentDraftDirty', () => {
     const saved = savedAgent()
     expect(
       agentDraftDirty({ ...draftFromSaved(saved), maxTurnTokens: '2048' }, saved),
+    ).toBe(true)
+    expect(
+      agentDraftDirty({ ...draftFromSaved(saved), maxTurnRounds: '300' }, saved),
     ).toBe(true)
   })
 

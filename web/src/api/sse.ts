@@ -159,6 +159,8 @@ export function decodeFrame(frame: SSEFrame): StreamEvent | null {
       return { type: 'assistant.stream', data: data as unknown as AssistantStreamEvent }
     case 'text.delta':
       return { type: 'text.delta', data: data as unknown as TextDeltaEvent }
+    case 'text.done':
+      return { type: 'text.done', data: data as unknown as TextDeltaEvent }
     case 'reasoning.delta':
       return { type: 'reasoning.delta', data: data as unknown as TextDeltaEvent }
     case 'tool_call.delta':

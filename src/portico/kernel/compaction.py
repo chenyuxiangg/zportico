@@ -70,6 +70,9 @@ class CompactionResult:
     trigger: CompactionTrigger = "pressure"
     #: 模型生成的摘要 checkpoint；为空表示走裁剪或未压缩。
     summary_text: str | None = None
+    #: 这一轮真正塞进模型上下文的 checkpoint 全文（摘要 + 决策账本 + 句柄）。
+    #: 只用于落库诊断：压缩后模型看到什么、文风是否被摘要把带歪，以前查不到。
+    checkpoint_text: str | None = None
     #: 窗口这个数字的来源：`caps` / `catalog` / `config` / `fallback`。
     #: `fallback` 表示是猜的——猜的窗口不拿它当裁内容的依据。
     context_window_source: str = ""
