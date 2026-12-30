@@ -32,11 +32,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from portico.kernel.redaction import redact_secrets  # noqa: E402
-from portico.kernel.tool_markup import find_tool_markup, redact_tool_markup  # noqa: E402
+from portico.kernel.tool_markup import redact_tool_markup  # noqa: E402
 
 #: 只捞可能命中的行；具体判定交给两个纯函数（避免 LIKE 漏掉变体）。
 _CANDIDATES = (
     "content_json LIKE '%DSML%' OR content_json LIKE '%tool▁calls%'"
+    # 厂商把 DSML 块转成结构化调用后留下的裸闭合标签（不带 DSML 字样）：
+    # sess_af504f650fd04a21 一轮 14 条残片里 12 条是这种，旧脚本一条都捞不到。
+    " OR content_json LIKE '%</parameter>%' OR content_json LIKE '%</invoke>%'"
+    " OR content_json LIKE '%</tool_calls>%'"
     " OR content_json LIKE '%TOKEN%' OR content_json LIKE '%PASSWORD%'"
     " OR content_json LIKE '%SECRET%' OR content_json LIKE '%Bearer%'"
 )
@@ -57,12 +61,13 @@ def _scrub(content_json: str) -> tuple[str, dict[str, int]]:
         text = part.get("text") or ""
         if not text:
             continue
-        if find_tool_markup(text) is not None:
-            cleaned = redact_tool_markup(text)
-            if cleaned != text:
-                part["text"] = cleaned
-                stats["markup"] += 1
-                text = cleaned
+        # redact_tool_markup 自带两种形态：带 DSML 字样的标记（换占位），以及
+        # 厂商解析后留下的裸闭合标签残片（只剥尾巴）；旧版「裸标签 + 占位」也能补干净。
+        cleaned = redact_tool_markup(text)
+        if cleaned != text:
+            part["text"] = cleaned
+            stats["markup"] += 1
+            text = cleaned
         cleaned, hits = redact_secrets(text)
         if hits:
             part["text"] = cleaned

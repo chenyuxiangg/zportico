@@ -10,6 +10,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 MARKUP = "这两处都需要修正：</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ calls>"
+#: 线上 sess_af504f650fd04a21：厂商解析完 DSML 块后留在正文里的裸闭合标签。
+RESIDUE = "这些常量来自头文件，因此需要补齐 include 目录：</parameter>"
 SECRET = "PORTICO_GIT_TOKEN=github_pat_11AFU53TA0q0tFxVr315RR_Rw6TxS0jmgtHPHgOkN"
 
 
@@ -38,6 +40,7 @@ def _make_db(path: Path) -> None:
                 ("m1", "s1", _row(MARKUP), "{}"),
                 ("m2", "s1", _row(f"$ cat .env\n{SECRET}\n"), "{}"),
                 ("m3", "s1", _row("正常回答"), "{}"),
+                ("m4", "s1", _row(RESIDUE), "{}"),
             ],
         )
         conn.commit()
@@ -54,6 +57,7 @@ def test_scrubs_markup_and_secrets_and_backs_up(tmp_path: Path):
     assert module.main(["--db", str(db)]) == 0
     rows = sqlite3.connect(db).execute("SELECT content_json FROM messages ORDER BY id").fetchall()
     assert "DSML" in rows[0][0] and "github_pat_" in rows[1][0]
+    assert "</parameter>" in rows[3][0]
 
     assert module.main(["--db", str(db), "--apply"]) == 0
 
@@ -67,6 +71,9 @@ def test_scrubs_markup_and_secrets_and_backs_up(tmp_path: Path):
     assert json.loads(rows[0][1])["markup_redacted"] is True
     assert "github_pat_" not in rows[1][0] and "PORTICO_GIT_TOKEN=***" in rows[1][0]
     assert json.loads(rows[1][1])["secrets_redacted"] is True
+    # 裸闭合标签残片：只剥尾巴、正文保留
+    assert "</parameter>" not in rows[3][0] and "include 目录：" in rows[3][0]
+    assert json.loads(rows[3][1])["markup_redacted"] is True
     # 没命中的消息一个字都不动
     assert rows[2][0] == _row("正常回答")
     assert json.loads(rows[2][1]) == {}
