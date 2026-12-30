@@ -464,6 +464,17 @@ export const api = {
       { method: 'POST', body: JSON.stringify({}) },
     ),
 
+  /**
+   * 重置会话上下文（`/reset`）：模型从零开始，工作区与 worktree 不动。
+   *
+   * 只推 `compacted_through_seq`，消息与事件不删——界面上历史还在，模型看不到。
+   */
+  resetSessionContext: (sessionId: string) =>
+    request<{ reset: boolean; through_seq: number; dropped_items: number; note: string }>(
+      `/sessions/${encodeURIComponent(sessionId)}/context/reset`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+
   deleteSession: (id: string, opts: { confirm?: boolean } = {}) =>
     request<void>(
       `/sessions/${encodeURIComponent(id)}${opts.confirm ? '?confirm=true' : ''}`,

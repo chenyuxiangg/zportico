@@ -1116,6 +1116,33 @@ export function ChatPage() {
       }
       return
     }
+    if (text === '/reset' || text === '/reset-context') {
+      setDraft(activeSessionId, '')
+      if (!activeSessionId) {
+        setRestError('先选择一个会话再重置上下文')
+        return
+      }
+      // 破坏性操作：先确认。重置只影响模型上下文，工作区与 worktree 一个字节都不动。
+      if (
+        typeof window !== 'undefined' &&
+        !window.confirm(
+          '重置这个会话的上下文？\n\n模型会从零开始，看不到之前的对话；工作区文件、git 分支和 worktree 保持不动。',
+        )
+      ) {
+        return
+      }
+      try {
+        const result = await api.resetSessionContext(activeSessionId)
+        setNotice(
+          `已重置上下文：${result.dropped_items} 条历史不再发给模型，工作区文件保留`,
+        )
+        await queryClient.invalidateQueries({ queryKey: ['messages'] })
+        await invalidateSessionLists(queryClient)
+      } catch (err) {
+        setRestError(err instanceof Error ? err.message : '重置上下文失败')
+      }
+      return
+    }
     if (text === '/goal' || text.startsWith('/goal ')) {
       setDraft(activeSessionId, '')
       if (!activeSessionId) {

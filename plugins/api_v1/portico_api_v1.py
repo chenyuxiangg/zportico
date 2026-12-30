@@ -4638,6 +4638,58 @@ class Plugin(PluginBase):
                 "dropped_items": len(old_rows),
             }
 
+        @router.post(
+            "/sessions/{session_id}/context/reset",
+            summary="重置会话上下文（/reset）：模型从零开始，工作区与 worktree 保持不动",
+            responses=ERROR_RESPONSES,
+        )
+        async def reset_context(session_id: str) -> dict[str, Any]:
+            """把会话的模型上下文清空，但**不碰工作区**。
+
+            做法与手动 `/compact` 同源：只把 `compacted_through_seq` 推到最新一条
+            消息，再写一句极短的说明当 checkpoint。消息、事件、工作区和 worktree
+            一个字节都不删——所以界面上仍能看到历史，模型却从零开始。
+
+            为什么需要它：长会话的上下文会被反复压缩 + 退化（复读、只回计划）
+            污染到无法恢复，过去的处置只有「新建会话」，而新建会话会开一个新
+            worktree，正在改的文件就丢了。这里补的是「换掉上下文、保留现场」。
+            """
+            session = self.store.get_session(session_id)
+            if session is None:
+                raise NotFound(f"未知会话：{session_id}")
+            running = self._running.get(session_id)
+            holder = (running or {}).get("task")
+            if holder is not None and not holder.done():
+                raise Conflict("这一轮还在跑，先停止或等它结束再重置上下文")
+            rows = self.store.message_rows(session_id)
+            if not rows:
+                raise InvalidRequest("会话还没有任何消息，无需重置")
+            cutoff = int(rows[-1]["seq"])
+            note = (
+                "上下文已由用户重置：此前的对话不再提供。工作区文件、git 分支与 worktree "
+                "保持重置前的状态，是最新的真相来源；需要什么就重新读文件确认，"
+                "不要凭记忆断言之前做过什么。"
+            )
+            self.store.set_compaction(session_id, summary=note, through_seq=cutoff)
+            with contextlib.suppress(Exception):
+                self.store.append_state_event(
+                    session_id=session_id,
+                    type="context.reset",
+                    payload={"through_seq": cutoff, "dropped_items": len(rows)},
+                )
+            LOGGER.info(
+                "手动重置上下文：session=%s through_seq=%s dropped=%s",
+                session_id,
+                cutoff,
+                len(rows),
+            )
+            return {
+                "reset": True,
+                "through_seq": cutoff,
+                "dropped_items": len(rows),
+                "note": note,
+            }
+
         # ---------- 收件箱（对齐 DSH inbox：事件 + 投影） ----------
 
         @router.get(
