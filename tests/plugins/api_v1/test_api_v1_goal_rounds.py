@@ -593,3 +593,28 @@ async def test_pending_approval_blocks_goal_round(client):
     assert not any(text.startswith("<goal_round>") for text in prompts)
     assert runtime.list_approvals(session_id=session["id"], status="pending"), "审批还在等"
 
+
+
+async def test_format_failure_continuation(client):
+    """模型把调用写成文本导致的一轮失败：自动补一条续行，不让会话静默停在原地。
+
+    线上 sess_af504f650fd04a21：17:51 判死之后两个小时没有一条新事件；那一轮
+    改过的文件、跑过的测试都还在，只是没人把它再叫起来。
+    """
+    http, harness = client
+    llm = harness.fake_llm
+    harness.kernel.config.agent.markup_retry_limit = 0
+    llm.scripts = [
+        text_script("现在实现 err 命令：</｜｜DSML｜｜ calls>"),
+        tool_call_script("c1", "echo", {"text": "a"}),
+        text_script("做完了。"),
+    ]
+    session = (await http.post("/api/v1/sessions", json={})).json()
+
+    await _ask(http, session["id"])
+    await _wait_until(lambda: llm.rounds >= 3)
+
+    prompts = [text for request in llm.requests for text in _user_texts(request)]
+    assert any(
+        text.startswith("[续行] 上一轮没有正常结束（tool_call_markup）") for text in prompts
+    )

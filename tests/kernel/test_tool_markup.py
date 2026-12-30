@@ -14,10 +14,12 @@
 from __future__ import annotations
 
 from portico.kernel.tool_markup import (
+    REDACTED,
     ParsedCall,
     find_tool_markup,
     parse_dsml_calls,
     redact_tool_markup,
+    strip_markup_residue,
 )
 from portico.kernel.types import ToolDef
 
@@ -123,6 +125,47 @@ def test_redaction_leaves_normal_text_untouched():
 
 
 # ---------------------------------------------------------------------------
+# 清洗裸闭合标签残片：厂商把 DSML 块转成结构化调用后留在正文里的尾巴
+# ---------------------------------------------------------------------------
+
+#: 线上原文（sess_af504f650fd04a21，2026-12-30 17:46–17:51）：一轮 14 条残片里
+#: 12 条是这种裸 `</parameter>`，没有 DSML 字样，旧判据认不出来，原样进历史。
+_RESIDUE = "这些常量来自 softtimer 和 task 的头文件，因此需要补齐 include 目录：</parameter>"
+
+
+def test_bare_closing_tag_residue_is_stripped_and_sentence_kept():
+    cleaned = strip_markup_residue(_RESIDUE)
+    assert "</parameter>" not in cleaned
+    # 正文与「以冒号结尾」的真实结尾都要留着：后面的悬空计划判据靠它
+    assert cleaned.endswith("include 目录：")
+
+
+def test_residue_strips_every_trailing_tag():
+    cleaned = strip_markup_residue("先验证：</parameter></invoke></tool_calls>")
+    assert cleaned == "先验证："
+
+
+def test_residue_leaves_midtext_and_fenced_tags_alone():
+    """正文中间 / 代码围栏里的闭合标签可能是在讲标记，不能动。"""
+    midtext = "写 `</parameter>` 会结束参数；这一条还没写完。"
+    assert strip_markup_residue(midtext) == midtext
+    fenced = "示例：\n\n```\n先验证：</parameter>\n```"
+    assert strip_markup_residue(fenced) == fenced
+
+
+def test_residue_leaves_plain_text_untouched():
+    assert strip_markup_residue("正常结论：做完了。") == "正常结论：做完了。"
+    assert strip_markup_residue("") == ""
+
+
+def test_redaction_of_residue_only_text_adds_no_placeholder():
+    """残片不是「整轮作废」的标记：只剥尾巴，不补「已丢弃」的占位。"""
+    cleaned = redact_tool_markup(_RESIDUE)
+    assert "</parameter>" not in cleaned
+    assert "已丢弃" not in cleaned
+
+
+# ---------------------------------------------------------------------------
 # 解析：完整块复原成真正的调用；判据不满足就不猜
 # ---------------------------------------------------------------------------
 
@@ -195,3 +238,20 @@ def test_parse_refuses_stray_markup_inside_block():
     """块里除了已识别的标签还有别的东西：可能是伪造/截断，不能执行。"""
     text = FULL_BLOCK.replace("</｜｜DSML｜｜invoke>", "多余的话</｜｜DSML｜｜invoke>")
     assert parse_dsml_calls(text, [_bash_tool()]) is None
+
+
+def test_residue_before_placeholder_in_markup_round_is_removed():
+    """标记轮里裸标签顶在占位/闭标签前面：一并删掉，历史里不留 `</parameter>`。"""
+    raw = "这些常量来自头文件，因此需要补齐 include 目录：</parameter>\n\n</｜｜DSML｜｜ calls>"
+    cleaned = redact_tool_markup(raw)
+    assert "</parameter>" not in cleaned
+    assert find_tool_markup(cleaned) is None
+    assert "已丢弃" in cleaned
+
+
+def test_old_redacted_entry_is_cleaned_again():
+    """旧版清洗的产物（裸标签还在、占位已加）：重跑清洗要能补上。"""
+    old = "…这是错误底座对外可用的关键：</parameter>\n\n" + REDACTED
+    cleaned = redact_tool_markup(old)
+    assert "</parameter>" not in cleaned
+    assert "已丢弃" in cleaned

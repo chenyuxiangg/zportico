@@ -293,27 +293,71 @@ async def test_closing_only_fragment_is_redacted_and_retried(harness):
     )
 
 
-async def test_markup_retry_exhausted_fails_the_turn(harness):
-    """两轮都吐标记：重试用尽才判失败，细节里带重试次数与残片。"""
+async def test_markup_retry_exhausted_ends_turn_without_failing(harness):
+    """两轮都吐标记：重试用尽**不再判死整轮**，按「没发出调用」的可疑收尾结束。
+
+    线上 sess_af504f650fd04a21：27 回合、200 秒、2.45M input 因为这一句全被
+    作废，而且失败轮不续行，会话静默停了两小时。坏范例仍不进历史。
+    """
     llm = _ScriptedLLM([_script_text(_CLOSING_ONLY), _script_text(_CLOSING_ONLY)])
     harness.provide("llm_provider", llm, plugin_id="harness.fake_llm")
     harness.provide(TOOL_RUNTIME_CAPABILITY, _EchoRuntime(), plugin_id="test.runtime")
 
     completed: list[dict] = []
+    exiting: list[dict] = []
     harness.kernel.events.subscribe(
         "llm.completed", lambda name, payload: completed.append(payload)
     )
+    harness.kernel.events.subscribe(
+        "turn.suspicious", lambda name, payload: exiting.append(payload)
+    )
     events = await collect(harness.kernel.stream_chat(make_request(tools=[_ECHO_TOOL]), make_rc()))
-    assert any(ev.type == "error" and ev.code == "tool_call_markup" for ev in events)
     await harness.kernel.drain()
 
-    assert completed and completed[0]["status"] == "failed"
-    error = completed[0]["error"]
-    assert error["code"] == "tool_call_markup"
-    assert error["details"]["retries"] == 1
-    assert "DSML" in error["details"]["tail"]
+    assert not any(ev.type == "error" for ev in events)
+    # 收尾帧与 turn.end 口径一致：dangling，而不是 failed。
+    ends = [ev for ev in events if ev.type == "end"]
+    assert ends and ends[-1].finish_reason == "dangling"
+    assert completed and completed[0]["status"] == "completed"
+    assert completed[0]["finish_reason"] == "dangling"
+    assert exiting and exiting[-1]["reason"] == "markup"
     # 证据不留在历史里：条目正文已换成占位
     assert not _has_markup(completed[0]["items"])
+
+
+async def test_bare_closing_tag_residue_is_stripped_from_history(harness):
+    """厂商把 DSML 块转成结构化调用后留在正文末尾的裸 `</parameter>`：不入库。
+
+    线上 sess_af504f650fd04a21 一轮 14 条残片里 12 条是这种（没有 DSML 字样），
+    find_tool_markup 认不出来，原样进历史后模型照着写、越写越多。
+    """
+    residue = "这些常量来自 softtimer 和 task 的头文件，因此需要补齐 include 目录：</parameter>"
+    round_with_call = [
+        StreamEvent(type="start", model="fake-model", provider="fake"),
+        StreamEvent(type="text.delta", index=0, text=residue),
+        StreamEvent(
+            type="tool_call.done", call_id="call_1", name="echo", arguments={"text": "读"}
+        ),
+        StreamEvent(type="usage", usage=Usage(input_tokens=5, output_tokens=9)),
+        StreamEvent(type="end", finish_reason="tool_calls"),
+    ]
+    llm = _ScriptedLLM([round_with_call, _script_final()])
+    harness.provide("llm_provider", llm, plugin_id="harness.fake_llm")
+    runtime = _EchoRuntime()
+    harness.provide(TOOL_RUNTIME_CAPABILITY, runtime, plugin_id="test.runtime")
+
+    events = await collect(harness.kernel.stream_chat(make_request(tools=[_ECHO_TOOL]), make_rc()))
+
+    assert not any(ev.type == "error" for ev in events)
+    # 调用照常执行，正文只少了那个残片
+    assert [call.name for call in runtime.calls] == ["echo"]
+    texts = [
+        item.text()
+        for item in llm.requests[1].items
+        if item.type == "message" and item.role == "assistant"
+    ]
+    assert not any("</parameter>" in text for text in texts)
+    assert any(text.endswith("include 目录：") for text in texts)
 
 
 async def test_markup_retry_can_be_disabled(harness):

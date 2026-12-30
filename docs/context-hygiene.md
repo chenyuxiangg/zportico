@@ -15,8 +15,20 @@
 
 1. 完整块先解析回真正的 `tool_call` 直接执行（`agent.markup_parse_recover`）；
 2. 解析不了就清洗正文（换成占位）并重试一次（`agent.markup_retry_limit`）；
-3. 重试用尽才判失败；
-4. 标记原文只进 `turn.markup` 事件与日志，**不进模型历史**。
+3. 重试用尽**不再判死整轮**：标记已洗掉，这一轮按「没发出工具调用」收口
+   （`finish_reason=dangling`、`turn.suspicious.reason=markup`），交给续行/下一轮
+   goal round——线上 `sess_af504f650fd04a21`（2026-12-30 17:51）就是在这里把
+   27 回合、200 秒的工作全作废的，而且失败轮不续行，会话静默停了两小时。
+   只有「没有工具运行时可调」或显式 `markup_retry_limit=0` 才仍然判失败；
+4. **裸闭合标签残片**（`</parameter>` / `</invoke>` / `</tool_calls>`，不带 DSML
+   字样）也在入库前剥掉：厂商把模型原生的 DSML 块解析成结构化调用后会把闭合
+   标签留在正文里，同一轮 14 条残片里 12 条是这种，`find_tool_markup` 认不出来。
+   只剥「正文末尾、且不在代码围栏里」的；正文中间的可能是在讲标记，不动；
+5. 标记原文只进 `turn.markup` / `turn.suspicious` 事件与日志，**不进模型历史**。
+
+另外，因格式或上游瞬时故障失败的一轮会自动补一条 `[续行]` 指令（同一段空闲最多
+2 次，`api_v1._RECOVERABLE_TURN_FAILURES`），正常收尾时计数清零——失败轮不该让
+会话停在原地等人发现。
 
 ### 2. 明文凭据
 

@@ -152,6 +152,14 @@ ASK_USER_TOOL = "ask_user"
 #: 提问没等到回答就被新消息顶掉时，回灌给模型的说明。
 HUMAN_INPUT_CANCELLED_REASON = "这条提问没有等到回答就被新的消息顶掉了，已取消。"
 
+#: 失败轮里「这不是活干完了，也不该让会话静默死掉」的一类。
+#: `tool_call_markup`：模型把工具调用写成了正文，本轮没有结构化调用；
+#: 上游瞬时故障：重来一次往往就好了。配置/落库/预算类失败不在此列——重试只会
+#: 原样失败或者绕开预算，停在原地给人看更诚实。
+_RECOVERABLE_TURN_FAILURES = frozenset(
+    {"tool_call_markup", "upstream_error", "upstream_timeout", "rate_limited"}
+)
+
 
 def dangling_outcome(call: ToolCall) -> tuple[str, ToolErrorCode]:
     """悬空调用收口时的（说明, 错误码）：提问与审批分开报，别共用一条码。"""
@@ -2385,6 +2393,8 @@ class Plugin(PluginBase):
         self._user_stops: set[str] = set()
         #: 会话 → 已经因为「只回计划就收尾」自动续过几次：防止空转烧钱。
         self._dangling_continues: dict[str, int] = {}
+        #: 会话 → 已经因为「格式类失败」自动续过几次：失败轮不该让会话静默死掉。
+        self._failure_continues: dict[str, int] = {}
         self._stopping = False
         #: 会话同步流的等待器：写入后 set 全部，订阅者自己从库里读增量。
         #: 用 Event 而不是 per-client 队列——慢客户端只会变慢，不会丢帧。
@@ -2552,6 +2562,7 @@ class Plugin(PluginBase):
         self._runs_by_request.clear()
         self._user_stops.clear()
         self._dangling_continues.clear()
+        self._failure_continues.clear()
         self._pending.clear()
         self._compaction_starts.clear()
         self._resume_claims.clear()
@@ -6057,6 +6068,7 @@ class Plugin(PluginBase):
         status: str,
         finish_reason: str | None,
         suspended: bool = False,
+        error_code: str | None = None,
     ) -> None:
         """turn 结束后由网关开下一轮 goal round（对齐 DSH 的 idle/new-turn）。
 
@@ -6066,6 +6078,8 @@ class Plugin(PluginBase):
           「审批取消」，提问卡也被收口；
         - 会话里没有待处理的审批/提问（含之前遗留的），否则同样是在替用户取消；
         - 这一轮正常 completed，且不是 budget 等止损收尾；
+          （例外：`_RECOVERABLE_TURN_FAILURES` 里的失败算「格式问题」，见
+          `_schedule_failure_continue`——失败轮停在原地等于让会话静默死掉）
         - goal 是 active + armed，且还有轮次；
         - 没有人类消息排在 next_turn（人类优先），runner 没有被停止按钮暂停。
         """
@@ -6096,6 +6110,9 @@ class Plugin(PluginBase):
                     pause(session_id)
                 self._publish_goal_state(session_id)
             return
+        if status == "failed" and error_code in _RECOVERABLE_TURN_FAILURES:
+            self._schedule_failure_continue(session_id, error_code=str(error_code))
+            return
         if status != "completed":
             return
         if self._has_pending_human_work(session_id):
@@ -6108,6 +6125,7 @@ class Plugin(PluginBase):
         if reason != "dangling":
             # 正常收尾：把「可疑收尾自动续行」的计数清零，下次退化重新给额度。
             self._dangling_continues.pop(session_id, None)
+            self._failure_continues.pop(session_id, None)
         if self._runner.paused(session_id):
             return
         try:
@@ -6184,6 +6202,48 @@ class Plugin(PluginBase):
             if text and not text.startswith("<goal_round>"):
                 return text
         return ""
+
+    def _schedule_failure_continue(self, session_id: str, *, error_code: str) -> None:
+        """失败轮自动续一次：格式问题/上游瞬时故障不该让会话静默停在原地。
+
+        线上 sess_af504f650fd04a21：17:51 因为「模型把工具调用写成文本标记」判死，
+        之后两个小时一条新事件都没有——那一轮改过的文件、跑过的测试都还在，只是
+        没人把它再叫起来。这里补一条续行指令（不是 goal round，不消耗 goal 额度），
+        同一段空闲最多 2 次；正常收尾时计数清零。
+        """
+        if self._has_pending_human_work(session_id):
+            return
+        if self._runner.paused(session_id):
+            return
+        tries = self._failure_continues.get(session_id, 0)
+        if tries >= 2:
+            return
+        try:
+            queued = self.inbox.list(session_id)
+        except Exception:  # noqa: BLE001 - 读不到队列就当没有
+            queued = []
+        if queued:
+            # 人类排队的消息优先：别用自动续行把用户的话顶掉。
+            return
+        prompt = (
+            f"[续行] 上一轮没有正常结束（{error_code}）。工作区里的改动、工具结果和待办"
+            "都还在，请接着把它们做完：直接调用工具（bash / read / grep / edit / write），"
+            "不要把工具调用写进正文；如果确实已经做完，给出明确结论。"
+        )
+        try:
+            self.inbox.enqueue(session_id, target="next_turn", text=prompt)
+        except Exception as exc:  # noqa: BLE001 - 入队失败就停在原地等用户
+            LOGGER.warning("失败轮续行入队失败（%s）：%s", session_id, exc)
+            return
+        self._failure_continues[session_id] = tries + 1
+        LOGGER.info(
+            "失败轮自动续行：session=%s code=%s attempt=%s",
+            session_id,
+            error_code,
+            tries + 1,
+        )
+        self._runner.resume(session_id)
+        self._runner.kick(session_id)
 
     def _continue_after_dangling(self, session_id: str, state: Any) -> dict[str, Any] | None:
         """「只回计划就收尾」且没有 armed goal 时，用 pending todo 兜一手续一轮。
@@ -7188,12 +7248,17 @@ class Plugin(PluginBase):
                 if request_id in self._user_stops:
                     self._user_stops.discard(request_id)
                     self.store.delete_resume_marker(session_id)
+            raw_error = payload.get("error")
+            error_code = (
+                str(raw_error.get("code") or "") if isinstance(raw_error, dict) else ""
+            )
             self._maybe_schedule_goal_round(
                 session_id,
                 request_id=request_id,
                 status=status,
                 finish_reason=str(payload.get("finish_reason") or ""),
                 suspended=suspended,
+                error_code=error_code or None,
             )
         pending.setdefault("trajectory_pending", []).append(
             {"type": event_type, "payload": payload}

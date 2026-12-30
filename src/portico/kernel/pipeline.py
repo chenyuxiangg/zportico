@@ -35,7 +35,12 @@ from .graph.capabilities import GRAPH_CONTROLLER_CAPABILITY
 from .hooks import DROP
 from .model_caps import capability_from_caps, effort_error
 from .text_quality import degenerate_output, filler_loop
-from .tool_markup import find_tool_markup, parse_dsml_calls, redact_tool_markup
+from .tool_markup import (
+    find_tool_markup,
+    parse_dsml_calls,
+    redact_tool_markup,
+    strip_markup_residue,
+)
 from .tooling import TOOL_RUNTIME_CAPABILITY, ToolCall, pending_calls, tool_result_item
 from .types import (
     CanonicalRequest,
@@ -490,6 +495,42 @@ def _collapse_filler_text(items: list[Item]) -> list[Item]:
         else:
             collapsed.append(item)
     return collapsed
+
+
+def _strip_markup_residue(
+    round_items: list[Item], assistant_text: str
+) -> tuple[list[Item], str, int]:
+    """剥掉助手正文末尾的裸闭合标签残片，返回（新条目、新正文、剥掉的字数）。
+
+    厂商把模型原生的 DSML 块解析成结构化 tool_call 之后，常把闭合标签留在正文
+    里（`…先验证：</parameter>`）。它不带 DSML 字样，`find_tool_markup` 认不出，
+    原样入库就是下一轮的坏范例：线上 sess_af504f650fd04a21 一轮 14 条残片里
+    12 条是这种，模型照着写、最后整轮被判死（两小时没有新事件）。
+    """
+    cleaned: list[Item] = []
+    removed = 0
+    for item in round_items:
+        if item.type != "message" or item.role != "assistant" or not item.content:
+            cleaned.append(item)
+            continue
+        parts: list[ContentPart] = []
+        for part in item.content:
+            if part.type == "text" and part.text:
+                text = strip_markup_residue(part.text)
+                removed += len(part.text) - len(text)
+                parts.append(part.model_copy(update={"text": text}))
+            else:
+                parts.append(part)
+        cleaned.append(item.model_copy(update={"content": parts}))
+    if not removed:
+        return round_items, assistant_text, 0
+    text = "".join(
+        part.text or ""
+        for item in cleaned
+        if item.type == "message" and item.role == "assistant"
+        for part in item.content
+    )
+    return cleaned, text, removed
 
 
 def _repeat_reminders(turn: _Turn, calls: list[ToolCall]) -> list[str]:
@@ -2053,6 +2094,16 @@ class ChatPipeline:
                 if item.type == "message" and item.role == "assistant"
                 for part in item.content
             )
+            # 先把「裸闭合标签残片」剥掉再判其它：厂商把 DSML 块转成结构化调用后
+            # 会把它留在正文末尾，留着就是下一轮的坏范例；剥掉之后正文的真实结尾
+            # （经常是「…先验证：」）才能被下面的悬空计划判据看见。
+            round_items, assistant_text, residue = _strip_markup_residue(
+                round_items, assistant_text
+            )
+            if residue:
+                self._k.logger.info(
+                    "剥掉正文末尾的裸调用标记残片（第 %s 轮：%s 字符）", round_no, residue
+                )
             degraded = degenerate_output(assistant_text)
             if degraded is not None:
                 # 退化输出不能自动续行：继续把重复冒号喂回模型只会放大。
@@ -2113,6 +2164,7 @@ class ChatPipeline:
             # 工具调用，解析不了再走下面的「重试一次」。
             markup = self._tool_markup_in(round_items)
             recovered: list[ToolCall] = []
+            markup_exhausted = False
             if markup is not None:
                 round_items = self._redact_markup(round_items)
                 if not calls and runtime is not None:
@@ -2141,25 +2193,34 @@ class ChatPipeline:
                 )
 
             if not calls and markup is not None:
-                # 这一轮一个结构化调用都没有、也复原不出来：先救一次，救不回来再判死。
-                # 没有工具运行时（这一步压根没有工具）没法重试，直接判失败——把标记
-                # 当回答收下比判死更糟。
-                turn.items.extend(round_items)
+                # 这一轮一个结构化调用都没有、也复原不出来。
                 if runtime is not None and turn.markup_retries < self._markup_retry_limit():
+                    # 先救一次：注入格式纠正，再要一轮。
+                    turn.items.extend(round_items)
                     turn.markup_retries += 1
                     bound = _append_items(bound, [*round_items, _markup_retry_nudge(markup)])
                     turn.bound = bound
                     continue
-                raise ToolCallMarkup(
-                    f"模型把工具调用写成了文本标记（{markup}），这一轮作废："
-                    "本轮没有结构化工具调用，正文里的调用标记不会被执行。",
-                    details={
-                        "marker": markup,
-                        "round": round_no,
-                        "retries": turn.markup_retries,
-                        "tail": assistant_text[-400:],
-                    },
-                )
+                if runtime is None or self._markup_retry_limit() <= 0:
+                    # 没有工具可调（重试也调不出来），或者显式关掉了重试：判失败。
+                    # 把标记当回答收下比判死更糟——用户会以为活干完了。
+                    turn.items.extend(round_items)
+                    raise ToolCallMarkup(
+                        f"模型把工具调用写成了文本标记（{markup}），这一轮作废："
+                        "本轮没有结构化工具调用，正文里的调用标记不会被执行。",
+                        details={
+                            "marker": markup,
+                            "round": round_no,
+                            "retries": turn.markup_retries,
+                            "tail": assistant_text[-400:],
+                        },
+                    )
+                # 重试用尽：**不再判死整轮**。线上 sess_af504f650fd04a21 就是这里
+                # 把 27 回合、200 秒、2.45M input 全作废了，而且失败轮不续行，
+                # 会话静默停了两小时。标记已经从正文洗掉，这轮按「没发出工具调用」
+                # 收口：落到下面那条收尾路径，还能被悬空计划提醒救一次；救不回来
+                # 就以 finish_reason=dangling 收尾（不是 failed），工作区与历史都留着。
+                markup_exhausted = True
 
             if runtime is None or not calls:
                 turn.items.extend(round_items)
@@ -2207,7 +2268,7 @@ class ChatPipeline:
                     bound = _append_items(bound, [*round_items, todo_nudge])
                     turn.bound = bound
                     continue
-                if dangling:
+                if dangling or markup_exhausted:
                     turn.suspicious_end = True
                     await self._k.events.publish(
                         "turn.suspicious",
@@ -2216,6 +2277,8 @@ class ChatPipeline:
                             "trace_id": req.trace_id,
                             "conversation_id": req.conversation_id,
                             "round": round_no,
+                            "reason": "markup" if markup_exhausted else "dangling",
+                            "marker": markup if markup_exhausted else None,
                             "nudges": turn.dangling_nudges,
                             "tail": assistant_text[-120:],
                         },
@@ -2442,6 +2505,9 @@ class ChatPipeline:
                 markup_retries=turn.markup_retries,
                 usage=turn.usage.model_dump(),
                 finish_reason=finish_reason,
+                # 失败原因跟着 turn.end 一起走：网关据此决定要不要续行
+                # （`tool_call_markup` 这类格式问题不该让会话静默停在原地）。
+                error=error,
             )
             with contextlib.suppress(BaseException):
                 # 取消路径上 await 可能立刻被再次打断；轨迹事件缺席时 api.v1 会补一条
