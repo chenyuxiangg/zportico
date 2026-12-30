@@ -58,6 +58,19 @@ _TOKEN = re.compile(
 #: 只有开标签（没有闭标签）时，从它往后都是调用载荷。
 _OPEN = re.compile(r"<｜\s*｜\s*DSML\s*｜\s*｜", re.IGNORECASE)
 
+#: 裸闭合标签残片：厂商把模型原生的 DSML 块解析成结构化 tool_call 之后，正文里
+#: 剩下的尾巴（`</parameter>`、`</invoke>`、`</tool_calls>`）。它不带 DSML 字样，
+#: `find_tool_markup` 认不出来；线上 sess_af504f650fd04a21 一轮 14 条残片里
+#: 12 条是这种，原样进历史就是下一轮的坏范例。
+_RESIDUE_TAIL = re.compile(
+    r"</\s*(?:parameter|invoke|tool_?calls?|function_call)\s*>\s*$", re.IGNORECASE
+)
+#: 同样的残片出现在正文中间时**只在已知是标记轮**里删（见 `redact_tool_markup`）：
+#: 线上原文 `…目录：</parameter>\n\n</｜｜DSML｜｜ calls>` 的裸标签落在占位前面。
+_RESIDUE_ANY = re.compile(
+    r"</\s*(?:parameter|invoke|tool_?calls?|function_call)\s*>", re.IGNORECASE
+)
+
 #: 占位文案：明确「没执行」，但不提供可模仿的标记形态。
 REDACTED = "［工具调用标记已丢弃：模型把调用写成了文本，本段未执行］"
 
@@ -126,18 +139,53 @@ def redact_tool_markup(text: str) -> str:
 
     - 完整块：整块替换（含参数正文）；
     - 只有开标签：从开标签往后截断（后面是工具名/参数）；
-    - 只有闭标签：只删标签并补一句占位，避免句子悬空。
+    - 只有闭标签：只删标签并补一句占位，避免句子悬空；
+    - 没有任何标记、只在末尾挂着裸闭合标签残片：只剥残片、不补占位
+      （那一轮本来就有真正的调用，见 `strip_markup_residue`）。
     """
     if not text or find_tool_markup(text) is None:
-        return text
+        cleaned = strip_markup_residue(text)
+        # 已经被洗过一轮的旧条目：占位还在、裸标签顶在它前面（旧版 redact 的产物）。
+        # 见到自己的占位就说明这条是标记轮，裸标签可以放心删。
+        if REDACTED in cleaned and _RESIDUE_ANY.search(cleaned):
+            cleaned = _RESIDUE_ANY.sub("", cleaned).rstrip()
+        return cleaned
     cleaned = _BLOCK.sub(REDACTED, text)
     opening = _OPEN.search(cleaned)
     if opening is not None:
         cleaned = cleaned[: opening.start()] + REDACTED
     if _TOKEN.search(cleaned):
         cleaned = _TOKEN.sub("", cleaned).rstrip()
+        # 这一轮已经确定是标记轮：正文里剩下的裸闭合标签一并删掉，否则它会顶着
+        # 占位留在历史里（`…目录：</parameter>\n\n［工具调用标记已丢弃…］`）。
+        cleaned = _RESIDUE_ANY.sub("", cleaned).rstrip()
         cleaned = f"{cleaned}\n\n{REDACTED}" if cleaned else REDACTED
     return cleaned
+
+
+def strip_markup_residue(text: str) -> str:
+    """剥掉正文末尾的「裸闭合标签」残片，其余一个字不动。
+
+    只认消息最后一段只剩闭合标签的情况（`…先验证：</parameter>`），因为：
+
+    - 正文中间的 `</parameter>` 可能是在讨论/引用标签，删掉会破坏原意；
+    - 代码围栏里的不算残片（那是在写示例）；
+    - 剥完保留原来的行尾（例如以「：」结尾的悬空句），后续判据正需要看到它。
+
+    线上 sess_af504f650fd04a21：厂商把 DSML 块转成结构化调用后把开标签吃掉、
+    闭合标签留在正文，14 条残片里 12 条是这种，会原样进历史被下一轮照抄。
+    """
+    if not text or "</" not in text:
+        return text
+    current = text
+    while True:
+        stripped = current.rstrip()
+        match = _RESIDUE_TAIL.search(stripped)
+        if match is None:
+            return current
+        if _inside_code_fence(current, match.start()):
+            return current
+        current = stripped[: match.start()].rstrip()
 
 
 def parse_dsml_calls(text: str, tools: Sequence[ToolDef]) -> list[ParsedCall] | None:
