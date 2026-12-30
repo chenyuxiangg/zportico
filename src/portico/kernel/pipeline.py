@@ -34,7 +34,7 @@ from .errors import (
 from .graph.capabilities import GRAPH_CONTROLLER_CAPABILITY
 from .hooks import DROP
 from .model_caps import capability_from_caps, effort_error
-from .text_quality import degenerate_output
+from .text_quality import degenerate_output, filler_loop
 from .tool_markup import find_tool_markup, parse_dsml_calls, redact_tool_markup
 from .tooling import TOOL_RUNTIME_CAPABILITY, ToolCall, pending_calls, tool_result_item
 from .types import (
@@ -281,6 +281,8 @@ class _Turn:
     #: 静默提醒 / 抖动提醒是否已经发过（各级每 turn 只发一次）。
     silent_nudged: bool = False
     thrash_nudged: bool = False
+    #: 为「快到单轮轮次上限」提醒过没有（每 turn 一次）。
+    round_nudged: bool = False
     #: 最近一轮被判成「重复」的取证目标：（指纹, 首次出现的轮号），账单里点名用。
     last_repeats: list[tuple[str, int]] = field(default_factory=list)
     #: 为「todo 里有做完没勾的项」提醒过没有（每轮最多一次）。
@@ -289,6 +291,12 @@ class _Turn:
     suspicious_end: bool = False
     #: 为「标记写调用」重试过几次（上限见 agent.markup_retry_limit）。
     markup_retries: int = 0
+    #: 本 turn 里助手正文退化成「动作复读」的次数（filler_loop 命中）。
+    filler_rounds: int = 0
+    #: 为「退化正文」注入过几次提醒（上限见 agent.filler_nudge_limit）。
+    filler_nudged: int = 0
+    #: 下一轮是否要追加一条「退化正文」提醒（工具结果之后再追加，避免打断配对）。
+    filler_nudge_pending: bool = False
     #: 已领取、尚未落定的插话领取号：下一步开始时落定，轮次提前结束时放回。
     pending_claim: str | None = None
 
@@ -440,6 +448,48 @@ def _markup_retry_nudge(marker: str) -> Item:
             )
         ],
     )
+
+
+#: 退化正文在历史里的占位。必须短、且**不能**复读原句（否则等于换个说法继续喂）。
+FILLER_PLACEHOLDER = "（模型在复述动作，这段正文已折叠）"
+
+
+def _filler_nudge() -> Item:
+    """退化正文提醒：要求直接发调用或给结论，不要复述动作。
+
+    这条提醒放在**工具结果之后**（下一轮请求尾部），不动本轮已经发出去的字。
+    """
+    return Item(
+        type="message",
+        role="system",
+        content=[
+            ContentPart(
+                type="text",
+                text=(
+                    "[退化提醒] 你上一轮的正文在反复复述「调用/执行/好」这类动作词，"
+                    "没有给出任何新信息，这段正文已从上下文里折叠掉。"
+                    "直接发出需要的工具调用；如果已经做完，给明确结论。"
+                    "不要再描述「我现在要调用什么」。"
+                ),
+            )
+        ],
+    )
+
+
+def _collapse_filler_text(items: list[Item]) -> list[Item]:
+    """把本轮助手正文换成占位，保留工具调用与其它条目。
+
+    工具调用必须原样留着：这一轮是**合法**的执行，只是正文退化了。
+    """
+    collapsed: list[Item] = []
+    for item in items:
+        if item.type == "message" and item.role == "assistant":
+            collapsed.append(
+                item.model_copy(update={"content": [ContentPart(type="text", text=FILLER_PLACEHOLDER)]})
+            )
+        else:
+            collapsed.append(item)
+    return collapsed
 
 
 def _repeat_reminders(turn: _Turn, calls: list[ToolCall]) -> list[str]:
@@ -779,6 +829,8 @@ class ChatPipeline:
     #: 预算暂停报告里列出的文件/最近动作上限（报告是给人看的，不追求全）。
     _BUDGET_MAX_FILES = 8
     _BUDGET_MAX_STEPS = 4
+    #: 轮次提醒的触发比例：跑到上限的这个比例时先提醒一次「先落盘」。
+    _ROUND_WARN_RATIO = 0.8
     _CURRENCY_SYMBOLS = {"USD": "$", "CNY": "¥", "EUR": "€"}
 
     def _turn_cost(self, turn: _Turn, deployment: Deployment) -> tuple[float | None, str]:
@@ -869,6 +921,7 @@ class ChatPipeline:
         agent = getattr(self._k.config, "agent", None)
         max_tokens = int(getattr(agent, "max_turn_input_tokens", 0) or 0)
         max_cost = float(getattr(agent, "max_turn_cost", 0.0) or 0.0)
+        max_rounds = int(getattr(agent, "max_turn_rounds", 0) or 0)
         detached_budget = False
         # 掉线（这一轮没有读者）时，由 api.v1 给出更紧的预算；只能收紧不能放宽。
         resolver = getattr(self._k.capabilities.get("turn_budget"), "detached_limits", None)
@@ -892,13 +945,14 @@ class ChatPipeline:
                             min(max_cost, cost_override) if max_cost > 0 else cost_override
                         )
                         detached_budget = True
-        if max_tokens <= 0 and max_cost <= 0:
+        if max_tokens <= 0 and max_cost <= 0 and max_rounds <= 0:
             return None
         usage = turn.usage
         cost, currency = self._turn_cost(turn, deployment)
         over_tokens = max_tokens > 0 and usage.input_tokens >= max_tokens
         over_cost = max_cost > 0 and cost is not None and cost >= max_cost
-        if not (over_tokens or over_cost):
+        over_rounds = max_rounds > 0 and turn.rounds >= max_rounds
+        if not (over_tokens or over_cost or over_rounds):
             return None
 
         rounds = max(1, turn.rounds)
@@ -907,6 +961,11 @@ class ChatPipeline:
         avg_input = usage.input_tokens // rounds
         files = self._budget_files(turn)
         steps = self._budget_steps(turn)
+        crossed = [
+            name
+            for name, hit in (("tokens", over_tokens), ("cost", over_cost), ("rounds", over_rounds))
+            if hit
+        ]
         todos = ""
         state = self._k.capabilities.get("agent_state")
         session_id = req.conversation_id or ""
@@ -922,6 +981,8 @@ class ChatPipeline:
             limits.append(f"输入 {max_tokens:,} token")
         if max_cost > 0:
             limits.append(self._money(max_cost, currency))
+        if max_rounds > 0:
+            limits.append(f"{max_rounds} 轮模型调用")
         if detached_budget:
             lines.append("")
             lines.append(
@@ -975,7 +1036,12 @@ class ChatPipeline:
             "usage": usage.model_dump(),
             "cost": cost,
             "currency": currency,
-            "limits": {"max_input_tokens": max_tokens, "max_cost": max_cost},
+            "limits": {
+                "max_input_tokens": max_tokens,
+                "max_cost": max_cost,
+                "max_rounds": max_rounds,
+            },
+            "reason": crossed[0] if len(crossed) == 1 else "mixed",
             "detached": detached_budget,
             "files": files,
             "steps": steps,
@@ -1058,14 +1124,19 @@ class ChatPipeline:
         """压缩留痕：被裁掉的内容进事件流，不进模型。"""
         if result is None or not result.compacted:
             return
+        payload = {
+            "request_id": req.id,
+            "trace_id": req.trace_id,
+            "conversation_id": req.conversation_id,
+            **result.summary(),
+        }
+        if result.checkpoint_text:
+            # 诊断字段：`context.compacted` 的消费方只挑自己认识的键，这里多带一份
+            # checkpoint 全文，用来回答「压缩后模型到底看到了什么」。
+            payload["checkpoint_text"] = result.checkpoint_text
         await self._k.events.publish(
             "context.compacted",
-            {
-                "request_id": req.id,
-                "trace_id": req.trace_id,
-                "conversation_id": req.conversation_id,
-                **result.summary(),
-            },
+            payload,
         )
 
     @staticmethod
@@ -1332,6 +1403,12 @@ class ChatPipeline:
             turn.no_progress_rounds = 0
         else:
             turn.no_progress_rounds += 1
+        # 轮次上限优先：它解释「为什么这一轮该收尾了」，比「打转」更直接。
+        round_limit = self._round_limit()
+        round_warn_at = max(1, int(round_limit * self._ROUND_WARN_RATIO))
+        if round_limit > 0 and not turn.round_nudged and turn.rounds >= round_warn_at:
+            turn.round_nudged = True
+            return self._stall_nudge_rounds(turn, round_limit, round_warn_at)
         # 压缩抖动优先：它在解释「为什么打转」，说清楚比催「动手」有用。
         if (
             compaction_at > 0
@@ -1422,10 +1499,44 @@ class ChatPipeline:
             ],
         )
 
+    def _round_limit(self) -> int:
+        """单轮轮次上限；0 = 不限。"""
+        agent = getattr(self._k.config, "agent", None)
+        return max(0, int(getattr(agent, "max_turn_rounds", 0) or 0))
+
+    def _stall_nudge_rounds(self, turn: _Turn, limit: int, warned_at: int) -> Item:
+        """快到轮次上限：要求先把结论落盘，剩下的等用户决定。"""
+        return Item(
+            type="message",
+            role="system",
+            content=[
+                ContentPart(
+                    type="text",
+                    text=(
+                        f"[轮次提醒] 这一轮已经跑了 {turn.rounds} 轮模型调用，"
+                        f"距单轮上限 {limit} 轮只剩 {max(0, limit - turn.rounds)} 轮"
+                        f"（{warned_at} 轮起提醒）。到线会按预算暂停，不是失败。"
+                        "先把已经定下来的结论落盘（改文件 / 写文档 / 提交 / 更新 todo），"
+                        "再决定下一步；不要把没验证的东西留在上下文里等下一轮。"
+                    ),
+                )
+            ],
+        )
+
     def _dangling_limits(self) -> int:
         """本轮最多为「只回计划」催几次；0 = 关闭。"""
         agent = getattr(self._k.config, "agent", None)
         return max(0, int(getattr(agent, "dangling_nudge_limit", 2) or 0))
+
+    def _filler_guard_enabled(self) -> bool:
+        """退化正文折叠开关（默认开：折叠只改历史，不阻断这一轮）。"""
+        agent = getattr(self._k.config, "agent", None)
+        return bool(getattr(agent, "filler_loop_guard", True))
+
+    def _filler_nudge_limit(self) -> int:
+        """本轮最多为「退化正文」提醒几次；0 = 只折叠。"""
+        agent = getattr(self._k.config, "agent", None)
+        return max(0, int(getattr(agent, "filler_nudge_limit", 2) or 0))
 
     def _dangling_nudge(self, turn: _Turn, text: str) -> Item | None:
         """给「停在冒号后面」的模型补一条系统催办（不落用户消息）。
@@ -1962,6 +2073,41 @@ class ChatPipeline:
                     details={"reason": degraded, "round": round_no},
                 )
 
+            # 语义级退化：正文退化成「现在调用。执行。好。」这类动作碎片。
+            # 这一轮的工具调用是合法的、活也在真干，所以**不阻断**；只做两件事：
+            # ① 正文折叠成占位再入库，下一轮不再被自己的复读带节奏（切断自回归）；
+            # ② 下一次请求尾部追加一条提醒（每 turn 最多 filler_nudge_limit 次）。
+            filler = filler_loop(assistant_text) if self._filler_guard_enabled() else None
+            if filler is not None:
+                turn.filler_rounds += 1
+                await self._k.events.publish(
+                    "turn.filler",
+                    {
+                        "request_id": req.id,
+                        "trace_id": req.trace_id,
+                        "conversation_id": req.conversation_id,
+                        "round": round_no,
+                        "reason": filler,
+                        "chars": len(assistant_text),
+                        "tail": assistant_text[-400:],
+                    },
+                )
+                self._k.logger.warning(
+                    "助手正文退化成动作复读（第 %s 轮：%s），已折叠入库", round_no, filler
+                )
+                round_items = _collapse_filler_text(round_items)
+                assistant_text = FILLER_PLACEHOLDER
+                if turn.filler_nudged < self._filler_nudge_limit():
+                    turn.filler_nudge_pending = True
+                # 实时通道：用户已经看到了那串复读；这里把最终形态再发一次，
+                # 前端据此把气泡内容替换成占位（`text.done` 不落库，不会重复）。
+                yield StreamEvent(
+                    type="text.done",
+                    seq=next(seq),
+                    request_id=req.id,
+                    text=FILLER_PLACEHOLDER,
+                )
+
             # 模型把工具调用写成了文本标记（完整块、或只有闭标签的半截块）：
             # 正文一律清洗（坏范例不进历史）；完整块能解析就直接复原成真正的
             # 工具调用，解析不了再走下面的「重试一次」。
@@ -2131,6 +2277,12 @@ class ChatPipeline:
                 # 无进展催办是系统消息：插话（steering）与重复调用提醒照常处理，
                 # 不能因为它 continue 掉后面的步骤边界逻辑。
                 round_tail.append(nudge_item)
+            if turn.filler_nudge_pending:
+                # 退化正文提醒必须排在工具结果之后：插在正文与 function_call 之间
+                # 会打断 assistant(tool_calls) → tool 结果的配对。
+                round_tail.append(_filler_nudge())
+                turn.filler_nudge_pending = False
+                turn.filler_nudged += 1
             bound = _append_items(bound, round_tail)
             steering = self._take_steering(req)
             if steering is not None:

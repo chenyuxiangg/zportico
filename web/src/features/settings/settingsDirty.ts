@@ -25,6 +25,7 @@ export interface AgentDraft {
   gitMirror: string
   maxTurnTokens: string
   maxTurnCost: string
+  maxTurnRounds: string
   detachedTurnTokens: string
   detachedTurnCost: string
   allowBash: boolean
@@ -173,6 +174,7 @@ export function agentDraftDirty(
     !sameText(draft.gitMirror, saved.git_mirror) ||
     !sameNumber(draft.maxTurnTokens, saved.max_turn_input_tokens, 0) ||
     !sameNumber(draft.maxTurnCost, saved.max_turn_cost, 0) ||
+    !sameNumber(draft.maxTurnRounds, saved.max_turn_rounds, 0) ||
     !sameNumber(draft.detachedTurnTokens, saved.detached_max_turn_input_tokens, 0) ||
     !sameNumber(draft.detachedTurnCost, saved.detached_max_turn_cost, 0) ||
     !sameBool(draft.allowBash, saved.allow_bash_sandbox) ||

@@ -199,3 +199,37 @@ async def test_only_real_compactions_leave_a_pair(client):
     ).json()["items"]
     phases = [event["type"] for event in events if event["type"].startswith("context.compaction.")]
     assert phases == ["context.compaction.start", "context.compaction.end"]
+
+
+async def test_checkpoint_text_is_persisted_for_diagnosis(client):
+    """压缩后模型看到的 checkpoint 全文单独落一条事件，供复盘「是不是摘要带歪了」。"""
+    http, harness = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    plugin = harness.kernel.plugins.get("api.v1").instance
+    plugin._pending["req_c2"] = {"session_id": session["id"], "turn_id": "sess:req_c2"}
+    checkpoint = "<compacted-summary>\n摘要\n</compacted-summary>"
+
+    plugin._on_context_compacted(
+        "context.compacted",
+        {
+            "request_id": "req_c2",
+            "conversation_id": session["id"],
+            "trigger": "pressure",
+            "dropped_count": 10,
+            "kept_items": 3,
+            "summarized": True,
+            "summary_chars": 12,
+            "checkpoint_text": checkpoint,
+        },
+    )
+
+    events = (
+        await http.get(
+            f"/api/v1/sessions/{session['id']}/events?types=context.checkpoint"
+        )
+    ).json()["items"]
+    assert len(events) == 1
+    payload = events[0]["payload"]
+    assert payload["text"] == checkpoint
+    assert payload["chars"] == len(checkpoint)
+    assert payload["request_id"] == "req_c2"

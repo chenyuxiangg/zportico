@@ -269,6 +269,11 @@ export function applyEvent(state: StreamState, event: StreamEvent): StreamState 
     case 'text.delta':
       return { ...state, status: 'streaming', text: state.text + (event.data.text ?? '') }
 
+    case 'text.done':
+      // 服务端对这一段正文的最终裁决：退化复读会被折成占位（已经流出去的
+      // 「现在调用。执行。好。」据此被替换，而不是留在气泡里）。
+      return { ...state, text: event.data.text ?? state.text }
+
     case 'reasoning.delta':
       return { ...state, status: 'streaming', reasoning: state.reasoning + (event.data.text ?? '') }
 

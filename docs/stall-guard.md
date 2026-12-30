@@ -51,6 +51,11 @@
 - `max_turn_input_tokens`（默认 **22M**）与 `max_turn_cost`（默认 0=不限）；
   到线时 `finish_reason=budget`，账单写清「到哪条上限、花了多少、怎么继续」。
   默认 22M 取线上 202 个 turn 的 p95（p50 1.6M / p90 13.9M / p99 34.8M）。
+- `max_turn_rounds`（默认 0=不限，建议长跑项目设 **300**）：按「跑了几轮」收口。
+  token 预算管不到「上下文不长但回合很多」的长跑——线上 `sess_af504f650fd04a21`
+  一轮 370 回合、28 分钟，输入 token 从未越线，退化（动作复读）却出现在第 ~340 回合。
+  到上限的 80% 先提醒一次「先落盘」，到线同样走 `finish_reason=budget` 的暂停账单
+  （payload 里 `reason=rounds`），不是失败。
 - 用户随时可以点停止；状态条实时显示「第 n 回合 · 工具 m 次 · 已改 x 文件 · 压缩 k 次 ·
   输入 t token」。
 

@@ -754,6 +754,8 @@ export interface AgentSettingsResponse {
   max_turn_input_tokens: number
   /** 单轮费用预算（币种由计量配置决定）；0 = 不限制。 */
   max_turn_cost: number
+  /** 单轮模型轮次上限；0 = 不限制。到线按预算暂停（不是失败）。 */
+  max_turn_rounds: number
   /** 掉线（页面挂起/断网）后的输入 token 预算；0 = 不额外限制。 */
   detached_max_turn_input_tokens: number
   /** 掉线后的费用预算；0 = 不额外限制。与全局预算取更严的那个。 */
@@ -1250,6 +1252,7 @@ export type StreamEvent =
   | { type: 'session.started'; data: SessionStartedEvent }
   | { type: 'assistant.stream'; data: AssistantStreamEvent }
   | { type: 'text.delta'; data: TextDeltaEvent }
+  | { type: 'text.done'; data: TextDeltaEvent }
   | { type: 'reasoning.delta'; data: TextDeltaEvent }
   | { type: 'tool_call.delta'; data: ToolCallDeltaEvent }
   | { type: 'tool_call.done'; data: ToolCallDoneEvent }

@@ -246,6 +246,18 @@ describe('streamReducer', () => {
     expect(state.text).toBe('你好')
   })
 
+  it('text.done 用服务端最终形态替换已流出的退化正文', () => {
+    const streamed = applyEvent(initialStreamState, {
+      type: 'text.delta',
+      data: { index: 0, text: '现在调用。执行。好。' },
+    })
+    const folded = applyEvent(streamed, {
+      type: 'text.done',
+      data: { index: 0, text: '（模型在复述动作，这段正文已折叠）' },
+    })
+    expect(folded.text).toBe('（模型在复述动作，这段正文已折叠）')
+  })
+
   it('assistant.stream 展开无损 compact records', () => {
     const state = applyEvent(initialStreamState, {
       type: 'assistant.stream',

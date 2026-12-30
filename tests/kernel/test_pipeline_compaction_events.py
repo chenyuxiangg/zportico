@@ -130,3 +130,56 @@ async def test_compact_failure_still_publishes_end(tmp_path):
         assert "摘要上游 500" in end["error"]
     finally:
         await harness.stop()
+
+
+async def test_compacted_event_carries_checkpoint_text(tmp_path):
+    """压缩后模型到底看到了什么：`context.compacted` 里带一份 checkpoint 全文。"""
+    harness = await _boot(tmp_path)
+    try:
+        seen: list[dict] = []
+        harness.kernel.events.subscribe(
+            "context.compacted", lambda name, payload: seen.append(payload)
+        )
+        req = make_request()
+        checkpoint = "<compacted-summary>\n摘要\n</compacted-summary>\n<decision-ledger>\n…\n</decision-ledger>"
+        result = CompactionResult(
+            request=req,
+            dropped=[{"action": "drop", "index": 0}],
+            kept_items=3,
+            estimated_tokens_before=1000,
+            estimated_tokens_after=600,
+            context_window=1000,
+            context_window_source="caps",
+            trigger="pressure",
+            checkpoint_text=checkpoint,
+        )
+
+        await harness.kernel.pipeline._publish_compaction(req, result)  # noqa: SLF001
+
+        assert seen[0]["checkpoint_text"] == checkpoint
+    finally:
+        await harness.stop()
+
+
+async def test_compacted_event_omits_checkpoint_when_absent(tmp_path):
+    """旧插件不返回 checkpoint 时不塞空字段（事件流别多一个 null）。"""
+    harness = await _boot(tmp_path)
+    try:
+        seen: list[dict] = []
+        harness.kernel.events.subscribe(
+            "context.compacted", lambda name, payload: seen.append(payload)
+        )
+        req = make_request()
+        result = CompactionResult(
+            request=req,
+            dropped=[{"action": "drop", "index": 0}],
+            kept_items=3,
+            context_window=1000,
+            trigger="pressure",
+        )
+
+        await harness.kernel.pipeline._publish_compaction(req, result)  # noqa: SLF001
+
+        assert "checkpoint_text" not in seen[0]
+    finally:
+        await harness.stop()

@@ -1634,6 +1634,8 @@ class AgentSettingsOut(BaseModel):
     max_turn_input_tokens: int = 22_000_000
     #: 单轮费用预算（币种由 meter 的 pricing.currency 决定）；0 = 不限制。
     max_turn_cost: float = 0.0
+    #: 单轮模型轮次上限；0 = 不限制。到线走同一套预算暂停（reason=rounds）。
+    max_turn_rounds: int = 0
     #: 掉线（页面挂起/断网、没有读者）后的输入 token 预算；0 = 不额外限制。
     detached_max_turn_input_tokens: int = 0
     #: 掉线后的费用预算；0 = 不额外限制。与全局预算取更严的那个。
@@ -2506,6 +2508,8 @@ class Plugin(PluginBase):
         ctx.events.subscribe("human_input.decided", self._on_approval_event)
         # 压缩留痕：被裁掉的内容模型这一轮没看到，但要能查到
         ctx.events.subscribe("context.compacted", self._on_context_compacted)
+        # 退化正文：正文被折叠入库后原文只剩内核事件，落一条状态事件供复盘。
+        ctx.events.subscribe("turn.filler", self._on_turn_filler)
         # 压缩事务：start 没有配对的 end，就说明进程崩/被取消在压缩中间。
         ctx.events.subscribe("context.compaction.start", self._on_context_compaction_phase)
         ctx.events.subscribe("context.compaction.end", self._on_context_compaction_phase)
@@ -5177,6 +5181,7 @@ class Plugin(PluginBase):
                 git_mirror=agent.git_mirror,
                 max_turn_input_tokens=agent.max_turn_input_tokens,
                 max_turn_cost=agent.max_turn_cost,
+                max_turn_rounds=agent.max_turn_rounds,
                 detached_max_turn_input_tokens=agent.detached_max_turn_input_tokens,
                 detached_max_turn_cost=agent.detached_max_turn_cost,
                 auto_resume=agent.auto_resume,
@@ -7228,6 +7233,28 @@ class Plugin(PluginBase):
             if item["type"] == "turn.end":
                 pending["turn_end_written"] = True
 
+    def _on_turn_filler(self, name: str, payload: dict[str, Any]) -> None:
+        """退化正文留痕：折叠后的原文尾部落一条状态事件（诊断用，不进模型）。"""
+        del name
+        request_id = str(payload.get("request_id") or "")
+        if not request_id:
+            return
+        pending = self._pending.get(request_id)
+        if pending is None:
+            return
+        with contextlib.suppress(Exception):
+            self.store.append_state_event(
+                session_id=str(pending["session_id"]),
+                type="turn.filler",
+                payload={
+                    "request_id": request_id,
+                    "round": payload.get("round"),
+                    "reason": payload.get("reason"),
+                    "chars": payload.get("chars"),
+                    "tail": payload.get("tail"),
+                },
+            )
+
     def _on_turn_progress(self, name: str, payload: dict[str, Any]) -> None:
         """实时进度：只更新内存里的 running 状态，不落库（避免事件膨胀）。"""
         del name
@@ -7426,6 +7453,9 @@ class Plugin(PluginBase):
         except Exception:  # noqa: BLE001 - 读不到就当没有
             return {"lastUsed": None, "pending": None}
 
+    #: checkpoint 事件的正文上限：它是诊断快照，不是给模型的内容。
+    _CHECKPOINT_MAX_CHARS = 32_000
+
     def _on_context_compacted(self, name: str, payload: dict[str, Any]) -> None:
         """收下压缩留痕：被裁掉的内容模型这一轮没看到，但用户要能查到。"""
         request_id = payload.get("request_id")
@@ -7478,6 +7508,23 @@ class Plugin(PluginBase):
                     },
                 },
             )
+        # 压缩后模型到底看到了什么（摘要 + 账本 + 句柄）以前查不到，
+        # 复盘「是不是摘要把文风带歪了」只能猜。单独落一条事件，别混进
+        # `context.compacted`（那条要给前端同步、payload 要小）。
+        checkpoint_text = payload.get("checkpoint_text")
+        if checkpoint_text:
+            with contextlib.suppress(Exception):
+                self.store.append_state_event(
+                    session_id=str(pending["session_id"]),
+                    type="context.checkpoint",
+                    payload={
+                        "request_id": request_id,
+                        "conversation_id": payload.get("conversation_id"),
+                        "trigger": payload.get("trigger"),
+                        "chars": len(checkpoint_text),
+                        "text": checkpoint_text[: self._CHECKPOINT_MAX_CHARS],
+                    },
+                )
 
     #: 压缩阶段事件只落这些字段：事件流同时是同步通道，payload 别撑大。
     _COMPACTION_PHASE_FIELDS = (

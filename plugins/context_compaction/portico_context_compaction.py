@@ -924,6 +924,9 @@ class ContextCompactor:
             context_window_source=window_source,
             trigger=trigger,
             summary_text=summary,
+            # 落库诊断用：这一轮模型真正看到的 checkpoint（摘要 + 账本 + 句柄）。
+            # 只进事件流、不回灌请求；摘要为空时留 None。
+            checkpoint_text=checkpoint.text() if checkpoint is not None else None,
             layers=layers,
         )
 
