@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 #: 同一字符连续多少算退化。正常代码/表格里偶尔会有长分隔线，80 足够保守。
 MAX_SAME_CHAR_RUN = 80
@@ -25,8 +26,20 @@ MAX_SAME_CHAR_RUN = 80
 #: 整段正文里全角冒号超过这个数量，且没有任何其他信息量，也按退化处理。
 MAX_COLON_COUNT = 80
 
-#: 短行复读判据：正文长度上限（再长就不像「动作碎片」）。
-FILLER_MAX_CHARS = 1400
+#: 短行复读判据：正文长度上限。**不能太小**：线上 sess_af504f650fd04a21 在
+#: 2026-12-30 21:53 那两轮复读分别有 1,578 和 2,166 字（206 / 341 行，99% 是
+#: 「（调用）/（发）/好。我调用。」），旧上限 1,400 让它们在判据第一行就被放过了。
+FILLER_MAX_CHARS = 8_000
+
+#: 超过这个长度就需要额外证据：短行还得是「同一小撮词在反复」，
+#: 否则正常的长回答（每行短但各不相同）会被误判。
+FILLER_LONG_SAMPLE = 1_400
+
+#: 长样本的词汇重复下限：出现次数最多的 8 条短行至少覆盖短行的这个比例。
+FILLER_VOCAB_COVERAGE = 0.6
+
+#: 算「词汇重复」时取前几名。
+FILLER_VOCAB_TOP = 8
 
 #: 多短算「动作碎片」。
 FILLER_SHORT_LINE = 8
@@ -97,6 +110,12 @@ def filler_loop(text: str) -> str | None:
     ratio = len(short) / len(lines)
     if ratio < FILLER_SHORT_RATIO:
         return None
+    # 长正文要额外证明「是复读」而不是「行都很短」：线上那两条 1,578 / 2,166 字的
+    # 复读里，前 8 条短行（「（调用）」「（发）」「好。我调用。」…）覆盖了 100%。
+    if len(text) > FILLER_LONG_SAMPLE:
+        top = sum(count for _, count in Counter(short).most_common(FILLER_VOCAB_TOP))
+        if top / len(short) < FILLER_VOCAB_COVERAGE:
+            return None
     return (
         f"动作复读：{len(short)}/{len(lines)} 行是 ≤{FILLER_SHORT_LINE} 字的碎片"
         f"（占 {ratio:.0%}）"
@@ -108,6 +127,8 @@ __all__ = [
     "FILLER_MIN_SHORT_LINES",
     "FILLER_SHORT_LINE",
     "FILLER_SHORT_RATIO",
+    "FILLER_LONG_SAMPLE",
+    "FILLER_VOCAB_COVERAGE",
     "MAX_COLON_COUNT",
     "MAX_SAME_CHAR_RUN",
     "degenerate_output",

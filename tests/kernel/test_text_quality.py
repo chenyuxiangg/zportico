@@ -1,4 +1,8 @@
-from portico.kernel.text_quality import degenerate_output, filler_loop
+from portico.kernel.text_quality import (
+    FILLER_LONG_SAMPLE,
+    degenerate_output,
+    filler_loop,
+)
 
 
 def test_long_colon_run_is_degenerate():
@@ -148,4 +152,25 @@ def test_filler_loop_ignores_short_code_block():
 
 def test_filler_loop_ignores_chinese_numbered_headings():
     text = "一、目标\n二、现状\n三、计划\n四、风险\n五、资源\n六、复盘"
+    assert filler_loop(text) is None
+
+
+def test_long_call_echo_loop_is_detected():
+    """超过旧上限 1,400 字的复读也要命中。
+
+    线上 sess_af504f650fd04a21（2026-12-30 21:53）：两轮正文 1,578 / 2,166 字、
+    206 / 341 行、99% 是「（调用）/（发）/好。我调用。」，旧上限在判据第一行就
+    把它放过了，用户看到整屏复读。
+    """
+    loop = "\n\n".join(["（调用）", "（发）", "好。我调用。", "（Call）"] * 60)
+    text = "CMake 的产物在 build/ 里，make 的在 output/：" + loop
+    assert len(text) > FILLER_LONG_SAMPLE  # 超过旧的 1,400 字上限（那条会直接放过）
+    reason = filler_loop(text)
+    assert reason is not None and "动作复读" in reason
+
+
+def test_long_text_with_distinct_short_lines_is_fine():
+    """行短但各不相同不算复读：长样本要求「同一小撮词在反复」。"""
+    text = "\n\n".join(f"第{i:03d}项通过" for i in range(1, 300))
+    assert len(text) > FILLER_LONG_SAMPLE
     assert filler_loop(text) is None
