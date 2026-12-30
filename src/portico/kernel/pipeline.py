@@ -36,9 +36,11 @@ from .hooks import DROP
 from .model_caps import capability_from_caps, effort_error
 from .text_quality import degenerate_output, filler_loop
 from .tool_markup import (
+    REDACTED,
     find_tool_markup,
     parse_dsml_calls,
     redact_tool_markup,
+    strip_markup_placeholder,
     strip_markup_residue,
 )
 from .tooling import TOOL_RUNTIME_CAPABILITY, ToolCall, pending_calls, tool_result_item
@@ -505,7 +507,8 @@ def _strip_markup_residue(
     厂商把模型原生的 DSML 块解析成结构化 tool_call 之后，常把闭合标签留在正文
     里（`…先验证：</parameter>`）。它不带 DSML 字样，`find_tool_markup` 认不出，
     原样入库就是下一轮的坏范例：线上 sess_af504f650fd04a21 一轮 14 条残片里
-    12 条是这种，模型照着写、最后整轮被判死（两小时没有新事件）。
+    12 条是这种，模型照着写、最后整轮被判死（两小时没有新事件）。同时删掉
+    「已丢弃」占位——模型会把那句话当新标记照抄（同一会话 20:54 那一轮）。
     """
     cleaned: list[Item] = []
     removed = 0
@@ -516,7 +519,9 @@ def _strip_markup_residue(
         parts: list[ContentPart] = []
         for part in item.content:
             if part.type == "text" and part.text:
-                text = strip_markup_residue(part.text)
+                # 两件事一起做：剥末尾的裸闭合标签残片，删掉我们自己插过的
+                # 「已丢弃」占位（模型会照抄这句，等于换个形态继续污染）。
+                text = strip_markup_placeholder(strip_markup_residue(part.text))
                 removed += len(part.text) - len(text)
                 parts.append(part.model_copy(update={"text": text}))
             else:
@@ -657,12 +662,15 @@ class ChatPipeline:
         return None
 
     @staticmethod
-    def _redact_markup(round_items: list[Item]) -> list[Item]:
+    def _redact_markup(
+        round_items: list[Item], *, note: str | None = REDACTED
+    ) -> list[Item]:
         """把这一轮助手正文里的调用标记换成占位（其余条目原样保留）。
 
         坏范例不许进历史：线上 sess_2029c86c820842b0 就是 22:38 留下一段
         闭标签残片、22:49 模型照着写整段标记，最后整轮被作废。原文只进事件
-        与日志，正文换成占位。
+        与日志，正文换成占位。调用其实已经执行过时传 `note=None`（静默删标记）：
+        占位那句话本身也会被模型照抄成新的标记形态。
         """
         redacted: list[Item] = []
         for item in round_items:
@@ -670,7 +678,9 @@ class ChatPipeline:
                 redacted.append(item)
                 continue
             parts = [
-                part.model_copy(update={"text": redact_tool_markup(part.text or "")})
+                part.model_copy(
+                    update={"text": redact_tool_markup(part.text or "", note=note)}
+                )
                 if part.type == "text" and part.text
                 else part
                 for part in item.content
@@ -2166,11 +2176,16 @@ class ChatPipeline:
             recovered: list[ToolCall] = []
             markup_exhausted = False
             if markup is not None:
-                round_items = self._redact_markup(round_items)
                 if not calls and runtime is not None:
                     recovered = self._recover_markup_calls(assistant_text, bound, round_items)
                     calls = recovered
                     turn.tool_calls += len(recovered)
+                # 调用已经由结构化通道拿到（或刚从完整块复原）时静默删标记：
+                # 那段真的执行了，再插一句「已丢弃」既是噪音，又会被模型当成
+                # 新的标记形态照抄（线上 20:54 那一轮每段正文后面都跟一条）。
+                round_items = self._redact_markup(
+                    round_items, note=None if calls else REDACTED
+                )
                 await self._k.events.publish(
                     "turn.markup",
                     {

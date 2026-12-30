@@ -19,6 +19,7 @@ from portico.kernel.tool_markup import (
     find_tool_markup,
     parse_dsml_calls,
     redact_tool_markup,
+    strip_markup_placeholder,
     strip_markup_residue,
 )
 from portico.kernel.types import ToolDef
@@ -255,3 +256,21 @@ def test_old_redacted_entry_is_cleaned_again():
     cleaned = redact_tool_markup(old)
     assert "</parameter>" not in cleaned
     assert "已丢弃" in cleaned
+
+
+def test_silent_redaction_drops_block_without_placeholder():
+    """调用已经由结构化通道执行过：只删标记，不插「已丢弃」（避免被照抄）。"""
+    cleaned = redact_tool_markup(FULL_BLOCK, note=None)
+    assert find_tool_markup(cleaned) is None
+    assert "已丢弃" not in cleaned
+    assert "清理临时文件并复核" in cleaned
+
+
+def test_copied_placeholder_is_removed():
+    text = "先确认：［工具调用标记已丢弃：模型把调用写成了文本，本段未执行］ 继续。"
+    cleaned = strip_markup_placeholder(text)
+    assert "已丢弃" not in cleaned
+    assert cleaned.startswith("先确认：") and cleaned.endswith("继续。")
+    # 没有占位的正常正文一个字不动
+    plain = "正常结论：做完了。"
+    assert strip_markup_placeholder(plain) == plain

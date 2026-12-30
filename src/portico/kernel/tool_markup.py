@@ -71,8 +71,13 @@ _RESIDUE_ANY = re.compile(
     r"</\s*(?:parameter|invoke|tool_?calls?|function_call)\s*>", re.IGNORECASE
 )
 
-#: 占位文案：明确「没执行」，但不提供可模仿的标记形态。
+#: 占位文案：只在「这段调用确实被丢弃」时插一句。**不能**写进助手自己的正文：
+#: 线上 sess_af504f650fd04a21 就是把这句塞进 assistant 消息之后，模型把它当成
+#: 新的标记形态照抄（12-30 20:54 一轮里每段正文后面都跟一条），比原来的残片
+#: 更难清。调用已经由结构化通道执行时一律静默删除（`note=None`）。
 REDACTED = "［工具调用标记已丢弃：模型把调用写成了文本，本段未执行］"
+#: 历史里已经存在的占位（含模型照抄出来的）：整句删掉，连同一并的空行。
+_PLACEHOLDER = re.compile(r"[ \t]*［工具调用标记已丢弃[^］]*］[ \t]*\n?")
 
 #: 解析用：整块 / invoke / parameter。
 _CALLS_BLOCK = re.compile(
@@ -134,8 +139,12 @@ def find_tool_markup(text: str) -> str | None:
     return None
 
 
-def redact_tool_markup(text: str) -> str:
+def redact_tool_markup(text: str, *, note: str | None = REDACTED) -> str:
     """把正文里的调用标记换成占位说明，保留正常正文。
+
+    `note` 是「调用确实被丢弃」时插入的说明；调用已经由结构化通道执行过时传
+    `None`，只静默删掉标记（那一段本来就执行了，再插一句话纯属噪音，而且模型
+    会把这句话当成新标记照抄）。
 
     - 完整块：整块替换（含参数正文）；
     - 只有开标签：从开标签往后截断（后面是工具名/参数）；
@@ -150,17 +159,32 @@ def redact_tool_markup(text: str) -> str:
         if REDACTED in cleaned and _RESIDUE_ANY.search(cleaned):
             cleaned = _RESIDUE_ANY.sub("", cleaned).rstrip()
         return cleaned
-    cleaned = _BLOCK.sub(REDACTED, text)
+    filler = note or ""
+    cleaned = _BLOCK.sub(filler, text)
     opening = _OPEN.search(cleaned)
     if opening is not None:
-        cleaned = cleaned[: opening.start()] + REDACTED
+        cleaned = cleaned[: opening.start()] + filler
     if _TOKEN.search(cleaned):
         cleaned = _TOKEN.sub("", cleaned).rstrip()
         # 这一轮已经确定是标记轮：正文里剩下的裸闭合标签一并删掉，否则它会顶着
         # 占位留在历史里（`…目录：</parameter>\n\n［工具调用标记已丢弃…］`）。
         cleaned = _RESIDUE_ANY.sub("", cleaned).rstrip()
-        cleaned = f"{cleaned}\n\n{REDACTED}" if cleaned else REDACTED
+        if filler:
+            cleaned = f"{cleaned}\n\n{filler}" if cleaned else filler
     return cleaned
+
+
+def strip_markup_placeholder(text: str) -> str:
+    """删掉我们自己的「已丢弃」占位（含模型照抄出来的那一份）。
+
+    这句话只该出现在事件里给人看，不该出现在 assistant 正文里：模型会把它当成
+    新的标记形态照抄（线上 sess_af504f650fd04a21，12-30 20:54 那一轮）。
+    """
+    if not text or "已丢弃" not in text:
+        return text
+    cleaned = _PLACEHOLDER.sub("", text)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 def strip_markup_residue(text: str) -> str:

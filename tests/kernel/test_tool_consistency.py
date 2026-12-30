@@ -393,3 +393,38 @@ async def test_mixed_round_keeps_calls_and_redacts_text(harness):
     assert not any(ev.type == "error" for ev in events)
     assert [call.name for call in runtime.calls] == ["echo"]
     assert not _has_markup(llm.requests[1].items)
+    # 调用已经由结构化通道执行过：静默删标记，不插「已丢弃」占位——那句话
+    # 进了历史会被模型当成新的标记形态照抄（线上 12-30 20:54 那一轮）。
+    texts = [
+        item.text()
+        for item in llm.requests[1].items
+        if item.type == "message" and item.role == "assistant"
+    ]
+    assert texts and all("已丢弃" not in text for text in texts)
+    assert any("修正" in text for text in texts)
+
+
+async def test_copied_placeholder_is_stripped_from_history(harness):
+    """模型把「已丢弃」占位照抄进正文：入库前整句删掉，不能继续传染。"""
+    copied = "先确认一下：［工具调用标记已丢弃：模型把调用写成了文本，本段未执行］ 继续看 shell.c。"
+    first = [
+        StreamEvent(type="start", model="fake-model", provider="fake"),
+        StreamEvent(type="text.delta", index=0, text=copied),
+        StreamEvent(
+            type="tool_call.done", call_id="call_1", name="echo", arguments={"text": "读"}
+        ),
+        StreamEvent(type="end", finish_reason="tool_calls"),
+    ]
+    llm = _ScriptedLLM([first, _script_final()])
+    harness.provide("llm_provider", llm, plugin_id="harness.fake_llm")
+    harness.provide(TOOL_RUNTIME_CAPABILITY, _EchoRuntime(), plugin_id="test.runtime")
+
+    await collect(harness.kernel.stream_chat(make_request(tools=[_ECHO_TOOL]), make_rc()))
+
+    texts = [
+        item.text()
+        for item in llm.requests[1].items
+        if item.type == "message" and item.role == "assistant"
+    ]
+    assert texts and all("已丢弃" not in text for text in texts)
+    assert any("继续看 shell.c" in text for text in texts)
