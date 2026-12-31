@@ -91,7 +91,7 @@
       输入超预算时回全量原文重摘，facts 是唯一结构化真源。
     </p>
     <div class="meta">
-      <span class="chip">评审修订 v0.3</span>
+      <span class="chip">评审修订 v0.4</span>
       <span class="chip">基线 0.1.156</span>
       <span class="chip">2026-12-31</span>
       <span class="chip">范围：kernel/pipeline · context_compaction · api_v1 store · model_caps</span>
@@ -144,8 +144,8 @@
         <b>删除 decision-ledger</b>，目标/约束/决策/文件/待办/下一步全部进 facts，facts 块由确定性渲染器生成，
         8 段叙事只补「别处没有的」。</li>
       <li><b>退化联动</b>：单 turn filler 命中 ≥2 次 → 压到 <code>degrade</code>；再命中（10 轮内或连续 2 轮）→
-        标 <code>poisoned</code>，turn 结束时自动写 reset checkpoint（可配置关闭、30 分钟冷却、保留上一版可回滚、
-        暂停 goal）。</li>
+        标 <code>poisoned</code>，暂停 goal 自动续行并显示横幅建议「手动重置 / 换模型」；
+        <b>不自动清上下文</b>。reset 只由人触发。</li>
     </ol>
   </section>
 
@@ -218,6 +218,10 @@
         同一 material range 重摘 ≤1 次。</li>
       <li><b>前缀只在压缩点变</b>：句柄化、裁剪、大参数改写都只能发生在压缩事务内；每步体检只允许
         「触发一次压缩」，不允许静默改写 prompt 前缀。</li>
+      <li><b>reset 只能由人触发</b>：不注册为 agent 工具、不在 <code>tools.allow</code>；
+        模型输出、工具调用、goal 自动续行都不能调用；自动路径永不 reset。
+        唯一入口是用户通过 UI / 命令 / HTTP 端点发起；HTTP 端点<b>不接受工作令牌（agent token）</b>，
+        只接受用户会话。</li>
     </ol>
 
     <h3>3.2 目标</h3>
@@ -376,7 +380,8 @@ step 结束（同一 revision 内不再改前缀，除非再次到 trigger）</p
           钉住集（seq + 路径/区间/crc）；
           回滚时随 checkpoint 一起恢复</td></tr>
         <tr><td class="mono">summary_chars / facts_chars</td><td>INTEGER</td><td>落库前实测，便于监控</td></tr>
-        <tr><td class="mono">trigger</td><td>TEXT</td><td>pressure / overflow / degradation / manual / reset / reset_degraded</td></tr>
+        <tr><td class="mono">trigger</td><td>TEXT</td><td>pressure / overflow / degradation / manual / reset
+          （<code>reset</code> 只来自人工操作）</td></tr>
         <tr><td class="mono">model / deployment</td><td>TEXT</td><td>摘要调用与复现口径</td></tr>
         <tr><td class="mono">usage_json</td><td>TEXT</td><td>摘要调用用量（计入 meter）</td></tr>
         <tr><td class="mono">tokens_before / tokens_after / window / window_source</td><td>INTEGER/TEXT</td>
@@ -557,9 +562,9 @@ next_step: 先跑 test_event.c 的 NOMEM 用例
       <li><b>回滚期对账</b>：如果回滚到旧代码期间它推进过 <code>compacted_through_seq</code>，
         再次升级时会出现 <code>old &gt; new</code>。这时以旧字段为准补一条 legacy checkpoint、
         重建 anchors，不能在读路径做 max（max 会让 reset 前的 cutoff 复活）。</li>
-      <li><b>手动 reset 是硬边界</b>：清空 facts/anchors/pins，且不允许回滚到 reset 之前的 checkpoint；
-        旧行可以留作审计，但不进回滚链。自动 reset 保留上一版，只提供一次显式「撤销自动重置」入口
-        （24h 内），普通 rollback/compaction 仍不得跨 reset。</li>
+      <li><b>reset 是硬边界，且只能由人触发</b>：清空 facts/anchors/pins，不允许回滚到 reset 之前的
+        checkpoint；旧行可以留作审计，但不进回滚链。不存在自动 reset，也不存在自动撤销入口；
+        普通 rollback/compaction 不得跨 reset。</li>
       <li><b>ledger 迁移</b>：旧 checkpoint 里的 <code>&lt;decision-ledger&gt;</code> 文本只做一次性 best-effort
         解析成 facts（失败就 legacy=1），不做反向依赖。</li>
     </ul>
@@ -586,8 +591,8 @@ next_step: 先跑 test_event.c 的 NOMEM 用例
           <td>激进压缩（<code>overflow_shrink_ratio</code>，且 ≤<code>target</code>）</td></tr>
         <tr><td><b>T4 退化升级</b></td><td>本 turn 内 <code>filler</code> 命中 ≥2 次</td>
           <td>压到 <code>degrade = clamp(0.2D, fixed+4k, target)</code>（≈26k）；再命中（10 轮内或连续 2 轮）→
-            标 <code>poisoned</code>，<b>只在 turn 正常结束</b>时写 reset checkpoint
-            （error / cancelled / suspended 则推迟到下一轮；见 Q6 护栏）</td></tr>
+            标 <code>poisoned</code>，暂停 goal 自动续行，发 <code>context.degraded</code> + 横幅建议
+            「手动重置 / 换模型」；<b>不写 reset checkpoint</b>（见 Q6）</td></tr>
       </tbody>
     </table>
     </div>
@@ -767,8 +772,8 @@ reduce = 合并 facts + 把 mini-narrative 合并成 8 段；一层最多 12 块
 6. 崩溃：SQLite 回滚，没有「state 已切、checkpoint 未 active」的中间态；启动只做 legacy 回填与
    孤儿 active（无任何 state 指向）清理，不需要 staged 对账。
 7. 回滚（非 reset）：单事务把 parent 改 active、current 改 superseded，state 指向 parent 的
-   material/evidence/anchors/pins；<b>普通回滚跨 reset 直接拒绝</b>；自动 reset 的「撤销」是
-   独立入口（24h 内一次），不复用普通回滚。</pre>
+   material/evidence/anchors/pins；<b>跨 reset 的回滚直接拒绝</b>。reset 只能由人发起，
+   不存在自动 reset / 自动撤销路径。</pre>
 
     <h3>6.8 模型前缀与缓存</h3>
     <ul>
@@ -884,7 +889,7 @@ reduce = 合并 facts + 把 mini-narrative 合并成 8 段；一层最多 12 块
       <li>facts 每条带 <code>evidence_seqs</code>；goal/constraint 做原文引文比对，decision 做关键标识 support；
         过期事实要显式 drop 并写原因，不允许 silently 消失。</li>
       <li>保留 active + 3 个 superseded checkpoint，可回退到上一版；<b>普通回滚不能跨 reset</b>
-        （自动 reset 的显式撤销除外）。</li>
+        （reset 只能由人触发，不存在自动 reset 或自动撤销）。</li>
       <li>漂移检测：运行时看 filler 命中、goal 不一致、facts 淘汰率；离线看
         <code>compaction-eval</code>。触发后优先「全量重摘」，不是「再摘要一次」。</li>
       <li>限代：同一 material range 的全量重摘 ≤1 次，避免抖动。</li>
@@ -937,14 +942,13 @@ reduce = 合并 facts + 把 mini-narrative 合并成 8 段；一层最多 12 块
       <li><b>占位不回灌</b>（0.1.156 已有）：折叠占位条目打 <code>vendor.portico.kind=filler_collapsed</code>，
         同 turn <code>_for_model()</code> 剔除、历史回放跳过；后续把占位文案移到前端渲染，
         历史里不再出现这句中文。</li>
-      <li><b>升级路径</b>：本 turn filler ≥2 次 → T4 压到 <code>0.2D</code>；压后 10 轮内或连续 2 轮再命中 →
-        标 <code>poisoned</code>，<b>turn 正常结束</b>才写 reset checkpoint（失败/取消/挂起则推迟）。</li>
-      <li><b>自动 reset 的护栏</b>（按评审 B4 补）：①每会话 30 分钟最多一次；
-        ②保留上一版 checkpoint，UI 只提供一次「撤销自动重置」（24h 内），不做普通回滚；
-        ③reset 清空 facts/anchors/pins 并
-        <code>goal.pause</code>，
-        避免 goal round 立刻在空上下文上续跑；④有 pending 审批/提问时推迟到下一 turn；
-        ⑤<code>auto_reset_on_degradation</code> 可关；⑥广播 <code>context.reset</code> 事件 + 横幅提示换模型。</li>
+      <li><b>升级路径（不 reset）</b>：本 turn filler ≥2 次 → T4 压到 <code>degrade</code>；压后 10 轮内或
+        连续 2 轮再命中 → 标 <code>poisoned</code>，暂停 goal 自动续行，发
+        <code>context.degraded</code> 事件 + 横幅建议「手动重置 / 换模型」；<b>不清上下文</b>。</li>
+      <li><b>reset 只能由人触发</b>：不注册为 agent 工具、不在 <code>tools.allow</code>；
+        模型输出、工具调用、goal 自动续行都不能调用；工作令牌不授予 reset；
+        UI / 命令 / 用户会话 HTTP 端点是唯一入口，执行前二次确认。
+        <code>poisoned</code> 只是诊断标记，不触发任何自动清空。</li>
     </ul>
 
     <h3>Q7. 工具调用参数 / 结果膨胀（90% 上下文）</h3>
@@ -961,10 +965,11 @@ reduce = 合并 facts + 把 mini-narrative 合并成 8 段；一层最多 12 块
     <h3>Q8. 与 /reset、手动 /compact、goal round、auto_resume 的关系</h3>
     <ul>
       <li><code>/compact</code>：立即生成 checkpoint 并推进 surface（<code>trigger=manual</code>）——复用写入协议。</li>
-      <li><code>/reset</code>：through_seq = 最新一条消息，checkpoint = 一句说明（<code>trigger=reset</code>），
+      <li><code>/reset</code>（仅人工，工作令牌不授予）：through_seq = 最新一条消息，checkpoint = 一句说明（<code>trigger=reset</code>），
         <b>facts / anchors / pins 全部清空</b>；消息/日志/工作区不动；旧字段双写。
         不留下 anchors，否则重置后模型仍能看到重置前的 objective。reset 后的 facts 播种只看
-        reset 之后的消息，不读旧 goal；建议同时 <code>goal.pause</code>，否则 goal round 会把旧任务拉回来。</li>
+        reset 之后的消息，不读旧 goal；同时 <code>goal.pause</code>，否则 goal round 会把旧任务拉回来。
+        输入框里的 <code>/reset</code> 由用户发起；模型输出里的同一串文本只是文本，不执行。</li>
       <li><b>goal 变更</b>：<code>create/edit</code> 不即时重写 active checkpoint（会破缓存）；
         新 goal 由 goal round 的 objective 注入，下一次压缩再把 <code>facts.goal</code> 更新为当前 goal、
         旧 goal 标 <code>expired</code>。不要把「当前 goal」和「最初 objective」混成一条。</li>
@@ -1032,9 +1037,10 @@ reduce = 合并 facts + 把 mini-narrative 合并成 8 段；一层最多 12 块
         </tr>
         <tr>
           <td><span class="pill p3">P3</span>退化联动 + 变体正则 + 占位前端化</td>
-          <td>filler ≥2 → T4；<code>poisoned</code> → reset checkpoint（冷却/回滚/暂停 goal/可配置）；
+          <td>filler ≥2 → T4；<code>poisoned</code> → 暂停 goal + 横幅建议「手动 reset / 换模型」+ 重置按钮，
+            <b>不自动 reset</b>；
             判据加变体正则与重复度统计；占位文案移到前端（历史里只写 vendor kind）。</td>
-          <td class="mono">pipeline.py · text_quality.py · api_v1_store · web 展示</td>
+          <td class="mono">pipeline.py · text_quality.py · api_v1（reset 鉴权） · api_v1_store · web 展示</td>
           <td>回放 12-30 / 12-31 语料：复读不再发生/不复现占位变体；<code>turn.filler</code> 计数下降。</td>
         </tr>
       </tbody>
@@ -1068,8 +1074,9 @@ reduce = 合并 facts + 把 mini-narrative 合并成 8 段；一层最多 12 块
         <tr><td>校准</td><td>anchored：observed + delta；估高与估低两个方向；
           换模型重置；无 observed 走估算×1.1</td><td>calibrated 误差 &lt;20%</td></tr>
         <tr><td>并发</td><td>CAS 冲突回滚重试；事务中途崩溃回滚；租约冲突</td><td>最终 state 一致</td></tr>
-        <tr><td>退化</td><td>filler ≥2 → 强制压；poisoned → reset；冷却期内不重复 reset；
-          有 pending 审批时推迟；reset 后 goal 为 paused</td><td>不重复触发、可回滚</td></tr>
+        <tr><td>退化</td><td>filler ≥2 → 强制压；poisoned 只标记、不 reset；模型/工具/goal 调用 reset 被拒；
+          工作令牌调用 reset 返回 403；
+          人工 reset 后 goal 为 paused</td><td>无自动 reset、无自动清空</td></tr>
         <tr><td>缓存</td><td>同一 revision 内 facts 块 + 8 段 + anchors/pins 逐字节稳定；step 之间不改前缀</td>
           <td>两次请求前缀一致</td></tr>
         <tr><td>ledger 删除</td><td>facts 覆盖原 ledger 的任务/计划/已改文件/下一步；shadow 对比无信息丢失</td>
@@ -1153,12 +1160,12 @@ reduce = 合并 facts + 把 mini-narrative 合并成 8 段；一层最多 12 块
           <td><b>480,000</b></td><td>超过就回全量原文分块（P1 可先用 200k）</td></tr>
         <tr><td class="mono">context_compaction.summary_chunk_tokens / summary_max_chunks</td><td>无</td>
           <td><b>40,000 / 12</b></td><td>全量重摘的分块上限</td></tr>
-        <tr><td class="mono">context_compaction.auto_reset_on_degradation</td><td>无</td>
-          <td><b>true</b>（可关）</td><td>poisoned 时自动 reset；见 Q6 护栏</td></tr>
-        <tr><td class="mono">context_compaction.degradation_reset_cooldown_s</td><td>无</td>
-          <td><b>1,800</b></td><td>同一会话自动 reset 冷却</td></tr>
-        <tr><td class="mono">context_compaction.reset_after_rounds</td><td>无</td>
-          <td><b>10</b></td><td>T4 压后多少轮内再命中算 poisoned</td></tr>
+        <tr><td class="mono">context_compaction.reset_policy</td><td>无</td>
+          <td><b>manual_only</b>（不可由工具/模型改）</td>
+          <td>reset 只由人通过 UI / 命令 / HTTP 触发；不存在
+          <code>auto_reset_on_degradation</code> / 冷却 / 自动撤销</td></tr>
+        <tr><td class="mono">context_compaction.poisoned_after_rounds</td><td>无</td>
+          <td><b>10</b></td><td>T4 压后多少轮内再命中算 poisoned（只标记，不 reset）</td></tr>
         <tr><td class="mono">context_compaction.calibration_clamp</td><td>无</td>
           <td><b>[0.3, 4.0]</b></td><td>标量兜底上下界</td></tr>
         <tr><td class="mono">context_compaction.max_call_arg_chars</td><td>无</td>
@@ -1177,8 +1184,8 @@ reduce = 合并 facts + 把 mini-narrative 合并成 8 段；一层最多 12 块
       <li><b>D 的证据只有 5 个点</b>（91k–100k / 287k / 466k）：初始 85k 是「最小样本再留余量」，
         是否对所有 flash 快照成立未知；上线后按部署标定，并把标定值写进 <code>model_caps</code>。
         未标定的型号回退 <code>min(0.6W, 120k)</code>，这只是兜底，不是「已验证」。</li>
-      <li><b>自动 reset 的误判代价</b>：filler 是启发式，误判会清空上下文。本版只保留用户选择的自动路径，
-        但加了冷却、保留上一版、暂停 goal、pending 审批推迟、可配置关闭；仍建议先在灰度会话观察。</li>
+      <li><b>poisoned 只标记、不 reset</b>：无人处理时会话可能持续退化；暂停 goal 只是止血，
+        UI 的横幅和「手动重置」入口必须显眼，否则用户回来时只看到「会话在转但内容不对」。</li>
       <li><b>全量重摘的成本</b>：区间大时要分块摘要（40k×12），摘要调用次数/费用需在 <code>meter</code>
         里单列并做预算（现有 <code>request_id:compaction</code> 记账保留）；同 range ≤1 次。</li>
       <li><b>facts 块的固定开销</b>：8 段 6k + facts 6k ≈4k token，占 30k target 的 ~13%；
@@ -1190,9 +1197,9 @@ reduce = 合并 facts + 把 mini-narrative 合并成 8 段；一层最多 12 块
       <li><b>anchored 校准的假设</b>：默认「上一轮前缀不变、只多了 delta」；压缩刚发生或
         tools/系统块变化时锚点失效，要回退到估算；<code>observed_at_seq &lt; material_through_seq</code>
         是硬判据。</li>
-      <li><b>reset 的不可逆性</b>：reset 清空 facts/anchors/pins，普通回滚不能跨 reset；
-        手动 reset 完全不可逆，自动 reset 只保留一次 24h 内的「撤销自动重置」入口。
-        误判的代价比普通压缩大，必须保留冷却与可配置关闭。</li>
+      <li><b>reset 人工且不可逆</b>：清空 facts/anchors/pins，跨 reset 不能回滚，也没有自动撤销；
+        执行前必须二次确认。代价是用户不在时不能自救——这是刻意的取舍：宁可停住等用户，
+        也不让模型/工具替用户清空上下文。</li>
       <li><b>schema 演进与回滚</b>：新表是附加的；双写保证回旧代码不丢 cutoff；迁移脚本要幂等。</li>
       <li><b>不解决</b>：模型服务端差异、模型本身的退化倾向——本方案只保证上下文不把模型逼进/留在退化区。</li>
     </ul>
@@ -1258,10 +1265,12 @@ reduce = 合并 facts + 把 mini-narrative 合并成 8 段；一层最多 12 块
   <footer>
     本方案基于 2026-12-31 基线 0.1.156 的源码与线上数据整理；「现状」数字均为实测（step.end / context.compacted / messages / turn.context），
     「方案」为设计提案，尚未实施。2026-12-31 评审修订 v0.2：按 B1（checkpoint 语义/两组 range）、
-    B2（D 归一 + 编辑密集水位）、B3（D=85k）、B4（自动 reset 护栏）、B5（双写/回滚）修正。
+    B2（D 归一 + 编辑密集水位）、B3（D=85k）、B4（reset 仅人工）、B5（双写/回滚）修正。
     v0.3 二次审查补：①anchors/pins 跨 turn 重注入；②cutoff 配对边界；③单事务写入（去掉 staged）；
     ④range 一律左开右闭；⑤全量重摘分层 map-reduce + mini-narrative；⑥evidence quote/support 两种模式；
-    ⑦target/degrade 按 fixed/available 推导；⑧reset 硬边界、goal 变更与撤销自动重置。
+    ⑦target/degrade 按 fixed/available 推导；⑧reset 硬边界、goal 变更。
+    v0.4 按用户决定：<b>reset 只保留人工入口</b>，删除自动 reset / 冷却 / 自动撤销；
+    <code>poisoned</code> 只标记、暂停 goal 并提示，绝不自动清空上下文。
     实施前需按 §8 分阶段评审与灰度。
   </footer>
 </div>
