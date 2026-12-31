@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { ChevronDown } from 'lucide-react'
 
 import type { GoalResponse, InboxItem, SessionStatusResponse } from '../../api/types'
-import { goalRoundsExhausted, goalStripLabel, goalToggleLabel } from './goalRound'
+import { goalRoundsExhausted, goalStripLabel, showGoalPauseToggle } from './goalRound'
 import { inboxSummary, inboxViews } from './inboxSemantics'
 import type { SessionStatus } from './sessionStatus'
 
@@ -139,13 +139,15 @@ export function SessionStatusStrip({
               <span className="min-w-0 flex-1 truncate text-12 text-ink-3">
                 Goal：{goal.goal.objective}
               </span>
-              <button
-                type="button"
-                onClick={onToggleGoal}
-                className="shrink-0 rounded border border-line-strong bg-surface px-2 py-0.5 text-12 text-ink-2 hover:bg-surface-2"
-              >
-                {goalToggleLabel(goal.armed, goal.goal.phase)}
-              </button>
+              {showGoalPauseToggle(goal.goal.phase, goal.armed) ? (
+                <button
+                  type="button"
+                  onClick={onToggleGoal}
+                  className="shrink-0 rounded border border-line-strong bg-surface px-2 py-0.5 text-12 text-ink-2 hover:bg-surface-2"
+                >
+                  暂停续行
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={onContinueGoal}

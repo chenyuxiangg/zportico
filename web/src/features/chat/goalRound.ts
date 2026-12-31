@@ -53,13 +53,17 @@ export function goalStripLabel(goal: Goal | null | undefined): string {
 }
 
 /**
- * 展开区「暂停续行 / 恢复续行」按钮的文案。
+ * 展开区是否显示「暂停续行」开关。
  *
- * paused 是 phase 层面的暂停：`cancel → pause` 只改 phase，armed 可能仍是 true，
- * 此时必须给「恢复续行」（点它走 resume，把 phase 拉回 active），而不是再 pause 一次。
+ * 只有 goal 处于 active 且已 armed 时，「暂停续行」才是一个独立可做的动作。
+ * paused / disarmed 时「恢复」统一收敛到「继续目标」（resume + 立刻发一条消息
+ * 开一轮）：单独的「恢复续行」只改 phase/armed、不会开跑，点了像没反应。
  */
-export function goalToggleLabel(armed: boolean, phase: string | null | undefined): string {
-  return armed && phase !== 'paused' ? '暂停续行' : '恢复续行'
+export function showGoalPauseToggle(
+  phase: string | null | undefined,
+  armed: boolean,
+): boolean {
+  return phase === 'active' && armed
 }
 
 /** 创建 goal 后的 notice；0 显示「不限轮次」而不是 `0/0` 或 `?`。 */
