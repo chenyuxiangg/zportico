@@ -28,7 +28,11 @@ from portico_api_v1_log import (
 
 from portico.kernel.errors import InvalidRequest
 from portico.kernel.redaction import redact_item_secrets
+from portico.kernel.text_quality import FILLER_PLACEHOLDER, FILLER_PLACEHOLDER_COPY_MIN
 from portico.kernel.types import Item
+
+#: 折叠占位条目的 vendor 标记（与 kernel/pipeline.py 的 FILLER_COLLAPSED_KIND 同值）。
+FILLER_COLLAPSED_KIND = "filler_collapsed"
 
 ROLES = ("system", "user", "assistant", "tool")
 
@@ -262,6 +266,22 @@ def _is_ephemeral_model_item(item: Item) -> bool:
     """只该给人看、不该回灌模型的条目（单轮预算账单）。"""
     kind = (item.vendor or {}).get("portico.kind")
     return kind == "budget_report"
+
+
+def _is_filler_collapsed_item(item: Item) -> bool:
+    """折叠占位只给人看，不回灌模型。
+
+    三种都算：折叠时打过 `portico.kind=filler_collapsed` 标记的；旧版本折叠后
+    只留一句占位、没有标记的（正文恰好就是那句占位）；以及更早版本里模型把
+    占位照抄进历史的（一条消息里占位出现 ≥3 次——正常折叠只有 1 次）。
+    占位回灌会让模型照抄这句话，越抄越多（线上 sess_af504f650fd04a21）。
+    """
+    if (item.vendor or {}).get("portico.kind") == FILLER_COLLAPSED_KIND:
+        return True
+    text = item.text()
+    if text.strip() == FILLER_PLACEHOLDER:
+        return True
+    return text.count(FILLER_PLACEHOLDER) >= FILLER_PLACEHOLDER_COPY_MIN
 
 
 def _is_empty_assistant_message(row: sqlite3.Row) -> bool:
@@ -1575,6 +1595,9 @@ class SessionStore:
             item = Item(**_item_dict(row))
             # 账单这类「只给人看」的条目：留在界面与库里，但不回灌模型。
             if _is_ephemeral_model_item(item):
+                continue
+            # 折叠占位同样只给人看：回灌会被模型照抄（一条消息 100+ 次占位）。
+            if _is_filler_collapsed_item(item):
                 continue
             # 读侧兜底脱敏：历史里已有的凭据（代码修复之前落库的）也不再发给厂商。
             history.append(redact_item_secrets(item).model_dump(mode="json"))

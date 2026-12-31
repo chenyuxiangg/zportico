@@ -56,6 +56,44 @@ def test_budget_report_is_not_replayed_to_model(store: SessionStore):
     assert [text for text in _texts(history)] == ["继续"]
 
 
+def test_filler_placeholder_is_not_replayed_to_model(store: SessionStore):
+    """折叠占位只给人看：打过标的、以及旧版本照抄占位进历史的消息都不回灌模型。"""
+    from portico.kernel.text_quality import FILLER_PLACEHOLDER
+
+    store.create_session(session_id="s3", title="t")
+    store.add_item(
+        session_id="s3",
+        item_type="message",
+        role="user",
+        content=[{"type": "text", "text": "继续"}],
+    )
+    # 折叠时打过标记的占位
+    store.add_item(
+        session_id="s3",
+        item_type="message",
+        role="assistant",
+        content=[{"type": "text", "text": FILLER_PLACEHOLDER}],
+        meta={"vendor": {"portico.kind": "filler_collapsed"}},
+    )
+    # 旧版本里模型照抄占位进历史的（一条消息里占位多次）
+    store.add_item(
+        session_id="s3",
+        item_type="message",
+        role="assistant",
+        content=[{"type": "text", "text": "\n\n".join([FILLER_PLACEHOLDER, "写。"] * 5)}],
+    )
+    # 旧版本折叠后只留一句占位、没有 vendor 标记的
+    store.add_item(
+        session_id="s3",
+        item_type="message",
+        role="assistant",
+        content=[{"type": "text", "text": FILLER_PLACEHOLDER}],
+    )
+
+    history = store.history_items("s3")
+    assert [text for text in _texts(history)] == ["继续"]
+
+
 def test_tool_output_secrets_are_redacted_on_replay(store: SessionStore):
     """代码修复前落库的明文凭据：回放时也要遮住。"""
     store.create_session(session_id="s2", title="t")

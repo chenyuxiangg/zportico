@@ -115,19 +115,16 @@ async def test_filler_text_is_collapsed_and_nudged(harness):
     assert len(published[0]["tail"]) > 0
 
     second = llm.requests[1]
-    assert "（模型在复述动作" in _assistant_texts(second)[0]
+    # 占位只给人看：下一次请求里不能带它（模型会照抄占位），原复读也不在。
+    assert "（模型在复述动作" not in "".join(_assistant_texts(second))
     assert "现在调用" not in "".join(_assistant_texts(second))
     nudges = _filler_nudges(second)
     assert len(nudges) == 1, "同一 turn 只提醒一次（limit=2，但只发生一轮退化）"
     assert "直接发出需要的工具调用" in nudges[0]
-    # 折叠只动正文，不动调用：assistant 正文后面必须紧跟着那个 function_call。
-    index = next(
-        i
-        for i, item in enumerate(second.items)
-        if item.type == "message" and item.role == "assistant"
-    )
-    assert second.items[index + 1].type == "function_call"
-    # 提醒排在最后（工具结果之后），不插在正文与调用之间。
+    # 折叠只影响正文：那个 function_call 仍在，并且后面紧跟着它的结果。
+    index = next(i for i, item in enumerate(second.items) if item.type == "function_call")
+    assert second.items[index + 1].type == "function_call_output"
+    # 提醒排在最后（工具结果之后）。
     assert second.items[-1].type == "message" and "退化提醒" in _text(second.items[-1])
 
 
@@ -151,5 +148,31 @@ async def test_zero_nudge_limit_collapses_without_reminder(harness):
 
     assert events[-1].type == "end"
     second = llm.requests[1]
-    assert "（模型在复述动作" in _assistant_texts(second)[0]
+    assert "现在调用" not in "".join(_assistant_texts(second))
+    assert "（模型在复述动作" not in "".join(_assistant_texts(second))
     assert _filler_nudges(second) == []
+
+
+def test_collapse_marks_placeholder_as_display_only():
+    """折叠产物仍以占位文本入库给人看，但带 `filler_collapsed` 标记、不进模型请求。"""
+    from portico.kernel.pipeline import (
+        FILLER_COLLAPSED_KIND,
+        FILLER_PLACEHOLDER,
+        _collapse_filler_text,
+        _for_model,
+    )
+    from portico.kernel.types import ContentPart, Item
+
+    items = [
+        Item(
+            type="message",
+            role="assistant",
+            content=[ContentPart(type="text", text="现在调用。\n\n执行。")],
+        ),
+        Item(type="function_call", call_id="c1", name="bash", arguments={"command": "ls"}),
+    ]
+    collapsed = _collapse_filler_text(items)
+    assert collapsed[0].text() == FILLER_PLACEHOLDER
+    assert (collapsed[0].vendor or {}).get("portico.kind") == FILLER_COLLAPSED_KIND
+    # 只剔占位正文，工具调用照旧留着
+    assert [item.type for item in _for_model(collapsed)] == ["function_call"]
