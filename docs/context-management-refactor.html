@@ -86,11 +86,12 @@
     <h1>上下文管理重构方案：持久上下文视图（Persistent Surface）</h1>
     <p class="lead">
       把压缩从「每次请求前的临时裁剪」改成<b>持久的会话状态转换</b>：原文永远留在日志里，模型看到的是
-      「checkpoint + 最近窗口 + 句柄」这份可复现的 <b>surface</b>；触发阈值按模型实测退化点定，
-      估算用真实 usage 双向校准，便宜的清理先于摘要，摘要永远从原文重摘并带证据区间。
+      「checkpoint + 最近窗口 + 句柄」这份可复现的 <b>surface</b>；触发阈值按模型实测退化点 D 归一，
+      估算用真实 usage 锚定增量，便宜的清理先于摘要；摘要有界滚动（上一版摘要最多一份），
+      输入超预算时回全量原文重摘，facts 是唯一结构化真源。
     </p>
     <div class="meta">
-      <span class="chip">草案 v0.1</span>
+      <span class="chip">评审修订 v0.4</span>
       <span class="chip">基线 0.1.156</span>
       <span class="chip">2026-12-31</span>
       <span class="chip">范围：kernel/pipeline · context_compaction · api_v1 store · model_caps</span>
@@ -104,9 +105,12 @@
       <div><a href="#s2">2. 现状与问题（证据）</a></div>
       <div><a href="#s3">3. 设计目标与不变量</a></div>
       <div><a href="#s4">4. 目标架构总览</a></div>
+      <div><a href="#s45">4.5 锚点与钉住集重注入</a></div>
       <div><a href="#s5">5. 数据模型与存储</a></div>
-      <div><a href="#s531">5.3.1 / 5.4.1 每段上限与 facts 预算</a></div>
+      <div><a href="#s531">5.3.1 每段摘要上限</a></div>
+      <div><a href="#s541">5.4.1 facts 预算与淘汰</a></div>
       <div><a href="#s6">6. 算法细节</a></div>
+      <div><a href="#s65">6.5 摘要原料（有界滚动 + 全量重摘）</a></div>
       <div><a href="#s610">6.10 容量上限、多轮摘要与超长会话</a></div>
       <div><a href="#s7">7. 关键问题逐条方案（Q1–Q10）</a></div>
       <div><a href="#s8">8. 分阶段实施（P0–P3）</a></div>
@@ -122,16 +126,26 @@
   <section class="band" id="s1">
     <div class="band-head"><span class="num">1</span><h2>一页摘要（TL;DR）</h2></div>
     <ol>
-      <li><b>持久 surface</b>：自动压缩成功后把 checkpoint（8 段结构 + 覆盖区间）与 <code>through_seq</code> 写进会话状态；
-        之后的请求直接从「checkpoint + 最近窗口」装配，不再每个 turn 从全量 <code>messages</code> 重压。手动 <code>/compact</code>、<code>/reset</code> 走同一条路。</li>
-      <li><b>原文是真源，摘要只是投影</b>：<code>session_log_events</code> / <code>messages</code> 永远保留原文、不删；
-        checkpoint 带 <code>range.from_seq/through_seq</code>；需要重摘时按区间回原文，<b>不把上一份摘要当原料</b>（防传话游戏）。</li>
-      <li><b>阈值按实测退化点，不按 DSH 公式</b>：flash 窗口回 <code>131,072</code>（触发 98,304）；压后目标 <code>target_ratio ≈ 0.16–0.25</code> 且设绝对上限（≤150k），
-        触发/目标的关系必须拉大（不再是 0.75 触发、0.6 压完）。</li>
-      <li><b>估算双向校准</b>：用上一轮真实 <code>usage.input_tokens</code> 校正估算（现在只处理「估少了」），并按部署滚动平均；触发判断用校准后的值。</li>
-      <li><b>便宜清理先于摘要，摘要只写「别处没有的」</b>：工具结果 &gt;8192 裁头 4096+尾 1024、可重跑结果换句柄、<code>write</code> 这类大参数历史里只留路径/摘要；摘要槽位为「交班记录」，
-        目标/最近用户指令/决策等走逐字锚点与持久状态，不进摘要。</li>
-      <li><b>退化联动</b>：单 turn 内 filler 命中 ≥2 次 → 强制压到低水位或重置上下文（写 checkpoint）；占位文案永不回灌模型（vendor 标记 + 请求侧剔除 + 判据正则化）。</li>
+      <li><b>持久 surface</b>：自动压缩成功后把 checkpoint（facts 块 + 8 段叙事 + 两组 range）与
+        <code>material_through_seq</code> 写进会话状态；之后的请求直接从「checkpoint + 最近窗口」装配，
+        不再每个 turn 从全量 <code>messages</code> 重压。手动 <code>/compact</code>、<code>/reset</code> 走同一条路。</li>
+      <li><b>原文是真源，摘要有界滚动</b>：日志/消息永远保留原文。正常一代的输入 =
+        <b>增量原文 + 上一版摘要（仅一份，≤6,000 字）+ 上一版 facts</b>；当这份输入本身超过摘要预算时，
+        <b>回全量原文（含增量）分块重摘</b>，而不是继续垒摘要。禁止无界「摘要的摘要」；同一 material range
+        重摘 ≤1 次。</li>
+      <li><b>阈值按实测退化点 D 归一</b>：flash 初始 <code>D=85,000</code>；
+        <code>trigger=min(D, 0.75×W)</code>；压后 <code>target=clamp(0.3D, fixed+8k, 0.5D)</code>
+        （下界 25.5k，fixed 22k 时约 30k）；同 turn 重压阈值就是 trigger；
+        <code>degrade=clamp(0.2D, fixed+4k, target)</code>（约 26k）。窗口 W 只做 overflow 兜底。</li>
+      <li><b>估算 anchored 校准</b>：触发用 <code>observed_prev + estimate(增量)</code>，以上一轮真实
+        <code>usage.input_tokens</code> 锚定；标量 ratio 只做兜底，不再把整份估算乘一个系数。</li>
+      <li><b>便宜清理先于摘要；facts 是唯一结构化真源</b>：工具结果 &gt;8192 裁头 4096 + 尾 1024、
+        可重取结果换句柄（已有 <code>recall</code>）、<code>write</code> 大参数只留路径/摘要；
+        <b>删除 decision-ledger</b>，目标/约束/决策/文件/待办/下一步全部进 facts，facts 块由确定性渲染器生成，
+        8 段叙事只补「别处没有的」。</li>
+      <li><b>退化联动</b>：单 turn filler 命中 ≥2 次 → 压到 <code>degrade</code>；再命中（10 轮内或连续 2 轮）→
+        标 <code>poisoned</code>，暂停 goal 自动续行并显示横幅建议「手动重置 / 换模型」；
+        <b>不自动清上下文</b>。reset 只由人触发。</li>
     </ol>
   </section>
 
@@ -162,14 +176,23 @@
       <thead><tr><th>#</th><th>缺陷</th><th>现状</th><th>根因位置</th></tr></thead>
       <tbody>
         <tr><td>D1</td><td>自动压缩不持久，跨 turn 不复用</td><td>每个 turn 从全量 messages 重压（12 分钟 6 次）；缓存全失效、白等 18–23s、反复丢信息</td><td class="mono">pipeline._run_rounds 只传 previous=turn.compaction；set_compaction 只在 /compact、/reset 被调用</td></tr>
-        <tr><td>D2</td><td>压后目标离触发线太近</td><td>0.75 触发、target 0.6 压完、recompact 0.85；小窗口下 5.9万→10万又压</td><td class="mono">context_compaction Config.target_ratio=0.6 · recompact_ratio=0.85</td></tr>
+        <tr><td>D2</td><td>压后目标离触发线太近</td><td>0.75 触发、target 0.6；<b>编辑密集分支实际 max(0.30, 0.85−0.40)=0.45W=58,982</b>；同 turn 复用线 0.85W=111,411 高于 T1；小窗口下 5.9万→10万又压</td><td class="mono">context_compaction Config.target_ratio=0.6 · recompact_ratio=0.85 · edit_dense budget_ratio</td></tr>
         <tr><td>D3</td><td>阈值用不稳定估算器且单向校准</td><td>同一历史估算可高 3× 可低 1.5×；只修「估少了」</td><td class="mono">text/compaction 估算 · compact() 的 calibration 分支</td></tr>
         <tr><td>D4</td><td>缺便宜的清理层</td><td>90% 上下文是工具参数+结果；pruner 只在压缩时跑；阈值抬高后从未触发</td><td class="mono">tool_result_pruner 只在 compact() 里调用</td></tr>
         <tr><td>D5</td><td>退化与上下文管理脱节</td><td>filler 只折叠文本 + ≤2 次提醒，上下文不变（仍 46 万）；占位写进历史被照抄</td><td class="mono">pipeline filler guard · _collapse_filler_text · store history</td></tr>
-        <tr><td>D6</td><td>窗口覆盖与模型能力脱节</td><td>flash 覆盖 786,432（压力线 589,824）≈ 实测退化点（9–10 万）的 6 倍；内置 131,072 才是对的</td><td class="mono">/opt/zportico/config/models.yaml:116 · model_caps._FLASH_COMPACTION_WINDOW</td></tr>
+        <tr><td>D6</td><td>窗口覆盖与模型能力脱节</td><td>flash 覆盖 786,432（压力线 589,824）≈ 实测退化点（9–10 万，最小 91,246）的 6 倍；内置 131,072 才是对的</td><td class="mono">/opt/zportico/config/models.yaml:116 · model_caps._FLASH_COMPACTION_WINDOW</td></tr>
       </tbody>
     </table>
     </div>
+
+    <h3>2.3 评审复核（v0.2 修正）</h3>
+    <ul>
+      <li>编辑密集时实际压后是 <code>max(0.30, 0.85−0.40)=0.45×W=58,982</code>，不是 target_ratio 0.6；
+        文中 12-30 的 after 值正好来自这个分支。</li>
+      <li>T1=98,304 与 T2=0.75×131,072 完全相等；同 turn 复用线 0.85×W=111,411 高于 T1，
+        模型会在退化区跑到 111k 才重压。</li>
+      <li>最小退化样本 91,246 / 97,803 低于 98,304：本版把 D 下移到 85,000，并让窗口只做 overflow 兜底。</li>
+    </ul>
   </section>
 
   <!-- 3 -->
@@ -177,21 +200,38 @@
     <div class="band-head"><span class="num">3</span><h2>设计目标与不变量</h2></div>
     <h3>3.1 不变量（任何实现都必须满足，写成测试）</h3>
     <ol>
-      <li><b>原文不可变</b>：<code>session_log_events</code> 是唯一真源；压缩、摘要、句柄都不删原文；<code>messages</code> 仍是它的投影。</li>
-      <li><b>模型看不到的东西不进历史</b>：UI 文案、折叠占位、诊断字段不得出现在发给模型的请求里（<code>vendor.portico.*</code> 只用于内部，请求侧一律剔除）。</li>
-      <li><b>摘要可回溯</b>：每份 checkpoint 必须带 <code>range</code>（from_seq/through_seq）与生成参数；任意时刻可以从原文重建。</li>
-      <li><b>锚点逐字</b>：任务目标（首条用户消息 / objective 条目）与最近一条用户指令永不摘要、永不丢（<code>目标存活 = 100%</code>）。</li>
-      <li><b>触发只看校准后的量</b>：不用裸字符估算决定是否压；用上一轮真实 usage 校准过的估算，并设上下界。</li>
+      <li><b>原文不可变</b>：<code>session_log_events</code> 是唯一真源；压缩、摘要、句柄都不删原文；
+        <code>messages</code> 仍是它的投影。</li>
+      <li><b>模型看不到的东西不进历史</b>：UI 文案、折叠占位、诊断字段不得出现在发给模型的请求里
+        （<code>vendor.portico.*</code> 只用于内部；请求侧<b>剔除字段、保留正文</b>）。</li>
+      <li><b>摘要可回溯</b>：每份 checkpoint 必须带 <b>material</b> 与 <b>evidence</b> 两组 range 与生成参数；
+        任意时刻可以从原文重建。</li>
+      <li><b>锚点逐字</b>：任务目标（首条用户消息 / objective 条目）与最近一条用户指令永不摘要、永不丢；
+        完整原文由<b>钉住锚点</b>逐字保证，<code>facts.goal</code> 是与锚点一致的短陈述
+        （≤200 字 + evidence，不得改写语义），8 段里的 Primary 不得与之矛盾（目标存活 = 100%）。</li>
+      <li><b>触发只看校准后的真实量</b>：不用裸字符估算决定是否压；用
+        <code>observed_prev + estimate(增量)</code> 的 anchored 值，并设上下界。</li>
       <li><b>压缩不打断配对</b>：function_call / function_call_output 同进退；悬空调用不留。</li>
-      <li><b>写者有租约</b>：所有 surface 写入在 <code>session_writers</code> 租约内完成（现有 <code>add_item</code>/<code>_writer_lease</code> 机制不变）。</li>
-      <li><b>可回滚</b>：surface 状态带 revision；上一次 checkpoint 保留，失败/漂移可回退。</li>
+      <li><b>写者有租约</b>：所有 surface 写入在 <code>session_writers</code> 租约内完成（现有机制不变）。</li>
+      <li><b>可回滚</b>：surface 带 revision；保留最近 3 版 checkpoint，失败/漂移可回退到上一版。</li>
+      <li><b>摘要有界</b>：上一版摘要最多一份、≤6,000 字；正常只滚动一代；输入超预算回全量原文分块重摘；
+        同一 material range 重摘 ≤1 次。</li>
+      <li><b>前缀只在压缩点变</b>：句柄化、裁剪、大参数改写都只能发生在压缩事务内；每步体检只允许
+        「触发一次压缩」，不允许静默改写 prompt 前缀。</li>
+      <li><b>reset 只能由人触发</b>：不注册为 agent 工具、不在 <code>tools.allow</code>；
+        模型输出、工具调用、goal 自动续行都不能调用；自动路径永不 reset。
+        唯一入口是用户通过 UI / 命令 / HTTP 端点发起；HTTP 端点<b>不接受工作令牌（agent token）</b>，
+        只接受用户会话。</li>
     </ol>
+
     <h3>3.2 目标</h3>
     <ul>
-      <li>稳态上下文 &lt; 模型实测退化点（flash ≤ 90k–100k；其他模型按 <code>model_caps</code> 各自标定）。</li>
-      <li>每个 turn 开头不再白等压缩；同一上下文窗口内压缩次数 ≤ 1 次，压完至少能跑 40+ 回合不回到触发线（由 <code>compaction-eval</code> 的「每 N 轮」指标衡量）。</li>
-      <li>压缩后 30 分钟内出现复读/丢目标的次数为 0；<code>compaction-eval --strict</code> 全绿。</li>
-      <li>摘要世代不漂移：任一代 checkpoint 都能回答「哪条原文支撑这条结论」（facts 带 seq 引用）。</li>
+      <li>稳态上下文 ≤ D（flash 85k）；下一轮峰值 ≤ 1.2×D（≈102k）。</li>
+      <li>同一窗口内压缩 ≤1 次；压缩间隔 ≥22 轮（≈55k 余量 / p50 2.5k；p50 变化按 55k/p50 缩放）；
+        压后余量 ≥ 3× 实测 p50 每轮增长
+        （按 2.5k/轮约 22 回合，按 1.5k/轮约 37 回合，不承诺固定回合数）。</li>
+      <li>回放语料上复读/丢目标 = 0；<code>compaction-eval --strict</code> 全绿。</li>
+      <li>每代 facts 的 evidence 可核对率 = 100%；goal/constraint 跨代保留 = 100%。</li>
     </ul>
   </section>
 
@@ -204,9 +244,18 @@
     <table>
       <thead><tr><th>层</th><th>存什么</th><th>谁读</th><th>可变性</th></tr></thead>
       <tbody>
-        <tr><td><b>Log</b>（真源）<code>session_log_events</code> + <code>messages</code></td><td>全部原始事件：用户/助手消息、tool/call、tool/result（含全文）、状态事件</td><td>UI、审计、重建、重摘</td><td>只追加（消息可从日志重建）</td></tr>
-        <tr><td><b>Surface</b>（模型可见投影）<br><code>session_context_state</code> + 新增 <code>context_checkpoints</code></td><td>当前 <code>through_seq</code>、当前 checkpoint（8 段 + facts + range + revision）、句柄、钉住集快照</td><td>请求装配（<code>_prepare_turn</code>、<code>history_items</code>）</td><td>每次压缩原子推进（revision+1）</td></tr>
-        <tr><td><b>Request</b>（瞬时）</td><td>本次请求 = system_blocks + tools + [checkpoint_item + (through_seq, now] 的消息 + 句柄/提醒]</td><td>模型</td><td>不落库，除 <code>request.bound</code> 审计</td></tr>
+        <tr><td><b>Log</b>（真源）<code>session_log_events</code> + <code>messages</code></td>
+          <td>全部原始事件：用户/助手消息、tool/call、tool/result（含全文）、状态事件</td>
+          <td>UI、审计、重建、重摘</td><td>只追加</td></tr>
+        <tr><td><b>Surface</b>（模型可见投影）<br><code>session_context_state</code> + <code>context_checkpoints</code></td>
+          <td>当前 <code>material_through_seq</code>、当前 checkpoint（facts 块 + 8 段 + material/evidence 两组 range）、
+            句柄、anchors（objective / last_user 的 seq）、pins（seq + path + 区间）</td>
+          <td>请求装配（<code>_prepare_turn</code>、<code>history_items</code>）</td>
+          <td>每次压缩原子推进（revision+1）</td></tr>
+        <tr><td><b>Request</b>（瞬时）</td>
+          <td>system_blocks + tools + [checkpoint_item + anchors/pins 重注入 +
+            (material_through, now] 的原文 + 句柄/提醒]</td>
+          <td>模型</td><td>不落库，除 <code>request.bound</code> 审计</td></tr>
       </tbody>
     </table>
     </div>
@@ -214,21 +263,72 @@
     <h3>4.2 一次请求的装配顺序（新的）</h3>
     <pre>system_blocks
 tools
-checkpoint_item            ← 来自 session_context_state.checkpoint（有就带；一条 user 消息，带 vendor.portico.kind=compaction_checkpoint）
-history_items(after_seq=surface.through_seq)   ← 原文，仍按现有过滤（空助手/账单/占位）
+checkpoint_item            ← facts 块（确定性渲染）+ 8 段叙事；一条 user 消息，
+                             带 vendor.portico.kind=compaction_checkpoint
+                             （字段出站前剔除，正文保留）
+anchor_items              ← objective / last_user，按 seq 从 messages 取回、逐字；
+                             若 seq 已在 history 里则去重（不重复发）
+pin_items                 ← pins_json 的 seq，按「调用 + 结果」成对取回、逐字；计入 target
+history_items(after_seq=surface.material_through_seq, 跳过 anchor/pin 已注入的 seq)
+                          ← 原文，仍按现有过滤（空助手/账单/占位）
 + 本次用户消息（或 goal_round 注入）
 + 上一 turn 未写入日志的本轮新增条目（pipeline 内部已处理）
 → 压缩发生在请求前（pre-step），产出新 surface 后 **重装配** 一次，再发给模型</pre>
 
     <h3>4.3 一句话的流程</h3>
     <pre>step 开始
-  ├─ 读 surface state（through_seq, checkpoint）
-  ├─ 估算本轮请求压力（双向校准后的 token）
-  ├─ 触发检查：model_degradation_threshold | pressure | overflow_error | filler_escalation
-  │     └─ 是 → ① 便宜清理（prune/handle/dedup）→ 仍超 → ② 选区 → ③ 从**原文**重摘 → ④ 校验 → ⑤ 落 surface（transaction + revision）
-  ├─ 组装 bound（checkpoint + 最近原文 + 句柄 + 提醒）
+  ├─ 读 surface state（material_through, checkpoint, facts）
+  ├─ anchored 估算本轮压力 = observed_prev + estimate(增量)
+  ├─ 触发检查：degradation_token | window pressure | overflow_error | filler_escalation
+  │     └─ 是 → ① 便宜清理（prune / handle / arg rewrite / dedup）
+  │            → ② 仍超 → 选区
+  │            → ③ 摘要：正常「增量原文 + 上一版摘要 + facts」；
+  │                 超预算「(evidence_from, new] 全量原文分块重摘」
+  │            → ④ 校验（结构 / facts / 证据 / 预算）
+  │            → ⑤ 单事务落 surface（insert active + CAS + 双写旧字段）
+  ├─ 组装 bound（facts 块 + 8 段 + anchors/pins + 最近原文 + 句柄 + 提醒）
   └─ 调模型 …
-step 结束（turn 内不再改 surface，除非再次触发）</pre>
+step 结束（同一 revision 内不再改前缀，除非再次到 trigger）</pre>
+
+    <h3>4.4 checkpoint 的两组 range（评审新增）</h3>
+    <div class="scroll">
+    <table>
+      <thead><tr><th>字段</th><th>含义</th><th>正常值</th><th>全量重摘 / reset</th></tr></thead>
+      <tbody>
+        <tr><td class="mono">material_from_seq / material_through_seq</td>
+          <td>本代摘要<b>实际读的原料</b>区间</td>
+          <td>(prev.material_through, new]</td>
+          <td>(prev.evidence_from, new] / (new, new]</td></tr>
+        <tr><td class="mono">evidence_from_seq / evidence_through_seq</td>
+          <td>facts <b>允许引用</b>的证据区间</td>
+          <td>(prev.evidence_from, new]</td>
+          <td>不变 / (new, new]</td></tr>
+      </tbody>
+    </table>
+    </div>
+    <div class="note"><b>为什么要两组</b>：判断「这次压了什么」看 material；校验 facts 证据看 evidence。
+      混用会把保留的旧 facts（证据在上一代 range 里）判成越界——这是评审里 B1 的直接原因。</div>
+    <div class="warnbox"><b>区间一律左开右闭</b>：<code>(from, through]</code>，即
+      <code>from &lt; seq ≤ through</code>；<code>from</code> 是上一代的边界，不属于本代。
+      且恒有 <code>evidence_from ≤ material_from ≤ material_through = evidence_through</code>，
+      保证 material 是 evidence 的子区间；任何实现都按这三条断言写测试。</div>
+
+    <h3 id="s45">4.5 跨 turn 的锚点与钉住集重注入（v0.3 新增）</h3>
+    <p>持久 surface 之后，<code>history_items</code> 从 <code>material_through</code> 之后开始取，
+      首条用户消息、最近一条用户指令、以及被钉住的「正在改的文件原文」都可能落在 cutoff 之前。
+      如果只靠 checkpoint 里的 facts 短陈述，<b>逐字目标会丢</b>——这正是 v0.2 的逻辑缺口。</p>
+    <ul>
+      <li><b>anchors</b>：checkpoint 存 <code>objective_seq</code> 与 <code>last_user_seq</code>；
+        每次装配都从 <code>messages</code> 取回这两条，逐字重注入，不依赖 history 是否覆盖。</li>
+      <li><b>pins</b>：checkpoint 存钉住条目的 <code>seq</code>（不是数组下标）+ 路径/区间/crc；
+        每次装配按 seq 取回，<b>function_call 与 function_call_output 必须成对</b>，只取结果会被厂商 400。</li>
+      <li><b>去重</b>：anchor/pin 的 seq 若已落在 <code>(material_through, now]</code> 里，就不再重复注入；
+        注入顺序固定为 checkpoint → anchors → pins → history，保证同 revision 前缀稳定。</li>
+      <li><b>预算</b>：anchors/pins 的 token 计入 <code>target</code>，与 checkpoint、system/tools 一起被
+        <code>_fit_to_budget</code> 约束；pins 超预算时按热度从低到高丢，但 objective 永不丢。</li>
+      <li><b>回滚</b>：anchors/pins 随 checkpoint 一起存；回退到上一版时，state 一并恢复它的 anchors/pins，
+        不能只换摘要不换钉住集。</li>
+    </ul>
   </section>
 
   <!-- 5 -->
@@ -242,10 +342,18 @@ step 结束（turn 内不再改 surface，除非再次触发）</pre>
       <tbody>
         <tr><td class="mono">session_id</td><td>TEXT PK</td><td>会话</td></tr>
         <tr><td class="mono">revision</td><td>INTEGER</td><td>每次压缩 +1；CAS（compare-and-set）更新</td></tr>
-        <tr><td class="mono">through_seq</td><td>INTEGER</td><td>surface 覆盖到的 <code>messages.seq</code>；history 从它之后取（等价于现有 <code>compacted_through_seq</code>）</td></tr>
-        <tr><td class="mono">checkpoint_id</td><td>TEXT</td><td>当前生效的 checkpoint 行 id</td></tr>
-        <tr><td class="mono">calibration</td><td>REAL</td><td>最近一次 <code>observed_tokens / estimated_tokens</code>（双向），供下一轮触发判断用</td></tr>
-        <tr><td class="mono">calibration_samples</td><td>INTEGER</td><td>连续样本数（用于 EWMA 平滑与置信，小样本直接取单值）</td></tr>
+        <tr><td class="mono">material_through_seq</td><td>INTEGER</td><td>surface 覆盖到的 <code>messages.seq</code>；
+          等价于现有 <code>sessions.compacted_through_seq</code>（过渡期双写）</td></tr>
+        <tr><td class="mono">evidence_through_seq</td><td>INTEGER</td><td>facts 证据的右边界；通常等于 material_through</td></tr>
+        <tr><td class="mono">checkpoint_id</td><td>TEXT</td><td>当前生效的 <code>active</code> checkpoint 行 id</td></tr>
+        <tr><td class="mono">model / deployment</td><td>TEXT</td><td>校准与复现口径；切模型重置锚点</td></tr>
+        <tr><td class="mono">last_observed_tokens</td><td>INTEGER</td><td>上一轮真实 <code>usage.input_tokens</code></td></tr>
+        <tr><td class="mono">last_estimate_tokens</td><td>INTEGER</td><td>该轮请求的估算值；anchored 的 delta 基准</td></tr>
+        <tr><td class="mono">observed_at_seq</td><td>INTEGER</td><td>该真实值对应的 <code>messages.seq</code> 边界</td></tr>
+        <tr><td class="mono">calibration</td><td>REAL</td><td>标量兜底 ratio（anchored 不可用时才用）</td></tr>
+        <tr><td class="mono">calibration_samples</td><td>INTEGER</td><td>连续样本数（EWMA 平滑与置信）</td></tr>
+        <tr><td class="mono">anchors_json</td><td>TEXT</td><td>objective / last_user 的 seq；每次装配逐字重注入</td></tr>
+        <tr><td class="mono">pins_json</td><td>TEXT</td><td>最近一次压缩的钉住集快照（seq + 路径/区间/crc）</td></tr>
         <tr><td class="mono">updated_at</td><td>TEXT</td><td>ISO 时间</td></tr>
       </tbody>
     </table>
@@ -257,25 +365,47 @@ step 结束（turn 内不再改 surface，除非再次触发）</pre>
       <thead><tr><th>列</th><th>类型</th><th>说明</th></tr></thead>
       <tbody>
         <tr><td class="mono">id</td><td>TEXT PK</td><td><code>ckpt_...</code></td></tr>
-        <tr><td class="mono">session_id</td><td>TEXT</td><td>会话</td></tr>
-        <tr><td class="mono">generation</td><td>INTEGER</td><td>第几次压缩（审计用；不是摘要的「代」）</td></tr>
-        <tr><td class="mono">range_from_seq</td><td>INTEGER</td><td>覆盖起点（0 或上一版 through_seq）</td></tr>
-        <tr><td class="mono">range_through_seq</td><td>INTEGER</td><td>覆盖终点</td></tr>
-        <tr><td class="mono">summary_md</td><td>TEXT</td><td>8 段结构摘要（见 5.3）</td></tr>
-        <tr><td class="mono">facts_json</td><td>TEXT</td><td>结构化事实清单（每条带 seq 引用，见 5.4）</td></tr>
-        <tr><td class="mono">trigger</td><td>TEXT</td><td>pressure / overflow / degradation / manual / reset</td></tr>
-        <tr><td class="mono">model</td><td>TEXT</td><td>部署/模型（审计与复现）</td></tr>
+        <tr><td class="mono">session_id</td><td>TEXT</td><td>会话；<code>UNIQUE(session_id, generation)</code></td></tr>
+        <tr><td class="mono">generation</td><td>INTEGER</td><td>第几次压缩（单调递增，审计用）</td></tr>
+        <tr><td class="mono">parent_id</td><td>TEXT</td><td>上一版 checkpoint；回滚链</td></tr>
+        <tr><td class="mono">status</td><td>TEXT</td><td><code>active / superseded</code>；写入在一个事务里完成，不需要 staged</td></tr>
+        <tr><td class="mono">legacy</td><td>INTEGER</td><td>1 = 从旧 <code>compacted_summary</code> 回填，跳过 8 段校验</td></tr>
+        <tr><td class="mono">material_from_seq / material_through_seq</td><td>INTEGER</td><td>本代原料区间（见 §4.4）</td></tr>
+        <tr><td class="mono">evidence_from_seq / evidence_through_seq</td><td>INTEGER</td><td>facts 证据区间</td></tr>
+        <tr><td class="mono">summary_md</td><td>TEXT</td><td>8 段叙事（≤6,000 字）</td></tr>
+        <tr><td class="mono">facts_json</td><td>TEXT</td><td>结构化事实（≤48 条 / ≤6,000 字，见 §5.4）</td></tr>
+        <tr><td class="mono">facts_format</td><td>INTEGER</td><td><code>render_facts</code> 的格式版本；
+          改格式要 bump，缓存预期随之失效</td></tr>
+        <tr><td class="mono">anchors_json / pins_json</td><td>TEXT</td><td>本版的 objective/last_user seq 与
+          钉住集（seq + 路径/区间/crc）；
+          回滚时随 checkpoint 一起恢复</td></tr>
+        <tr><td class="mono">summary_chars / facts_chars</td><td>INTEGER</td><td>落库前实测，便于监控</td></tr>
+        <tr><td class="mono">trigger</td><td>TEXT</td><td>pressure / overflow / degradation / manual / reset
+          （<code>reset</code> 只来自人工操作）</td></tr>
+        <tr><td class="mono">model / deployment</td><td>TEXT</td><td>摘要调用与复现口径</td></tr>
         <tr><td class="mono">usage_json</td><td>TEXT</td><td>摘要调用用量（计入 meter）</td></tr>
-        <tr><td class="mono">tokens_before / tokens_after / window / window_source</td><td>INTEGER/TEXT</td><td>与现有 <code>context.compacted</code> 事件同口径</td></tr>
+        <tr><td class="mono">tokens_before / tokens_after / window / window_source</td><td>INTEGER/TEXT</td>
+          <td>与现有 <code>context.compacted</code> 事件同口径</td></tr>
         <tr><td class="mono">created_at</td><td>TEXT</td><td>—</td></tr>
       </tbody>
     </table>
     </div>
-    <p class="muted">保留策略：每会话保留最近 3 版 checkpoint（可回退、可比对），更旧的元数据清理；<code>messages</code> 原文永不删。</p>
+    <p class="muted">保留策略：<code>active</code> + 最近 3 个 <code>superseded</code>；更旧的元数据清理。
+      <code>messages</code> / <code>session_log_events</code> 原文永不删；不删 active，也不删 active 的 parent。</p>
 
-    <h3>5.3 checkpoint 的摘要文档（<code>summary_md</code>）</h3>
-    <p>沿用现有的 DSH 8 段结构（已在 <code>plugins/context_compaction/portico_context_compaction.py:56</code> 的 <code>SUMMARY_INSTRUCTION</code> 里）：</p>
-    <pre>## Primary Request and Intent     ← 用户原话与演变（引用为主）
+    <h3>5.3 checkpoint 的内容（facts 块 + 8 段叙事）</h3>
+    <p><b>先把术语钉死</b>：<code>checkpoint 行</code> = <code>summary_md</code> +
+      <code>facts_json</code> + <code>anchors_json</code> + <code>pins_json</code>；
+      <code>checkpoint_item</code>（请求里那条 user 消息）= <code>render_facts(facts_json)</code> +
+      <code>summary_md</code>。下面说的是后者，不是数据库行。</p>
+    <p>checkpoint_item 不再是「一份自由发挥的摘要」，而是两块固定内容：</p>
+    <ol>
+      <li><b>facts 块</b>（确定性渲染，唯一结构化真源）：目标 / 约束 / 决策 / 文件 / 未解决错误 / 下一步；
+        <code>goal</code> 是锚点的短陈述（≤200 字）、<code>constraint</code> 逐字，
+        渲染顺序固定，≤ <code>facts_max_chars</code>。</li>
+      <li><b>8 段叙事</b>（模型写）：只补 facts 块里没有的「为什么、试过什么、当前在做什么」。</li>
+    </ol>
+    <pre>## Primary Request and Intent     ← 用户原话与演变（与 facts.goal 一致）
 ## Key Technical Concepts         ← 技术约束/约定
 ## Files and Code                 ← 精确路径 + 为什么重要 + 关键改动
 ## Errors and Fixes                ← 报错原文 + 怎么解决
@@ -283,68 +413,160 @@ step 结束（turn 内不再改 surface，除非再次触发）</pre>
 ## Current Work                   ← 压缩时正在做什么
 ## Next Step                      ← 下一步唯一动作（或 (none)）
 ## Critical Context               ← 决策与理由、约束、用户偏好、开放问题</pre>
-    <p><b>为什么固定槽位</b>：让「想要的东西」是白纸黑字，不是自由发挥。校验器只接受这 8 段、顺序固定、段名一字不改；缺段、空主目标、带截断标记直接拒收（扩展现有 <code>_valid_summary</code>）。</p>
+    <p><b>为什么固定槽位</b>：让「想要的东西」是白纸黑字，不是自由发挥。校验器只接受这 8 段、顺序固定、
+      段名一字不改；缺段、空主目标、带截断标记直接拒收（扩展现有 <code>_valid_summary</code>）。</p>
+    <div class="note"><b>ledger 已删除</b>：原 <code>&lt;decision-ledger&gt;</code> 的任务/计划/已改文件/下一步
+      并入 facts 的同名 kind；<code>LedgerConfig</code>、<code>build_ledger</code>、<code>extract_ledger</code>
+      在 P2 删除（P1 先以 shadow 模式并跑一版对比）。facts 块就是它的替代物，不再有第二套真源。</div>
 
-    <h4 id="s531">5.3.1 每段的长度上限（新增；现状是「只有总上限、无段上限」）</h4>
-    <p>现状：只有整份 <code>checkpoint_max_chars = 6000</code>，超了由 <code>_clip_summary</code> <b>按章节从尾部丢整段</b>（第一段 Primary Request 永远保留）——这会把靠后的 <code>Next Step</code> / <code>Critical Context</code> 整段砍掉，
-      也会让 <code>Files and Code</code> 一段吃掉几千字。新方案给<b>每段独立预算</b>，总和 = 6000：</p>
+    <h4 id="s531">5.3.1 每段的长度上限（评审修正：合计 6,000）</h4>
+    <p>现状只有整份 <code>checkpoint_max_chars = 6000</code>，超了由 <code>_clip_summary</code>
+      <b>按章节从尾部丢整段</b>（第一段 Primary Request 永远保留）——这会把靠后的
+      <code>Next Step</code> / <code>Critical Context</code> 整段砍掉，也会让 <code>Files and Code</code>
+      一段吃掉几千字。新方案给<b>每段独立预算</b>，总和 = 6,000：</p>
     <div class="scroll">
     <table>
       <thead><tr><th>段</th><th>字符预算</th><th>必填 / 保护</th><th>内容侧重</th><th>超限处置</th></tr></thead>
       <tbody>
-        <tr><td>Primary Request and Intent</td><td class="n">900</td><td><b>必填、永不删除</b></td><td>用户原话（引用为主）+ 目标演变</td><td>先让模型精简重写（重试 1 次）；仍超则保留首句原话 + 「…」并告警，不整段丢</td></tr>
-        <tr><td>Key Technical Concepts</td><td class="n">400</td><td>可空（<code>(none)</code>）</td><td>技术约束 / 约定 / 环境事实</td><td>去重，只留仍在用的；截尾</td></tr>
-        <tr><td>Files and Code</td><td class="n">1400</td><td>可空</td><td>热 / 钉住文件的路径 + 为什么重要 + 关键改动</td><td>按热文件优先保留；其余折叠成「+N 个文件（句柄）」一行</td></tr>
-        <tr><td>Errors and Fixes</td><td class="n">800</td><td>可空</td><td>报错原文 + 怎么修</td><td>已解决的压成一行，未解决优先保留</td></tr>
-        <tr><td>Pending Jobs</td><td class="n">600</td><td>可空</td><td>未完成的工作</td><td>截尾</td></tr>
-        <tr><td>Current Work</td><td class="n">600</td><td>可空</td><td>压缩时正在做什么</td><td>截尾</td></tr>
-        <tr><td>Next Step</td><td class="n">200</td><td><b>必填</b>（可为 <code>(none)</code>）</td><td>下一步唯一动作（一句话）</td><td>截成一句</td></tr>
-        <tr><td>Critical Context</td><td class="n">1200</td><td>可空</td><td>决策与理由、约束、用户偏好、开放问题</td><td>决策优先；旧条目降级为 facts / 索引</td></tr>
-        <tr><td><b>合计</b></td><td class="n"><b>6000</b></td><td>—</td><td>= <code>checkpoint_max_chars</code> 默认值</td><td>—</td></tr>
+        <tr><td>Primary Request and Intent</td><td class="n">900</td><td><b>必填、永不删除</b></td>
+          <td>用户原话（引用为主）+ 目标演变；不得与 facts.goal 矛盾</td>
+          <td>先让模型精简重写（重试 1 次）；仍超则保留首句原话 + 「…」并告警，不整段丢</td></tr>
+        <tr><td>Key Technical Concepts</td><td class="n">400</td><td>可空（<code>(none)</code>）</td>
+          <td>技术约束 / 约定 / 环境事实</td><td>去重，只留仍在用的；截尾</td></tr>
+        <tr><td>Files and Code</td><td class="n">1,200</td><td>可空</td>
+          <td>热 / 钉住文件的路径 + 为什么重要 + 关键改动</td>
+          <td>按热文件优先保留；其余折叠成「+N 个文件（句柄）」一行</td></tr>
+        <tr><td>Errors and Fixes</td><td class="n">800</td><td>可空</td>
+          <td>报错原文 + 怎么修</td><td>已解决的压成一行，未解决优先保留</td></tr>
+        <tr><td>Pending Jobs</td><td class="n">600</td><td>可空</td>
+          <td>未完成的工作</td><td>截尾</td></tr>
+        <tr><td>Current Work</td><td class="n">600</td><td>可空</td>
+          <td>压缩时正在做什么</td><td>截尾</td></tr>
+        <tr><td>Next Step</td><td class="n">200</td><td><b>必填</b>（可为 <code>(none)</code>）</td>
+          <td>下一步唯一动作（一句话）</td><td>截成一句</td></tr>
+        <tr><td>Critical Context</td><td class="n">1,300</td><td>可空</td>
+          <td>决策与理由（fact 之外的解释）、约束、用户偏好、开放问题</td>
+          <td>决策优先；旧条目降级为 facts / 索引</td></tr>
+        <tr><td><b>合计</b></td><td class="n"><b>6,000</b></td><td>—</td>
+          <td>= <code>checkpoint_max_chars</code> 默认值</td><td>—</td></tr>
       </tbody>
     </table>
     </div>
     <ul>
       <li><b>生成侧</b>：<code>SUMMARY_INSTRUCTION</code> 写进每段上限（硬约束），模型按预算分配。</li>
-      <li><b>校验侧</b>：<code>_valid_summary</code> 增加「每段 ≤ 预算」检查；超限走「段内处置」（见上表），<b>不是简单截字</b>——避免把一条列表腰斩。</li>
-      <li><b>总超限</b>：按优先级从低到高裁：Key Technical Concepts → Errors and Fixes → Pending Jobs → Current Work → Critical Context → Files and Code（保热文件）→ 最后才动 Primary Request and Intent（只精简、不删除）。</li>
-      <li><b>必填</b>：Primary Request and Intent 非空非 <code>(none)</code>；Next Step 非空（可为 <code>(none)</code>）；8 段齐全、段名一字不改。</li>
-      <li><b>落地</b>：<code>checkpoint_section_caps</code> 写进 context_compaction 配置（默认即上表），校验器按配置检查；改配置不改代码。</li>
+      <li><b>校验侧</b>：<code>_valid_summary</code> 增加「每段 ≤ 预算」检查；超限走「段内处置」（见上表），
+        <b>不是简单截字</b>——避免把一条列表腰斩。</li>
+      <li><b>总超限顺序</b>：Key Technical Concepts → Current Work → Pending Jobs → Errors and Fixes →
+        Files and Code → Critical Context → 最后才动 Primary Request and Intent（只精简、不删除）。
+        先裁「可在仓库/句柄/原始日志里恢复」的，保住「别处没有的决策与约束」。</li>
+      <li><b>必填</b>：Primary Request and Intent 非空非 <code>(none)</code>；Next Step 非空（可为 <code>(none)</code>）；
+        8 段齐全、段名一字不改。</li>
+      <li><b>Primary 900 与逐字锚点</b>：objective 的逐字副本是钉住的首条用户消息 / objective 条目；
+        facts.goal 是它的短陈述（≤200 字 + evidence）；Primary 是 900 字摘录，
+        允许「首句 + …」，但不得与 facts.goal 矛盾。</li>
+      <li><b>落地</b>：<code>checkpoint_section_caps</code> 写进 context_compaction 配置（默认即上表），
+        校验器按配置检查；改配置不改代码。</li>
     </ul>
 
-    <h3>5.4 事实清单（<code>facts_json</code>）— 防摘要退化的核心</h3>
+    <h3>5.4 事实清单（<code>facts_json</code>）— 唯一结构化真源</h3>
     <pre>facts = [
-  {"id": "f-001", "kind": "goal",        "text": "用户要求：修完 .text 差异并提交", "evidence_seqs": [2014, 2020]},
-  {"id": "f-002", "kind": "decision",    "text": "选方案 B：...",               "evidence_seqs": [2450]},
-  {"id": "f-003", "kind": "constraint",  "text": "不要动 /opt 只读挂载",          "evidence_seqs": [2333]},
-  {"id": "f-004", "kind": "file",        "text": "kernel/base/ipc/src/event.c",  "evidence_seqs": [2601]},
-  {"id": "f-005", "kind": "failure",     "text": "NOMEM 映射到 MALLOC_FAIL 是错的","evidence_seqs": [3402]}
+  {"id": "f-001", "kind": "goal",       "text": "用户要求：修完 .text 差异并提交",
+   "evidence_seqs": [2014, 2020], "status": "active"},
+  {"id": "f-002", "kind": "decision",   "text": "选方案 B：...", "evidence_seqs": [2450]},
+  {"id": "f-003", "kind": "constraint", "text": "不要动 /opt 只读挂载", "evidence_seqs": [2333]},
+  {"id": "f-004", "kind": "file",       "text": "kernel/base/ipc/src/event.c", "evidence_seqs": [2601]},
+  {"id": "f-005", "kind": "failure",    "text": "NOMEM 映射到 MALLOC_FAIL 是错的", "evidence_seqs": [3402]},
+  {"id": "f-006", "kind": "next_step",  "text": "先跑 test_event.c 的 NOMEM 用例", "evidence_seqs": [3410]}
 ]</pre>
-    <p>facts 是机器可校验的骨架：<code>kind</code> 限定 <code>goal/constraint/decision/file/failure/next_step</code>；每条带 <code>evidence_seqs</code>（支撑它的原文 seq）。
-      摘要的 8 段由 facts 渲染 + 模型补充，校验器会核对 <code>evidence_seqs</code> 都在 <code>range</code> 内且存在。</p>
+    <p>facts 是机器可校验的骨架，也是 8 段叙事的事实来源：<code>kind</code> 限定
+      <code>goal/constraint/decision/file/failure/next_step</code>；每条带 <code>evidence_seqs</code>
+      （支撑它的原文 <code>messages.seq</code>）。</p>
+    <ul>
+      <li><b>确定性种子</b>：压缩前先从持久状态播种，再让模型补——<code>goal</code> 取
+        objective 条目（仅当来源是用户/首条用户消息；模型自登记的 objective 不作逐字来源；
+        没有就取首条用户消息；<b>reset 之后只取 reset 后的首条用户消息，不读旧 goal</b>）的
+        <b>前 200 字 + evidence</b>，完整文本由钉住锚点保证；
+        <code>file</code> 取最近 changed_files/pins、
+        <code>next_step</code> 取 todo in_progress 第一条、<code>decision</code> 取已有
+        <code>record_decision</code> 条目。模型只能对这些 seed 做 keep/update/drop，
+        <b>不得改写 goal/constraint 文本</b>；这是 ledger 删除后目标/约束不丢的替代保证
+        （完整 objective 仍由钉住锚点逐字保存）。<b>reset 之后所有 seed 只看 reset cutoff 之后</b>
+        的消息 / todo / decision，不能把重置前的持久状态捞回来。</li>
+      <li><b>goal / constraint</b>：goal 是锚点短陈述（≤200 字），不得改写语义；constraint 存逐字摘录
+        （≤200 字，超长拆条 / 只留关键句，完整原文由 evidence 回查）；goal 冲突时旧条目标
+        <code>expired</code> 留档。完整 objective 由钉住锚点保存。</li>
+      <li><b>decision</b>：一句话结论 + 理由；同主题只留最新一条。</li>
+      <li><b>file</b>：路径 + 最新状态（在读/在改/已删）；不存正文。</li>
+      <li><b>failure</b>：报错原文（可截断）+ 是否解决；已解决压成一行。</li>
+      <li><b>next_step</b>：一句话，只留最新。</li>
+      <li><b>渲染</b>：<code>render_facts(facts)</code> 按 goal → constraint → decision → file → failure →
+        next_step 固定顺序输出 facts 块；同一 revision 内逐字节稳定（缓存前提）。格式：
+<pre>&lt;facts&gt;
+goal: 用户要求：修完 .text 差异并提交
+constraint: 不要动 /opt 只读挂载
+decision: 选方案 B（理由：…）
+file: kernel/base/ipc/src/event.c（在改）
+failure: NOMEM 映射错误（未解决）
+next_step: 先跑 test_event.c 的 NOMEM 用例
+&lt;/facts&gt;</pre>
+        facts 块<b>不能输出 <code>## </code> 标题</b>——校验器按 <code>## </code> 数 8 段，多一个标题就会把段数算成 9 而拒收。</li>
+      <li><b>证据校验</b>：seq 必须存在于 <code>messages</code> 且满足
+        <code>evidence_from &lt; seq ≤ evidence_through</code>。两种模式：
+        <b>quote</b>（goal/constraint）要求 fact 文本与被引消息至少 20 字逐字重合（不足 20 字则全文重合）；
+        <b>support</b>（decision）允许综合，但 fact 里的路径/错误码/数字等关键标识至少要有一个出现在
+        被引消息里，否则降级为索引（不拒收整份）。file/failure 同 support；next_step 至少一条 seq 存在。</li>
+      <li><b>覆盖校验</b>：每条 active goal/constraint/next_step 必须出现在 8 段的<b>对应章节</b>
+        （facts 块是同一事实的副本，不能拿来充当覆盖依据）；缺一条即拒收。</li>
+    </ul>
 
-    <h4>5.4.1 facts 的预算与淘汰规则</h4>
-    <p>facts 是 checkpoint 里会<b>跨压缩累积</b>的部分（每次压缩对上一版做 keep / update / drop）。它有独立预算，到顶后按 kind 的规则淘汰或降级（完整说明见 §6.10）：</p>
+    <h4 id="s541">5.4.1 facts 的预算与淘汰规则</h4>
+    <p>facts 跨压缩累积（每次对上一版 keep / update / drop），有独立预算，到顶按 kind 淘汰或降级
+      （完整说明见 §6.10.3）：</p>
     <div class="scroll">
     <table>
       <thead><tr><th>kind</th><th>条数上限</th><th>保留规则</th><th>到顶 / 过期时的处置</th></tr></thead>
       <tbody>
-        <tr><td class="mono">goal</td><td class="n">3</td><td><b>永不淘汰</b>；新目标冲突时旧条目标「已过期」留档</td><td>不淘汰</td></tr>
-        <tr><td class="mono">constraint</td><td class="n">10</td><td><b>永不淘汰</b>；重复合并</td><td>不淘汰</td></tr>
-        <tr><td class="mono">decision</td><td class="n">20</td><td>同主题只留最新一条 + 理由</td><td>旧条目转「冷」→ 降级索引</td></tr>
-        <tr><td class="mono">file</td><td class="n">30</td><td>只存路径 + 最新状态</td><td>文件已删 / 改名自动过期</td></tr>
-        <tr><td class="mono">failure</td><td class="n">15</td><td>未解决保留；已解决压成一行</td><td>最旧的已解决条目降级索引</td></tr>
+        <tr><td class="mono">goal</td><td class="n">3</td><td><b>永不淘汰</b>；新目标冲突时旧条目标「已过期」留档</td>
+          <td>不淘汰</td></tr>
+        <tr><td class="mono">constraint</td><td class="n">8</td><td><b>永不淘汰</b>；重复合并</td>
+          <td>不淘汰</td></tr>
+        <tr><td class="mono">decision</td><td class="n">12</td><td>同主题只留最新一条 + 理由</td>
+          <td>旧条目转「冷」→ 降级索引</td></tr>
+        <tr><td class="mono">file</td><td class="n">15</td><td>只存路径 + 最新状态</td>
+          <td>文件已删 / 改名自动过期</td></tr>
+        <tr><td class="mono">failure</td><td class="n">9</td><td>未解决保留；已解决压成一行</td>
+          <td>最旧的已解决条目降级索引</td></tr>
         <tr><td class="mono">next_step</td><td class="n">1</td><td>覆盖式，只留最新</td><td>旧的丢弃</td></tr>
-        <tr><td><b>合计</b></td><td class="n"><b>≤80 条 / ≤4,000 字</b></td><td colspan="2">单条 fact ≤ 200 字；超限按「过期 → 已解决 → 冷（N 次压缩未被引用）→ 降级索引」顺序处置</td></tr>
+        <tr><td><b>合计</b></td><td class="n"><b>48 条 / ≤6,000 字</b></td><td colspan="2">
+        单条 fact ≤ 200 字；超限按「过期 → 已解决 → 冷（3 次压缩未被引用）→ 降级索引」顺序处置。
+        条数上限之和 48 与 6,000 字配套（48×200=9,600，所以<b>字预算是真约束</b>，平均每条 ≤125 字）。</td></tr>
       </tbody>
     </table>
     </div>
+    <div class="warnbox">评审旧版的 80 条 / 4,000 字自相矛盾：80×200=16,000 字，4,000 字下平均只能 50 字/条，
+      goal/constraint 的「原话」装不下。本版改成 48 / 6,000，并让条数与字预算同时可达。</div>
 
-    <h3>5.5 与旧字段的兼容与迁移</h3>
+    <h3>5.5 与旧字段的兼容、迁移与回滚</h3>
     <ul>
-      <li>迁移脚本（<code>migrations/0xx_context_state.sql</code>）：建两张表；把现有 <code>sessions.compacted_through_seq / compacted_summary</code> 有值的会话回填一条 <code>context_checkpoints</code>（<code>trigger='manual'</code>、<code>range_through_seq=through_seq</code>、<code>summary_md</code> 从旧 summary 包上 8 段壳或标 <code>legacy=1</code>）与 <code>session_context_state</code>。</li>
-      <li><code>history_items</code> 优先读 <code>session_context_state.through_seq</code>，没有则回退 <code>sessions.compacted_through_seq</code>；两者都存在时取更大值。</li>
-      <li><code>sessions.compacted_summary</code> 保留给手动 /compact、/reset（写两者的兼容路径）；新代码只写新表。</li>
+      <li><b>建表</b>：<code>migrations/0xx_context_state.sql</code> 建两张表（含 status/legacy/两组 range/
+        <code>UNIQUE(session_id, generation)</code> 与索引）。</li>
+      <li><b>回填</b>：现有 <code>compacted_through_seq / compacted_summary</code> 有值的会话，回填一条
+        <code>status=active, legacy=1</code> 的 checkpoint（<code>material_from=0</code>，facts 空）与一行 state；
+        legacy 行跳过 8 段/facts 校验，第一次新压缩后变 <code>superseded</code>。
+        legacy 行必须补 <code>anchors_json</code>（首条用户消息 + 最后一条用户消息的 seq），
+        否则迁移后的第一轮会看不到逐字目标；pins 先留空。</li>
+      <li><b>双写</b>：P1–P3 期间，新代码同时写 <code>session_context_state</code> 与
+        <code>sessions.compacted_through_seq/compacted_summary</code>（<code>/reset</code>、<code>/compact</code> 必须双写）。</li>
+      <li><b>读优先级</b>：新表有行就用新表；没有才回退旧字段。<b>不做 max</b>——max 会在回滚/重置后把 stale cutoff 复活。</li>
+      <li><b>回滚</b>：旧代码只读旧字段，双写保证它看到的是当前 cutoff；新表保留，再次升级可继续用。</li>
+      <li><b>回滚期对账</b>：如果回滚到旧代码期间它推进过 <code>compacted_through_seq</code>，
+        再次升级时会出现 <code>old &gt; new</code>。这时以旧字段为准补一条 legacy checkpoint、
+        重建 anchors，不能在读路径做 max（max 会让 reset 前的 cutoff 复活）。</li>
+      <li><b>reset 是硬边界，且只能由人触发</b>：清空 facts/anchors/pins，不允许回滚到 reset 之前的
+        checkpoint；旧行可以留作审计，但不进回滚链。不存在自动 reset，也不存在自动撤销入口；
+        普通 rollback/compaction 不得跨 reset。</li>
+      <li><b>ledger 迁移</b>：旧 checkpoint 里的 <code>&lt;decision-ledger&gt;</code> 文本只做一次性 best-effort
+        解析成 facts（失败就 legacy=1），不做反向依赖。</li>
     </ul>
   </section>
 
@@ -352,114 +574,231 @@ step 结束（turn 内不再改 surface，除非再次触发）</pre>
   <section class="band" id="s6">
     <div class="band-head"><span class="num">6</span><h2>算法细节</h2></div>
 
-    <h3>6.1 触发条件（四选一，命中即压）</h3>
+    <h3>6.1 触发条件（按 D 归一）</h3>
+    <p>先定义每型号的 <b>D = degradation_token</b>（实测开始退化的输入 token）。flash 初始
+      <code>D = 85,000</code>（最小退化样本 91,246 再留 7% 余量；按部署可标定）。
+      未标定 D 的型号回退 <code>D = min(0.6×W, 120,000)</code> 并在日志/设置页标「D 未标定」——
+      不能让 T1 静默消失、只剩 T2。窗口 W 只做兜底：</p>
     <div class="scroll">
     <table>
       <thead><tr><th>触发</th><th>条件</th><th>动作</th></tr></thead>
       <tbody>
-        <tr><td><b>T1 模型退化点</b>（新）</td><td><code>calibrated_tokens ≥ degradation_token</code>（由 <code>model_caps</code> 给每型号标定；flash ≈ 90k–100k，取 98,304 起步）</td><td>pressure 策略压缩到 <code>target_ratio</code></td></tr>
-        <tr><td><b>T2 窗口压力</b></td><td><code>calibrated_tokens ≥ window × pressure_ratio</code>（保留兜底）</td><td>同上</td></tr>
-        <tr><td><b>T3 溢出</b></td><td>上游报 <code>context overflow</code>（现有 <code>trigger="context-overflow"</code>，重试 ≤3）</td><td>激进压缩（现 <code>overflow_shrink_ratio</code> 逻辑）</td></tr>
-        <tr><td><b>T4 退化升级</b>（新）</td><td>本 turn 内 <code>filler</code> 命中 ≥2 次，或连续 2 轮命中</td><td>压到 <code>degrade_target_ratio</code>（如 0.25）；若仍退化 → 标记 <code>poisoned</code>，turn 结束后写 reset checkpoint（见 Q6）</td></tr>
+        <tr><td><b>T1 退化点</b></td><td><code>calibrated ≥ D</code></td>
+          <td>压到 <code>target = clamp(0.3D, fixed+8k, 0.5D)</code>（下界 25.5k）</td></tr>
+        <tr><td><b>T2 窗口兜底</b></td><td><code>calibrated ≥ 0.75×W</code>（仅当 <code>0.75W &lt; D</code> 时先触发）</td>
+          <td>同上；实际触发线 = <code>min(D, 0.75W)</code></td></tr>
+        <tr><td><b>T3 溢出</b></td><td>上游报 <code>context overflow</code>（现有 <code>trigger="context-overflow"</code>，重试 ≤3）</td>
+          <td>激进压缩（<code>overflow_shrink_ratio</code>，且 ≤<code>target</code>）</td></tr>
+        <tr><td><b>T4 退化升级</b></td><td>本 turn 内 <code>filler</code> 命中 ≥2 次</td>
+          <td>压到 <code>degrade = clamp(0.2D, fixed+4k, target)</code>（≈26k）；再命中（10 轮内或连续 2 轮）→
+            标 <code>poisoned</code>，暂停 goal 自动续行，发 <code>context.degraded</code> + 横幅建议
+            「手动重置 / 换模型」；<b>不写 reset checkpoint</b>（见 Q6）</td></tr>
       </tbody>
     </table>
     </div>
-    <p>T1/T2 每轮 step 开始检查（<code>_run_rounds</code> 顶部，和现有 <code>_compact</code> 同一个位置），但<b>同一 surface revision 内只压一次</b>（见 6.8 缓存前缀：<code>previous</code> 复用条件改为「当前 revision 已压过且 calibrated_tokens &lt; recompact_ratio × window」沿用）。</p>
+    <div class="note"><b>同 turn 复用</b>：压后只要 <code>calibrated &lt; trigger</code> 就沿用上一版 checkpoint
+      （前缀不变、缓存命中）；一旦再次 ≥ trigger 立即重压，<b>不再用 0.85×W 的复用线</b>。旧 0.85 线（111k）
+      比 D 高 13k，会让模型在退化区跑到 111k 才重压，是评审 B2。</div>
+    <div class="note"><b>编辑密集</b>：钉住预算不再「target 之外再加 25%/40%」，而是在
+      <b>可用预算</b>内部切分：<code>available = target − fixed</code>；
+      <code>pin = available×0.25（编辑密集 0.40）</code>，近端窗口 = <code>available − pin</code>。
+      压后总量仍受 <code>target</code> 约束，不会再出现 0.45×W 的隐性水位。</div>
+    <div class="warnbox"><b>target/degrade 不是纯 0.3D/0.2D</b>：<code>fixed</code> = system + tools +
+      checkpoint + anchors（pins 从 <code>available</code> 里切，不进 fixed），必须实测；
+      按当前 system+tools≈13k、checkpoint≈4k、anchors≈5k（长 objective/last_user）
+      估，fixed≈22k，于是 target≈30k、degrade≈26k。固定开销用 checkpoint 的<b>上限</b>（≈4k token）估，
+      不用旧 checkpoint 的实测值，避免压完目标漂移。若固定开销已经吃掉 target，压缩不会收敛，
+      这时只能减少固定开销（缩 facts/checkpoint、少钉文件），不能靠再压一次解决。</div>
+    <div class="warnbox"><b>压不下去的边界</b>：若 <code>fixed + 4k ≥ target</code>，
+      <code>degrade</code> 已经没有下调空间，T4 不执行（压了也装不下），只告警并给出开销清单；
+      若 <code>fixed + 8k ≥ 0.5D</code>，说明连正常压缩都拿不到足够余量（target 上限就是 0.5D），
+      必须减少固定开销，
+      否则会进入「压完仍超 → 再压」的死循环。</div>
 
-    <h3>6.2 压力估算与双向校准（修 D3）</h3>
-    <pre>estimate = estimate_request_tokens(req)        # 现有字符估算（保持）
-observed = 上一轮 step 的 usage.input_tokens   # 真实值（现有 turn.last_input_tokens）
+    <h3>6.2 压力估算与 anchored 校准（修 D3）</h3>
+    <pre>observed = state.last_observed_tokens                 # 上一轮真实 usage.input_tokens
+delta    = estimate_request_tokens(req) - state.last_estimate_tokens
+calibrated = observed + delta                          # 同一 model/deployment 时
 
-# 双向校准（现在只在 estimate < observed 时校准）
-if observed and observed > 0:
-    ratio = observed / max(1, estimate)
-    ratio = clamp(ratio, 0.3, 4.0)             # 防一次脏数据炸掉
-    state.calibration = ewma(state.calibration, ratio, α=0.5)   # 单样本直接采用
-calibrated = int(estimate * state.calibration)
+# 兜底：没有 observed、刚压缩过、换模型/部署
+if not usable(observed) or state.observed_at_seq < surface.material_through_seq:
+    ratio = clamp(state.calibration or 1.0, 0.3, 4.0)
+    calibrated = int(estimate_request_tokens(req) * ratio)
 
-触发判断用 calibrated；落盘（context.compacted 事件）同时记录 estimate/calibrated/observed 三个值。</pre>
-    <p>其余细节：</p>
+# 触发用 calibrated；选区/预算仍用估算单位，避免两套口径互相污染
+trigger_hit = calibrated >= trigger_tokens
+record(event, estimate=estimate, calibrated=calibrated, observed=observed, delta=delta)</pre>
     <ul>
-      <li>校准按 <b>session × deployment</b> 存（同一会话内不同模型的 tokenizer 可能不同，切模型时重置 calibration=1）。</li>
-      <li>估算器本身的 CJK 常量（0.6/字、图片 1500 等）保持，但只在首轮（无 observed 时）用原始估算。</li>
+      <li>为什么不用「整份估算 × ratio」：同一会话里估算可高 2.9×、可低 1.5×，方向会互相抵消；
+        anchored 只估「这一轮新增的增量」，上一轮的真实值当锚点。</li>
+      <li>校准按 <b>session × model × deployment</b> 存；切模型/部署重置 <code>last_observed_tokens</code>。</li>
+      <li><b>压缩后锚点必然失效</b>：<code>observed_at_seq &lt; material_through_seq</code> 说明上一轮真实值
+        对应的是旧前缀；这时不能做 <code>observed + delta</code>，回退到估算×1.1，直到拿到新一轮 usage。</li>
+      <li>首轮/无 observed：按估算 ×1.1 余量，宁可早压。</li>
+      <li>落盘记录 estimate / calibrated / observed / delta 四个值，便于事后复核 D 是否设对。</li>
     </ul>
 
     <h3>6.3 便宜清理（先于摘要，修 D4）</h3>
     <ol>
-      <li><b>tool_result_pruner</b>（现有，阈值 8192/4096/1024）：触发压缩时先跑；若清理后 <code>calibrated_tokens &lt; target</code>，<b>省掉摘要调用</b>（DSH 同样做法）。</li>
-      <li><b>新增：可重跑结果句柄化</b>：<code>read / glob / grep / web_search / web_fetch</code> 的结果若属于「cold」（未钉住）且早于最近 K 步，替换为一个句柄行 <code>[handle: path:lines · call_id=…]</code>，原结果仍在 <code>messages</code>，模型需要时用 <code>recall(call_id)</code> 取回。</li>
-      <li><b>新增：大参数改写</b>：<code>write</code> 的全文件内容、<code>bash</code> 超长命令/heredoc 在<b>模型历史</b>里改存为 <code>path + 前 N 字符 + 句柄</code>；原文在日志里可查。上限：单条 ≤ 4,096 字符，超出以句柄替代（防止 154k 字符的 write 参数再出现）。</li>
-      <li><b>去重</b>（现有 dedup_repeated_reads）：同一文件同一区间的重复读折叠为引用行。</li>
-      <li><b>顺序必须是</b>：prune → 句柄化 → 重估 → 仍超 → 选区 → 摘要（每一步都重新估算，能停就停）。</li>
+      <li><b>tool_result_pruner</b>（现有，8192/4096/1024）：压缩触发时先跑；清理后若
+        <code>calibrated &lt; target</code>，<b>省掉摘要调用</b>（DSH 同样做法）。</li>
+      <li><b>句柄化（已有）</b>：<code>heat.build_handles</code> + <code>tools.recall</code> 已存在
+        （<code>max_handles=40</code>）；本方案新增的是「每步体检在到线时提前触发压缩」，
+        不是重新实现一套。可重取结果（read/glob/grep）换句柄；<code>web_search/web_fetch</code> 标注
+        <b>可重取、非可重跑</b>（结果会变、有限流），只在明确 stale-safe 时句柄化。</li>
+      <li><b>大参数改写</b>：<code>write</code> 全文件内容、<code>bash</code> 超长命令/heredoc 在<b>模型历史</b>
+        里改存 <code>path + 前 2k + 句柄</code>；只改模型视图，<code>messages</code>/日志原文不动。
+        仅对 cold（未钉住、早于最近 K 步）的调用生效，单条 ≤4,096 字符。</li>
+      <li><b>去重</b>（现有 <code>dedup_repeated_reads</code>）：同一文件同一区间的重复读折叠为引用行。</li>
+      <li><b>顺序</b>：prune → 句柄化 → 大参数改写 → 重估 → 仍超 → 选区 → 摘要；每一步重新估算，能停就停。</li>
     </ol>
+    <div class="warnbox"><b>缓存边界</b>：以上改写全部发生在压缩事务内；每步体检只允许「触发一次压缩」，
+      不允许在 step 之间静默改写前缀。否则 §6.8 的「同一 revision 前缀逐字节稳定」不成立。</div>
 
     <h3>6.4 选区（保留什么）</h3>
-    <p>沿用并保留现有的 HLCC（热度分层）+ 锚点，规则不变，只说明参数约束：</p>
     <ul>
-      <li><b>锚点（永不丢、逐字）</b>：objective index（首条用户消息 / 带 <code>objective</code> 标记）；last_user_index（最近一条用户指令）。</li>
-      <li><b>钉住集（pins，逐字）</b>：热度 ≥ <code>pin_threshold</code>（60）；todo in_progress 点名路径权重 +100；<code>pin_budget_ratio</code> 25%（编辑密集 40%）；必须与 <code>target_ratio</code> 预算自洽（现有 <code>select_keep_set</code>）。</li>
-      <li><b>近端窗口</b>：按 <code>budget</code> 从后往前累积，<code>keep_recent_items=8</code>、<code>min_kept_items=4</code>；工具调用/结果不拆对。</li>
+      <li><b>anchors（永不丢、逐字）</b>：objective（首条用户消息 / 带 <code>objective</code> 标记）与
+        last_user（最近一条用户指令）存 <b>seq</b>；每次装配从 <code>messages</code> 重注入，
+        不依赖 history 是否覆盖（见 §4.5）。</li>
+      <li><b>钉住集（pins，逐字）</b>：热度 ≥ <code>pin_threshold</code>（60）；todo in_progress 路径 +100；
+        预算 = <code>available × 0.25</code>（编辑密集 0.40，<code>available = target − fixed</code>），
+        <b>在可用预算内部切分</b>，不再额外加总；
+        pins 存 seq 并按「调用 + 结果」成对重注入。</li>
+      <li><b>近端窗口</b>：按 <code>available − pin</code> 从后往前累积，<code>keep_recent_items=8</code>、
+        <code>min_kept_items=4</code>；工具调用/结果不拆对。</li>
+      <li><b>cutoff 必须落在配对边界</b>：<code>new_cutoff</code> 若落在 function_call / output 之间，
+        向前或向后扩到整对；<code>history_items</code> 的第一条不能是孤立的 function_call_output，
+        否则厂商直接 400。</li>
+      <li><b>固定开销</b>：system + tools + facts 块 + 8 段 + anchors 计入 <code>fixed</code>；
+        pins 从 <code>available = target − fixed</code> 里切；<code>_fit_to_budget</code> 按此收敛。</li>
       <li><b>旧 checkpoint 不保留</b>：每次只留当前 surface 上的一个 checkpoint（<code>checkpoint_indexes</code> 全重造）。</li>
     </ul>
 
-    <h3>6.5 摘要原料与合并（修「传话游戏」）</h3>
-    <p>这是本方案的核心约束：<b>摘要的输入是原文，不是上一份摘要。</b></p>
-    <pre>新 checkpoint 的原料 = session_log_events 里 seq ∈ (surface.through_seq, new_through_seq] 的原文
-                     + 上一版 checkpoint 的 facts（只作为「已确认事实清单」，带 evidence_seqs）
-                     + （可选）上一版 summary_md 仅用于对照「哪些事实已过期」
+    <h3 id="s65">6.5 摘要原料与合并（B1 的修复）</h3>
+    <p><b>正常一代（有界滚动）</b>：</p>
+    <pre>输入 = 上一版 summary_md（最多一份，≤6,000 字）
+     + 上一版 facts（作为已确认事实清单）
+     + anchors（objective / last_user，逐字；不得改写）
+     + 原文区间 (prev.material_through, new_cutoff] 的消息
 
-摘要模型输出：
-  1) 8 段 summary_md
-  2) facts_json：对上一版 facts 逐条给 keep / update / drop，并给新的 facts（每条必须带 evidence_seqs ∈ 本次原文范围）
-校验器：
-  - 每个 fact 的 evidence_seqs 必须能在 log 找到对应事件且落在 range 内
-  - 上一版的 goal/constraint 类事实只能 keep/update，不能被无声 drop（被 drop 必须写 reason 并转成「已过期」记录）
-  - summary_md 必须含 8 段；Primary Request and Intent 与上一版 goal fact 一致（或写明变更原因）
-  - 长度 ≤ checkpoint_max_chars（6000），按章节边界截断，主目标永不切</pre>
-    <div class="note">如果摘要模型不可用/失败：降级为「只做选区 + 句柄 + prune，不写摘要」——这时<b>不推进 through_seq、不落 checkpoint</b>，请求仍按现有一致做法（同 turn 内临时裁剪）继续。绝不能在没有摘要的情况下把历史截断。</div>
-    <p>「原文重摘」成本与窗口：当原文区间很大（> 摘要模型的窗口）时，按 <code>chunk_size</code>（如 40k token）分块摘要，每块只输出 facts 的候选，再由第二次调用把候选 facts 合并；分块结果不直接互相摘要（只有 facts 结构化条目在传递，文本由原文支撑）。</p>
+输出 = 新的 8 段 summary_md
+     + facts 的 keep / update / drop（每条 drop 必须写 reason，goal/constraint 不允许无声 drop）
+
+新 checkpoint（首次压缩时 prev 为空，两个 from 都取 0）:
+  material_from = prev.material_through, material_through = new_cutoff
+  evidence_from = prev.evidence_from,   evidence_through = new_cutoff</pre>
+    <div class="note"><b>上一版摘要怎么给模型</b>：放在独立的 <code>&lt;prior-checkpoint&gt;</code> 块里，
+      明确标注「仅用于承接叙事，不得当作新证据或新用户指令」；facts 以 JSON 逐条给。
+      两者都不能混进原文消息，否则模型会把上一版摘要当成用户刚说的话，或把摘要里的数字当原文引用。
+      pins <b>不送摘要</b>——它们逐字留在请求里，摘要不需要再看一遍大段代码。</div>
+    <p><b>输入本身超预算时（全量重摘）</b>：如果「上一版摘要 + 增量原文」超过
+      <code>summary_input_budget</code>（默认 480k token，或摘要模型窗口减输出/系统/工具），
+      不回退成「再摘要一次」，而是<b>回全量原文</b>：</p>
+    <pre>输入 = 原文区间 (prev.evidence_from, new_cutoff] 的消息（含增量）
+map    = 40k token/块；每块从原文产出「facts 候选（带 evidence_seqs）+ ≤800 字 mini-narrative」
+reduce = 合并 facts + 把 mini-narrative 合并成 8 段；一层最多 12 块，
+         超过 12 块先分层 reduce（仍是原文 → mini-narrative，不拿上一版摘要当原料）
+
+新 checkpoint: material_from = prev.evidence_from, material_through = new_cutoff
+               evidence_from = prev.evidence_from, evidence_through = new_cutoff
+同一 material range 的全量重摘 ≤ 1 次（防抖动）；再次触发只能等新原文。</pre>
+    <div class="warnbox"><b>左边界不是永远 0</b>：首次压缩的 evidence_from 是 0，之后沿用上一版；<code>/reset</code> 之后
+      evidence_from = reset cutoff，全量重摘也只能回到 reset cutoff，<b>不会把重置前的历史重新捞回来</b>。
+      material_from 沿用 prev.evidence_from，而不是写死 0。</div>
+    <div class="note"><b>这样既保叙事连续，又不会无界传话</b>：正常一代只允许一份上一版摘要进入输入；
+      它超预算时用全量原文重建，摘要链被重置一次，不会出现「摘要的摘要的摘要」。
+      选择全量重摘的另外两个条件：单次 facts 淘汰 &gt;20%，或校验连续失败。</div>
+    <div class="warnbox"><b>全量重摘不是「一次调用看全量」</b>：原文超过 480k token 时，map 阶段只做
+      「原文 → facts + mini-narrative」，reduce 阶段再合并；mini-narrative 来自原文而不是上一版摘要，
+      所以仍然是「有界滚动」，只是多了一层分块。不要把「全量重摘」实现成把百万 token 原文塞给模型。</div>
+    <p>「原文」的序号域统一用 <code>messages.seq</code>（与 <code>material_through_seq</code> 同域）；
+      <code>session_log_events.log_seq</code> 只用于审计与按 <code>message_id</code> 回查，不直接写进 range。</p>
 
     <h3>6.6 校验器（写成纯函数 + 单测）</h3>
     <div class="scroll">
     <table>
       <thead><tr><th>检查</th><th>规则</th><th>失败处理</th></tr></thead>
       <tbody>
-        <tr><td>结构</td><td>8 段齐全、顺序正确、段名一字不改</td><td>拒收 → 重试一次 → 仍失败 → 降级不推进</td></tr>
-        <tr><td>主目标</td><td><code>Primary Request and Intent</code> 非空、非 <code>(none)</code>、不含截断标记、与 goal fact 一致</td><td>同上</td></tr>
-        <tr><td>证据</td><td>facts 的 <code>evidence_seqs</code> 全部存在且 ∈ range</td><td>该 fact 丢弃并告警；≥3 条不合法 → 拒收</td></tr>
-        <tr><td>事实不丢</td><td>上一版 goal/constraint 未被无理由 dropped</td><td>拒收</td></tr>
-        <tr><td>长度</td><td>≤ 6000 字；按章节截断只丢尾部章节</td><td>截断并记录</td></tr>
-        <tr><td>不含占位/邀请性文本</td><td>不含 <code>（模型在复述动作…）</code>、不含「这段正文已折叠」等 UI 文案</td><td>清洗</td></tr>
+        <tr><td>结构</td><td>8 段齐全、顺序正确、段名一字不改；facts 块可解析</td>
+          <td>拒收 → 重试一次 → 仍失败 → 降级不推进</td></tr>
+        <tr><td>主目标</td><td><code>Primary Request and Intent</code> 非空、非 <code>(none)</code>、
+          不含截断标记、与 facts.goal 一致</td><td>同上</td></tr>
+        <tr><td>证据存在</td><td>每条 fact 的 <code>evidence_seqs</code> 都能在 <code>messages</code> 找到，
+          且满足 <code>evidence_from &lt; seq ≤ evidence_through</code></td>
+          <td>该 fact 丢弃并告警；≥3 条不合法 → 拒收</td></tr>
+        <tr><td>证据内容</td><td><b>quote</b>（goal/constraint）：与被引消息至少 20 字逐字重合（不足 20 字全文重合）；
+          <b>support</b>（decision/file/failure）：关键标识至少一个出现在被引消息里；
+          next_step 至少一条 seq 存在</td>
+          <td>goal/constraint 无效 → 拒收；decision support 不足 → 降级索引</td></tr>
+        <tr><td>anchors/pins</td><td>objective/last_user seq 存在且是 user 消息；pins 的每条 seq 存在，
+          且 function_call / output 成对</td><td>缺 anchor → 拒收；pin 配对缺失 → 丢弃该 pin</td></tr>
+        <tr><td>事实不丢</td><td>上一版 goal/constraint 未被无理由 dropped；每条 drop 有 reason</td><td>拒收</td></tr>
+        <tr><td>覆盖</td><td>active goal/constraint/next_step 都出现在 8 段<b>对应章节</b>（facts 块是副本，不算覆盖）</td><td>拒收</td></tr>
+        <tr><td>长度</td><td>8 段合计 ≤6,000 且每段 ≤ 段预算；facts ≤48 条 / ≤6,000 字</td>
+          <td>按 §5.3.1 的段内处置；总超限按顺序裁</td></tr>
+        <tr><td>不含占位/邀请性文本</td><td>不含 <code>（模型在复述动作…）</code>、「这段正文已折叠」等 UI 文案</td>
+          <td>清洗</td></tr>
       </tbody>
     </table>
     </div>
+    <p class="muted">legacy=1 的 checkpoint 跳过结构/facts 校验；它只用于过渡，第一次新压缩后即被 superseded。</p>
+    <p class="muted">段名解析前先剔除围栏代码块：摘要里贴的 Markdown <code>## </code> 标题不能被当成新段，
+      否则「8 段齐全/顺序」会被误判。</p>
 
-    <h3>6.7 写入与提交协议（事务）</h3>
-    <pre>1. 租约内（session_writers，owner=当前 turn）：
-     INSERT context_checkpoints(generation=prev+1, range_from_seq=prev.through_seq,
-                                range_through_seq=new_cutoff, summary_md, facts_json, ...)
-     UPDATE session_context_state SET revision=revision+1, through_seq=new_cutoff,
-            checkpoint_id=new_id, calibration=..., updated_at=now
-       WHERE session_id=? AND revision=?        -- CAS，冲突则重读重试（单写者下极少见）
-2. 发 state event：type=context.compacted
-     payload: {trigger, checkpoint_id, revision, range:{from,through}, context_window,
-               window_source, estimated_tokens_before/after, calibrated, observed,
-               kept_items, dropped_count, summary_chars, facts_count, duration_ms}
-3. 清理/保留：删掉 generation-3 之前的 checkpoint 行（元数据），messages/log 不动。
-4. 如果 CAS 冲突/写入失败：不切 through_seq（surface 保持旧 revision），本次请求继续用旧 surface。</pre>
+    <h3>6.7 写入与提交协议（单事务，无 staged）</h3>
+    <pre>1. 生成 + 校验（不写库；摘要调用可重试，失败不产生任何行）。
+2. 租约内（session_writers，owner=当前 turn）BEGIN IMMEDIATE：
+     INSERT context_checkpoints(status='active', generation=prev+1, parent_id=prev.id,
+                                material_*, evidence_*, summary_md, facts_json,
+                                anchors_json, pins_json, ...)
+     UPDATE session_context_state
+        SET revision=revision+1, checkpoint_id=new_id,
+            material_through_seq=new_cutoff, evidence_through_seq=new_cutoff,
+            anchors_json=?, pins_json=?, calibration=?, updated_at=now
+      WHERE session_id=? AND revision=?            -- CAS；changes=0 → ROLLBACK
+     UPDATE context_checkpoints SET status='superseded' WHERE id=prev.id
+     UPDATE sessions SET compacted_through_seq=?, compacted_summary=? WHERE id=?
+   COMMIT
+3. 发 state event：type=context.compacted
+     payload: {trigger, checkpoint_id, revision, generation, parent_id,
+               material:{from,through}, evidence:{from,through},
+               context_window, window_source, estimated_tokens_before/after,
+               calibrated, observed, facts_count, facts_chars, summary_chars,
+               anchors_count, pins_count, fixed_tokens,
+               kept_items, dropped_count, duration_ms}
+4. 保留：删掉 active+3 之外的 superseded 元数据；messages/log 不动。
+5. CAS 冲突/写入失败：事务回滚，不切 checkpoint_id、不切 material_through；本次请求继续用旧 surface，
+   下一次触发重试（最多 1 次）。
+6. 崩溃：SQLite 回滚，没有「state 已切、checkpoint 未 active」的中间态；启动只做 legacy 回填与
+   孤儿 active（无任何 state 指向）清理，不需要 staged 对账。
+7. 回滚（非 reset）：单事务把 parent 改 active、current 改 superseded，state 指向 parent 的
+   material/evidence/anchors/pins；<b>跨 reset 的回滚直接拒绝</b>。reset 只能由人发起，
+   不存在自动 reset / 自动撤销路径。</pre>
 
     <h3>6.8 模型前缀与缓存</h3>
     <ul>
-      <li>checkpoint 文本放在 items 最前（system 之后），内容是纯函数输出（同 revision 内逐字节稳定），保证同一 surface 内多次请求前缀一致、缓存命中。</li>
-      <li>turn 内复用：同一 turn 内后续 step 不重写 prefix（现有 <code>previous</code> 复用逻辑保留：<code>calibrated &lt; recompact_ratio × window</code> 时沿用）。</li>
-      <li>summarize 调用本身复用热前缀（现有 <code>summary_replay_prefix=true</code>）；摘要请求必须带 <code>metadata.compaction_summary=true</code>，不落普通消息、不消耗 turn 配额。</li>
+      <li><b>唯一改前缀的时机是压缩提交</b>。step 之间不改 items 顺序、不替换历史正文。</li>
+      <li>checkpoint 块 = preamble + facts 块 + 8 段，按固定顺序拼；同一 revision 内逐字节稳定，保证缓存命中。</li>
+      <li><code>render_facts</code> 带格式版本（<code>facts_format</code>）；改渲染格式要 bump 版本并
+        接受一次缓存失效，不能悄悄改同一 revision 的字节。</li>
+      <li>anchors/pins 按 seq 从 <code>messages</code> 取回，同一 revision 内内容稳定；
+        它们和 checkpoint 一起构成稳定前缀。</li>
+      <li>压缩后同一 turn 内，只要 <code>calibrated &lt; trigger</code> 就复用，不再重写前缀。</li>
+      <li>摘要调用自身复用热前缀（<code>summary_replay_prefix=true</code>）；摘要请求带
+        <code>metadata.compaction_summary=true</code>，不落普通消息、不消耗 turn 配额。</li>
+      <li>全量重摘会重写前缀，属于预期成本；它只发生在压缩点，且同一 material range ≤1 次。</li>
     </ul>
 
     <h3>6.9 不改什么（明确边界）</h3>
     <ul>
-      <li><code>derive_messages</code> 白名单不变（4 类事件）；checkpoint 不是历史消息，是 <code>context_checkpoints</code> 行。</li>
-      <li>手动 <code>/compact</code>、<code>/reset</code> 的对外语义不变（都推进 through_seq；<code>/reset</code> 的 summary 仍是一句说明）——只是把它们也写进新表（<code>trigger=manual/reset</code>）。</li>
-      <li><code>compaction_eval</code> 脚本接口保留，新增指标（见 §9）。</li>
+      <li><code>derive_messages</code> 白名单不变（4 类事件）；checkpoint 不是历史消息，是
+        <code>context_checkpoints</code> 行。</li>
+      <li>手动 <code>/compact</code>、<code>/reset</code> 的对外语义不变（都推进 through_seq；
+        <code>/reset</code> 的 summary 仍是一句说明）——只是把它们也写进新表（<code>trigger=manual/reset</code>），
+        并清空 facts / anchors / pins。</li>
+      <li><code>compaction_eval</code> 脚本接口保留，新增 session 级 replay 与指标（见 §9）。</li>
+      <li><b>删除</b> <code>LedgerConfig</code> / <code>build_ledger</code> / <code>extract_ledger</code> /
+        <code>&lt;decision-ledger&gt;</code> 的独立逻辑；P1 先以 shadow 模式并跑，P2 删代码。</li>
     </ul>
 
     <h3 id="s610">6.10 容量上限、多轮摘要与超长会话</h3>
@@ -469,43 +808,70 @@ calibrated = int(estimate * state.calibration)
     <table>
       <thead><tr><th>层</th><th>上限</th><th>超限处置</th></tr></thead>
       <tbody>
-        <tr><td><b>单次请求可见</b>（模型一次看到的总量）</td><td>checkpoint（≤6,000 字 ≈ 约 4–6k token）+ 最近窗口（<code>target_ratio</code> 如 0.25 × 窗口，并设绝对上限 150k）+ 句柄 ≤ 40 条；与 session 多长无关</td><td>触发 T1/T2 压缩（§6.1）</td></tr>
-        <tr><td><b>checkpoint 本体</b></td><td><code>summary_md</code> ≤ 6,000 字（每段预算见 §5.3.1）；<code>facts</code> ≤ 80 条且 ≤ 4,000 字，单条 ≤ 200 字</td><td>淘汰 / 降级 facts（§6.10.3）；必要时从原文重摘</td></tr>
-        <tr><td><b>单次压缩的原料</b></td><td>分块 40k token × 最多 12 块 ≈ 480k 原文 token；摘要输出 ≤ <code>summary_max_tokens</code> 4,096</td><td>分块 map-reduce；仍超 → 分多次压缩，每次推进 <code>through_seq</code></td></tr>
-        <tr><td><b>版本保留</b></td><td>最近 3 版 checkpoint（元数据）</td><td>删更旧元数据；原文永远不动</td></tr>
+        <tr><td><b>单次请求可见</b></td><td>总请求 ≤ <code>target=clamp(0.3D, fixed+8k, 0.5D)</code>≈30k；
+          其中 facts 块 + 8 段 ≤12,000 字（≈4k token，英文口径），anchors/pins 从
+          <code>available</code> 切，句柄 ≤40 条</td>
+          <td>触发 T1/T2 压缩（§6.1）</td></tr>
+        <tr><td><b>checkpoint 本体</b></td><td><code>summary_md</code> ≤6,000 字（每段预算见 §5.3.1）；
+          <code>facts</code> ≤48 条且 ≤6,000 字，单条 ≤200 字</td>
+          <td>淘汰 / 降级 facts（§6.10.3）；必要时从原文重摘</td></tr>
+        <tr><td><b>单次压缩的原料</b></td><td>正常：增量原文 + 上一版摘要（≤6,000 字）+ facts；
+          全量重摘：40k/块，每层 ≤12 块（≈480k 原文 token/层），逐层 reduce；摘要输出
+          ≤<code>summary_max_tokens</code> 4,096</td>
+          <td>分层 map-reduce；超过一层就继续分层，不把全量原文塞给一次调用</td></tr>
+        <tr><td><b>版本保留</b></td><td>active + 最近 3 个 superseded（元数据）</td>
+          <td>删更旧元数据；原文永远不动</td></tr>
       </tbody>
     </table>
     </div>
-    <div class="note"><b>结论</b>：会话多长、轮次多少都行，但「模型可见记忆」是一个固定常数——永远 = 一个 checkpoint + 一个最近窗口 + 句柄；其余全在 <code>session_log_events</code> 里当冷存储。</div>
+    <div class="note"><b>结论</b>：会话多长、轮次多少都行，但「模型可见记忆」是一个固定常数——永远 =
+      一个 checkpoint + 一组 anchors/pins + 一个最近窗口 + 句柄；其余全在
+      <code>session_log_events</code> 里当冷存储。</div>
+    <p class="muted">修正：6,000 字符的英文摘要约 1.5–2k token（不是旧稿的 4–6k）；中文 0.6/字约 3.6k。
+      所以 facts+8 段的 token 开销按 4k 估是安全的。</p>
 
     <h4>6.10.2 多轮摘要会不会发生</h4>
-    <p>会，分两种，只有第二种是多级调用，且都不是「摘要文本传给摘要文本」：</p>
+    <p>会，分两种，都不是「无界摘要的摘要」：</p>
     <ol>
-      <li><b>跨区间多次压缩（正常）</b>：每次只摘 <code>(上一版 through_seq, 新 cutoff]</code> 的<b>原文</b>，并把上一版 <b>facts 清单</b>逐条 keep/update/drop（不是把上一版摘要正文当原料）。文本层没有代际传递，facts 是滚动维护的结构化清单。</li>
-      <li><b>单次原料超窗（map-reduce）</b>：原文区间 &gt; 480k token 时，按 40k 分块，每块只产出带 <code>evidence_seqs</code> 的 facts 候选，再做一次 reduce 合并成 facts 清单。多级调用，但传递的是「结构化事实 + 原文 seq 引用」，可逐条回日志核对。</li>
-      <li><b>禁止</b>：把上一份摘要当原料再摘（传话游戏）。要重摘就按 <code>range</code> 回 <code>session_log_events</code> 取原文；同一 range 重摘 ≤ 1 次（防抖动）。</li>
+      <li><b>有界滚动（正常）</b>：每次输入 = 增量原文 + <b>上一版摘要（仅一份，≤6,000 字）</b> + facts；
+        上一版摘要只用于保持叙事连续，不允许再往前叠第三份。</li>
+      <li><b>全量重摘（超预算/淘汰过多/校验失败）</b>：回 <code>(prev.evidence_from, new]</code> 原文
+        （正常 0，reset 后为 reset cutoff），按 40k 分块；每块产出 facts 候选 + mini-narrative，
+        再逐层 reduce 成 facts + 8 段叙事。传递的是「结构化事实 + 原文 seq 引用」，
+        文本层被重置，不是逐代传话。</li>
+      <li><b>限制</b>：同一 material range 的全量重摘 ≤1 次；单次淘汰比例 &gt;20% 才允许触发；
+        重摘失败不推进 through_seq。</li>
     </ol>
 
     <h4>6.10.3 facts 到上限后的淘汰 / 降级</h4>
-    <p>淘汰规则按 kind 见 §5.4.1 的表；统一顺序是：<b>过期 → 已解决 → 冷（N 次压缩未被引用）→ 降级为索引</b>（只留 id + 关键词 + <code>evidence_seqs</code>，正文回原文）。</p>
+    <p>淘汰规则按 kind 见 §5.4.1；统一顺序是：<b>过期 → 已解决 → 冷（3 次压缩未被引用）→ 降级为索引</b>
+      （只留 id + 关键词 + <code>evidence_seqs</code>，正文回原文）。</p>
     <ul>
       <li><code>goal</code> / <code>constraint</code> 永不淘汰；冲突时旧条目标「已过期」留档（不删证据）。</li>
-      <li>触发「从原文全量重摘」的条件：单次淘汰比例 &gt; 20%，或同 range 重摘到上限，或校验失败。</li>
-      <li>单条 fact ≤ 200 字；facts 总量 ≤ 80 条 / 4,000 字；超限必须走上面的规则，不许静默丢。</li>
+      <li>触发全量重摘：单次淘汰比例 &gt;20%，或校验连续失败（且该 material range 尚未重摘过）；
+        「重摘到上限」是停止条件，不是触发条件。</li>
+      <li>单条 fact ≤200 字；总量 ≤48 条 / 6,000 字；超限必须走上面的规则，不许静默丢。</li>
     </ul>
 
-    <h4>6.10.4 超长轮次（单 turn 几百轮 / 上下文超级多）</h4>
+    <h4>6.10.4 超长轮次（单 turn 几百轮）</h4>
     <ul>
-      <li>每个 step 顶部检查 T1/T2；触发一次只压增量（原文区间），<code>generation</code> 递增。<b>按 flash T1=98,304、压后 ≈0.25 窗口（~32k）估算，300 回合的单 turn 大约 3–6 次压缩</b>——不是每轮一次。</li>
-      <li>每次模型看到的都是「当前 checkpoint + 最近窗口」，大小恒定，不会越滚越大；同一 turn 内 <code>previous</code> 复用不重写前缀。</li>
-      <li>同一 range 重摘 ≤ 1；每代 checkpoint 保留 3 版供回退。</li>
+      <li>每轮 step 顶部检查 T1/T2；触发一次只压增量（或全量重摘），generation 递增。</li>
+      <li><b>压缩次数要按增长算</b>：flash D=85k、target≈30k（fixed 22k），余量 55k；按 2.5k/轮约 22 轮一次，
+        300 轮约 <b>13–14 次</b>；按 1.5k/轮约 37 轮一次，约 <b>8 次</b>。旧稿的 3–6 次是按
+        32k/40 轮估的，不成立。</li>
+      <li>同一 turn 内 <code>previous</code> 复用不重写前缀；每次模型看到的都是「当前 checkpoint +
+        最近窗口」，大小恒定。</li>
+      <li>同一 material range 重摘 ≤1；每代保留 3 版供回退。</li>
     </ul>
 
     <h4>6.10.5 真正的上限：facts 到顶后靠检索兜底</h4>
     <ul>
-      <li>窗口里放不下全部原文时，方案保证的是<b>「关键事实不丢 + 证据可追溯 + 不逐代失真」</b>，不是「永不丢信息」。</li>
-      <li>被淘汰的 facts 降级成索引（id + 关键词 + seq）；模型要原文得靠工具——现有 <code>recall(call_id)</code>，建议扩成 <code>recall(seq_range)</code> / 按路径或关键词检索被淘汰的 facts 与原文。</li>
-      <li>监控指标：<code>facts_count</code> / <code>facts_chars</code>、每代 keep/update/drop 数、淘汰率、<code>evidence</code> 有效率（必须 100%）、同 range 重摘次数、压缩 generation 数。</li>
+      <li>方案保证的是<b>「关键事实不丢 + 证据可追溯 + 不逐代失真」</b>，不是「永不丢信息」。</li>
+      <li>被淘汰的 facts 降级成索引（id + 关键词 + seq）；模型要原文得靠工具——现有
+        <code>recall(call_id)</code>，建议扩成 <code>recall(seq_range)</code> / 按路径或关键词检索。</li>
+      <li>监控指标：<code>facts_count</code> / <code>facts_chars</code>、每代 keep/update/drop 数、淘汰率、
+        <code>evidence</code> 有效率（目标 100%）、同 range 重摘次数、压缩 generation 数、
+        压缩耗时 p50/p95、<code>anchors/pins</code> token 占比、<code>fixed_tokens</code>。</li>
     </ul>
   </section>
 
@@ -514,67 +880,99 @@ calibrated = int(estimate * state.calibration)
     <div class="band-head"><span class="num">7</span><h2>关键问题逐条方案</h2></div>
 
     <h3>Q1. 摘要会不会「越摘越退化」（传话游戏）？</h3>
-    <p><b>会，如果原料是上一份摘要；本方案从结构上排除它：</b></p>
+    <p><b>会，如果是无界摘要；本方案用「有界滚动 + 超预算回原文」把它关进笼子：</b></p>
     <ul>
-      <li>checkpoint 带 <code>range</code>（from_seq / through_seq）；原文永远在 <code>session_log_events</code>（不删）。</li>
-      <li>每次压缩的原料 = <b>原文区间</b>（+ 上一版 facts 作为「已确认事实清单」核对，不是摘要正文）。重摘（<code>/recompact</code> 或校验失败、漂移检测触发）时按 range 回原文。</li>
-      <li>facts 每条带 <code>evidence_seqs</code>，过去的事实可追溯到原始事件；过期事实要显式 drop 并写原因，不允许 silently 消失。</li>
-      <li>保留最近 3 版 checkpoint（<code>context_checkpoints</code>），可回退到上一版或任一版。</li>
-      <li>检测漂移：如果压缩后出现（a）复读/退化判据命中、（b）<code>compaction-eval</code> 指标越线、（c）目标不一致 → 自动回滚到上一 revision 或从原文重摘。</li>
-      <li>限代：同一 range 的 checkpoint 不允许连续重摘超过 1 次（重试上限），避免抖动。</li>
+      <li>checkpoint 带 <b>material</b> 与 <b>evidence</b> 两组 range；原文永远在 log/messages（不删）。</li>
+      <li>正常一代只允许<b>一份</b>上一版摘要进入输入（≤6,000 字）；输入超预算就回
+        <code>(prev.evidence_from, new]</code> 全量原文重摘，摘要链被重置，不可能无限叠；
+        reset 后不会捞回重置前的历史。</li>
+      <li>facts 每条带 <code>evidence_seqs</code>；goal/constraint 做原文引文比对，decision 做关键标识 support；
+        过期事实要显式 drop 并写原因，不允许 silently 消失。</li>
+      <li>保留 active + 3 个 superseded checkpoint，可回退到上一版；<b>普通回滚不能跨 reset</b>
+        （reset 只能由人触发，不存在自动 reset 或自动撤销）。</li>
+      <li>漂移检测：运行时看 filler 命中、goal 不一致、facts 淘汰率；离线看
+        <code>compaction-eval</code>。触发后优先「全量重摘」，不是「再摘要一次」。</li>
+      <li>限代：同一 material range 的全量重摘 ≤1 次，避免抖动。</li>
     </ul>
 
     <h3>Q2. 怎么保证摘要的内容是「我们想要的」？</h3>
     <ul>
-      <li><b>想要什么写在前面</b>：8 段固定槽位（§5.3）+ <code>facts</code> 的 6 类 kind（goal/constraint/decision/file/failure/next_step）——定死的，模型不能自由发挥。</li>
-      <li><b>大多数「想要」不靠摘要</b>：目标逐字锚点、最近用户指令逐字锚点、todo/decisions 表、工作区/git 状态、最近窗口原文——这些都逐字进请求，摘要只补「别处没有的」：为什么这么改、试过什么死路、外部约束、用户偏好、报错原文、下一步。</li>
-      <li><b>「用不到的历史」不用强行塞</b>：冷热分层（热度半衰期 8 步；todo in_progress 路径 +100；pin 25%/40%）决定谁被摘要；被丢的还有句柄 + <code>recall</code> 可回取。</li>
-      <li><b>校验 + 评测</b>：结构校验（§6.6）+ <code>compaction-eval</code>（§9）：目标 100% 存活、热存活 ≥90%、编辑原文 ≥90%、近 60 步 ≥80%、重读 ≤5、edit 失败 0。</li>
-      <li><b>可测量地验证「摘要没有丢要紧的」</b>：eval 有一组「用不到的丢了也算对」的指标（省 token / 压缩次数 / 重读数），两者一起看才说明压得对。</li>
+      <li><b>想要什么写在前面</b>：facts 的 6 类 kind + 8 段固定槽位；goal 是锚点短陈述、constraint 逐字，
+        模型不能自由发挥。</li>
+      <li><b>大多数「想要」不靠摘要</b>：目标逐字锚点、最近用户指令逐字锚点、todo/decisions、工作区/git 状态、
+        最近窗口原文——这些都逐字进请求；摘要只补「别处没有的」：为什么这么改、试过什么死路、外部约束、
+        用户偏好、报错原文、下一步。</li>
+      <li><b>facts 块是确定性渲染</b>：同一 revision 内不会因为模型措辞变化而漂移；8 段叙事只做补充。</li>
+      <li><b>校验 + 评测</b>：结构/证据/覆盖校验（§6.6）+ <code>compaction-eval</code>（§9）：
+        目标 100% 存活、热存活 ≥90%、编辑原文 ≥90%、近 60 步 ≥80%、重读 ≤5、edit 失败 0。</li>
+      <li><b>可测量地验证「摘要没有丢要紧的」</b>：eval 同时看「省了多少」与「丢了什么、有没有被用回来」。</li>
     </ul>
 
     <h3>Q3. 持久化后还会「每轮重压」吗？</h3>
-    <p>不会。新 turn 的 <code>_prepare_turn</code> 用 <code>surface.through_seq</code> 截断历史 + 带入当前 checkpoint，压力从这一步重新算：</p>
+    <p>不会。新 turn 的 <code>_prepare_turn</code> 用 <code>surface.material_through_seq</code> 截断历史 +
+      带入当前 checkpoint，压力从这一步重新算：</p>
     <ul>
-      <li>若 <code>calibrated_tokens &lt; degradation_token</code>：不压；</li>
-      <li>若超过：只压「区间 (through_seq, now] 的新原文」，产出 generation+1 的 checkpoint，替换旧 checkpoint；</li>
-      <li>因此压缩频率从「每个 turn 一次」变成「每个窗口增长周期一次」（12-30 的 6 次/12 分钟 → 预计 1–2 次）。</li>
+      <li>若 <code>calibrated &lt; trigger</code>：不压；</li>
+      <li>若超过：只压「区间 (material_through, now] 的新原文」（或按 §6.5 回全量），
+        产出 generation+1 的 checkpoint；</li>
+      <li>因此压缩频率从「每个 turn 一次」变成「每个增长周期一次」（12-30 的 6 次/12 分钟 → 预计 1–2 次）。</li>
     </ul>
 
     <h3>Q4. 原来每 turn 重压，现在会「压不干净」怎么办？</h3>
     <ul>
-      <li>目标改成 <code>target_ratio ≈ 0.16–0.25</code>（而不是 0.6）+ 绝对上限（≤150k），压完离触发线远。</li>
-      <li><code>recompact_ratio</code> 保留作 turn 内复用（不重写前缀），新 turn 重新按 T1/T2 判断。</li>
-      <li>如果压后仍 &gt; 触发线（例如固定开销就很大）：进入 T4 降级路径（再压一次到 <code>degrade_target</code> 或告警），不让它无限重压。</li>
+      <li>目标 = <code>clamp(0.3D, fixed+8k, 0.5D)</code>（flash fixed 22k 时 ≈30k），压完离 trigger（85k）远；
+        编辑密集也在这个总量内切分。</li>
+      <li>同 turn 复用线 = trigger，不再用 <code>0.85W</code>；到线就重压。</li>
+      <li>如果压后仍 &gt; trigger（例如固定开销就很大）：进入更激进的 overflow 压缩（<code>0.2D</code>）或告警，
+        不允许在同一 revision 里无限重压；固定开销本身超 target 时，先把 tools/系统块列出来诊断。</li>
     </ul>
 
     <h3>Q5. 估算器漂移（高估 3× / 低估 1.5×）怎么办？</h3>
     <ul>
-      <li>双向校准（§6.2），校准值存 <code>session_context_state.calibration</code>；</li>
-      <li>触发用 calibrated；事件同时记录 estimate / calibrated / observed；</li>
-      <li>校准值有上下界 [0.3, 4.0] 与 EWMA，防单次脏数据；</li>
-      <li>换模型/部署时重置 calibration（tokenizer 不同）。</li>
+      <li>anchored：<code>observed_prev + estimate(增量)</code>，只估新增部分；</li>
+      <li>标量 ratio 仅兜底（无 observed/刚压缩/换模型），EWMA α=0.5，clamp [0.3, 4.0]；</li>
+      <li>触发用 anchored；选区预算仍用估算单位；事件同时记录 estimate / calibrated / observed / delta；</li>
+      <li>换模型/部署重置锚点。</li>
     </ul>
 
     <h3>Q6. 退化（复读/动作复读）与上下文管理的联动</h3>
     <ul>
-      <li><b>判据正则化（防变体）</b>：<code>filler_loop</code> 与 <code>_is_filler_collapsed_item</code> 从精确匹配改成「括号内含 复述动作/故折叠 的变体」+ 行重复度统计（n-gram 重复率 / 行频次 / 压缩比）；见 §10 参数。</li>
-      <li><b>占位不回灌</b>（0.1.156 已有）：折叠占位条目打 <code>vendor.portico.kind=filler_collapsed</code>，同 turn <code>_for_model()</code> 剔除、历史回放 <code>_is_filler_collapsed_item</code> 跳过；后续将把占位文案移到前端渲染，历史里不再出现这句中文（根治「被抄」）。</li>
-      <li><b>升级路径</b>：本 turn filler ≥2 次 → T4 强制压到低水位；再出现 → 标 <code>poisoned</code>，turn 结束写 reset-checkpoint（语义同 <code>/reset</code>，标注「检测到重复退化，上下文已重置」），并给用户提示可换模型。</li>
+      <li><b>判据正则化（防变体）</b>：<code>filler_loop</code> 与 <code>_is_filler_collapsed_item</code>
+        从精确匹配改成「括号内含 复述动作/故折叠 的变体」+ 行重复度统计（n-gram 重复率 / 行频次 / 压缩比）。</li>
+      <li><b>占位不回灌</b>（0.1.156 已有）：折叠占位条目打 <code>vendor.portico.kind=filler_collapsed</code>，
+        同 turn <code>_for_model()</code> 剔除、历史回放跳过；后续把占位文案移到前端渲染，
+        历史里不再出现这句中文。</li>
+      <li><b>升级路径（不 reset）</b>：本 turn filler ≥2 次 → T4 压到 <code>degrade</code>；压后 10 轮内或
+        连续 2 轮再命中 → 标 <code>poisoned</code>，暂停 goal 自动续行，发
+        <code>context.degraded</code> 事件 + 横幅建议「手动重置 / 换模型」；<b>不清上下文</b>。</li>
+      <li><b>reset 只能由人触发</b>：不注册为 agent 工具、不在 <code>tools.allow</code>；
+        模型输出、工具调用、goal 自动续行都不能调用；工作令牌不授予 reset；
+        UI / 命令 / 用户会话 HTTP 端点是唯一入口，执行前二次确认。
+        <code>poisoned</code> 只是诊断标记，不触发任何自动清空。</li>
     </ul>
 
     <h3>Q7. 工具调用参数 / 结果膨胀（90% 上下文）</h3>
     <ul>
-      <li>每轮 step 后或压缩前体检：单条 <code>function_call</code> 参数 / <code>function_call_output</code> 超过阈值 → 触发便宜清理（§6.3）。</li>
-      <li><code>write</code> 类大参数在模型历史改存 <code>path + 前 2k + 句柄</code>；<code>bash</code> 的 heredoc 同理；原文在 log 可查。</li>
-      <li>可重跑的工具结果（read/glob/grep/web_*）在冷区换句柄；<code>recall</code> 可取回。</li>
-      <li>长期：把「工具结果/调用参数」的配额做成每 turn 预算（如 ≤ 40% 上下文），超出就触发清理/压缩。</li>
+      <li>每轮 step 后或压缩前体检：单条 <code>function_call</code> 参数 / <code>function_call_output</code>
+        超过阈值 → 触发便宜清理（§6.3）。</li>
+      <li><code>write</code> 类大参数在模型历史改存 <code>path + 前 2k + 句柄</code>；<code>bash</code>
+        的 heredoc 同理；原文在 log 可查。</li>
+      <li>可重取的工具结果（read/glob/grep）在冷区换句柄；<code>web_*</code> 只标「可重取」，
+        不保证重取结果一致；<code>recall(call_id)</code> 可取回当次原文，长期扩成 <code>recall(seq_range)</code>。</li>
+      <li>长期：把「工具结果/调用参数」做成每 turn 预算（如 ≤40% 上下文），超出触发清理/压缩。</li>
     </ul>
 
     <h3>Q8. 与 /reset、手动 /compact、goal round、auto_resume 的关系</h3>
     <ul>
-      <li><code>/compact</code>：立即生成 checkpoint 并推进 surface（<code>trigger=manual</code>）——复用本方案的写入协议。</li>
-      <li><code>/reset</code>：through_seq = 最新一条消息，checkpoint=一句说明（<code>trigger=reset</code>），消息/日志/工作区不动。</li>
+      <li><code>/compact</code>：立即生成 checkpoint 并推进 surface（<code>trigger=manual</code>）——复用写入协议。</li>
+      <li><code>/reset</code>（仅人工，工作令牌不授予）：through_seq = 最新一条消息，checkpoint = 一句说明（<code>trigger=reset</code>），
+        <b>facts / anchors / pins 全部清空</b>；消息/日志/工作区不动；旧字段双写。
+        不留下 anchors，否则重置后模型仍能看到重置前的 objective。reset 后的 facts 播种只看
+        reset 之后的消息，不读旧 goal；同时 <code>goal.pause</code>，否则 goal round 会把旧任务拉回来。
+        输入框里的 <code>/reset</code> 由用户发起；模型输出里的同一串文本只是文本，不执行。</li>
+      <li><b>goal 变更</b>：<code>create/edit</code> 不即时重写 active checkpoint（会破缓存）；
+        新 goal 由 goal round 的 objective 注入，下一次压缩再把 <code>facts.goal</code> 更新为当前 goal、
+        旧 goal 标 <code>expired</code>。不要把「当前 goal」和「最初 objective」混成一条。</li>
       <li>goal round：是新 turn，走 <code>_prepare_turn</code> → 用 surface；不会触发 per-turn 重压。</li>
       <li>auto_resume：恢复的 turn 同样从 surface 装配。</li>
     </ul>
@@ -582,16 +980,24 @@ calibrated = int(estimate * state.calibration)
     <h3>Q9. 崩溃恢复、多端与一致性</h3>
     <ul>
       <li>surface 更新走 CAS（revision）且在 <code>session_writers</code> 租约内；写失败保持旧 surface。</li>
-      <li>写入顺序：先 insert checkpoint 行（状态=staged）→ 更新 state（CAS）→ 标记 active；崩溃在中间时启动对账按 revision 修复（丢弃 staged 或回退）。</li>
-      <li><code>session_events</code> 里 <code>context.compacted</code> 仍是留痕与回放依据；同步流不需要发 checkpoint 内容（只发事件）。</li>
+      <li>写入顺序：单事务 insert active + CAS state + 旧 active 改 superseded + 双写旧字段；
+        崩溃由 SQLite 回滚，没有「state 已切、checkpoint 未 active」的中间态（§6.7）。
+        anchors/pins 与 checkpoint 在同一事务更新，不能只换摘要不换钉住集。</li>
+      <li><code>session_events</code> 里 <code>context.compacted</code> 仍是留痕与回放依据；
+        同步流只发事件，不发 checkpoint 正文。</li>
+      <li>过渡期双写旧字段；回滚到旧代码后 /reset 的 cutoff 不丢。</li>
     </ul>
 
     <h3>Q10. 怎么证明改对了（判别力）</h3>
     <ul>
-      <li>单测：checkpoint 结构校验、facts 证据校验、CAS 冲突、降级不推进、<code>history_items</code> 用新 through_seq 截断、<code>summary-of-summary</code> 不出现（原料断言）。</li>
-      <li>契约测试：用户发消息 → 触发压缩 → 落 checkpoint → 下一轮请求里出现 checkpoint 且旧原文不在；再触发一次只压增量；<code>/reset</code> 写 reset checkpoint。</li>
-      <li><code>compaction-eval --strict</code> 门禁（新指标见 §9）。</li>
-      <li>回放线上真实语料（sess_af504f650fd04a21 的 turn）：改后 input tokens 从 49.5 万降到 &lt;15 万；连续 40 轮不再触发 FILLER；压缩次数 ≤ 2。</li>
+      <li>单测：checkpoint 结构校验、facts 证据/引文校验、CAS 冲突、降级不推进、
+        <code>history_items</code> 用新 through_seq 截断、有界滚动只允许一份上一版摘要、
+        超预算走全量重摘。</li>
+      <li>契约测试：用户发消息 → 触发压缩 → 落 checkpoint → 下一轮请求里出现 checkpoint 且旧原文不在；
+        再触发只压增量；<code>/reset</code> 写 reset checkpoint 且 facts 为空。</li>
+      <li><code>compaction-eval --strict</code> 门禁（新增 session 级 replay 与 §9.2 指标）。</li>
+      <li>回放线上真实语料（sess_af504f650fd04a21 的 turn）：改后 input tokens 从 49.5 万降到
+        &lt; D+一轮增长（≤102k）；连续 40 轮不再触发 FILLER；压缩间隔 ≥22 轮。</li>
     </ul>
   </section>
 
@@ -605,32 +1011,36 @@ calibrated = int(estimate * state.calibration)
       <tbody>
         <tr>
           <td><span class="pill p0">P0</span>止血（配置，无代码）</td>
-          <td>线上 <code>models.yaml</code> 的 flash <code>compaction_window</code> 回 <code>131072</code>（或按实测 96k–110k）；仓库 <code>deploy/models.yaml</code> 同步；<code>POST /api/v1/models/reload</code>；当前污染会话 <code>/reset</code>。</td>
-          <td class="mono">config/models.yaml · deploy/models.yaml</td>
-          <td>health 版本不变；下一轮 input &lt; 10 万；可随时把值改回。</td>
+          <td>删掉线上 <code>/opt/zportico/config/models.yaml</code> 的 flash <code>compaction_window: 786432</code>
+            覆盖（或改成 <code>131072</code>）；仓库 <code>deploy/models.yaml</code> 本来没有
+            <code>model_caps</code> 段，如需版本化再补；<code>POST /api/v1/models/reload</code>；
+            当前污染会话 <code>/reset</code>。</td>
+          <td class="mono">线上 config/models.yaml ·（可选）deploy/models.yaml</td>
+          <td>health 版本不变；下一轮 input &lt; 85k；可随时把值改回。</td>
         </tr>
         <tr>
           <td><span class="pill p1">P1</span>持久 surface MVP</td>
-          <td>新表 + 迁移 + <code>history_items</code> 读新 through_seq；<code>compact()</code> 产出 checkpoint 并落库（先只支持 pressure 触发）；<code>_prepare_turn</code> 用新 surface；turn 内 <code>previous</code> 保留；校验器基本版；发 <code>context.compacted</code> 带 range。</td>
+          <td>新表 + 迁移 + 单事务双写；<code>history_items</code> 读 <code>material_through_seq</code>；
+            anchors/pins 重注入；<code>new_cutoff</code> 落在配对边界；
+            <code>compact()</code> 产出 checkpoint 并落库（先只 pressure）；<code>_prepare_turn</code> 用新 surface；
+            校验器基本版；facts 以 shadow 模式生成（不参与请求）；发 <code>context.compacted</code> 带两组 range。</td>
           <td class="mono">migrations/*.sql · portico_api_v1_store.py · context_compaction · pipeline.py · api_v1</td>
-          <td>契约测试通过；线上灰度 1 会话观察 1 天；出问题删新表/切回旧读法即可回滚（旧字段仍在）。</td>
+          <td>契约测试通过；灰度 1 会话观察 1 天；出问题保留旧字段/旧读法即可回滚（新表不删）。</td>
         </tr>
         <tr>
-          <td><span class="pill p2">P2</span>阈值与估算校准</td>
-          <td>加 <code>degradation_token</code> 到 model_caps（flash 98,304）；双向校准落 <code>session_context_state.calibration</code>；<code>target_ratio</code> 默认改 0.25 + 绝对上限 150k（可配置）；压后目标与触发线分离。</td>
-          <td class="mono">model_caps.py · compaction.py · context_compaction · config</td>
-          <td><code>compaction-eval</code> 指标对比 A/B（旧参数 vs 新）；严格门禁。</td>
-        </tr>
-        <tr>
-          <td><span class="pill p2">P2</span>便宜清理层</td>
-          <td>触发压缩时先 prune（已有）→ 句柄化可重跑结果 → 大参数改写 → 再重估；补 <code>handle</code> 的 <code>recall</code> 引用格式；每 step 的单项超限体检。</td>
-          <td class="mono">text_quality/compaction · pipeline · tool_result_pruner</td>
-          <td>「工具结果/参数」占比下降 ≥30%；无 edit 失败；模型重读不上升。</td>
+          <td><span class="pill p2">P2</span>阈值、校准、清理与 facts 转正</td>
+          <td>D=85k + <code>target=clamp(0.3D, fixed+8k, 0.5D)</code> + 同 turn 重压=trigger；anchored 校准；每步体检触发压缩；
+            edit-dense 在 target 内切分；facts 从 shadow 转正、渲染 facts 块；删除 ledger（先一版并跑对比）；
+            facts 预算 48/6,000。</td>
+          <td class="mono">model_caps.py · compaction.py · context_compaction · config · heat.py（ledger 删除）</td>
+          <td><code>compaction-eval</code> A/B（旧参数 vs 新）；严格门禁；ledger 删除前 shadow 差异可解释。</td>
         </tr>
         <tr>
           <td><span class="pill p3">P3</span>退化联动 + 变体正则 + 占位前端化</td>
-          <td>filler ≥2 次 → T4 强制压；<code>poisoned</code> → reset checkpoint；判据加变体正则与重复度统计；占位文案移到前端（历史里不再写中文占位，只写 vendor kind）。</td>
-          <td class="mono">pipeline.py · text_quality.py · api_v1_store · web 展示</td>
+          <td>filler ≥2 → T4；<code>poisoned</code> → 暂停 goal + 横幅建议「手动 reset / 换模型」+ 重置按钮，
+            <b>不自动 reset</b>；
+            判据加变体正则与重复度统计；占位文案移到前端（历史里只写 vendor kind）。</td>
+          <td class="mono">pipeline.py · text_quality.py · api_v1（reset 鉴权） · api_v1_store · web 展示</td>
           <td>回放 12-30 / 12-31 语料：复读不再发生/不复现占位变体；<code>turn.filler</code> 计数下降。</td>
         </tr>
       </tbody>
@@ -647,14 +1057,30 @@ calibrated = int(estimate * state.calibration)
     <table>
       <thead><tr><th>类别</th><th>用例（至少）</th><th>判据</th></tr></thead>
       <tbody>
-        <tr><td>存储</td><td>建表/回填/迁移幂等；<code>history_items</code> 用新 through_seq 截断；老数据无新表时回退旧字段</td><td>行数/边界 seq 正确</td></tr>
-        <tr><td>契约</td><td>一轮触发压缩 → 落 checkpoint → 下一轮请求只含 checkpoint + 新原文；再触发只压增量（原料断言：不含旧摘要正文）</td><td>请求 items 结构与 range 一致</td></tr>
-        <tr><td>降级</td><td>摘要失败 → 不推进 through_seq、不落 checkpoint，请求照常（同 turn 临时裁剪）</td><td>state.revision 不变</td></tr>
-        <tr><td>校验器</td><td>缺段/空主目标/截断标记/证据越界/旧 goal 被丢 → 拒收</td><td>均拒绝</td></tr>
-        <tr><td>校准</td><td>估高与估低两个方向都校准；EWMA；换模型重置</td><td>calibrated 误差 &lt; 20%</td></tr>
-        <tr><td>并发</td><td>CAS 冲突重试；崩溃在 staged 后对账；租约冲突</td><td>最终 state 一致</td></tr>
-        <tr><td>退化</td><td>filler ≥2 → 强制压；占位变体正则命中；占位不进入请求历史</td><td>不重复触发、不传染</td></tr>
-        <tr><td>缓存</td><td>同一 revision 内 checkpoint 文本逐字节稳定</td><td>两次请求前缀一致</td></tr>
+        <tr><td>存储/迁移</td><td>建表/回填/迁移幂等；<code>UNIQUE(session_id, generation)</code>；
+          老数据无新表时回退旧字段；双写一致</td><td>行数/边界 seq/旧字段都正确</td></tr>
+        <tr><td>契约</td><td>一轮触发压缩 → 落 checkpoint → 下一轮请求只含 checkpoint + 新原文；
+          再触发只压增量；<code>/reset</code> 写 reset 且 facts/anchors/pins 为空</td>
+          <td>请求 items 结构与两组 range 一致</td></tr>
+        <tr><td>锚点/钉住集</td><td>首条用户消息、最近用户指令、钉住文件在 cutoff 之前时，下一轮仍逐字出现；
+          与 history 重叠时只出现一次；pin 的 call/result 成对；reset 后 anchors 为空</td>
+          <td>逐字比对 + 无重复 + 无孤立 tool result</td></tr>
+        <tr><td>有界滚动</td><td>正常一代输入只含一份上一版摘要；输入超预算 → 走全量原文分块；
+          同一 material range 重摘 &gt;1 被拒</td><td>原料断言 + generation 递增</td></tr>
+        <tr><td>降级</td><td>摘要失败 → 不推进 through_seq、不落 checkpoint，请求照常</td>
+          <td>state.revision 不变</td></tr>
+        <tr><td>校验器</td><td>缺段/空主目标/截断标记/证据越界/引文不匹配/旧 goal 被丢 → 拒收</td>
+          <td>均拒绝；legacy 行跳过</td></tr>
+        <tr><td>校准</td><td>anchored：observed + delta；估高与估低两个方向；
+          换模型重置；无 observed 走估算×1.1</td><td>calibrated 误差 &lt;20%</td></tr>
+        <tr><td>并发</td><td>CAS 冲突回滚重试；事务中途崩溃回滚；租约冲突</td><td>最终 state 一致</td></tr>
+        <tr><td>退化</td><td>filler ≥2 → 强制压；poisoned 只标记、不 reset；模型/工具/goal 调用 reset 被拒；
+          工作令牌调用 reset 返回 403；
+          人工 reset 后 goal 为 paused</td><td>无自动 reset、无自动清空</td></tr>
+        <tr><td>缓存</td><td>同一 revision 内 facts 块 + 8 段 + anchors/pins 逐字节稳定；step 之间不改前缀</td>
+          <td>两次请求前缀一致</td></tr>
+        <tr><td>ledger 删除</td><td>facts 覆盖原 ledger 的任务/计划/已改文件/下一步；shadow 对比无信息丢失</td>
+          <td>删除后请求仍含等价信息</td></tr>
       </tbody>
     </table>
     </div>
@@ -664,22 +1090,28 @@ calibrated = int(estimate * state.calibration)
     <table>
       <thead><tr><th>指标</th><th>门槛</th><th>说明</th></tr></thead>
       <tbody>
-        <tr><td>压缩次数</td><td>≤ 8 / 长 turn（新增 &lt; 3 / 40 回合）</td><td>抖动检测</td></tr>
-        <tr><td>每 N 轮（每多少次工具步压一次）</td><td>不得 &lt; 10 轮一次</td><td>现有经验线</td></tr>
-        <tr><td>压后 token / target</td><td>接近 target（≤ 1.1×）</td><td>压到位</td></tr>
-        <tr><td>目标锚点存活</td><td>100%</td><td>首条用户消息/objective 逐字</td></tr>
+        <tr><td>压缩间隔</td><td>≥ 22 轮（≈4.5/100 回合，fixed 22k、p50 2.5k/轮）</td>
+          <td>新增；p50 更低时按 55k/p50 收紧；旧「≤8 次/长 turn」保留为诊断</td></tr>
+        <tr><td>压后 token / target</td><td>≤ 1.1×</td><td>压到位</td></tr>
+        <tr><td>目标锚点存活</td><td>100%</td><td>锚点原文完整；facts.goal 与锚点语义一致（长目标允许短陈述 + evidence）</td></tr>
         <tr><td>热存活 / 编辑原文</td><td>≥ 90%</td><td>现有</td></tr>
         <tr><td>近 60 步存活</td><td>≥ 80%</td><td>现有</td></tr>
         <tr><td>重读 / 原文缺失致 edit 失败</td><td>≤ 5 / = 0</td><td>现有</td></tr>
-        <tr><td>facts 证据可追溯率</td><td>100%</td><td>新增：每条 fact 的 evidence_seqs 在 log 存在且在 range</td></tr>
-        <tr><td>摘要 generations</td><td>同 range 重摘 ≤ 1</td><td>新增</td></tr>
+        <tr><td>facts 证据可核对率</td><td>100%</td><td>新增：seq 存在 + 在 evidence range + quote/support 校验</td></tr>
+        <tr><td>goal/constraint 跨代保留</td><td>100%</td><td>新增</td></tr>
+        <tr><td>material range 正确性</td><td>100%</td><td>新增：每代 material_from = prev.through</td></tr>
+        <tr><td>全量重摘次数</td><td>同 range ≤1</td><td>新增</td></tr>
+        <tr><td>压缩耗时 p50 / p95</td><td>正常一代 ≤10s；全量重摘 ≤60s</td><td>新增</td></tr>
       </tbody>
     </table>
     </div>
+    <div class="note"><b>session 级 replay</b>：现有 <code>evaluate()</code> 以单个 turn 为单位、从空上下文开始，
+      测不到跨 turn 的 surface。P1 需要新增「按会话顺序喂 turn、维护模拟 surface」的模式，否则
+      「持久化/增量 range/facts 跨代」没有门禁。</div>
 
     <h3>9.3 线上验收（灰度后 24h）</h3>
     <ul>
-      <li>单轮 input tokens 峰值 &lt; 20 万（flash），压缩次数/小时 下降 ≥50%。</li>
+      <li>单轮 input tokens 峰值 &lt; 1.2×D（flash ≈102k）；稳态 ≤D；压缩次数/小时 下降 ≥50%。</li>
       <li><code>turn.filler</code> 事件 = 0（或比基线下降 ≥90%）；无占位/变体消息再进入模型输入。</li>
       <li><code>edit</code> 因「目标文件原文已被压走」失败 = 0；会话完成率不降。</li>
     </ul>
@@ -692,23 +1124,54 @@ calibrated = int(estimate * state.calibration)
     <table>
       <thead><tr><th>参数</th><th>现值</th><th>提案</th><th>说明</th></tr></thead>
       <tbody>
-        <tr><td class="mono">model_caps.flash.compaction_window</td><td>786,432（线上覆盖）</td><td><b>131,072</b>（或 96k–110k 实测标定）</td><td>P0 立刻改；仓库 deploy/models.yaml 同步</td></tr>
-        <tr><td class="mono">model_caps.caps.degradation_token</td><td>无</td><td><b>98,304</b>（flash 起始值，可标定）</td><td>触发 T1 的绝对阈值（与窗口解耦）</td></tr>
-        <tr><td class="mono">context_compaction.target_ratio</td><td>0.6</td><td><b>0.25</b>（窗口 131,072 时≈32,768；配绝对上限 150k 取小）</td><td>压后离触发线远</td></tr>
-        <tr><td class="mono">context_compaction.degrade_target_ratio</td><td>无</td><td><b>0.25</b>（T4 退化升级时）</td><td>强制压低</td></tr>
-        <tr><td class="mono">context_compaction.recompact_ratio</td><td>0.85</td><td>0.85（保留）</td><td>turn 内复用阈值不变</td></tr>
-        <tr><td class="mono">context_compaction.persist_surface</td><td>无</td><td><b>true</b>（feature flag，灰度）</td><td>关闭回退旧行为（每 turn 重压）</td></tr>
-        <tr><td class="mono">context_compaction.facts_enabled</td><td>无</td><td><b>true</b></td><td>带 evidence 的 facts 清单</td></tr>
-        <tr><td class="mono">context_compaction.checkpoint_keep_versions</td><td>无</td><td><b>3</b></td><td>保留最近 N 版可回退</td></tr>
-        <tr><td class="mono">context_compaction.checkpoint_section_caps</td><td>无（只有总上限 6000）</td><td><b>900/400/1400/800/600/600/200/1200</b></td><td>8 段各自上限（合计 6000，见 §5.3.1）</td></tr>
-        <tr><td class="mono">context_compaction.facts_max_items / facts_max_chars</td><td>无</td><td><b>80 / 4,000</b></td><td>facts 总预算（见 §5.4.1）</td></tr>
-        <tr><td class="mono">context_compaction.fact_max_chars</td><td>无</td><td><b>200</b></td><td>单条 fact 上限</td></tr>
-        <tr><td class="mono">context_compaction.summary_chunk_tokens / summary_max_chunks</td><td>无</td><td><b>40,000 / 12</b></td><td>单次压缩原料上限（≈480k 原文 token，超出走 map-reduce/多次压缩）</td></tr>
-        <tr><td class="mono">context_compaction.facts_evict_ratio</td><td>无</td><td><b>0.2</b></td><td>单次淘汰比例超它 → 触发从原文全量重摘</td></tr>
-        <tr><td class="mono">context_compaction.calibration_clamp</td><td>无</td><td><b>[0.3, 4.0]</b></td><td>校准上下界</td></tr>
-        <tr><td class="mono">context_compaction.max_call_arg_chars</td><td>无</td><td><b>4,096</b></td><td>大参数改写阈值（超了改句柄）</td></tr>
-        <tr><td class="mono">tool_result_pruner.*</td><td>8192 / 4096 / 1024</td><td>不变</td><td>与 DSH 相同</td></tr>
-        <tr><td class="mono">agent.filler_* 升级</td><td>折叠 + 提醒 2 次</td><td>+ 命中 ≥2 → T4；poisoned → reset checkpoint</td><td>见 Q6</td></tr>
+        <tr><td class="mono">model_caps.flash.compaction_window</td><td>786,432（线上覆盖）</td>
+          <td><b>131,072</b>（或删掉覆盖用内置值）</td><td>P0 立刻改；窗口只做 overflow 兜底</td></tr>
+        <tr><td class="mono">model_caps.flash.degradation_token</td><td>无</td>
+          <td><b>85,000</b>（起始值，按部署标定）</td>
+          <td>触发 T1 的绝对阈值（与窗口解耦）；未标定型号回退 <code>min(0.6W, 120k)</code></td></tr>
+        <tr><td class="mono">context_compaction.target_of_d</td><td>无（旧 target_ratio 0.6）</td>
+          <td><b>0.30</b>（下界 25.5k）</td><td>实际 <code>clamp(0.3D, fixed+min_available, 0.5D)</code>
+          （fixed 22k 时 ≈30k）；绝对上限 150k 取小，且必须 &lt; trigger</td></tr>
+        <tr><td class="mono">context_compaction.degrade_of_d</td><td>无</td>
+          <td><b>0.20</b>（下界 17k）</td><td>实际 <code>clamp(0.2D, fixed+4k, target)</code>（≈26k）；
+          T4 退化升级</td></tr>
+        <tr><td class="mono">context_compaction.min_available_tokens</td><td>无</td>
+          <td><b>8,000</b></td><td><code>available = target − fixed</code> 的下限（pins + 近端窗口）</td></tr>
+        <tr><td class="mono">context_compaction.degrade_min_available_tokens</td><td>无</td>
+          <td><b>4,000</b></td><td>T4 压到 degrade 时至少保留的可用预算</td></tr>
+        <tr><td class="mono">context_compaction.recompact_ratio</td><td>0.85</td>
+          <td><b>移除</b>（同 turn 重压线 = trigger）</td><td>0.85W=111k 高于 D，会在退化区运行</td></tr>
+        <tr><td class="mono">context_compaction.persist_surface</td><td>无</td>
+          <td><b>true</b>（feature flag，灰度）</td><td>关闭回退旧行为（每 turn 重压）</td></tr>
+        <tr><td class="mono">context_compaction.facts_enabled</td><td>无</td>
+          <td><b>true</b>（P1 shadow，P2 转正）</td><td>facts + evidence</td></tr>
+        <tr><td class="mono">context_compaction.ledger_enabled</td><td>true</td>
+          <td><b>false</b>（P2 删除实现）</td><td>facts 取代 ledger</td></tr>
+        <tr><td class="mono">context_compaction.checkpoint_keep_versions</td><td>无</td>
+          <td><b>3</b></td><td>active + 3 superseded</td></tr>
+        <tr><td class="mono">context_compaction.checkpoint_section_caps</td><td>无（只有总上限 6000）</td>
+          <td><b>900 / 400 / 1200 / 800 / 600 / 600 / 200 / 1300</b></td>
+          <td>8 段上限，合计 6,000（见 §5.3.1）</td></tr>
+        <tr><td class="mono">context_compaction.facts_max_items / facts_max_chars</td><td>无</td>
+          <td><b>48 / 6,000</b></td><td>facts 总预算（见 §5.4.1）</td></tr>
+        <tr><td class="mono">context_compaction.fact_max_chars</td><td>无</td><td><b>200</b></td>
+          <td>单条 fact 上限</td></tr>
+        <tr><td class="mono">context_compaction.summary_input_budget_tokens</td><td>无</td>
+          <td><b>480,000</b></td><td>超过就回全量原文分块（P1 可先用 200k）</td></tr>
+        <tr><td class="mono">context_compaction.summary_chunk_tokens / summary_max_chunks</td><td>无</td>
+          <td><b>40,000 / 12</b></td><td>全量重摘的分块上限</td></tr>
+        <tr><td class="mono">context_compaction.reset_policy</td><td>无</td>
+          <td><b>manual_only</b>（不可由工具/模型改）</td>
+          <td>reset 只由人通过 UI / 命令 / HTTP 触发；不存在
+          <code>auto_reset_on_degradation</code> / 冷却 / 自动撤销</td></tr>
+        <tr><td class="mono">context_compaction.poisoned_after_rounds</td><td>无</td>
+          <td><b>10</b></td><td>T4 压后多少轮内再命中算 poisoned（只标记，不 reset）</td></tr>
+        <tr><td class="mono">context_compaction.calibration_clamp</td><td>无</td>
+          <td><b>[0.3, 4.0]</b></td><td>标量兜底上下界</td></tr>
+        <tr><td class="mono">context_compaction.max_call_arg_chars</td><td>无</td>
+          <td><b>4,096</b></td><td>大参数改写阈值</td></tr>
+        <tr><td class="mono">tool_result_pruner.*</td><td>8192 / 4096 / 1024</td>
+          <td>不变</td><td>与 DSH 相同</td></tr>
       </tbody>
     </table>
     </div>
@@ -718,13 +1181,27 @@ calibrated = int(estimate * state.calibration)
   <section class="band" id="s11">
     <div class="band-head"><span class="num">11</span><h2>风险与未决问题</h2></div>
     <ul>
-      <li><b>原文重摘的成本</b>：区间很大时要分块摘要（chunk 40k 左右），摘要调用次数/费用需在 <code>meter</code> 里单列并做预算（现有 <code>request_id:compaction</code> 记账保留）。</li>
-      <li><b>超长会话的信息取舍</b>：上下文超级多（百万 token 级）时，facts 预算装不下全部历史——方案只保证关键事实（goal/constraint）不丢 + 每条可回原文核对 + 其余降级索引/检索；不保证细节全量保留（见 §6.10）。</li>
-      <li><b>持久化后「看不到旧原文」的直觉风险</b>：模型只能看 checkpoint + 最近窗口（设计如此）；靠 facts/evidence/handles/recall 保可追溯，靠 eval 指标兜底。</li>
-      <li><b>校准数据不足</b>：首轮/换模型后无 observed，按 1.0 估算；给 10% 余量（阈值 ×1.1）避免误触发。</li>
-      <li><b>schema 演进</b>：新表是附加的，回滚到旧版代码只需不读新表；迁移脚本要幂等。</li>
-      <li><b>不解决</b>：模型服务端差异（火山 vs DeepSeek 官方）、模型本身的退化倾向——本方案只保证上下文不把模型逼进/留在退化区。</li>
-      <li><b>待验证</b>：<code>degradation_token=98,304</code> 是否对所有 flash 快照成立（目前只有 261017 的 5 个数据点：91k–100k / 287k / 466k）；上线后按部署再标定。</li>
+      <li><b>D 的证据只有 5 个点</b>（91k–100k / 287k / 466k）：初始 85k 是「最小样本再留余量」，
+        是否对所有 flash 快照成立未知；上线后按部署标定，并把标定值写进 <code>model_caps</code>。
+        未标定的型号回退 <code>min(0.6W, 120k)</code>，这只是兜底，不是「已验证」。</li>
+      <li><b>poisoned 只标记、不 reset</b>：无人处理时会话可能持续退化；暂停 goal 只是止血，
+        UI 的横幅和「手动重置」入口必须显眼，否则用户回来时只看到「会话在转但内容不对」。</li>
+      <li><b>全量重摘的成本</b>：区间大时要分块摘要（40k×12），摘要调用次数/费用需在 <code>meter</code>
+        里单列并做预算（现有 <code>request_id:compaction</code> 记账保留）；同 range ≤1 次。</li>
+      <li><b>facts 块的固定开销</b>：8 段 6k + facts 6k ≈4k token，占 30k target 的 ~13%；
+        若实际更高，需先降 facts 预算或抬 target，而不是压缩最近窗口。</li>
+      <li><b>anchors/pins 的固定开销</b>：重注入的 objective/last_user/钉住文件也占 target；
+        钉住文件多时会挤掉近端窗口。pins 超预算按热度丢，但 objective/last_user 必须留；
+        需要监控「anchor/pin token 占比」，超过 target 的 35% 要告警。</li>
+      <li><b>ledger 删除</b>：会改变现有 prompt 结构；P1 shadow、P2 删除，删除前必须有一版差异对比。</li>
+      <li><b>anchored 校准的假设</b>：默认「上一轮前缀不变、只多了 delta」；压缩刚发生或
+        tools/系统块变化时锚点失效，要回退到估算；<code>observed_at_seq &lt; material_through_seq</code>
+        是硬判据。</li>
+      <li><b>reset 人工且不可逆</b>：清空 facts/anchors/pins，跨 reset 不能回滚，也没有自动撤销；
+        执行前必须二次确认。代价是用户不在时不能自救——这是刻意的取舍：宁可停住等用户，
+        也不让模型/工具替用户清空上下文。</li>
+      <li><b>schema 演进与回滚</b>：新表是附加的；双写保证回旧代码不丢 cutoff；迁移脚本要幂等。</li>
+      <li><b>不解决</b>：模型服务端差异、模型本身的退化倾向——本方案只保证上下文不把模型逼进/留在退化区。</li>
     </ul>
   </section>
 
@@ -735,16 +1212,26 @@ calibrated = int(estimate * state.calibration)
     <table>
       <thead><tr><th>维度</th><th>DSH（dsh-compaction-basic 默认）</th><th>Portico 现状（0.1.156）</th><th>本方案</th></tr></thead>
       <tbody>
-        <tr><td>触发</td><td>min(W×0.8, W−O−65536)，1M/393k → 589,824；每条路由可覆盖</td><td>同公式换算后 786,432×0.75=589,824</td><td>保留公式，加 T1 <code>degradation_token</code>（flash 98,304）</td></tr>
-        <tr><td>压后保留</td><td><code>retainRatio 0.16</code>（≈167,772）+ 摘要 ≤8,192</td><td><code>target_ratio 0.6</code>（471,859 / 78,643）</td><td><code>target_ratio 0.25</code> + 绝对上限 150k</td></tr>
-        <tr><td>压缩持久性</td><td>Surface 持久替换（checkpoint 事件），后续从摘要+最近窗口继续</td><td>只在当次请求生效；每 turn 从全量 messages 重压</td><td><b>持久 surface</b>（新表 + CAS）+ 原文重摘</td></tr>
-        <tr><td>工具结果</td><td>压缩前先 pruner（8192→4k+1k），裁够就不调摘要</td><td>同阈值，只在压缩触发时跑；阈值太高长期没跑</td><td>同上 + 句柄化 + 大参数改写 + 每步体检</td></tr>
-        <tr><td>摘要原料</td><td>会话日志（原文）/ surface 快照（摘要 + 最近 16%）</td><td>当次请求的 items（可能含旧 checkpoint → 摘要的摘要）</td><td>原文区间 + 上一版 facts（带 evidence），不进旧摘要正文</td></tr>
-        <tr><td>结构</td><td>8 类检查点信息（DSH 未公开全部细节）</td><td>8 段 SUMMARY_INSTRUCTION + <code>_valid_summary</code></td><td>8 段 + facts(kind, evidence_seqs) + 校验器强化</td></tr>
+        <tr><td>触发</td><td>min(W×0.8, W−O−65536)，1M/393k → 589,824；每条路由可覆盖</td>
+          <td>同公式换算后 786,432×0.75=589,824</td><td>D 归一（flash 85k），窗口只做 overflow 兜底</td></tr>
+        <tr><td>压后保留</td><td><code>retainRatio 0.16</code>（≈167,772）+ 摘要 ≤8,192</td>
+          <td><code>target_ratio 0.6</code>；编辑密集实际 0.45W</td>
+          <td><code>clamp(0.3D, fixed+8k, 0.5D)</code>（≈30k），编辑密集在 target 内切分</td></tr>
+        <tr><td>压缩持久性</td><td>Surface 持久替换（checkpoint 事件），后续从摘要+最近窗口继续</td>
+          <td>只在当次请求生效；每 turn 从全量 messages 重压</td><td><b>持久 surface</b>（新表 + CAS + 双写）</td></tr>
+        <tr><td>工具结果</td><td>压缩前先 pruner（8192→4k+1k），裁够就不调摘要</td>
+          <td>同阈值，只在压缩触发时跑；阈值太高长期没跑</td><td>pruner 已有 + 句柄/大参数改写 + 每步体检只触发压缩</td></tr>
+        <tr><td>摘要原料</td><td>会话日志（原文）/ surface 快照（摘要 + 最近 16%）</td>
+          <td>当次请求的 items（含旧 checkpoint → 摘要的摘要）</td>
+          <td>增量原文 + <b>一份</b>上一版摘要 + facts；超预算回全量原文分块</td></tr>
+        <tr><td>结构</td><td>8 类检查点信息（DSH 未公开全部细节）</td>
+          <td>8 段 SUMMARY_INSTRUCTION + 严格 3 段校验</td><td>8 段 + facts(48/6k，带 evidence) + facts 块确定性渲染 + 校验器强化</td></tr>
       </tbody>
     </table>
     </div>
-    <p class="muted">DSH 侧信息来自公开文档/社区拆解（dshdocs.com、deepseekharnessplugins.com、dsh-compaction-tool-result-pruner README 等）；「触发点=589,824」与「retainRatio=0.16」「pruner 8192/4096/1024」为公开默认值。</p>
+    <p class="muted">DSH 侧信息来自公开文档/社区拆解（dshdocs.com、deepseekharnessplugins.com、
+      dsh-compaction-tool-result-pruner README 等）；「触发点=589,824」与「retainRatio=0.16」
+      「pruner 8192/4096/1024」为公开默认值。</p>
   </section>
 
   <!-- 附录 -->
@@ -754,12 +1241,16 @@ calibrated = int(estimate * state.calibration)
     <table>
       <thead><tr><th>事实</th><th>来源</th></tr></thead>
       <tbody>
-        <tr><td>自动压缩不落库、只在同 turn 复用 <code>previous</code></td><td class="mono">src/portico/kernel/pipeline.py:2012（_compact 调用）· :780（_compact）</td></tr>
+        <tr><td>自动压缩不落库、只在同 turn 复用 <code>previous</code></td><td class="mono">src/portico/kernel/pipeline.py:2034（_compact 调用）· :802（_compact）</td></tr>
         <tr><td>set_compaction 只在 /compact 与 /reset</td><td class="mono">plugins/api_v1/portico_api_v1.py:4634 · :4673</td></tr>
-        <tr><td>history_items 按 through_seq 截断</td><td class="mono">plugins/api_v1/portico_api_v1_store.py:1549</td></tr>
-        <tr><td>压缩插件参数（pressure/target/recompact/keep/heat/ledger/checkpoint_max_chars）</td><td class="mono">plugins/context_compaction/portico_context_compaction.py:113（Config）</td></tr>
+        <tr><td>history_items 按 through_seq 截断</td><td class="mono">plugins/api_v1/portico_api_v1_store.py:1569</td></tr>
+        <tr><td>压缩插件参数（pressure/target/recompact/keep/heat/ledger/checkpoint_max_chars）</td><td class="mono">plugins/context_compaction/portico_context_compaction.py:113（Config）· :123（target_ratio）· :141（recompact_ratio）</td></tr>
+        <tr><td>编辑密集分支实际按 <code>0.45W</code> 收口（58,982 = 0.45×131,072）</td><td class="mono">portico_context_compaction.py:611-632</td></tr>
+        <tr><td>同 turn 复用线 0.85W=111,411，高于 98,304</td><td class="mono">portico_context_compaction.py:563</td></tr>
         <tr><td>摘要模型 8 段指令与校验</td><td class="mono">portico_context_compaction.py:56（SUMMARY_INSTRUCTION）· :309（_valid_summary）</td></tr>
         <tr><td>估算常量（中文 0.6/字、图 1500）与校准分支</td><td class="mono">src/portico/kernel/compaction.py:109 · portico_context_compaction.py:528-531</td></tr>
+        <tr><td>句柄/recall 已存在（<code>build_handles</code>、<code>tools.recall</code>、<code>max_handles=40</code>）</td><td class="mono">src/portico/kernel/heat.py:39 · plugins/tools_recall/portico_tools_recall.py</td></tr>
+        <tr><td>compaction-eval 目前按 turn 重放（测不到跨 turn surface）</td><td class="mono">src/portico/kernel/compaction_eval.py:305（evaluate）· scripts/compaction-eval.py:162</td></tr>
         <tr><td>12-30 12 分钟 6 次压缩 / 每轮重压原因</td><td class="mono">docs/analysis-2026-12-30-feature-dev1-repeat-stops.md:14,79</td></tr>
         <tr><td>filler 判据与占位回灌的修复（0.1.156）</td><td class="mono">src/portico/kernel/text_quality.py · pipeline.py（_for_model）· store.py（_is_filler_collapsed_item）</td></tr>
         <tr><td>flash 内置窗口 131,072 与注释依据</td><td class="mono">src/portico/kernel/model_caps.py:121-124</td></tr>
@@ -773,7 +1264,14 @@ calibrated = int(estimate * state.calibration)
 
   <footer>
     本方案基于 2026-12-31 基线 0.1.156 的源码与线上数据整理；「现状」数字均为实测（step.end / context.compacted / messages / turn.context），
-    「方案」为设计提案，尚未实施。实施前需按 §8 分阶段评审与灰度。
+    「方案」为设计提案，尚未实施。2026-12-31 评审修订 v0.2：按 B1（checkpoint 语义/两组 range）、
+    B2（D 归一 + 编辑密集水位）、B3（D=85k）、B4（reset 仅人工）、B5（双写/回滚）修正。
+    v0.3 二次审查补：①anchors/pins 跨 turn 重注入；②cutoff 配对边界；③单事务写入（去掉 staged）；
+    ④range 一律左开右闭；⑤全量重摘分层 map-reduce + mini-narrative；⑥evidence quote/support 两种模式；
+    ⑦target/degrade 按 fixed/available 推导；⑧reset 硬边界、goal 变更。
+    v0.4 按用户决定：<b>reset 只保留人工入口</b>，删除自动 reset / 冷却 / 自动撤销；
+    <code>poisoned</code> 只标记、暂停 goal 并提示，绝不自动清空上下文。
+    实施前需按 §8 分阶段评审与灰度。
   </footer>
 </div>
 </body>
