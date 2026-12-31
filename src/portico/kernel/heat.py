@@ -57,8 +57,8 @@ class HeatConfig(BaseModel):
     #: 钉住集上限（占上下文窗口比例）。
     pin_budget_ratio: float = Field(default=DEFAULT_PIN_BUDGET_RATIO, gt=0, le=1)
     #: 编辑密集时把钉住预算提到这个比例：正在改的那几个文件整段留下，
-    #: 比「近端窗口宽一点」更值钱。近端预算会相应收窄，两者之和不超过
-    #: 压缩插件的 `recompact_ratio`（默认 0.85）。
+    #: 比「近端窗口宽一点」更值钱。P2 起钉住集从 target 的可用预算里切，
+    #: 近端预算相应收窄，两者之和不超过 target。
     edit_dense_pin_ratio: float = Field(default=0.40, gt=0, le=0.6)
     #: 判定编辑密集的门槛：本请求里出现多少条 edit/write 的结果。
     edit_dense_min_edits: int = Field(default=3, ge=1)

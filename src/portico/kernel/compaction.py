@@ -289,10 +289,10 @@ def select_keep_set(
     2. 钉住集**额外**占用 `pin_budget`（默认窗口的 25%），只补窗口外的条目；
     3. 两边都做工具配对扩展，最后返回并集与总 token 估算。
 
-    总量上界是 `budget + pin_budget`（默认 0.6 + 0.25 = 窗口的 85%），刚好等于
-    插件里 `recompact_ratio` 的默认值：压一次之后允许涨到 85% 再压，不会每轮
-    都改写前缀。若把钉住集从近端预算里扣，尾巴会被挤短，反而丢掉「刚读过
-    的那几段」——那是模型下一步最可能用的东西。
+    总量上界是 `budget + pin_budget`。P2 的调用方把两者之和约束在 target 的
+    可用预算内（`budget` = available − pin_budget），因此压完不会停在触发线
+    之上。若把钉住集从近端预算里扣，尾巴会被挤短，反而丢掉「刚读过的那几段」
+    ——那是模型下一步最可能用的东西。
     """
     pins = pins or set()
     costs = [estimate_item_tokens(item) for item in items]

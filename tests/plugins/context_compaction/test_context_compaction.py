@@ -784,8 +784,8 @@ async def test_observed_tokens_do_not_inflate_below_estimate(tmp_path):
         await harness.stop()
 
 
-async def test_recompact_ratio_allows_repack_before_cache_friendly_ceiling(tmp_path):
-    """同一轮里重压线是 0.85：过了就重压，没过就复用旧 checkpoint。"""
+async def test_same_turn_recompact_line_is_trigger(tmp_path):
+    """同一轮重压线就是 trigger（0.75W），不再有 0.85W 的滞后线。"""
     harness, compactor = await _boot(tmp_path)
     try:
         items = [_msg("user", "旧消息" * 5) for _ in range(24)]
@@ -794,10 +794,9 @@ async def test_recompact_ratio_allows_repack_before_cache_friendly_ceiling(tmp_p
         deployment = Deployment(
             provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
         )
-        # 已经在本轮压过一次：previous.compacted=True 让插件走「复用」分支。
         previous = CompactionResult(request=req, dropped=[{"action": "drop", "index": 0}])
 
-        # 900 ≥ 0.85×1000：重压。
+        # 900 ≥ 0.75×1000：重压。
         repacked = await compactor.compact(
             req,
             deployment=deployment,
@@ -807,13 +806,13 @@ async def test_recompact_ratio_allows_repack_before_cache_friendly_ceiling(tmp_p
         )
         assert repacked.compacted is True
 
-        # 800 < 0.85×1000：沿用旧 checkpoint，不再改写前缀。
+        # 700 < 0.75×1000：沿用旧 checkpoint，不再改写前缀。
         reused = await compactor.compact(
             req,
             deployment=deployment,
             trigger="pressure",
             previous=previous,
-            observed_tokens=800,
+            observed_tokens=700,
         )
         assert reused.compacted is False
         assert reused.request is req
@@ -983,33 +982,25 @@ async def test_pipeline_passes_through_when_no_compactor_installed(tmp_path):
 # ---------- 一个 turn 只压一次：复用 checkpoint 才能保住提示缓存 ----------
 
 
-async def test_previous_compaction_is_reused_until_window_is_tight(tmp_path):
-    """带 previous 时，只有逼近窗口才允许改写前缀。"""
+async def test_recompact_line_follows_trigger_and_ignores_previous(tmp_path):
+    """带 previous 也只看 trigger：到线就重压，低于线就复用。"""
     harness, compactor = await _boot(tmp_path, models=MODELS)
     try:
         deployment = Deployment(
             provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
         )
-        # 50 × 25 token = 1250：超过 75% 压力线，第一次真的裁
         heavy = make_request(items=[_msg("user", "a" * 100) for _ in range(50)], model="small")
         first = await compactor.compact(heavy, deployment=deployment, trigger="pressure")
         assert first.compacted
 
-        # 800 token（0.8×窗口）：没有 previous 时会裁；带 previous 且没到 85% 就复用 checkpoint
         reuse = make_request(items=[_msg("user", "a" * 100) for _ in range(32)], model="small")
         alone = await compactor.compact(reuse, deployment=deployment, trigger="pressure")
         assert alone.compacted
+        # 估算 800 > 750：即使带 previous 也重压（0.85W 的滞后线已删除）。
         second = await compactor.compact(
             reuse, deployment=deployment, trigger="pressure", previous=first
         )
-        assert not second.compacted
-
-        # 900 token（0.9×窗口）：超过 85%，允许再压一次
-        tight = make_request(items=[_msg("user", "a" * 100) for _ in range(36)], model="small")
-        third = await compactor.compact(
-            tight, deployment=deployment, trigger="pressure", previous=first
-        )
-        assert third.compacted
+        assert second.compacted
 
         # 上游已经报装不下时不要犹豫：溢出触发不看 previous
         fourth = await compactor.compact(
@@ -1020,21 +1011,19 @@ async def test_previous_compaction_is_reused_until_window_is_tight(tmp_path):
         await harness.stop()
 
 
-async def test_recompact_ratio_is_configurable(tmp_path):
-    """recompact_ratio 调低后，第二次就会被允许重压（不想留太大余量时）。"""
-    harness, compactor = await _boot(tmp_path, models=MODELS, recompact_ratio=0.5)
+async def test_pressure_ratio_moves_the_trigger_line(tmp_path):
+    """小窗口回退时 trigger 仍由 pressure_ratio 决定。"""
+    harness, compactor = await _boot(
+        tmp_path, models=MODELS, pressure_ratio=0.7, target_ratio=0.5
+    )
     try:
         deployment = Deployment(
             provider="fake", model="fake-small", caps=ModelCaps(context_window=1000)
         )
-        heavy = make_request(items=[_msg("user", "a" * 100) for _ in range(50)], model="small")
-        first = await compactor.compact(heavy, deployment=deployment, trigger="pressure")
-        assert first.compacted
+        # 约 720 token：低于默认 750，高于 0.7×1000。
         reuse = make_request(items=[_msg("user", "a" * 100) for _ in range(36)], model="small")
-        second = await compactor.compact(
-            reuse, deployment=deployment, trigger="pressure", previous=first
-        )
-        assert second.compacted
+        result = await compactor.compact(reuse, deployment=deployment, trigger="pressure")
+        assert result.compacted
     finally:
         await harness.stop()
 
@@ -1201,8 +1190,8 @@ async def test_repeated_read_folds_to_reference(tmp_path):
         await harness.stop()
 
 
-async def test_checkpoint_carries_ledger_and_handles(tmp_path):
-    """压缩产出的 checkpoint 里要有决策账本与冷素材句柄（I1/I3）。"""
+async def test_checkpoint_carries_facts_and_handles(tmp_path):
+    """P2 起 checkpoint 里是 facts 块 + 冷素材句柄，不再有 decision-ledger。"""
     harness, compactor = await _boot(tmp_path)
     try:
         harness.fake_llm.complete_text = VALID_SUMMARY
@@ -1225,11 +1214,9 @@ async def test_checkpoint_carries_ledger_and_handles(tmp_path):
         assert result.compacted
         assert result.layers.get("handles", 0) >= 1, "冷素材应当留下句柄"
         checkpoint = result.request.items[0].text()
-        assert "<decision-ledger>" in checkpoint
-        assert "## 任务" in checkpoint
+        assert "<facts>" in checkpoint and "goal:" in checkpoint
+        assert "<decision-ledger>" not in checkpoint
         assert "已淘汰的素材" in checkpoint
-        # 账本只有一条（I1），不会随压缩次数增加
-        assert sum("<decision-ledger>" in item.text() for item in result.request.items) == 1
     finally:
         await harness.stop()
 
@@ -1509,10 +1496,10 @@ async def test_summary_with_truncated_primary_request_is_rejected(tmp_path):
 
 async def test_overlong_summary_is_clipped_at_section_boundary(tmp_path):
     """超长摘要按章节边界截断，Primary Request 必须完整保留。"""
-    harness, compactor = await _boot(tmp_path, checkpoint_max_chars=600)
+    harness, compactor = await _boot(tmp_path, checkpoint_max_chars=2000)
     try:
-        harness.fake_llm.complete_text = (
-            VALID_SUMMARY + "\n## Critical Context\n" + "细节" * 2000
+        harness.fake_llm.complete_text = VALID_SUMMARY.replace(
+            "- 用户要求先算准再扩展。", "- 用户要求先算准再扩展。" + "细节" * 2000
         )
         items = [_msg("user", "原始任务：实现分档价")] + [
             _msg("assistant", "中间输出" * 80) for _ in range(20)
@@ -1525,8 +1512,10 @@ async def test_overlong_summary_is_clipped_at_section_boundary(tmp_path):
         assert result.summary_text
         assert "## Primary Request and Intent" in result.summary_text
         assert "实现分档价" in result.summary_text
-        assert "其余章节因摘要长度上限被省略" in result.summary_text
-        assert len(result.summary_text) <= 700
+        assert len(result.summary_text) <= 2000
+        # 分段预算先裁 Critical Context（1,300 字），而不是整段丢掉靠后章节。
+        critical = result.summary_text.split("## Critical Context", 1)[1]
+        assert len(critical.strip()) <= 1300
     finally:
         await harness.stop()
 
@@ -1569,8 +1558,8 @@ class _LedgerState:
         return [type("D", (), {"content": c})() for c in self.decisions]
 
 
-async def test_checkpoint_ledger_reads_durable_state(tmp_path):
-    """账本从持久状态折叠：items 里没有 todo_write，也要有任务/计划/决策。"""
+async def test_facts_read_durable_state(tmp_path):
+    """facts 从持久状态播种：items 里没有 todo_write，也要有目标/决策/下一步。"""
     harness, compactor = await _boot(tmp_path)
     try:
         harness.fake_llm.complete_text = VALID_SUMMARY
@@ -1593,9 +1582,10 @@ async def test_checkpoint_ledger_reads_durable_state(tmp_path):
         )
         result = await compactor.compact(req, deployment=deployment, trigger="pressure")
         checkpoint = result.request.items[0].text()
-        assert "把 P2 的价目表分档做完" in checkpoint, "任务应当来自 goal objective"
-        assert "## 已定决策" in checkpoint and "tiers 按 input 长度选档" in checkpoint
-        assert "加 tiers 选档" in checkpoint, "计划应当来自持久 todo"
+        assert "<facts>" in checkpoint
+        assert "goal: 把 P2 的价目表分档做完" in checkpoint
+        assert "decision: tiers 按 input 长度选档，不用 min_input" in checkpoint
+        assert "next_step: 加 tiers 选档" in checkpoint
     finally:
         await harness.stop()
 
@@ -1626,7 +1616,7 @@ async def test_edit_dense_turn_raises_pin_budget(tmp_path):
         result = await compactor.compact(req, deployment=deployment, trigger="pressure")
         assert result.layers.get("edit_dense") is True
         assert result.layers.get("pin_ratio") == 0.40
-        assert result.layers.get("budget_ratio") <= 0.45
+        assert result.layers.get("target_tokens") <= int(1000 * 0.45)
     finally:
         await harness.stop()
 

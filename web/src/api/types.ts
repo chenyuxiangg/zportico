@@ -868,6 +868,8 @@ export interface CatalogModel {
   context_window: number | null
   /** 压缩压力窗口：真实窗口很大时的保守压缩阈值；null = 跟 context_window 一致。 */
   compaction_window?: number | null
+  /** 退化点 D：实测开始退化的输入 token；null = 未标定。 */
+  degradation_token?: number | null
   max_output_tokens: number | null
   capabilities: string[]
   /** 思考强度档位（低→高）；空 = 该型号不支持档位。 */

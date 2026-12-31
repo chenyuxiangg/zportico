@@ -659,6 +659,7 @@ class SettingsWriter:
                 caps[name] = {
                     "context_window": parsed.context_window,
                     "compaction_window": parsed.compaction_window,
+                    "degradation_token": parsed.degradation_token,
                     "max_output_tokens": parsed.max_output_tokens,
                     "reasoning_efforts": list(parsed.reasoning_efforts),
                     "default_reasoning_effort": parsed.default_reasoning_effort,

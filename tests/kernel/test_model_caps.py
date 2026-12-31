@@ -48,6 +48,24 @@ def test_lookup_strips_snapshot_suffix() -> None:
     assert cap.reasoning_efforts == ("low", "high", "max")
 
 
+def test_degradation_token_can_be_overridden_per_model() -> None:
+    cap = parse_override(
+        "fake/flash",
+        {"compaction_window": 131_072, "degradation_token": 70_000},
+    )
+    assert cap.degradation_token == 70_000
+    merged = merge_capabilities(cap, lookup_capability("fake", "flash"))
+    assert merged.degradation_token == 70_000
+
+
+def test_degradation_token_must_not_exceed_compaction_window() -> None:
+    with pytest.raises(ValueError, match="degradation_token"):
+        parse_override(
+            "fake/flash",
+            {"compaction_window": 131_072, "degradation_token": 200_000},
+        )
+
+
 def test_flash_models_use_a_conservative_compaction_window() -> None:
     """flash 类长窗口模型：真实窗口 1M，压缩按 128K 算。"""
     for provider, model in (
@@ -61,6 +79,7 @@ def test_flash_models_use_a_conservative_compaction_window() -> None:
         assert cap is not None, model
         assert cap.context_window is not None and cap.context_window > 131_072, model
         assert cap.compaction_window == 131_072, model
+        assert cap.degradation_token == 85_000, model
 
 
 def test_pro_models_keep_the_full_context_window_for_compaction() -> None:

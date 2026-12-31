@@ -100,6 +100,8 @@ class CatalogModel:
     #: 压缩压力窗口（token）：模型真实窗口很大时的保守压缩阈值；None = 跟
     #: context_window 一致。
     compaction_window: int | None = None
+    #: 退化点 D（token）；None = 未标定。
+    degradation_token: int | None = None
     max_output_tokens: int | None = None
     capabilities: list[str] = field(default_factory=list)
     #: 思考强度档位（低→高）；空 = 该型号不支持档位。
@@ -148,6 +150,7 @@ class VendorCatalog:
                     "free": m.free,
                     "context_window": m.context_window,
                     "compaction_window": m.compaction_window,
+                    "degradation_token": m.degradation_token,
                     "max_output_tokens": m.max_output_tokens,
                     "capabilities": m.capabilities,
                     "reasoning_efforts": m.reasoning_efforts,
@@ -840,6 +843,7 @@ class ModelCatalog:
                     free=_is_free(info),
                     context_window=window,
                     compaction_window=capability.compaction_window if capability else None,
+                    degradation_token=capability.degradation_token if capability else None,
                     max_output_tokens=output,
                     capabilities=capabilities,
                     reasoning_efforts=list(capability.reasoning_efforts) if capability else [],
