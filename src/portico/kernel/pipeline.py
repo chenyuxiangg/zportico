@@ -1207,6 +1207,9 @@ class ChatPipeline:
             # 诊断字段：`context.compacted` 的消费方只挑自己认识的键，这里多带一份
             # checkpoint 全文，用来回答「压缩后模型到底看到了什么」。
             payload["checkpoint_text"] = result.checkpoint_text
+        if result.layers.get("surface"):
+            # 持久 surface 的提交结果：两组 range 与 revision，审计「这一代压了什么」。
+            payload["surface"] = result.layers["surface"]
         await self._k.events.publish(
             "context.compacted",
             payload,

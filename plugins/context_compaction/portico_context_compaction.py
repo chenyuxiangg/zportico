@@ -36,6 +36,13 @@ from portico.kernel.compaction import (
     tag_item,
     truncate_oversized_items,
 )
+from portico.kernel.context_surface import (
+    adjust_cutoff_for_pairs,
+    anchor_seqs,
+    item_seq,
+    seed_facts,
+    validate_checkpoint,
+)
 from portico.kernel.heat import (
     HeatConfig,
     build_handles,
@@ -150,6 +157,13 @@ class Config(BaseModel):
     heat: HeatConfig = Field(default_factory=HeatConfig)
     #: 决策账本：任务/计划/已改文件/下一步，压缩后仍常驻一条。
     ledger: LedgerConfig = Field(default_factory=LedgerConfig)
+    #: 持久 surface（P1）：压缩成功后把 checkpoint 落库，下一轮从
+    #: `material_through_seq` 之后装配，不再每个 turn 从全量 messages 重压。
+    persist_surface: bool = True
+    #: facts（P1 shadow）：生成并落库，但暂不参与请求；P2 转正后渲染 facts 块。
+    facts_enabled: bool = True
+    #: 保留 active + 最近多少版 superseded（元数据）。
+    checkpoint_keep_versions: int = Field(default=3, ge=0)
     #: 摘要请求复用会话热前缀：system 头、工具声明与 items 前缀逐字照发，
     #: 厂商的提示缓存只有尾部压缩指令不命中（对齐 DSH compaction-basic）。
     summary_replay_prefix: bool = True
@@ -914,7 +928,7 @@ class ContextCompactor:
             window_source,
             "是" if converged else "否",
         )
-        return CompactionResult(
+        result = CompactionResult(
             request=compacted,
             dropped=dropped,
             kept_items=len(result_items),
@@ -929,6 +943,211 @@ class ContextCompactor:
             checkpoint_text=checkpoint.text() if checkpoint is not None else None,
             layers=layers,
         )
+        await self._persist_compaction_surface(
+            req=req,
+            deployment=deployment,
+            items=items,
+            result_items=result_items,
+            pins=pins,
+            entries=entries,
+            summary=summary,
+            before=before,
+            after=after,
+            window=window,
+            window_source=window_source,
+            trigger=trigger,
+            result=result,
+        )
+        return result
+
+    # ---------- 持久 surface（P1） ----------
+
+    def _surface_capability(self) -> Any:
+        if self._ctx is None:
+            return None
+        try:
+            return self._ctx.capabilities.get("context_surface")
+        except Exception:  # noqa: BLE001 - 能力缺失时保持旧行为
+            return None
+
+    def _surface_cutoff(
+        self,
+        items: list[Item],
+        result_items: list[Item],
+        *,
+        pins: set[int],
+        anchors: dict[str, int | None],
+        previous_through: int,
+    ) -> int | None:
+        """新 cutoff：被压走的最大 seq，且不切断工具配对、不吞掉保留条目。"""
+        all_seqs = {seq for item in items if (seq := item_seq(item)) is not None}
+        if not all_seqs:
+            return None
+        kept_seqs = {
+            seq for item in result_items if (seq := item_seq(item)) is not None
+        }
+        anchor_values = {seq for seq in anchors.values() if seq}
+        pinned_seqs = {seq for index in pins if (seq := item_seq(items[index])) is not None}
+        ordinary_kept = kept_seqs - pinned_seqs - anchor_values
+        dropped = all_seqs - kept_seqs
+        if not dropped:
+            return None
+        cutoff = max(dropped)
+        if ordinary_kept and min(ordinary_kept) <= cutoff:
+            cutoff = min(ordinary_kept) - 1
+        cutoff = adjust_cutoff_for_pairs(items, cutoff)
+        if cutoff <= previous_through:
+            return None
+        return cutoff
+
+    async def _persist_compaction_surface(
+        self,
+        *,
+        req: CanonicalRequest,
+        deployment: Deployment | None,
+        items: list[Item],
+        result_items: list[Item],
+        pins: set[int],
+        entries: dict[int, Any],
+        summary: str | None,
+        before: int,
+        after: int,
+        window: int,
+        window_source: str,
+        trigger: CompactionTrigger,
+        result: CompactionResult,
+    ) -> None:
+        """把这一代 checkpoint 写进 surface（单事务、CAS、双写旧字段）。
+
+        失败不影响本次压缩：内存里的请求照常发给模型，下一次触发再重试。
+        """
+        if not self._cfg.persist_surface or not summary:
+            return
+        session_id = str(getattr(req, "conversation_id", "") or "")
+        capability = self._surface_capability()
+        if not session_id or capability is None:
+            return
+        try:
+            surface = capability.surface(session_id)
+        except Exception as exc:  # noqa: BLE001 - 读失败就按首次压缩处理
+            LOGGER.warning("读取持久 surface 失败，本轮不落库：%s", exc)
+            return
+        previous_through = int(surface["material_through_seq"]) if surface else 0
+        previous_revision = int(surface["revision"]) if surface else None
+        previous_checkpoint = (surface or {}).get("checkpoint") or {}
+        previous_anchors = (surface or {}).get("anchors") or {}
+        anchors = anchor_seqs(items)
+        for key in ("objective_seq", "last_user_seq"):
+            if not anchors.get(key) and previous_anchors.get(key):
+                anchors[key] = int(previous_anchors[key])
+        if not anchors.get("objective_seq"):
+            return
+        cutoff = self._surface_cutoff(
+            items,
+            result_items,
+            pins=pins,
+            anchors=anchors,
+            previous_through=previous_through,
+        )
+        if cutoff is None:
+            return
+        # 摘要质量：P1 只做结构/必填/总长校验（分段预算 P2 再接）；不合法就不
+        # 推进 surface（内存请求照常，下一次触发重试）。
+        errors = validate_checkpoint(summary, section_caps={})
+        if errors:
+            LOGGER.warning("checkpoint 结构校验失败，不落库：%s", "；".join(errors[:3]))
+            result.layers["surface_error"] = errors[:3]
+            return
+        pins_payload: list[dict[str, Any]] = []
+        for index in sorted(pins):
+            seq = item_seq(items[index])
+            if seq is None or seq > cutoff:
+                continue
+            entry = entries.get(index)
+            target = getattr(entry, "target", None)
+            path = str(getattr(target, "path", "") or "") or None
+            pins_payload.append({"seq": seq, "path": path})
+        facts: list[dict[str, Any]] = []
+        if self._cfg.facts_enabled:
+            objective, todos, decisions = self._ledger_state(req)
+            if not objective:
+                # 没有登记 goal 时，首条用户消息就是 objective 的锚点来源；
+                # facts.goal 只是它的短陈述，完整原文仍由锚点逐字保存。
+                objective = next(
+                    (
+                        item.text().strip()
+                        for item in items
+                        if item.type == "message"
+                        and item.role == "user"
+                        and not is_checkpoint_item(item)
+                        and item.text().strip()
+                    ),
+                    None,
+                )
+            changed = [
+                str(entry.target.path)
+                for entry in entries.values()
+                if entry.target is not None
+                and ("edit" in entry.signals or "write" in entry.signals)
+            ]
+            facts = seed_facts(
+                objective=objective,
+                todos=todos,
+                decisions=decisions,
+                changed_paths=changed,
+            )
+            objective_seq = anchors.get("objective_seq")
+            if objective_seq:
+                for fact in facts:
+                    if fact.get("kind") == "goal" and not fact.get("evidence_seqs"):
+                        fact["evidence_seqs"] = [int(objective_seq)]
+        model = f"{deployment.provider}/{deployment.model}" if deployment else None
+        material_from = int(previous_checkpoint.get("material_through_seq") or 0)
+        evidence_from = int(previous_checkpoint.get("evidence_from_seq") or 0)
+        try:
+            committed = capability.commit(
+                session_id,
+                summary_md=summary,
+                facts=facts,
+                anchors=anchors,
+                pins=pins_payload,
+                material_from_seq=material_from,
+                material_through_seq=cutoff,
+                evidence_from_seq=evidence_from,
+                evidence_through_seq=cutoff,
+                trigger=trigger,
+                model=model,
+                deployment=deployment.model if deployment else None,
+                tokens_before=before,
+                tokens_after=after,
+                window=window,
+                window_source=window_source,
+                expected_revision=previous_revision,
+                keep_versions=self._cfg.checkpoint_keep_versions,
+            )
+        except Exception as exc:  # noqa: BLE001 - 落库失败不阻断主请求
+            LOGGER.warning("持久 surface 写入失败（本轮继续用旧 surface）：%s", exc)
+            result.layers["surface_error"] = f"{type(exc).__name__}: {exc}"[:200]
+            return
+        if committed is None:
+            LOGGER.info("持久 surface CAS 冲突，下一次触发重试")
+            result.layers["surface"] = {"status": "conflict"}
+            return
+        result.layers["surface"] = {
+            **committed,
+            "parent_id": previous_checkpoint.get("id"),
+            "material": {
+                "from": material_from,
+                "through": committed["material_through_seq"],
+            },
+            "evidence": {
+                "from": evidence_from,
+                "through": committed["evidence_through_seq"],
+            },
+            "anchors_count": sum(1 for seq in anchors.values() if seq),
+            "pins_count": len(pins_payload),
+            "facts_count": len(facts),
+        }
 
     def _fit_to_budget(
         self,
