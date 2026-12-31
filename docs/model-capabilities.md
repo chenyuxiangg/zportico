@@ -24,6 +24,7 @@
 | --- | --- |
 | `context_window` | 上下文窗口（token） |
 | `compaction_window` | 压缩压力窗口（token）：真实窗口很大、但长上下文质量会下降时的保守压缩阈值；`None` = 跟 `context_window` 一致 |
+| `degradation_token` | 退化点 D（token）：实测开始退化的输入大小；flash 默认 85,000，`None` = 未标定，按 `min(0.6×window, 120,000)` 兜底 |
 | `max_output_tokens` | 最大输出（token） |
 | `reasoning_efforts` | 支持的思考强度档位，从低到高 |
 | `default_reasoning_effort` | 厂商默认档位（只展示，不主动发） |
@@ -181,7 +182,14 @@ pro / 非 flash 型号不登记，保持「窗口多大就按多大压」的旧�
 `compaction_window` 写大于 `context_window` 时按 `context_window` 收敛；
 `models.yaml` 的 `model_caps` 段可以按型号覆盖，写法与 `context_window` 相同。
 
-### 2026-12-30 线上覆盖：flash 的压缩窗口调到 786,432（对齐 DSH）
+### 2026-12-30 线上覆盖：flash 的压缩窗口调到 786,432（已被 12-31 的 D 归一取代）
+
+> **2026-12-31 起撤回。** 后续证据（12-30/12-31 的 filler 复读样本）显示 flash 在
+> 9–10 万 token 就开始退化，786,432 的窗口等于让模型在退化区里运行 6 倍时间。
+> 现在按 `degradation_token`（flash 初始 85,000）触发，`compaction_window` 只做
+> overflow 兜底并回到 131,072；线上 `models.yaml` 的 786,432 覆盖应删除或改成
+> 131,072，同时可显式登记 `degradation_token: 85000`。详见
+> `docs/context-surface-p2.md`。
 
 128K 那条依据（`sess_6919fb7f6a884494` 156k 未压缩后连续 13 轮只回计划）被后续证据
 削弱了：12-24 的复盘里同一个模型在 40–110k 就已经开始抖动；12-30 的「特性开发1」里

@@ -213,6 +213,8 @@ def test_model_caps_section_can_override_compaction_window(tmp_path: Path) -> No
     assert caps is not None
     assert caps.context_window == 1_048_576
     assert caps.compaction_window == 262_144
+    # flash 的退化点默认来自内置表；没覆盖时仍然可读。
+    assert caps.degradation_token == 85_000
 
     described = registry.describe()
     assert described["model_caps"]["volcengine/deepseek-v4-1-flash-261017"][

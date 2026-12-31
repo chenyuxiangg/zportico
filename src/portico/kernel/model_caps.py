@@ -53,6 +53,9 @@ class ModelCapability:
     #: 压缩压力窗口（token）：模型最大窗口很大、但长上下文质量会下降时，
     #: 压缩按这个更小的窗口算；None = 用 context_window。
     compaction_window: int | None = None
+    #: 退化点 D：实测开始退化的输入 token。None = 未标定，压缩按
+    #: min(0.6×context_window, 120,000) 兜底。
+    degradation_token: int | None = None
     #: 最大输出（token）。
     max_output_tokens: int | None = None
     #: 支持的思考强度档位，从低到高；空 = 不支持档位。
@@ -89,10 +92,12 @@ def _cap(
     thinking: str | None = THINKING_OFF,
     source: str = "",
     compaction_window: int | None = None,
+    degradation_token: int | None = None,
 ) -> ModelCapability:
     return ModelCapability(
         context_window=window,
         compaction_window=compaction_window,
+        degradation_token=degradation_token,
         max_output_tokens=output,
         reasoning_efforts=efforts,
         default_reasoning_effort=default,
@@ -123,6 +128,10 @@ _GLM52_EFFORTS = ("max", "high")
 #: 避免会话一路涨到几十万 token 才压。Pro / 非 flash 型号不受影响。
 _FLASH_COMPACTION_WINDOW = 131_072
 
+#: flash 类模型的初始退化点：最小实测样本 91,246 再留 7% 余量。
+#: 线上按部署标定后可在 models.yaml 的 model_caps 段覆盖。
+_FLASH_DEGRADATION_TOKEN = 85_000
+
 
 def _flash_cap(
     window: int | None,
@@ -141,6 +150,7 @@ def _flash_cap(
         thinking,
         source,
         compaction_window=_FLASH_COMPACTION_WINDOW,
+        degradation_token=_FLASH_DEGRADATION_TOKEN,
     )
 
 
@@ -260,14 +270,16 @@ def capability_from_caps(caps: Any) -> ModelCapability | None:
     thinking = getattr(caps, "thinking", None)
     window = getattr(caps, "context_window", None)
     compaction = getattr(caps, "compaction_window", None)
+    degradation = getattr(caps, "degradation_token", None)
     output = getattr(caps, "max_output_tokens", None)
     default = getattr(caps, "default_reasoning_effort", None)
     source = getattr(caps, "capability_source", None)
-    if not (efforts or thinking or window or compaction or output):
+    if not (efforts or thinking or window or compaction or degradation or output):
         return None
     return ModelCapability(
         context_window=window,
         compaction_window=compaction,
+        degradation_token=degradation,
         max_output_tokens=output,
         reasoning_efforts=efforts,
         default_reasoning_effort=default,
@@ -326,6 +338,7 @@ def vendor_payload(effort: str) -> dict[str, Any]:
 _OVERRIDE_FIELDS = (
     "context_window",
     "compaction_window",
+    "degradation_token",
     "max_output_tokens",
     "reasoning_efforts",
     "default_reasoning_effort",
@@ -361,6 +374,16 @@ def parse_override(name: str, raw: dict[str, Any]) -> ModelCapability:
         if window is not None and compaction > window:
             raise ValueError(
                 f"model_caps[{name}].compaction_window 不能大于 context_window"
+            )
+    degradation = raw.get("degradation_token")
+    if degradation is not None:
+        if not isinstance(degradation, int) or isinstance(degradation, bool) or degradation <= 0:
+            raise ValueError(
+                f"model_caps[{name}].degradation_token 必须是正整数 token 数"
+            )
+        if compaction is not None and degradation > compaction:
+            raise ValueError(
+                f"model_caps[{name}].degradation_token 不能大于 compaction_window"
             )
     output = raw.get("max_output_tokens")
     if output is not None:
@@ -399,6 +422,7 @@ def parse_override(name: str, raw: dict[str, Any]) -> ModelCapability:
     return ModelCapability(
         context_window=window,
         compaction_window=compaction,
+        degradation_token=degradation,
         max_output_tokens=output,
         reasoning_efforts=efforts,
         default_reasoning_effort=default,
@@ -417,6 +441,7 @@ def merge_capabilities(*layers: ModelCapability | None) -> ModelCapability:
         merged = ModelCapability(
             context_window=merged.context_window or layer.context_window,
             compaction_window=merged.compaction_window or layer.compaction_window,
+            degradation_token=merged.degradation_token or layer.degradation_token,
             max_output_tokens=merged.max_output_tokens or layer.max_output_tokens,
             reasoning_efforts=merged.reasoning_efforts or layer.reasoning_efforts,
             default_reasoning_effort=(

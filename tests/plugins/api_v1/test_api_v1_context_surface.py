@@ -334,7 +334,14 @@ async def test_auto_compaction_persists_surface_for_next_turn(client):
     request = harness.fake_llm.requests[-1]
     texts = [item.text() for item in request.items]
     assert any("Primary Request and Intent" in text for text in texts)
+    assert any("<facts>" in text for text in texts), "P2 起 facts 进入 checkpoint"
     assert texts.count(long_text + "0") == 0
+
+    # anchored 校准的状态：每轮压缩都记录真实 usage 与请求估算。
+    observed = plugin.store.context_surface("s8")
+    assert observed["last_estimate_tokens"] and observed["last_estimate_tokens"] > 0
+    assert observed["last_observed_tokens"] and observed["last_observed_tokens"] > 0
+    assert observed["observed_at_seq"] is not None
 
 
 async def test_second_generation_keeps_material_range_contiguous(client):
@@ -395,3 +402,34 @@ async def test_manual_compact_writes_surface_and_keeps_anchor(client):
     texts = [item.text() for item in harness.fake_llm.requests[-1].items]
     assert texts.count("第 0 条消息") == 1
     assert any("实现分档价" in text for text in texts)
+
+
+async def test_manual_compact_keeps_existing_facts(client):
+    http, harness = client
+    store = _plugin(harness).store
+    await harness.load(COMPACTOR_DIR, config={"persist_surface": False})
+    store.create_session(session_id="s11", title="t")
+    for index in range(10):
+        store.add_message(
+            session_id="s11",
+            role="user" if index % 2 == 0 else "assistant",
+            content=[{"type": "text", "text": f"第 {index} 条消息"}],
+        )
+    committed = store.commit_context_checkpoint(
+        "s11",
+        summary_md=VALID_SUMMARY,
+        facts=[{"kind": "constraint", "text": "不要动 /opt 只读挂载", "status": "active"}],
+        anchors={"objective_seq": 1, "last_user_seq": 1},
+        pins=[],
+        material_from_seq=0,
+        material_through_seq=1,
+        evidence_from_seq=0,
+        evidence_through_seq=1,
+        trigger="pressure",
+    )
+    assert committed is not None
+    resp = await http.post("/api/v1/sessions/s11/compact")
+    assert resp.status_code == 200, resp.text
+    surface = store.context_surface("s11")
+    assert surface["checkpoint"]["trigger"] == "manual"
+    assert [fact["text"] for fact in surface["facts"]] == ["不要动 /opt 只读挂载"]

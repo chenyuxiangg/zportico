@@ -1718,7 +1718,10 @@ class SessionStore:
             material_from = int(through_seq)
             evidence_from = int(through_seq)
             parent_id: str | None = None
+            facts: list[dict[str, Any]] = []
         else:
+            # 手动 /compact 只换叙事，保留已有 facts（结构化真源不能被摘要清空）。
+            facts = list(surface["facts"]) if surface is not None else []
             anchors = self._legacy_anchors(session_id, int(through_seq))
             material_from = min(previous_through, int(through_seq))
             evidence_from = min(previous_evidence, material_from)
@@ -1726,7 +1729,7 @@ class SessionStore:
         return self.commit_context_checkpoint(
             session_id,
             summary_md=summary,
-            facts=[],
+            facts=facts,
             anchors=anchors,
             pins=[],
             material_from_seq=material_from,
@@ -1833,6 +1836,12 @@ class SessionStore:
             "anchors": anchors,
             "pins": pins,
             "facts": facts,
+            "last_observed_tokens": state["last_observed_tokens"],
+            "last_estimate_tokens": state["last_estimate_tokens"],
+            "observed_at_seq": state["observed_at_seq"],
+            "calibration": state["calibration"],
+            "model": state["model"],
+            "deployment": state["deployment"],
             "checkpoint": {
                 "id": checkpoint["id"],
                 "generation": int(checkpoint["generation"]),
@@ -1998,6 +2007,90 @@ class SessionStore:
             if entry is not None:
                 entries.append(entry)
         return entries
+
+    def context_message_texts(
+        self, session_id: str, seqs: Iterable[int]
+    ) -> dict[int, str]:
+        """按 seq 取回原文（evidence 的 quote/support 校验用）。"""
+        wanted = sorted({int(seq) for seq in seqs if int(seq) > 0})
+        if not wanted:
+            return {}
+        placeholders = ",".join("?" for _ in wanted)
+        rows = self._conn.execute(
+            f"SELECT seq, content_json FROM messages WHERE session_id = ?"
+            f" AND seq IN ({placeholders}) ORDER BY seq ASC",
+            (session_id, *wanted),
+        ).fetchall()
+        texts: dict[int, str] = {}
+        for row in rows:
+            try:
+                content = json.loads(row["content_json"] or "[]")
+            except (TypeError, ValueError):
+                content = []
+            texts[int(row["seq"])] = "".join(
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        return texts
+
+    def record_context_observation(
+        self,
+        session_id: str,
+        *,
+        observed_tokens: int = 0,
+        estimate_tokens: int | None = None,
+        model: str | None = None,
+        deployment: str | None = None,
+    ) -> None:
+        """记录 anchored 校准的锚点：上一轮真实 usage 与本轮请求估算。
+
+        切模型/部署时重置 observed（旧前缀的真实值不能拿来锚定新模型）。
+        没有 state 的会话（还没压缩过）直接忽略。
+        """
+        if self._context_state_row(session_id) is None:
+            return
+        now = utcnow_iso()
+        with self.log.lease(session_id, owner=self.log.current_owner), self._conn:
+            state = self._context_state_row(session_id)
+            if state is None:
+                return
+            switched = bool(
+                (model and state["model"] and model != state["model"])
+                or (
+                    deployment
+                    and state["deployment"]
+                    and deployment != state["deployment"]
+                )
+            )
+            observed = int(observed_tokens or 0)
+            if switched:
+                self._conn.execute(
+                    "UPDATE session_context_state SET last_observed_tokens = NULL,"
+                    " observed_at_seq = NULL, calibration = NULL, calibration_samples = 0,"
+                    " model = ?, deployment = ?, updated_at = ? WHERE session_id = ?",
+                    (model, deployment, now, session_id),
+                )
+            if observed > 0:
+                self._conn.execute(
+                    "UPDATE session_context_state SET last_observed_tokens = ?,"
+                    " observed_at_seq = material_through_seq,"
+                    " calibration_samples = calibration_samples + 1, updated_at = ?"
+                    " WHERE session_id = ?",
+                    (observed, now, session_id),
+                )
+            if estimate_tokens is not None and int(estimate_tokens) > 0:
+                self._conn.execute(
+                    "UPDATE session_context_state SET last_estimate_tokens = ?,"
+                    " updated_at = ? WHERE session_id = ?",
+                    (int(estimate_tokens), now, session_id),
+                )
+            if model and not state["model"]:
+                self._conn.execute(
+                    "UPDATE session_context_state SET model = ?, deployment = ?,"
+                    " updated_at = ? WHERE session_id = ?",
+                    (model, deployment, now, session_id),
+                )
 
     def commit_context_checkpoint(
         self,

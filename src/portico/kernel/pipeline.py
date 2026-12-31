@@ -2104,6 +2104,18 @@ class ChatPipeline:
             # 字符估算（中文按 0.6 字/token 估会低估 20%~40%），否则压力阈值
             # 实际被放大到十几万 token，flash 类模型已经在退化区里打转了。
             turn.last_input_tokens = int(round_usage.input_tokens or 0)
+            # 持久 surface 的 anchored 锚点：每轮模型调用后落真实 usage。下一轮
+            # 压缩用 observed_prev + estimate(增量)，而不是整份估算乘系数。
+            surface_cap = self._k.capabilities.get("context_surface")
+            observe = getattr(surface_cap, "observe", None)
+            if callable(observe) and req.conversation_id and turn.last_input_tokens:
+                with contextlib.suppress(Exception):
+                    observe(
+                        req.conversation_id,
+                        observed_tokens=turn.last_input_tokens,
+                        model=f"{deployment.provider}/{deployment.model}",
+                        deployment=deployment.model,
+                    )
             calls = [
                 ToolCall(call_id=item.call_id, name=item.name or "", arguments=item.arguments or {})
                 for item in round_items

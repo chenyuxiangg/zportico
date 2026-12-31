@@ -391,6 +391,215 @@ def adjust_cutoff_for_pairs(items: Sequence[Any], cutoff: int) -> int:
     return max(0, cutoff)
 
 
+
+#: 每个 kind 的条数上限（§5.4.1）。
+FACT_KIND_CAPS: dict[str, int] = {
+    "goal": 3,
+    "constraint": 8,
+    "decision": 12,
+    "file": 15,
+    "failure": 9,
+    "next_step": 1,
+}
+
+
+def _fact_key(fact: Mapping[str, Any]) -> tuple[str, str]:
+    """去重键：goal/constraint 按全文；file 按路径；其余按前 80 字主题。"""
+    kind = str(fact.get("kind") or "")
+    text = " ".join(str(fact.get("text") or "").split())
+    if kind in ("goal", "constraint"):
+        return kind, text
+    if kind == "file":
+        path = text.split("（", 1)[0].strip()
+        return kind, path
+    if kind == "next_step":
+        return kind, "next_step"
+    return kind, text[:80]
+
+
+def merge_facts(
+    previous: Sequence[Mapping[str, Any]],
+    incoming: Sequence[Mapping[str, Any]],
+    *,
+    max_items: int = FACTS_MAX_ITEMS,
+    max_chars: int = FACTS_MAX_CHARS,
+    fact_max_chars: int = FACT_MAX_CHARS,
+) -> list[dict[str, Any]]:
+    """跨压缩代合并 facts：更新同主题、保留 goal/constraint、按预算淘汰。
+
+    模型（P2 起）只对 seed 做 keep/update/drop；这里做确定性合并与淘汰，
+    保证「目标/约束不丢、下一步只留最新、重复文件不膨胀」。
+    """
+    prev = normalize_facts(previous)
+    inc = normalize_facts(incoming)
+    merged: list[dict[str, Any]] = []
+    index: dict[tuple[str, str], int] = {}
+
+    def put(fact: dict[str, Any]) -> None:
+        key = _fact_key(fact)
+        existing = index.get(key)
+        if existing is None:
+            index[key] = len(merged)
+            merged.append(fact)
+            return
+        old = merged[existing]
+        # 新条目覆盖旧条目；goal 冲突时旧条目标「已过期」留档（不删证据）。
+        if fact["kind"] == "goal" and old.get("text") != fact["text"]:
+            archived = {**old, "status": "已过期"}
+            merged[existing] = archived
+            merged.append(fact)
+            index[key] = len(merged) - 1
+            return
+        merged[existing] = {**old, **fact}
+
+    for fact in prev:
+        if fact["kind"] == "next_step":
+            continue
+        put(fact)
+    for fact in inc:
+        if fact["kind"] == "goal":
+            # 目标变更：旧 goal 标「已过期」留档（不删证据），新 goal 生效。
+            for existing in merged:
+                if (
+                    existing.get("kind") == "goal"
+                    and existing.get("text") != fact["text"]
+                ):
+                    existing["status"] = "已过期"
+        put(fact)
+    # next_step 只留最新一条。
+    next_steps = [fact for fact in inc if fact["kind"] == "next_step"]
+    if not next_steps:
+        next_steps = [fact for fact in prev if fact["kind"] == "next_step"][-1:]
+    merged = [fact for fact in merged if fact["kind"] != "next_step"] + next_steps[-1:]
+    for fact in merged:
+        fact["text"] = str(fact.get("text") or "")[:fact_max_chars]
+    return _fit_fact_budget(merged, max_items=max_items, max_chars=max_chars)
+
+
+def _fit_fact_budget(
+    facts: list[dict[str, Any]],
+    *,
+    max_items: int = FACTS_MAX_ITEMS,
+    max_chars: int = FACTS_MAX_CHARS,
+) -> list[dict[str, Any]]:
+    """按 kind 上限、48 条 / 6,000 字 / 单条 200 字收敛，优先淘汰可恢复的。"""
+    per_kind: dict[str, int] = {kind: 0 for kind in FACT_KINDS}
+    kept: list[dict[str, Any]] = []
+    # 先按 kind 从新到旧收，保证最新条目优先。
+    for fact in reversed(facts):
+        kind = fact["kind"]
+        if per_kind[kind] >= FACT_KIND_CAPS.get(kind, FACTS_MAX_ITEMS):
+            continue
+        per_kind[kind] += 1
+        kept.append(fact)
+    kept.reverse()
+
+    def protected(fact: Mapping[str, Any]) -> bool:
+        return fact["kind"] in ("goal", "constraint", "next_step")
+
+    # 总量超限：先淘汰已过期的 goal、已解决的 failure，再淘汰最旧的
+    # decision/file/failure；goal/constraint/next_step 永不淘汰。
+    def overflow() -> bool:
+        return len(kept) > max_items or facts_chars(kept) > max_chars
+
+    if overflow():
+        order = {"已过期": 0, "已解决": 1, "索引": 2}
+        candidates = [fact for fact in kept if not protected(fact)]
+        candidates.sort(key=lambda fact: (order.get(str(fact.get("status") or ""), 3), 0))
+        for fact in list(candidates):
+            if not overflow():
+                break
+            kept.remove(fact)
+    # 仍超（goal/constraint 太多）：给可恢复条目降级成索引，而不是静默丢。
+    if overflow():
+        for fact in kept:
+            if not overflow():
+                break
+            if fact["kind"] in ("decision", "file", "failure") and fact.get("status") != "索引":
+                fact["status"] = "索引"
+                fact["text"] = fact["text"][:60]
+    return kept
+
+
+def fit_summary(
+    summary_md: str,
+    *,
+    caps: Mapping[str, int] | None = None,
+    total_cap: int = CHECKPOINT_TOTAL_CAP,
+) -> tuple[str, list[str]]:
+    """把超出段预算的摘要裁到上限内，返回 `(摘要, 处置记录)`。
+
+    P2 的确定性处置：Primary 只精简首句、其余段截尾；总长仍超则按方案顺序
+    丢可恢复段。模型重试留给调用方（拿到 errors 后可重生成一次）。
+    """
+    records: list[str] = []
+    fitted = clip_to_section_caps(summary_md, caps=caps)
+    if fitted != summary_md:
+        records.append("section-cap")
+    if len(fitted) > total_cap:
+        order = (
+            "Key Technical Concepts",
+            "Current Work",
+            "Pending Jobs",
+            "Errors and Fixes",
+            "Files and Code",
+            "Critical Context",
+        )
+        sections = dict(split_sections(fitted))
+        for name in order:
+            if len(fitted) <= total_cap:
+                break
+            if name in sections and sections[name] not in ("", "(none)"):
+                sections[name] = "(none)"
+                records.append(f"dropped:{name}")
+                fitted = "\n\n".join(
+                    f"## {section}\n{sections.get(section, '(none)')}"
+                    for section in CHECKPOINT_SECTIONS
+                )
+    return fitted, records
+
+
+def validate_evidence(
+    facts: Sequence[Mapping[str, Any]],
+    *,
+    evidence_from: int,
+    evidence_through: int,
+    messages: Mapping[int, str],
+) -> list[str]:
+    """引文/支撑校验（§6.6）：quote 要求逐字重合，support 要求关键标识出现。
+
+    `messages` 是 `seq -> 原文`。goal/constraint 校验失败返回错误（拒收整份）；
+    decision/file/failure 支撑不足只降级为索引，不拒收。
+    """
+    errors: list[str] = []
+    for fact in facts:
+        kind = str(fact.get("kind"))
+        seqs = [int(seq) for seq in (fact.get("evidence_seqs") or [])]
+        if kind in ("goal", "constraint") and not seqs:
+            errors.append(f"{fact.get('id')}: {kind} 缺少 evidence")
+            continue
+        if not seqs:
+            continue
+        texts = []
+        for seq in seqs:
+            if not (evidence_from < seq <= evidence_through) or seq not in messages:
+                errors.append(f"{fact.get('id')}: seq {seq} 越出证据区间或不存在")
+                continue
+            texts.append(messages[seq])
+        if not texts:
+            continue
+        body = " ".join(" ".join(texts).split())
+        text = str(fact.get("text") or "")
+        if kind in ("goal", "constraint"):
+            probe = text[:20] if len(text) >= 20 else text
+            if probe and probe not in body:
+                errors.append(f"{fact.get('id')}: {kind} 引文与被引消息不重合")
+        elif kind in ("decision", "file", "failure"):
+            identifiers = re.findall(r"[A-Za-z0-9_./-]{4,}|\d+", text)
+            if identifiers and not any(ident in body for ident in identifiers):
+                fact["status"] = "索引"
+    return errors
+
 def checkpoint_payload(
     *,
     summary_md: str,

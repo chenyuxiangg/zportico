@@ -76,6 +76,7 @@ from portico.kernel.auth import (
 )
 from portico.kernel.compaction import CHECKPOINT_KIND
 from portico.kernel.config import normalize_extensions
+from portico.kernel.context_surface import checkpoint_payload
 from portico.kernel.envs import ProjectEnvService
 from portico.kernel.errors import (
     AuthError,
@@ -2240,12 +2241,34 @@ class ContextSurfaceService:
             return None
         return self._store.commit_context_checkpoint(session_id, **kwargs)
 
+    def observe(
+        self,
+        session_id: str,
+        *,
+        observed_tokens: int = 0,
+        estimate_tokens: int | None = None,
+        model: str | None = None,
+        deployment: str | None = None,
+    ) -> None:
+        if not session_id:
+            return
+        self._store.record_context_observation(
+            session_id,
+            observed_tokens=observed_tokens,
+            estimate_tokens=estimate_tokens,
+            model=model,
+            deployment=deployment,
+        )
+
     def message_items(
         self, session_id: str, seqs: list[int], *, include_pairs: bool = False
     ) -> list[dict[str, Any]]:
         return self._store.context_message_items(
             session_id, seqs, include_pairs=include_pairs
         )
+
+    def message_texts(self, session_id: str, seqs: list[int]) -> dict[int, str]:
+        return self._store.context_message_texts(session_id, seqs)
 
 
 class SessionInboxService:
@@ -6433,7 +6456,16 @@ class Plugin(PluginBase):
         checkpoint = surface.get("checkpoint") or {}
         items: list[Item] = []
         summary = str(checkpoint.get("summary_md") or "")
-        if summary:
+        facts = surface.get("facts") or []
+        if summary or facts:
+            # P2：facts 是结构化真源，确定性渲染在 8 段叙事之前；同一 revision
+            # 内逐字节稳定（缓存前提）。
+            text = checkpoint_payload(
+                summary_md=summary,
+                facts=facts,
+                facts_enabled=bool(facts),
+                preamble=COMPACTION_PREAMBLE,
+            )
             items.append(
                 Item(
                     type="message",
@@ -6441,15 +6473,7 @@ class Plugin(PluginBase):
                     # checkpoint 是可替换摘要，不是任务描述；打标后压缩器不会把它
                     # 当锚点保留，也不会让两份 checkpoint 互相复读。
                     vendor={"portico.kind": CHECKPOINT_KIND},
-                    content=[
-                        ContentPart(
-                            type="text",
-                            text=(
-                                f"{COMPACTION_PREAMBLE}\n\n"
-                                f"<compacted-summary>\n{summary}\n</compacted-summary>"
-                            ),
-                        )
-                    ],
+                    content=[ContentPart(type="text", text=text)],
                 )
             )
         injected = set(history_seqs)
