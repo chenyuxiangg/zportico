@@ -14,7 +14,7 @@ import json
 import logging
 import sqlite3
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -26,6 +26,11 @@ from portico_api_v1_log import (
     _derive,
 )
 
+from portico.kernel.context_surface import (
+    FACTS_FORMAT_VERSION,
+    facts_chars,
+    normalize_facts,
+)
 from portico.kernel.errors import InvalidRequest
 from portico.kernel.redaction import redact_item_secrets
 from portico.kernel.text_quality import FILLER_PLACEHOLDER, FILLER_PLACEHOLDER_COPY_MIN
@@ -363,6 +368,10 @@ def _event_type_for(item_type: str, role: str) -> str:
 def _derive_messages(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """`derive_messages` 的带 skipped 版本（重建时要记日志）。"""
     return _derive(events)
+
+
+class _SurfaceConflict(Exception):
+    """surface 的 CAS 失败：事务回滚，不切换 checkpoint / cutoff。"""
 
 
 class SessionStore:
@@ -1590,18 +1599,31 @@ class SessionStore:
         rows = self._conn.execute(sql, params).fetchall()
         history: list[dict[str, Any]] = []
         for row in rows:
-            if _is_empty_assistant_message(row):
-                continue
-            item = Item(**_item_dict(row))
-            # 账单这类「只给人看」的条目：留在界面与库里，但不回灌模型。
-            if _is_ephemeral_model_item(item):
-                continue
-            # 折叠占位同样只给人看：回灌会被模型照抄（一条消息 100+ 次占位）。
-            if _is_filler_collapsed_item(item):
-                continue
-            # 读侧兜底脱敏：历史里已有的凭据（代码修复之前落库的）也不再发给厂商。
-            history.append(redact_item_secrets(item).model_dump(mode="json"))
+            entry = self._history_entry(row)
+            if entry is not None:
+                history.append(entry)
         return history
+
+    def _history_entry(self, row: sqlite3.Row) -> dict[str, Any] | None:
+        """一行 messages → 回放给模型的条目；不过滤的返回 None。
+
+        `vendor.portico.seq` 是内部序号（出站前按 `portico.*` 剔除），压缩器
+        靠它把 anchors / pins / cutoff 对齐到 messages.seq。
+        """
+        if _is_empty_assistant_message(row):
+            return None
+        item = Item(**_item_dict(row))
+        # 账单这类「只给人看」的条目：留在界面与库里，但不回灌模型。
+        if _is_ephemeral_model_item(item):
+            return None
+        # 折叠占位同样只给人看：回灌会被模型照抄（一条消息 100+ 次占位）。
+        if _is_filler_collapsed_item(item):
+            return None
+        # 读侧兜底脱敏：历史里已有的凭据（代码修复之前落库的）也不再发给厂商。
+        item = redact_item_secrets(item)
+        vendor = dict(item.vendor or {})
+        vendor["portico.seq"] = int(row["seq"])
+        return item.model_copy(update={"vendor": vendor}).model_dump(mode="json")
 
     def turn_items(self, session_id: str, turn_id: str) -> list[dict[str, Any]]:
         """某一轮落库的消息条目（按 seq 升序；对账用）。"""
@@ -1672,13 +1694,456 @@ class SessionStore:
             "summary": row["compacted_summary"],
         }
 
-    def set_compaction(self, session_id: str, *, summary: str, through_seq: int) -> None:
+    def set_compaction(
+        self,
+        session_id: str,
+        *,
+        summary: str,
+        through_seq: int,
+        trigger: str = "manual",
+    ) -> dict[str, Any] | None:
+        """手动 /compact、/reset 的入口：推进 surface 并双写旧字段。
+
+        reset 是硬边界：清空 facts/anchors/pins，material/evidence 都从 reset
+        cutoff 起算，回滚链断开（parent_id=None）；旧 checkpoint 行留审计。
+        """
+        surface = self.context_surface(session_id)
+        expected = int(surface["revision"]) if surface is not None else None
+        previous_through = int(surface["material_through_seq"]) if surface is not None else 0
+        previous_evidence = (
+            int(surface["checkpoint"]["evidence_from_seq"]) if surface is not None else 0
+        )
+        if trigger == "reset":
+            anchors = {"objective_seq": None, "last_user_seq": None}
+            material_from = int(through_seq)
+            evidence_from = int(through_seq)
+            parent_id: str | None = None
+        else:
+            anchors = self._legacy_anchors(session_id, int(through_seq))
+            material_from = min(previous_through, int(through_seq))
+            evidence_from = min(previous_evidence, material_from)
+            parent_id = None  # 由 commit 沿用当前 checkpoint
+        return self.commit_context_checkpoint(
+            session_id,
+            summary_md=summary,
+            facts=[],
+            anchors=anchors,
+            pins=[],
+            material_from_seq=material_from,
+            material_through_seq=int(through_seq),
+            evidence_from_seq=evidence_from,
+            evidence_through_seq=int(through_seq),
+            trigger=trigger,
+            expected_revision=expected,
+            parent_id=parent_id,
+            break_chain=trigger == "reset",
+            legacy=trigger == "reset",
+        )
+
+    # ---------- 持久上下文视图（surface） ----------
+
+    def _context_state_row(self, session_id: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM session_context_state WHERE session_id = ?", (session_id,)
+        ).fetchone()
+
+    def _checkpoint_row(self, checkpoint_id: str | None) -> sqlite3.Row | None:
+        if not checkpoint_id:
+            return None
+        return self._conn.execute(
+            "SELECT * FROM context_checkpoints WHERE id = ?", (checkpoint_id,)
+        ).fetchone()
+
+    @staticmethod
+    def _json_value(text: str | None, default: Any) -> Any:
+        if not text:
+            return default
+        try:
+            value = json.loads(text)
+        except (TypeError, ValueError):
+            return default
+        return value if isinstance(value, type(default)) else default
+
+    def _legacy_anchors(self, session_id: str, through_seq: int) -> dict[str, int | None]:
+        """首条 / 最近一条用户消息的 seq（只看到 cutoff 为止）。"""
+        rows = self._conn.execute(
+            "SELECT seq, role, item_type, content_json FROM messages"
+            " WHERE session_id = ? AND seq <= ? ORDER BY seq ASC",
+            (session_id, int(through_seq)),
+        ).fetchall()
+        first: int | None = None
+        last: int | None = None
+        for row in rows:
+            if row["item_type"] != "message" or row["role"] != "user":
+                continue
+            try:
+                content = json.loads(row["content_json"] or "[]")
+            except (TypeError, ValueError):
+                content = []
+            text = "".join(
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            ).strip()
+            if not text:
+                continue
+            if first is None:
+                first = int(row["seq"])
+            last = int(row["seq"])
+        return {"objective_seq": first, "last_user_seq": last}
+
+    def context_surface(self, session_id: str) -> dict[str, Any] | None:
+        """当前生效的 surface：state + active checkpoint + 解析后的 anchors/pins/facts。
+
+        读优先级：新表有行就用新表；没有才回退旧字段（并在回退时就地回填一条
+        legacy checkpoint）。不做 max——max 会在回滚/重置后把 stale cutoff 复活。
+        """
+        state = self._context_state_row(session_id)
+        legacy = self.get_compaction(session_id)
+        if state is None:
+            if legacy is None:
+                return None
+            self._backfill_legacy_surface(session_id, legacy)
+            state = self._context_state_row(session_id)
+        elif legacy is not None and int(legacy["through_seq"]) > int(
+            state["material_through_seq"]
+        ):
+            # 回滚到旧代码期间它推进过 old 字段：以旧字段为准补一条 legacy，
+            # 重建 anchors，不在读路径做 max。
+            self._backfill_legacy_surface(session_id, legacy)
+            state = self._context_state_row(session_id)
+        if state is None:
+            return None
+        checkpoint = self._checkpoint_row(state["checkpoint_id"])
+        if checkpoint is None:
+            return None
+        facts = normalize_facts(self._json_value(checkpoint["facts_json"], []))
+        anchors = self._json_value(state["anchors_json"], {})
+        if not isinstance(anchors, dict):
+            anchors = {}
+        pins = self._json_value(state["pins_json"], [])
+        if not isinstance(pins, list):
+            pins = []
+        return {
+            "session_id": session_id,
+            "revision": int(state["revision"]),
+            "material_through_seq": int(state["material_through_seq"]),
+            "evidence_through_seq": int(state["evidence_through_seq"]),
+            "checkpoint_id": str(state["checkpoint_id"]),
+            "anchors": anchors,
+            "pins": pins,
+            "facts": facts,
+            "checkpoint": {
+                "id": checkpoint["id"],
+                "generation": int(checkpoint["generation"]),
+                "parent_id": checkpoint["parent_id"],
+                "status": checkpoint["status"],
+                "legacy": bool(checkpoint["legacy"]),
+                "material_from_seq": int(checkpoint["material_from_seq"]),
+                "material_through_seq": int(checkpoint["material_through_seq"]),
+                "evidence_from_seq": int(checkpoint["evidence_from_seq"]),
+                "evidence_through_seq": int(checkpoint["evidence_through_seq"]),
+                "summary_md": checkpoint["summary_md"] or "",
+                "summary_chars": int(checkpoint["summary_chars"] or 0),
+                "facts_chars": int(checkpoint["facts_chars"] or 0),
+                "facts_format": int(checkpoint["facts_format"] or 1),
+                "trigger": checkpoint["trigger"] or "",
+                "created_at": checkpoint["created_at"],
+            },
+        }
+
+    def _backfill_legacy_surface(
+        self,
+        session_id: str,
+        legacy: dict[str, Any],
+    ) -> None:
+        """旧字段 → 一条 legacy=1 的 active checkpoint + 一行 state。"""
+        through = int(legacy["through_seq"])
+        summary = str(legacy.get("summary") or "")
+        anchors = self._legacy_anchors(session_id, through)
+        now = utcnow_iso()
         with self._conn:
+            state = self._context_state_row(session_id)
+            revision = int(state["revision"]) + 1 if state is not None else 1
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(generation), 0) AS generation FROM context_checkpoints"
+                " WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            generation = int(row["generation"]) + 1
+            checkpoint_id = new_id("ckpt")
             self._conn.execute(
-                "UPDATE sessions SET compacted_through_seq = ?, compacted_summary = ?, updated_at = ?"
-                " WHERE id = ?",
-                (through_seq, summary, utcnow_iso(), session_id),
+                "INSERT INTO context_checkpoints"
+                " (id, session_id, generation, parent_id, status, legacy,"
+                "  material_from_seq, material_through_seq, evidence_from_seq, evidence_through_seq,"
+                "  summary_md, facts_json, facts_format, anchors_json, pins_json,"
+                "  summary_chars, facts_chars, trigger, created_at)"
+                " VALUES (?, ?, ?, NULL, 'active', 1, 0, ?, 0, ?, ?, '[]', ?, ?, '[]', ?, 0, 'manual', ?)",
+                (
+                    checkpoint_id,
+                    session_id,
+                    generation,
+                    through,
+                    through,
+                    summary,
+                    FACTS_FORMAT_VERSION,
+                    json.dumps(anchors, ensure_ascii=False),
+                    len(summary),
+                    now,
+                ),
             )
+            if state is None:
+                self._conn.execute(
+                    "INSERT INTO session_context_state"
+                    " (session_id, revision, material_through_seq, evidence_through_seq,"
+                    "  checkpoint_id, anchors_json, pins_json, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, '[]', ?)",
+                    (
+                        session_id,
+                        revision,
+                        through,
+                        through,
+                        checkpoint_id,
+                        json.dumps(anchors, ensure_ascii=False),
+                        now,
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE session_context_state SET revision = ?, material_through_seq = ?,"
+                    " evidence_through_seq = ?, checkpoint_id = ?, anchors_json = ?,"
+                    " pins_json = '[]', updated_at = ? WHERE session_id = ?",
+                    (
+                        revision,
+                        through,
+                        through,
+                        checkpoint_id,
+                        json.dumps(anchors, ensure_ascii=False),
+                        now,
+                        session_id,
+                    ),
+                )
+                self._conn.execute(
+                    "UPDATE context_checkpoints SET status = 'superseded'"
+                    " WHERE session_id = ? AND id != ?",
+                    (session_id, checkpoint_id),
+                )
+            self._prune_checkpoints(session_id)
+
+    def _prune_checkpoints(self, session_id: str, keep_superseded: int = 3) -> None:
+        rows = self._conn.execute(
+            "SELECT id FROM context_checkpoints WHERE session_id = ? AND status = 'superseded'"
+            " ORDER BY generation DESC",
+            (session_id,),
+        ).fetchall()
+        stale = [row["id"] for row in rows[keep_superseded:]]
+        for checkpoint_id in stale:
+            self._conn.execute(
+                "DELETE FROM context_checkpoints WHERE id = ? AND status = 'superseded'",
+                (checkpoint_id,),
+            )
+
+    def _paired_rows(self, session_id: str, rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
+        """给 function_call / output 补上配对行，避免孤立工具结果。"""
+        by_seq: dict[int, sqlite3.Row] = {int(row["seq"]): row for row in rows}
+        for row in list(rows):
+            item_type = row["item_type"]
+            if item_type not in ("function_call", "function_call_output"):
+                continue
+            try:
+                meta = json.loads(row["meta_json"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            call_id = str(meta.get("call_id") or "")
+            if not call_id:
+                continue
+            candidates = self._conn.execute(
+                "SELECT * FROM messages WHERE session_id = ? AND item_type IN"
+                " ('function_call', 'function_call_output') AND meta_json LIKE ?"
+                " ORDER BY seq ASC LIMIT 50",
+                (session_id, f'%{call_id}%'),
+            ).fetchall()
+            for candidate in candidates:
+                try:
+                    candidate_meta = json.loads(candidate["meta_json"] or "{}")
+                except (TypeError, ValueError):
+                    continue
+                if str(candidate_meta.get("call_id") or "") != call_id:
+                    continue
+                by_seq.setdefault(int(candidate["seq"]), candidate)
+        return [by_seq[seq] for seq in sorted(by_seq)]
+
+    def context_message_items(
+        self, session_id: str, seqs: Iterable[int], *, include_pairs: bool = False
+    ) -> list[dict[str, Any]]:
+        """按 seq 取回逐字条目（anchors / pins 重注入用）。
+
+        与 `history_items` 共用过滤与脱敏；`include_pairs` 会把工具调用与结果
+        一起补齐，只取结果会被厂商 400。
+        """
+        wanted = sorted({int(seq) for seq in seqs if int(seq) > 0})
+        if not wanted:
+            return []
+        placeholders = ",".join("?" for _ in wanted)
+        rows = self._conn.execute(
+            f"SELECT * FROM messages WHERE session_id = ? AND seq IN ({placeholders})"
+            " ORDER BY seq ASC",
+            (session_id, *wanted),
+        ).fetchall()
+        if include_pairs:
+            rows = self._paired_rows(session_id, list(rows))
+        entries: list[dict[str, Any]] = []
+        for row in rows:
+            entry = self._history_entry(row)
+            if entry is not None:
+                entries.append(entry)
+        return entries
+
+    def commit_context_checkpoint(
+        self,
+        session_id: str,
+        *,
+        summary_md: str,
+        facts: Sequence[dict[str, Any]] | None = None,
+        anchors: dict[str, Any] | None = None,
+        pins: list[dict[str, Any]] | None = None,
+        material_from_seq: int,
+        material_through_seq: int,
+        evidence_from_seq: int,
+        evidence_through_seq: int,
+        trigger: str,
+        model: str | None = None,
+        deployment: str | None = None,
+        usage: dict[str, Any] | None = None,
+        tokens_before: int | None = None,
+        tokens_after: int | None = None,
+        window: int | None = None,
+        window_source: str | None = None,
+        legacy: bool = False,
+        expected_revision: int | None = None,
+        parent_id: str | None = None,
+        break_chain: bool = False,
+        keep_versions: int = 3,
+    ) -> dict[str, Any] | None:
+        """单事务提交：insert active + CAS state + supersede parent + 双写旧字段。
+
+        CAS 冲突返回 None（本次请求继续用旧 surface，下一次触发重试）。
+        """
+        normalized = normalize_facts(facts or [])
+        anchors_json = json.dumps(anchors or {}, ensure_ascii=False)
+        pins_json = json.dumps(pins or [], ensure_ascii=False)
+        now = utcnow_iso()
+        checkpoint_id = new_id("ckpt")
+        try:
+            with self.log.lease(session_id, owner=self.log.current_owner), self._conn:
+                state = self._context_state_row(session_id)
+                revision = int(state["revision"]) if state is not None else 0
+                if expected_revision is not None and expected_revision != revision:
+                    raise _SurfaceConflict
+                row = self._conn.execute(
+                    "SELECT COALESCE(MAX(generation), 0) AS generation FROM context_checkpoints"
+                    " WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                generation = int(row["generation"]) + 1
+                parent = parent_id
+                if not break_chain and parent is None and state is not None:
+                    parent = state["checkpoint_id"]
+                self._conn.execute(
+                    "INSERT INTO context_checkpoints"
+                    " (id, session_id, generation, parent_id, status, legacy,"
+                    "  material_from_seq, material_through_seq, evidence_from_seq, evidence_through_seq,"
+                    "  summary_md, facts_json, facts_format, anchors_json, pins_json,"
+                    "  summary_chars, facts_chars, trigger, model, deployment, usage_json,"
+                    "  tokens_before, tokens_after, window, window_source, created_at)"
+                    " VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        checkpoint_id,
+                        session_id,
+                        generation,
+                        parent,
+                        1 if legacy else 0,
+                        int(material_from_seq),
+                        int(material_through_seq),
+                        int(evidence_from_seq),
+                        int(evidence_through_seq),
+                        summary_md,
+                        json.dumps(normalized, ensure_ascii=False),
+                        FACTS_FORMAT_VERSION,
+                        anchors_json,
+                        pins_json,
+                        len(summary_md),
+                        facts_chars(normalized),
+                        trigger,
+                        model,
+                        deployment,
+                        json.dumps(usage, ensure_ascii=False) if usage else None,
+                        tokens_before,
+                        tokens_after,
+                        window,
+                        window_source,
+                        now,
+                    ),
+                )
+                if state is None:
+                    changed = self._conn.execute(
+                        "INSERT INTO session_context_state"
+                        " (session_id, revision, material_through_seq, evidence_through_seq,"
+                        "  checkpoint_id, anchors_json, pins_json, updated_at)"
+                        " VALUES (?, 1, ?, ?, ?, ?, ?, ?)",
+                        (
+                            session_id,
+                            int(material_through_seq),
+                            int(evidence_through_seq),
+                            checkpoint_id,
+                            anchors_json,
+                            pins_json,
+                            now,
+                        ),
+                    ).rowcount
+                else:
+                    changed = self._conn.execute(
+                        "UPDATE session_context_state SET revision = revision + 1,"
+                        " material_through_seq = ?, evidence_through_seq = ?, checkpoint_id = ?,"
+                        " anchors_json = ?, pins_json = ?, updated_at = ?"
+                        " WHERE session_id = ? AND revision = ?",
+                        (
+                            int(material_through_seq),
+                            int(evidence_through_seq),
+                            checkpoint_id,
+                            anchors_json,
+                            pins_json,
+                            now,
+                            session_id,
+                            revision,
+                        ),
+                    ).rowcount
+                if not changed:
+                    raise _SurfaceConflict
+                self._conn.execute(
+                    "UPDATE context_checkpoints SET status = 'superseded'"
+                    " WHERE session_id = ? AND id != ?",
+                    (session_id, checkpoint_id),
+                )
+                # 过渡期双写：旧代码只读旧字段，回滚后仍看到当前 cutoff。
+                self._conn.execute(
+                    "UPDATE sessions SET compacted_through_seq = ?, compacted_summary = ?,"
+                    " updated_at = ? WHERE id = ?",
+                    (int(material_through_seq), summary_md, now, session_id),
+                )
+                self._prune_checkpoints(session_id, keep_versions)
+        except (_SurfaceConflict, sqlite3.IntegrityError):
+            return None
+        return {
+            "checkpoint_id": checkpoint_id,
+            "generation": generation,
+            "revision": revision + 1,
+            "material_through_seq": int(material_through_seq),
+            "evidence_through_seq": int(evidence_through_seq),
+            "facts_count": len(normalized),
+            "facts_chars": facts_chars(normalized),
+            "summary_chars": len(summary_md),
+        }
 
     # ---------- 质量门缓存 ----------
 

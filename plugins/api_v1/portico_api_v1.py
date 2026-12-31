@@ -2220,6 +2220,34 @@ class SessionHistoryService:
             return None
 
 
+class ContextSurfaceService:
+    """持久上下文视图能力：给 context.compaction 读/写 surface。
+
+    只暴露 surface 的读与单事务提交；摘要生成、事实播种留在压缩插件里，
+    存储层不反向依赖插件。
+    """
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+
+    def surface(self, session_id: str) -> dict[str, Any] | None:
+        if not session_id:
+            return None
+        return self._store.context_surface(session_id)
+
+    def commit(self, session_id: str, **kwargs: Any) -> dict[str, Any] | None:
+        if not session_id:
+            return None
+        return self._store.commit_context_checkpoint(session_id, **kwargs)
+
+    def message_items(
+        self, session_id: str, seqs: list[int], *, include_pairs: bool = False
+    ) -> list[dict[str, Any]]:
+        return self._store.context_message_items(
+            session_id, seqs, include_pairs=include_pairs
+        )
+
+
 class SessionInboxService:
     """收件箱能力：管线在步骤边界来取「插话」（对齐 DSH 的 next-step 队列）。
 
@@ -2489,6 +2517,10 @@ class Plugin(PluginBase):
         # 压缩句柄的还原入口：tools.recall 按 call_id 取回原始工具结果
         ctx.capabilities.provide(
             "session_history", SessionHistoryService(self._store), priority=50
+        )
+        # 持久上下文视图：压缩插件落 checkpoint，请求装配按 material_through 取增量
+        ctx.capabilities.provide(
+            "context_surface", ContextSurfaceService(self._store), priority=50
         )
         # 单轮预算：掉线后自动收紧（0 = 用户不额外限制）
         ctx.capabilities.provide("turn_budget", DetachedBudget(self), priority=50)
@@ -4670,7 +4702,9 @@ class Plugin(PluginBase):
                 "保持重置前的状态，是最新的真相来源；需要什么就重新读文件确认，"
                 "不要凭记忆断言之前做过什么。"
             )
-            self.store.set_compaction(session_id, summary=note, through_seq=cutoff)
+            self.store.set_compaction(
+                session_id, summary=note, through_seq=cutoff, trigger="reset"
+            )
             with contextlib.suppress(Exception):
                 self.store.append_state_event(
                     session_id=session_id,
@@ -6383,6 +6417,76 @@ class Plugin(PluginBase):
         LOGGER.info("可疑收尾自动续行：session=%s rounds=%s", session_id, rounds)
         return state.next_goal_round(session_id, finish_reason="dangling")
 
+    def _surface_items(
+        self,
+        session_id: str,
+        surface: dict[str, Any] | None,
+        history_seqs: set[int],
+    ) -> list[Item]:
+        """装配 checkpoint + anchors + pins（§4.2/§4.5）。
+
+        锚点与钉住集按 seq 从 messages 逐字取回；若该 seq 已落在本次 history
+        （`> material_through`）里就跳过，避免同一条消息发两遍。
+        """
+        if surface is None:
+            return []
+        checkpoint = surface.get("checkpoint") or {}
+        items: list[Item] = []
+        summary = str(checkpoint.get("summary_md") or "")
+        if summary:
+            items.append(
+                Item(
+                    type="message",
+                    role="user",
+                    # checkpoint 是可替换摘要，不是任务描述；打标后压缩器不会把它
+                    # 当锚点保留，也不会让两份 checkpoint 互相复读。
+                    vendor={"portico.kind": CHECKPOINT_KIND},
+                    content=[
+                        ContentPart(
+                            type="text",
+                            text=(
+                                f"{COMPACTION_PREAMBLE}\n\n"
+                                f"<compacted-summary>\n{summary}\n</compacted-summary>"
+                            ),
+                        )
+                    ],
+                )
+            )
+        injected = set(history_seqs)
+        anchors = surface.get("anchors") or {}
+        anchor_seqs: list[int] = []
+        for key in ("objective_seq", "last_user_seq"):
+            try:
+                seq = int(anchors.get(key) or 0)
+            except (TypeError, ValueError):
+                seq = 0
+            if seq > 0 and seq not in injected and seq not in anchor_seqs:
+                anchor_seqs.append(seq)
+                injected.add(seq)
+        for entry in self.store.context_message_items(session_id, anchor_seqs):
+            injected.add(int((entry.get("vendor") or {}).get("portico.seq") or 0))
+            items.append(Item(**entry))
+        pin_seqs: list[int] = []
+        for pin in surface.get("pins") or []:
+            try:
+                seq = int(pin.get("seq") if isinstance(pin, dict) else pin)
+            except (TypeError, ValueError):
+                continue
+            if seq > 0 and seq not in injected and seq not in pin_seqs:
+                pin_seqs.append(seq)
+        if pin_seqs:
+            # 工具调用与结果成对取回：只取结果会被厂商 400。
+            for entry in self.store.context_message_items(
+                session_id, pin_seqs, include_pairs=True
+            ):
+                seq = int((entry.get("vendor") or {}).get("portico.seq") or 0)
+                if seq and seq in injected:
+                    continue
+                if seq:
+                    injected.add(seq)
+                items.append(Item(**entry))
+        return items
+
     async def _prepare_turn(
         self,
         *,
@@ -6421,33 +6525,19 @@ class Plugin(PluginBase):
                 # 重试不重新落库用户消息，也不改这一轮的标识。
                 generation_id = existing["turn_id"]
         # 历史条目（本次请求之前落库的部分）+ 本次条目。
-        # 手动 /compact 的 cutoff 之前不再发送，由 summary 代表。
-        compaction = self.store.get_compaction(session_id)
-        history = [
-            Item(**entry)
-            for entry in self.store.history_items(
-                session_id,
-                after_seq=compaction["through_seq"] if compaction else None,
-            )
-        ]
-        compaction_item = None
-        if compaction:
-            compaction_item = Item(
-                type="message",
-                role="user",
-                # 打上 checkpoint 标记：自动压缩会把它当“可替换的摘要”而不是
-                # 任务描述，也不会把它当锚点保留（否则两份 checkpoint 互相复读）。
-                vendor={"portico.kind": CHECKPOINT_KIND},
-                content=[
-                    ContentPart(
-                        type="text",
-                        text=(
-                            f"{COMPACTION_PREAMBLE}\n\n"
-                            f"<compacted-summary>\n{compaction['summary']}\n</compacted-summary>"
-                        ),
-                    )
-                ],
-            )
+        # 持久 surface（docs/context-management-refactor.html §4.2）：cutoff 之前
+        # 不再发送原文，由 checkpoint + anchors + pins 代表；没有 surface 的旧库
+        # 由 store 就地回填一条 legacy checkpoint。
+        surface = self.store.context_surface(session_id)
+        after_seq = int(surface["material_through_seq"]) if surface else None
+        history_entries = self.store.history_items(session_id, after_seq=after_seq)
+        history = [Item(**entry) for entry in history_entries]
+        history_seqs = {
+            int((entry.get("vendor") or {}).get("portico.seq") or 0)
+            for entry in history_entries
+        }
+        history_seqs.discard(0)
+        surface_items = self._surface_items(session_id, surface, history_seqs)
         parent_id = self.store.last_message_id(session_id)
         # 附件引用先校验：未知 / 别的会话的 id 直接报错，别让它到模型那儿变成占位文字。
         self._check_attachment_refs(session_id, body.items)
@@ -6654,8 +6744,10 @@ class Plugin(PluginBase):
                     default_blocks.sort(key=lambda b: (b.order, b.name))
         if context_items:
             items = [*context_items, *items]
-        if compaction_item is not None:
-            items = [compaction_item, *items]
+        if surface_items:
+            # 固定顺序 checkpoint → anchors → pins → history，保证同一 revision
+            # 的前缀逐字节稳定（缓存前提）。
+            items = [*surface_items, *items]
         # 附件引用 → 厂商可读分段（图片转 data URL、文本内联、其它走 file）：
         # 落库时只存引用，真正发给模型前才现读现展开（对齐 DSH 的 attachment）。
         limits = self._attachment_limits()
@@ -7621,6 +7713,9 @@ class Plugin(PluginBase):
         # 只在有值时落库，旧版本插件发的压缩事件不会多出一个空字段。
         if payload.get("layers"):
             record["layers"] = payload["layers"]
+        if payload.get("surface"):
+            # 持久 surface 提交结果（两组 range / revision / facts 预算）。
+            record["surface"] = payload["surface"]
         records.append(record)
         # `turn.context` 每轮只写一次，第二次以后的压缩以前查不到。这里补一条
         # 状态事件：事件流里每次压缩都看得见（不带 dropped 明细，避免事件膨胀）。
@@ -7645,6 +7740,7 @@ class Plugin(PluginBase):
                             "summary_chars",
                         )
                     },
+                    **({"surface": record["surface"]} if record.get("surface") else {}),
                 },
             )
         # 压缩后模型到底看到了什么（摘要 + 账本 + 句柄）以前查不到，
