@@ -6,7 +6,7 @@ import {
   goalRoundLabel,
   goalRoundsExhausted,
   goalStripLabel,
-  goalToggleLabel,
+  showGoalPauseToggle,
 } from './goalRound'
 
 describe('goalRoundLabel（0 = 不限）', () => {
@@ -74,16 +74,15 @@ describe('goalStripLabel（状态条上的目标行）', () => {
   })
 })
 
-describe('goalToggleLabel（暂停续行 / 恢复续行）', () => {
-  it('active 且 armed 才给「暂停续行」', () => {
-    expect(goalToggleLabel(true, 'active')).toBe('暂停续行')
-    expect(goalToggleLabel(false, 'active')).toBe('恢复续行')
+describe('showGoalPauseToggle（paused 时不再单独摆一个恢复续行）', () => {
+  it('active 且 armed 才显示「暂停续行」', () => {
+    expect(showGoalPauseToggle('active', true)).toBe(true)
   })
 
-  it('paused 时即使 armed 仍为 true 也给「恢复续行」', () => {
-    // cancel → pause 只改 phase、不动 armed：这时按钮必须走 resume。
-    expect(goalToggleLabel(true, 'paused')).toBe('恢复续行')
-    expect(goalToggleLabel(false, 'paused')).toBe('恢复续行')
+  it('paused / disarmed 时隐藏：恢复入口统一走「继续目标」', () => {
+    expect(showGoalPauseToggle('paused', true)).toBe(false)
+    expect(showGoalPauseToggle('active', false)).toBe(false)
+    expect(showGoalPauseToggle('blocked', true)).toBe(false)
   })
 })
 

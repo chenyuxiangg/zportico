@@ -959,15 +959,15 @@ export function ChatPage() {
     [],
   )
 
-  // 续行由服务端在 turn.end 之后以新的 goal round user turn 推进（对齐 DSH）；
-  // 这里只保留人工入口：重新授权后续跑一轮。
+  // 「继续目标」是 paused / disarmed 状态下唯一的续行入口：先 resume 把 phase 拉回
+  // active 并 arm，再立刻发一条消息真正拉起一轮（goal 的自动续行只在 turn.end 之后
+  // 由 driver 决定，光 resume 不会开跑）。
   const handleContinueGoal = useCallback(() => {
     if (!activeSessionId || isStreaming) return
     setNotice(null)
     void (async () => {
       try {
         const result = await api.goalAction(activeSessionId, 'resume')
-        await queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] })
         if (!result.goal) {
           setNotice('当前会话没有 goal')
           return
@@ -977,13 +977,16 @@ export function ChatPage() {
         setRestError(err instanceof Error ? err.message : '恢复 goal 失败')
         return
       }
+      // 先发消息、不 await 任何刷新：发消息才是拉起新一轮的关键动作，等 pulse 重取
+      // 再发的话，页面切后台时那个 await 会挂住，消息就永远发不出去（线上 13:38 那次）。
       setPendingUser('继续推进当前目标…')
-      await send({
+      void send({
         text: '继续推进当前目标。先核对 goal 状态和已有证据，再执行下一步；不要重复已完成的工作。',
         sessionId: activeSessionId,
         model: selectedModel,
         params: requestParams,
       })
+      void queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] })
     })()
   }, [
     activeSessionId,
@@ -994,6 +997,8 @@ export function ChatPage() {
     queryClient,
   ])
 
+  // 「暂停续行 / 恢复续行」开关只在 goal 是 active 且已 armed 时显示（SessionStatusStrip
+  // 的 showGoalPauseToggle）；paused / disarmed 的恢复统一走「继续目标」（resume + 发消息）。
   const handleToggleGoal = useCallback(async () => {
     if (!activeSessionId) return
     const armed = goal?.armed ?? false
