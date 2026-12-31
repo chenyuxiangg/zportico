@@ -1,5 +1,6 @@
 from portico.kernel.text_quality import (
     FILLER_LONG_SAMPLE,
+    FILLER_PLACEHOLDER,
     degenerate_output,
     filler_loop,
 )
@@ -174,3 +175,23 @@ def test_long_text_with_distinct_short_lines_is_fine():
     text = "\n\n".join(f"第{i:03d}项通过" for i in range(1, 300))
     assert len(text) > FILLER_LONG_SAMPLE
     assert filler_loop(text) is None
+
+
+def test_filler_loop_detects_copied_placeholder():
+    """模型照抄折叠占位符：一条里 3 次以上直接判复读（线上 133 次那条）。"""
+    text = "\n\n".join([FILLER_PLACEHOLDER, "写。"] * 40)
+    reason = filler_loop(text)
+    assert reason is not None and "照抄折叠占位符" in reason
+
+
+def test_filler_loop_strips_single_placeholder_before_ratio():
+    """单条占位（正常折叠产物）不该稀释短行占比：剥掉后按正文重判。"""
+    text = "先说明一下：" + "\n\n" + "\n\n".join([FILLER_PLACEHOLDER] + ["写。"] * 20)
+    reason = filler_loop(text)
+    assert reason is not None and "动作复读" in reason
+
+
+def test_filler_loop_ignores_single_placeholder_only():
+    """只有一条占位（折叠后的正文）不是复读，不能再折叠一次。"""
+    assert filler_loop(FILLER_PLACEHOLDER) is None
+    assert filler_loop(FILLER_PLACEHOLDER + "\n\n" + FILLER_PLACEHOLDER) is None

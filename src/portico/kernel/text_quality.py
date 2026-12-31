@@ -50,6 +50,15 @@ FILLER_MIN_SHORT_LINES = 6
 #: 碎片行占非空行的比例下限。
 FILLER_SHORT_RATIO = 0.7
 
+#: 折叠后的占位正文：只给人看，不该再发给模型。
+FILLER_PLACEHOLDER = "（模型在复述动作，这段正文已折叠）"
+
+#: 照抄占位符达到这么多行就直接判复读。正常折叠一条消息只留 1 行占位；
+#: 模型照抄时一条里有 100+ 行（线上 sess_af504f650fd04a21 的 133 行 / 12,789 字），
+#: 占位是 16 字的长行，混在正文里会把短行占比从 ≥0.7 稀释到 0.49 —— 旧判据
+#: 因此在第一次折叠之后整轮放过，模型越抄越多。
+FILLER_PLACEHOLDER_COPY_MIN = 3
+
 #: 结构行（列表/标题/表格/引用）即使很短也不算「动作碎片」：正常回答里的
 #: 编号清单（`1. 读文件`）不该被当成退化。
 _STRUCTURED_LINE = re.compile(r"^(?:[-*+#|>]|\d+[.)、]|[一二三四五六七八九十]+、|[（(]\d+[)）])")
@@ -94,7 +103,21 @@ def filler_loop(text: str) -> str | None:
     其余 144 条零误报；第 8 条是「…现在调用 read。」的悬空计划型，由
     `pipeline._looks_like_dangling_plan` 的另一条路径处理。
     """
-    if not text or len(text) > FILLER_MAX_CHARS:
+    if not text:
+        return None
+    # 折叠占位（16 字、长于短行阈值）会被模型照抄，照抄占位既稀释短行占比、
+    # 又可能把正文顶过长度上限。这里先单独认「照抄占位」，再把占位行剥掉
+    # 按正文重新判——否则第一次折叠之后就再也命中不了（sess_af504f650fd04a21）。
+    placeholder_lines = sum(
+        1 for line in text.splitlines() if line.strip() == FILLER_PLACEHOLDER
+    )
+    if placeholder_lines >= FILLER_PLACEHOLDER_COPY_MIN:
+        return f"动作复读：照抄折叠占位符 {placeholder_lines} 次"
+    if placeholder_lines:
+        text = "\n".join(
+            line for line in text.splitlines() if line.strip() != FILLER_PLACEHOLDER
+        )
+    if len(text) > FILLER_MAX_CHARS:
         return None
     prose = _FENCED_CODE.sub("", text)
     lines = [line.strip() for line in prose.splitlines() if line.strip()]
@@ -125,6 +148,8 @@ def filler_loop(text: str) -> str | None:
 __all__ = [
     "FILLER_MAX_CHARS",
     "FILLER_MIN_SHORT_LINES",
+    "FILLER_PLACEHOLDER",
+    "FILLER_PLACEHOLDER_COPY_MIN",
     "FILLER_SHORT_LINE",
     "FILLER_SHORT_RATIO",
     "FILLER_LONG_SAMPLE",

@@ -34,7 +34,7 @@ from .errors import (
 from .graph.capabilities import GRAPH_CONTROLLER_CAPABILITY
 from .hooks import DROP
 from .model_caps import capability_from_caps, effort_error
-from .text_quality import degenerate_output, filler_loop
+from .text_quality import FILLER_PLACEHOLDER, degenerate_output, filler_loop
 from .tool_markup import (
     REDACTED,
     find_tool_markup,
@@ -457,8 +457,9 @@ def _markup_retry_nudge(marker: str) -> Item:
     )
 
 
-#: 退化正文在历史里的占位。必须短、且**不能**复读原句（否则等于换个说法继续喂）。
-FILLER_PLACEHOLDER = "（模型在复述动作，这段正文已折叠）"
+#: 折叠占位条目的标记：`vendor.portico.kind` 等于它的助手消息只给人看，
+#: 组装下一次请求 / 回放历史时会被剔除，不再回灌模型（模型会照抄占位）。
+FILLER_COLLAPSED_KIND = "filler_collapsed"
 
 
 def _filler_nudge() -> Item:
@@ -487,16 +488,37 @@ def _collapse_filler_text(items: list[Item]) -> list[Item]:
     """把本轮助手正文换成占位，保留工具调用与其它条目。
 
     工具调用必须原样留着：这一轮是**合法**的执行，只是正文退化了。
+
+    占位打上 `portico.kind=filler_collapsed` 标记：它只给人看（界面/回放），
+    组装下一次请求时会被 `_for_model` 剔除——占位若回灌，模型会照抄这句话
+    （线上 sess_af504f650fd04a21 15:10 起一条消息 133 次占位符）。
     """
     collapsed: list[Item] = []
     for item in items:
         if item.type == "message" and item.role == "assistant":
             collapsed.append(
-                item.model_copy(update={"content": [ContentPart(type="text", text=FILLER_PLACEHOLDER)]})
+                item.model_copy(
+                    update={
+                        "content": [ContentPart(type="text", text=FILLER_PLACEHOLDER)],
+                        "vendor": {
+                            **(item.vendor or {}),
+                            "portico.kind": FILLER_COLLAPSED_KIND,
+                        },
+                    }
+                )
             )
         else:
             collapsed.append(item)
     return collapsed
+
+
+def _for_model(items: list[Item]) -> list[Item]:
+    """拼下一次请求时剔掉「只给人看」的条目（折叠占位）。"""
+    return [
+        item
+        for item in items
+        if (item.vendor or {}).get("portico.kind") != FILLER_COLLAPSED_KIND
+    ]
 
 
 def _strip_markup_residue(
@@ -2213,7 +2235,7 @@ class ChatPipeline:
                     # 先救一次：注入格式纠正，再要一轮。
                     turn.items.extend(round_items)
                     turn.markup_retries += 1
-                    bound = _append_items(bound, [*round_items, _markup_retry_nudge(markup)])
+                    bound = _append_items(bound, [*_for_model(round_items), _markup_retry_nudge(markup)])
                     turn.bound = bound
                     continue
                 if runtime is None or self._markup_retry_limit() <= 0:
@@ -2252,7 +2274,7 @@ class ChatPipeline:
                 steering = self._take_steering(req)
                 if steering is not None:
                     turn.items.extend(steering.items)
-                    bound = _append_items(bound, [*round_items, *steering.items])
+                    bound = _append_items(bound, [*_for_model(round_items), *steering.items])
                     turn.bound = bound
                     turn.pending_claim = steering.claim_id
                     continue
@@ -2271,7 +2293,7 @@ class ChatPipeline:
                     turn.dangling_nudges += 1
                     # 把这一轮刚生成的正文一并带进下一请求：只给工具结果 + 系统提醒，
                     # 模型会把自己刚才说过的话当成没说过，重新计划/重写一遍。
-                    bound = _append_items(bound, [*round_items, nudge])
+                    bound = _append_items(bound, [*_for_model(round_items), nudge])
                     turn.bound = bound
                     continue
                 # 「做完了但没勾」：收尾前提醒一次，让模型自己把 todo 收干净。
@@ -2280,7 +2302,7 @@ class ChatPipeline:
                 if todo_nudge is not None:
                     # 同上：带上这一轮的正文。否则模型看不到自己刚给出的结论，
                     # 收尾提醒会让它把整段结论再写一遍（线上 zos 开发环境检查会话）。
-                    bound = _append_items(bound, [*round_items, todo_nudge])
+                    bound = _append_items(bound, [*_for_model(round_items), todo_nudge])
                     turn.bound = bound
                     continue
                 if dangling or markup_exhausted:
@@ -2350,7 +2372,7 @@ class ChatPipeline:
             )
             # 下一轮模型要看到「助手这轮的正文与工具调用 + 工具结果」，用新请求承载，
             # 不就地改已经交给厂商的那个对象。重复调用只在下一请求里提醒，不落用户消息。
-            round_tail = [*round_items, *phase.outputs]
+            round_tail = [*_for_model(round_items), *phase.outputs]
             if nudge_item is not None:
                 # 无进展催办是系统消息：插话（steering）与重复调用提醒照常处理，
                 # 不能因为它 continue 掉后面的步骤边界逻辑。
