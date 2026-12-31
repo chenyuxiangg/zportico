@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { ChevronDown } from 'lucide-react'
 
 import type { GoalResponse, InboxItem, SessionStatusResponse } from '../../api/types'
-import { goalRoundLabel, goalRoundsExhausted } from './goalRound'
+import { goalRoundsExhausted, goalStripLabel, goalToggleLabel } from './goalRound'
 import { inboxSummary, inboxViews } from './inboxSemantics'
 import type { SessionStatus } from './sessionStatus'
 
@@ -47,8 +47,12 @@ export function SessionStatusStrip({
   const progress = server?.progress
   const remoteRunning = Boolean(server?.running) && !isStreaming
   const goalActive = goal?.goal?.phase === 'active'
+  // 目标被暂停（按停止取消当前轮 → cancel → pause，或人工暂停）后，
+  // 状态条仍要出现：它是「继续目标 / 恢复续行」唯一的入口，藏起来就再也点不到。
+  const goalPaused = goal?.goal?.phase === 'paused'
   const queued = inbox.length
-  const hasAny = pending || server?.running || goalActive || queued > 0 || Boolean(healthHint)
+  const hasAny =
+    pending || server?.running || goalActive || goalPaused || queued > 0 || Boolean(healthHint)
 
   if (!hasAny) return null
 
@@ -67,8 +71,8 @@ export function SessionStatusStrip({
           : isStreaming
             ? '正在生成'
             : '服务端仍在生成这一轮'
-        : goalActive
-          ? `目标续行中 · ${goalRoundLabel(goal?.goal?.rounds_started, goal?.goal?.max_rounds)}`
+        : goalActive || goalPaused
+          ? goalStripLabel(goal?.goal)
           : ''
   const detailsAvailable =
     Boolean(goal?.goal) ||
@@ -140,7 +144,7 @@ export function SessionStatusStrip({
                 onClick={onToggleGoal}
                 className="shrink-0 rounded border border-line-strong bg-surface px-2 py-0.5 text-12 text-ink-2 hover:bg-surface-2"
               >
-                {goal.armed ? '暂停续行' : '恢复续行'}
+                {goalToggleLabel(goal.armed, goal.goal.phase)}
               </button>
               <button
                 type="button"

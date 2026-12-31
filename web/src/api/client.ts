@@ -557,7 +557,9 @@ export const api = {
    * 服务端停止这一轮生成（取消执行，不只是断开连接）。
    *
    * 队列按 DSH 的 keepInbox 处理：省略 `keep_inbox` = 丢弃排队输入（默认），
-   * `keepInbox=true` 才保留队列。响应里的 `discarded` 是被丢掉的排队条数。
+   * `keepInbox=true` 才保留队列。响应里的 `discarded` 是被丢掉的排队条数，
+   * `goal_paused` 表示这次取消会按 cancel → pause 把 goal 暂停（goal 仍 active
+   * 时成立），界面据此提示「目标已暂停」。
    */
   stopChat: (sessionId: string, keepInbox = false) =>
     request<{
@@ -565,6 +567,7 @@ export const api = {
       session_id: string
       request_id: string | null
       discarded: number
+      goal_paused: boolean
     }>('/chat/stop', {
       method: 'POST',
       body: JSON.stringify(keepInbox ? { session_id: sessionId, keep_inbox: true } : { session_id: sessionId }),

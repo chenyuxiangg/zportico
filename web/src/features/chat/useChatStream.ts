@@ -347,23 +347,30 @@ export function useChatStream(options: UseChatStreamOptions = {}) {
    *
    * 只断开这个会话的读者：别的会话在跑的那一轮不受影响。
    *
-   * 返回服务端丢掉的排队条数（省略 keep_inbox 时默认丢弃），供界面提示。
+   * 返回服务端丢掉的排队条数与「是否因此暂停了 goal」（省略 keep_inbox 时
+   * 默认丢弃排队；取消任意一轮都会按 cancel → pause 暂停 active 的 goal），供界面提示。
    */
-  const stop = useCallback(async (sessionId?: string | null): Promise<number> => {
-    let discarded = 0
-    if (sessionId) {
-      try {
-        discarded = (await api.stopChat(sessionId)).discarded ?? 0
-      } catch {
-        /* 服务端没在跑（或已结束）时不用打扰用户，继续本地 abort */
+  const stop = useCallback(
+    async (sessionId?: string | null): Promise<{ discarded: number; goalPaused: boolean }> => {
+      let discarded = 0
+      let goalPaused = false
+      if (sessionId) {
+        try {
+          const result = await api.stopChat(sessionId)
+          discarded = result.discarded ?? 0
+          goalPaused = result.goal_paused === true
+        } catch {
+          /* 服务端没在跑（或已结束）时不用打扰用户，继续本地 abort */
+        }
       }
-    }
-    for (const item of runsRef.current.values()) {
-      if (sessionId && item.key !== sessionId) continue
-      item.controller.abort()
-    }
-    return discarded
-  }, [])
+      for (const item of runsRef.current.values()) {
+        if (sessionId && item.key !== sessionId) continue
+        item.controller.abort()
+      }
+      return { discarded, goalPaused }
+    },
+    [],
+  )
 
   /**
    * 清掉某个会话的流状态（收尾落库、页面挂起后用）；`null` 指尚未落库的新会话。

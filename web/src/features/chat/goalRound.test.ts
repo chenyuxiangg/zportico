@@ -5,6 +5,8 @@ import {
   goalResumeNotice,
   goalRoundLabel,
   goalRoundsExhausted,
+  goalStripLabel,
+  goalToggleLabel,
 } from './goalRound'
 
 describe('goalRoundLabel（0 = 不限）', () => {
@@ -36,6 +38,52 @@ describe('goalRoundsExhausted（0 = 永不锁死）', () => {
     expect(goalRoundsExhausted(1, 2)).toBe(false)
     expect(goalRoundsExhausted(2, 2)).toBe(true)
     expect(goalRoundsExhausted(3, 2)).toBe(true)
+  })
+})
+
+describe('goalStripLabel（状态条上的目标行）', () => {
+  it('active 显示「目标续行中」，paused 显示「目标已暂停」', () => {
+    const active = {
+      id: 'g1',
+      revision: 3,
+      objective: '做开发',
+      phase: 'active' as const,
+      rounds_started: 4,
+      max_rounds: 0,
+      blocked_reason: null,
+    }
+    const paused = { ...active, phase: 'paused' as const }
+    expect(goalStripLabel(active)).toBe('目标续行中 · 第 4 轮（不限）')
+    expect(goalStripLabel(paused)).toBe('目标已暂停 · 第 4 轮（不限）')
+  })
+
+  it('没有 goal 或 blocked/complete 不在状态条上占行', () => {
+    expect(goalStripLabel(null)).toBe('')
+    expect(goalStripLabel(undefined)).toBe('')
+    expect(
+      goalStripLabel({
+        id: 'g1',
+        revision: 3,
+        objective: 'x',
+        phase: 'blocked',
+        rounds_started: 1,
+        max_rounds: 2,
+        blocked_reason: '用完轮次',
+      }),
+    ).toBe('')
+  })
+})
+
+describe('goalToggleLabel（暂停续行 / 恢复续行）', () => {
+  it('active 且 armed 才给「暂停续行」', () => {
+    expect(goalToggleLabel(true, 'active')).toBe('暂停续行')
+    expect(goalToggleLabel(false, 'active')).toBe('恢复续行')
+  })
+
+  it('paused 时即使 armed 仍为 true 也给「恢复续行」', () => {
+    // cancel → pause 只改 phase、不动 armed：这时按钮必须走 resume。
+    expect(goalToggleLabel(true, 'paused')).toBe('恢复续行')
+    expect(goalToggleLabel(false, 'paused')).toBe('恢复续行')
   })
 })
 
