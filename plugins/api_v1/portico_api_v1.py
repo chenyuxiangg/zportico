@@ -5058,8 +5058,10 @@ class Plugin(PluginBase):
                     "session_id": session_id,
                     "request_id": (running or {}).get("request_id"),
                     "discarded": discarded,
+                    "goal_paused": False,
                 }
             request_id = running.get("request_id")
+            goal_paused = self._will_pause_goal(session_id, running)
             if request_id:
                 self._user_stops.add(str(request_id))
             task.cancel()
@@ -5083,6 +5085,7 @@ class Plugin(PluginBase):
                 "session_id": session_id,
                 "request_id": request_id,
                 "discarded": discarded,
+                "goal_paused": goal_paused,
             }
 
         @router.get(
@@ -6094,6 +6097,25 @@ class Plugin(PluginBase):
                     "armed": armed,
                 },
             )
+
+    def _will_pause_goal(self, session_id: str, running: dict[str, Any] | None) -> bool:
+        """取消这一轮会不会把 goal 暂停（cancel → pause，对齐 DSH）。
+
+        任何一轮被取消都会：`_maybe_schedule_goal_round` 在 `status == "cancelled"`
+        时直接调 `pause_on_cancel`（goal round 另在管线 finally 里调一次）。只要
+        goal 还是 active 就会被置成 paused，这里提前算给 /chat/stop，让界面能在
+        停止后如实告诉用户「目标已暂停，可恢复」。
+        """
+        if not running:
+            return False
+        state = self._ctx.capabilities.get("agent_state")
+        if state is None:
+            return False
+        try:
+            goal = state.get_goal(session_id)
+        except Exception:  # noqa: BLE001 - 读不到就不承诺
+            return False
+        return goal is not None and goal.phase == "active"
 
     def _has_pending_human_work(self, session_id: str) -> bool:
         """会话里是否还有人没处理的审批或提问。

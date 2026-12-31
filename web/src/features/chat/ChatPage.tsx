@@ -997,16 +997,20 @@ export function ChatPage() {
   const handleToggleGoal = useCallback(async () => {
     if (!activeSessionId) return
     const armed = goal?.armed ?? false
+    // paused 是 phase 层面的暂停，armed 可能还是 true（cancel → pause 只改 phase）：
+    // 这时按钮要走 resume 把 phase 拉回 active，而不是再 pause 一次。
+    const paused = goal?.goal?.phase === 'paused'
+    const action = armed && !paused ? 'pause' : 'resume'
     try {
-      await api.goalAction(activeSessionId, armed ? 'pause' : 'resume')
+      await api.goalAction(activeSessionId, action)
       // 续行开关只影响「本轮结束后是否自动续」，跟当前是否在生成无关，
       // 所以这里不再因为 isStreaming 直接 return（以前会静默无反应）。
-      setNotice(armed ? '已暂停续行' : '已恢复续行')
+      setNotice(action === 'pause' ? '已暂停续行' : '已恢复续行')
       await queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] })
     } catch (err) {
       setRestError(err instanceof Error ? err.message : '切换 goal 续行失败')
     }
-  }, [activeSessionId, goal?.armed, queryClient])
+  }, [activeSessionId, goal?.armed, goal?.goal?.phase, queryClient])
 
   // 单文件上限：先用默认值挡一次，服务端的 413 才是最终依据（配置可能被改过）。
   const maxAttachmentBytes = DEFAULT_MAX_BYTES
@@ -1245,12 +1249,18 @@ export function ChatPage() {
   }, [activeSessionId, serverStatus, queryClient])
 
   const handleStop = useCallback(() => {
-    void stop(activeSessionId).then((discarded) => {
+    void stop(activeSessionId).then(({ discarded, goalPaused }) => {
       // 停止默认丢弃排队输入（DSH 的 keepInbox 语义）：丢了几条要说出来，
-      // 否则用户以为排队的消息还在。
-      setNotice(discarded > 0 ? `已请求停止，已丢弃 ${discarded} 条排队消息` : '已请求停止')
+      // 否则用户以为排队的消息还在；取消任意一轮都会按 cancel → pause 把 active
+      // 的 goal 暂停，也要如实说，否则用户只看到「已停止」，不知道续行已被关掉。
+      const parts = ['已请求停止']
+      if (discarded > 0) parts.push(`已丢弃 ${discarded} 条排队消息`)
+      if (goalPaused) parts.push('目标已暂停，可点「继续目标」恢复')
+      setNotice(parts.join('，'))
+      // 暂停后的状态条要尽快出现（paused 状态条带恢复入口），不等下一轮轮询。
+      if (goalPaused) void queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] })
     })
-  }, [stop, activeSessionId])
+  }, [stop, activeSessionId, queryClient])
 
   /**
    * 重新生成最后一轮。

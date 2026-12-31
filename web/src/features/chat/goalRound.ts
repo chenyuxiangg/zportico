@@ -6,6 +6,8 @@
  * `0/0`、`?`，或把「继续」按钮永久锁死。
  */
 
+import type { Goal } from '../../api/types'
+
 function roundLimit(maxRounds: number | null | undefined): number {
   if (typeof maxRounds !== 'number' || !Number.isFinite(maxRounds)) return 0
   return Math.trunc(maxRounds)
@@ -30,6 +32,34 @@ export function goalRoundsExhausted(
   const limit = roundLimit(maxRounds)
   if (limit <= 0) return false
   return (Math.trunc(roundsStarted ?? 0) || 0) >= limit
+}
+
+/**
+ * 状态条上的目标行文案：进行中 / 已暂停。
+ *
+ * paused 也必须给文案（并且状态条要在 paused 时显示）——停止按钮取消 goal
+ * round 会按 cancel → pause 把目标暂停，那一刻如果状态条藏起来，界面上就再也
+ * 没有「继续目标 / 恢复续行」的入口了。
+ */
+export function goalStripLabel(goal: Goal | null | undefined): string {
+  if (!goal) return ''
+  if (goal.phase === 'active') {
+    return `目标续行中 · ${goalRoundLabel(goal.rounds_started, goal.max_rounds)}`
+  }
+  if (goal.phase === 'paused') {
+    return `目标已暂停 · ${goalRoundLabel(goal.rounds_started, goal.max_rounds)}`
+  }
+  return ''
+}
+
+/**
+ * 展开区「暂停续行 / 恢复续行」按钮的文案。
+ *
+ * paused 是 phase 层面的暂停：`cancel → pause` 只改 phase，armed 可能仍是 true，
+ * 此时必须给「恢复续行」（点它走 resume，把 phase 拉回 active），而不是再 pause 一次。
+ */
+export function goalToggleLabel(armed: boolean, phase: string | null | undefined): string {
+  return armed && phase !== 'paused' ? '暂停续行' : '恢复续行'
 }
 
 /** 创建 goal 后的 notice；0 显示「不限轮次」而不是 `0/0` 或 `?`。 */
