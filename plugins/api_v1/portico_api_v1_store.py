@@ -1932,7 +1932,7 @@ class SessionStore:
                 self._conn.execute(
                     "UPDATE session_context_state SET revision = ?, material_through_seq = ?,"
                     " evidence_through_seq = ?, checkpoint_id = ?, anchors_json = ?,"
-                    " pins_json = '[]', filler_degraded_streak = 0, poisoned = 0,"
+                    " pins_json = '[]', filler_degraded_streak = 0, filler_last_degraded_turn = NULL, poisoned = 0,"
                     " poisoned_at = NULL, updated_at = ? WHERE session_id = ?",
                     (
                         revision,
@@ -2088,8 +2088,24 @@ class SessionStore:
             "filler_degraded_streak": int(state["filler_degraded_streak"] or 0),
         }
 
+    def _turn_index(self, session_id: str) -> int:
+        """当前是会话里的第几轮（按日志里的 turn/start 计数）。"""
+        try:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM session_log_events WHERE session_id = ?"
+                " AND type = 'turn/start'",
+                (session_id,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return 0
+        return int(row[0] or 0) if row is not None else 0
+
     def record_context_degradation(
-        self, session_id: str, *, degraded: bool
+        self,
+        session_id: str,
+        *,
+        degraded: bool,
+        turn_index: int | None = None,
     ) -> dict[str, Any]:
         """记录一轮 filler/T4 退化：连续两轮退化即标 poisoned（只标记）。
 
@@ -2110,19 +2126,27 @@ class SessionStore:
             total = int(state["filler_degraded_total"] or 0)
             poisoned = bool(state["poisoned"])
             poisoned_at = state["poisoned_at"]
+            last_turn = state["filler_last_degraded_turn"]
+            current_turn = int(turn_index) if turn_index is not None else self._turn_index(session_id)
             if degraded:
                 streak += 1
                 total += 1
-                if streak >= 2 and not poisoned:
+                within_window = (
+                    last_turn is not None
+                    and current_turn > 0
+                    and 0 <= current_turn - int(last_turn) <= 10
+                )
+                if (streak >= 2 or within_window) and not poisoned:
                     poisoned = True
                     poisoned_at = now
+                last_turn = current_turn or last_turn
             else:
                 streak = 0
             self._conn.execute(
                 "UPDATE session_context_state SET filler_degraded_streak = ?,"
                 " filler_degraded_total = ?, poisoned = ?, poisoned_at = ?,"
-                " updated_at = ? WHERE session_id = ?",
-                (streak, total, 1 if poisoned else 0, poisoned_at, now, session_id),
+                " filler_last_degraded_turn = ?, updated_at = ? WHERE session_id = ?",
+                (streak, total, 1 if poisoned else 0, poisoned_at, last_turn, now, session_id),
             )
         return {
             "degraded": degraded,
@@ -2308,7 +2332,7 @@ class SessionStore:
                     ).rowcount
                 else:
                     cleared_poison = (
-                        ", filler_degraded_streak = 0, poisoned = 0, poisoned_at = NULL"
+                        ", filler_degraded_streak = 0, filler_last_degraded_turn = NULL, poisoned = 0, poisoned_at = NULL"
                         if break_chain
                         else ""
                     )

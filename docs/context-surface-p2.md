@@ -91,8 +91,9 @@ P1 的落库/装配/anchors/pins 见 `docs/context-surface-p1.md`。
 - `tests/plugins/api_v1/test_api_v1_context_surface.py`：facts 进入下一轮请求、
   observed/estimate 状态落库、全量重摘的 recount 标记。
 - `src/portico/kernel/compaction_eval.py`：EvalConfig 增加 D 归一参数与
-  `legacy_ratio_mode` A/B，`gate_failures()` 按 §9.2 门禁；评估器仍用 ledger
-  模拟（facts 证据率为 n/a），T4 只算预算不模拟 filler。
+  `legacy_ratio_mode` A/B，`gate_failures()` 按 §9.2 门禁；`scripts/compaction-eval.py
+  --strict` 已改用同一套门禁。评估器仍用 ledger 模拟（facts 证据率为 n/a，
+  由插件侧用例覆盖），T4 只算预算不模拟 filler。
 
 ## P2 的确定性边界
 
@@ -101,7 +102,7 @@ P1 的落库/装配/anchors/pins 见 `docs/context-surface-p1.md`。
 - `quote` 解析只认逐字子串；模型瞎编的引文会被丢弃（constraint 整条丢，
   其他 kind 允许无证据）。
 
-## 仍留给 P3
+## P3
 
-filler ≥2 → T4 degrade；poisoned 标记、暂停 goal、人工 reset 横幅；变体正则与
-占位文案前端化；工作令牌拒绝 reset。`recall(seq_range)` 检索兜底也仍未做。
+filler ≥2 → T4 degrade、poisoned 标记与暂停 goal、占位变体/前端化、工作令牌
+拒绝 reset、`recall(seq_range)` 均已在 `docs/context-surface-p3.md` 落地。
