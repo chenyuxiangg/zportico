@@ -218,6 +218,7 @@ export function ChatPage() {
   const pendingQuestions = pulse?.questions ?? []
   const goal = pulse?.goal
   const todos = pulse?.todos ?? []
+  const contextHealth = pulse?.context_health
   // 跨会话待办（顶栏待办中心 + 标题角标）。
   const pendingQuery = usePendingCenter()
   const workspacesQuery = useQuery({
@@ -350,6 +351,31 @@ export function ChatPage() {
       return next
     })
   }, [])
+  /** 人工重置上下文（/reset、poisoned 横幅共用；工作令牌会话会被服务端 403）。 */
+  const resetContextNow = useCallback(async () => {
+    if (!activeSessionId) {
+      setRestError('先选择一个会话再重置上下文')
+      return
+    }
+    if (
+      typeof window !== 'undefined' &&
+      !window.confirm(
+        '重置这个会话的上下文？\n\n模型会从零开始，看不到之前的对话；工作区文件、git 分支和 worktree 保持不动。',
+      )
+    ) {
+      return
+    }
+    try {
+      const result = await api.resetSessionContext(activeSessionId)
+      setNotice(`已重置上下文：${result.dropped_items} 条历史不再发给模型，工作区文件保留`)
+      await queryClient.invalidateQueries({ queryKey: ['messages'] })
+      await queryClient.invalidateQueries({ queryKey: ['pulse', activeSessionId] })
+      await invalidateSessionLists(queryClient)
+    } catch (err) {
+      setRestError(err instanceof Error ? err.message : '重置上下文失败')
+    }
+  }, [activeSessionId, queryClient])
+
   // 会话同步：另一台设备或后台 runner 在生成时，本端也实时收到正文与状态事件。
   // 本端正在流式生成时仍以 POST 通道为准（同一段正文不折两次）。
   const localRequestId = state.generationId
@@ -1127,29 +1153,7 @@ export function ChatPage() {
     }
     if (text === '/reset' || text === '/reset-context') {
       setDraft(activeSessionId, '')
-      if (!activeSessionId) {
-        setRestError('先选择一个会话再重置上下文')
-        return
-      }
-      // 破坏性操作：先确认。重置只影响模型上下文，工作区与 worktree 一个字节都不动。
-      if (
-        typeof window !== 'undefined' &&
-        !window.confirm(
-          '重置这个会话的上下文？\n\n模型会从零开始，看不到之前的对话；工作区文件、git 分支和 worktree 保持不动。',
-        )
-      ) {
-        return
-      }
-      try {
-        const result = await api.resetSessionContext(activeSessionId)
-        setNotice(
-          `已重置上下文：${result.dropped_items} 条历史不再发给模型，工作区文件保留`,
-        )
-        await queryClient.invalidateQueries({ queryKey: ['messages'] })
-        await invalidateSessionLists(queryClient)
-      } catch (err) {
-        setRestError(err instanceof Error ? err.message : '重置上下文失败')
-      }
+      await resetContextNow()
       return
     }
     if (text === '/goal' || text.startsWith('/goal ')) {
@@ -1701,6 +1705,24 @@ export function ChatPage() {
             {notice ? (
               // key=id：同一句提示再次触发也会重新渐显（文案相同但 id 不同）
               <NoticeBar key={notice.id} text={notice.text} onDismiss={() => setNotice(null)} />
+            ) : null}
+            {contextHealth?.poisoned ? (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center gap-2 border-b border-warn/40 bg-warn/10 px-4 py-2 text-13 text-warn"
+              >
+                <span>
+                  这个会话的上下文已退化（模型在复述动作）。建议先手动重置上下文，或换一个模型；
+                  系统不会自动清空历史。
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void resetContextNow()}
+                  className="rounded border border-warn/50 px-2 py-0.5 text-12 hover:bg-warn/15"
+                >
+                  重置上下文
+                </button>
+              </div>
             ) : null}
             <SessionStatusStrip
               status={sessionStatus}

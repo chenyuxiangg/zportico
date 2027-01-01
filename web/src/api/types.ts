@@ -583,6 +583,13 @@ export interface SessionStatusResponse {
  * 以前前端开 6 条独立轮询（status / inbox / approvals / questions / goal /
  * todos），空闲时每分钟上百个请求。这里合并成一条，字段与各自端点同形。
  */
+export interface ContextHealth {
+  /** 连续退化两轮后标记：只提示人工重置/换模型，不自动清上下文。 */
+  poisoned?: boolean
+  poisoned_at?: string | null
+  filler_degraded_streak?: number
+}
+
 export interface SessionPulseResponse {
   status: SessionStatusResponse
   approvals: ToolApproval[]
@@ -590,6 +597,7 @@ export interface SessionPulseResponse {
   goal: GoalResponse
   todos: TodoItem[]
   inbox: InboxItem[]
+  context_health?: ContextHealth
 }
 
 /** 跨会话待处理项（`GET /pending`）：带会话标题，方便直接跳转。 */

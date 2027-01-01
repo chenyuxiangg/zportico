@@ -1406,6 +1406,8 @@ class SessionPulseOut(BaseModel):
     goal: GoalStateOut = Field(default_factory=GoalStateOut)
     todos: list[TodoOut] = Field(default_factory=list)
     inbox: list[InboxItemOut] = Field(default_factory=list)
+    #: 上下文健康：poisoned / 连续退化轮数。只给横幅用，不参与模型请求。
+    context_health: dict[str, Any] = Field(default_factory=dict)
 
 
 class PendingApprovalOut(ApprovalOut):
@@ -2269,6 +2271,28 @@ class ContextSurfaceService:
 
     def message_texts(self, session_id: str, seqs: list[int]) -> dict[int, str]:
         return self._store.context_message_texts(session_id, seqs)
+
+    def range_items(
+        self, session_id: str, from_seq: int, through_seq: int
+    ) -> list[dict[str, Any]]:
+        return self._store.context_range_items(session_id, from_seq, through_seq)
+
+    def record_degradation(self, session_id: str, *, degraded: bool) -> dict[str, Any]:
+        if not session_id:
+            return {"degraded": False, "poisoned": False, "streak": 0}
+        return self._store.record_context_degradation(session_id, degraded=degraded)
+
+    def has_work_token(self, session_id: str) -> bool:
+        return self._store.session_has_work_token(session_id)
+
+    def recount_exists(
+        self, session_id: str, *, material_from_seq: int, material_through_seq: int
+    ) -> bool:
+        return self._store.context_recount_exists(
+            session_id,
+            material_from_seq=material_from_seq,
+            material_through_seq=material_through_seq,
+        )
 
 
 class SessionInboxService:
@@ -4712,6 +4736,11 @@ class Plugin(PluginBase):
             session = self.store.get_session(session_id)
             if session is None:
                 raise NotFound(f"未知会话：{session_id}")
+            # 工作令牌发起的会话不允许重置上下文：reset 只能由人触发（方案 P3）。
+            if self.store.session_has_work_token(session_id):
+                raise PermissionDenied(
+                    "工作令牌绑定的会话不允许重置上下文；请由人在界面或用户会话里操作"
+                )
             running = self._running.get(session_id)
             holder = (running or {}).get("task")
             if holder is not None and not holder.done():
@@ -4734,6 +4763,11 @@ class Plugin(PluginBase):
                     type="context.reset",
                     payload={"through_seq": cutoff, "dropped_items": len(rows)},
                 )
+            state_cap = self._ctx.capabilities.get("agent_state")
+            pause = getattr(state_cap, "pause_for_human", None)
+            if callable(pause):
+                with contextlib.suppress(Exception):
+                    pause(session_id)
             LOGGER.info(
                 "手动重置上下文：session=%s through_seq=%s dropped=%s",
                 session_id,
@@ -5911,6 +5945,9 @@ class Plugin(PluginBase):
                 f"收件箱历史损坏：{exc}", code="inbox_history_broken", status=500
             ) from exc
 
+        health: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            health = self.store.context_health(session_id)
         return SessionPulseOut(
             status=self._status_snapshot(session_id),
             approvals=approvals,
@@ -5918,6 +5955,7 @@ class Plugin(PluginBase):
             goal=goal_state,
             todos=todos,
             inbox=inbox,
+            context_health=health,
         )
 
     async def _run_inbox_turn(self, session_id: str, claim: InboxClaimBatch) -> None:

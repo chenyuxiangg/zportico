@@ -54,8 +54,16 @@ P1 的落库/装配/anchors/pins 见 `docs/context-surface-p1.md`。
   新证据/用户指令）+ 增量原文（seq > 上一版 material_through）+ facts。
 - 8 段按 `checkpoint_section_caps`（900/400/1200/800/600/600/200/1300）裁剪，
   总长仍超时按方案顺序把可恢复段置 `(none)`；Primary 只精简不删除。
-- 输入超过 `summary_input_budget_tokens`（480k）时，P2 暂时退回旧的全前缀
-  摘要并标记 `summary-input-over-budget`；分层 map-reduce 全量重摘未实现。
+- 输入超过 `summary_input_budget_tokens`（480k）时走**全量原文分块重摘**：
+  按 `summary_chunk_tokens`（40k）切块，map 阶段每块产出 mini-narrative +
+  facts 候选；超过 `summary_max_chunks`（12）层再逐层 reduce；最后用
+  `SUMMARY_INSTRUCTION` 合成 8 段。同一 material range 只重摘一次
+  （`context_checkpoints.recount=1` + `recount_exists` 守卫）。原文从
+  `context_range_items(evidence_from, cutoff]` 读取，不拿上一版摘要当原料。
+- 模型可以在摘要末尾输出 `<facts-json>`：`constraint/decision/file/failure/
+  next_step` + 逐字 `quote`，由 `resolve_fact_quotes` 解析成 evidence；
+  `action=drop` 只作用于上一版 facts（goal/constraint 不许 drop，`<prior-facts>`
+  会随摘要原料给出）。没有 quote 的 constraint 直接丢弃。
 
 ## 配置
 
@@ -71,7 +79,7 @@ P1 的落库/装配/anchors/pins 见 `docs/context-surface-p1.md`。
 | `checkpoint_section_caps` | 8 段预算 | 无配置时用内置表 |
 | `facts_max_items` / `facts_max_chars` / `fact_max_chars` | `48` / `6000` / `200` | facts 预算 |
 | `summary_input_budget_tokens` | `480000` | 超过则标记并退回全前缀 |
-| `summary_chunk_tokens` / `summary_max_chunks` | `40000` / `12` | 预留（分块重摘未实现） |
+| `summary_chunk_tokens` / `summary_max_chunks` | `40000` / `12` | 全量重摘的分块/层上限 |
 | `recompact_ratio` | 已删除 | 同 turn 重压线 = trigger |
 
 ## 测试
@@ -81,17 +89,19 @@ P1 的落库/装配/anchors/pins 见 `docs/context-surface-p1.md`。
   anchored（可用/陈旧/跨 turn）、facts 合并与预算、证据校验、摘要原料有界、
   facts 在 summary 之前。
 - `tests/plugins/api_v1/test_api_v1_context_surface.py`：facts 进入下一轮请求、
-  observed/estimate 状态落库。
+  observed/estimate 状态落库、全量重摘的 recount 标记。
+- `src/portico/kernel/compaction_eval.py`：EvalConfig 增加 D 归一参数与
+  `legacy_ratio_mode` A/B，`gate_failures()` 按 §9.2 门禁；评估器仍用 ledger
+  模拟（facts 证据率为 n/a），T4 只算预算不模拟 filler。
 
 ## P2 的确定性边界
 
-- facts 目前由持久状态确定性播种（goal / 在改文件 / decision / next_step）并跨代
-  合并；模型对 facts 的 keep/update/drop（以及 constraint/failure 的自由登记）
-  尚未接入提示词，因此这两类 kind 暂时只会来自上一版 facts。
-- 8 段摘要仍由模型生成；facts 块的字节由确定性渲染器保证稳定。
+- 8 段摘要与 facts 候选由模型生成；facts 的渲染、goal 短陈述、去重与预算由
+  确定性代码完成，goal 文本不接受模型改写。
+- `quote` 解析只认逐字子串；模型瞎编的引文会被丢弃（constraint 整条丢，
+  其他 kind 允许无证据）。
 
 ## 仍留给 P3
 
 filler ≥2 → T4 degrade；poisoned 标记、暂停 goal、人工 reset 横幅；变体正则与
-占位文案前端化；工作令牌拒绝 reset。分层 map-reduce 全量重摘、`recall(seq_range)`
-检索兜底也仍未做。
+占位文案前端化；工作令牌拒绝 reset。`recall(seq_range)` 检索兜底也仍未做。

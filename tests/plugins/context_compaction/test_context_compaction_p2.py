@@ -78,14 +78,26 @@ def _flash(caps: ModelCaps | None = None) -> Deployment:
 class _Surface:
     """最小 context_surface 能力：只给上下文，不落库。"""
 
-    def __init__(self, surface: dict):
+    def __init__(self, surface: dict, range_items: list | None = None):
         self._surface = surface
+        self._range = range_items or []
 
     def surface(self, session_id: str):
         return self._surface
 
     def commit(self, session_id: str, **kwargs):
         return None
+
+    def range_items(self, session_id: str, from_seq: int, through_seq: int):
+        return [
+            item.model_dump(mode="json")
+            for item in self._range
+            if (seq := item.vendor.get("portico.seq")) is not None
+            and from_seq < int(seq) <= through_seq
+        ]
+
+    def recount_exists(self, session_id: str, **kwargs) -> bool:
+        return False
 
 
 def _surface(**overrides) -> dict:
@@ -289,5 +301,129 @@ async def test_facts_block_precedes_summary_in_checkpoint(tmp_path):
         checkpoint = result.request.items[0].text()
         assert checkpoint.index("<facts>") < checkpoint.index("<compacted-summary>")
         assert "goal: 原始任务：修完 .text 差异" in checkpoint
+    finally:
+        await harness.stop()
+
+
+async def test_model_facts_are_merged_with_quote_evidence(tmp_path):
+    """模型输出的 <facts-json>：constraint/failure 按逐字 quote 解析出 evidence。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = (
+            VALID_SUMMARY
+            + '\n<facts-json>\n[{"kind":"constraint","text":"不要动 /opt 只读挂载","quote":"不要动 /opt 只读挂载"},'
+            '{"kind":"failure","text":"NOMEM 映射错误","quote":"NOMEM 映射错误"}]\n</facts-json>\n'
+        )
+        items = [
+            _msg("user", "原始任务：修完 .text 差异" + "x" * 80_000),
+            _msg("assistant", "不要动 /opt 只读挂载" + "x" * 80_000),
+            _msg("assistant", "NOMEM 映射错误" + "x" * 80_000),
+            _msg("assistant", "噪音" * 80_000),
+            *[_msg("assistant", "噪音" * 20_000) for _ in range(8)],
+        ]
+        for index, item in enumerate(items, start=1):
+            item.vendor = {"portico.seq": index}
+        req = make_request(items=items, model="flash", conversation_id="s1")
+        result = await compactor.compact(req, deployment=_flash(), trigger="pressure")
+        checkpoint = result.request.items[0].text()
+        assert "<facts-json>" not in checkpoint
+        assert "constraint: 不要动 /opt 只读挂载" in checkpoint
+        assert "failure: NOMEM 映射错误" in checkpoint
+    finally:
+        await harness.stop()
+
+
+async def test_model_can_drop_obsolete_facts_but_not_constraints(tmp_path):
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = (
+            VALID_SUMMARY
+            + '\n<facts-json>\n[{"kind":"decision","text":"旧决策","action":"drop","reason":"过时"},'
+            '{"kind":"constraint","text":"不要动 /opt 只读挂载","action":"drop","reason":"想删"}]\n</facts-json>\n'
+        )
+        surface = _surface(
+            facts=[
+                {"kind": "decision", "text": "旧决策", "evidence_seqs": [1]},
+                {"kind": "constraint", "text": "不要动 /opt 只读挂载", "evidence_seqs": [1]},
+            ]
+        )
+        harness.provide("context_surface", _Surface(surface))
+        items = [
+            _msg("user", "原始任务" + "x" * 80_000),
+            _msg("assistant", "噪音" * 80_000),
+            *[_msg("assistant", "噪音" * 20_000) for _ in range(8)],
+        ]
+        for index, item in enumerate(items, start=1):
+            item.vendor = {"portico.seq": index}
+        req = make_request(items=items, model="flash", conversation_id="s1")
+        result = await compactor.compact(req, deployment=_flash(), trigger="pressure")
+        checkpoint = result.request.items[0].text()
+        assert "decision: 旧决策" not in checkpoint
+        assert "constraint: 不要动 /opt 只读挂载" in checkpoint
+    finally:
+        await harness.stop()
+
+
+async def test_full_recount_uses_original_chunks_and_records_flag(tmp_path):
+    """超预算：原文分块 map + reduce，落库带 recount=1。"""
+    harness, compactor = await _boot(
+        tmp_path, summary_input_budget_tokens=200, summary_chunk_tokens=40_000
+    )
+    try:
+        harness.fake_llm.complete_text = (
+            VALID_SUMMARY
+            + '\n<facts-json>\n[{"kind":"failure","text":"NOMEM 映射错误",'
+            '"quote":"NOMEM 映射错误"} ]\n</facts-json>\n'
+        )
+        range_items = []
+        for index in range(1, 21):
+            item = _msg(
+                "user" if index % 2 else "assistant",
+                ("NOMEM 映射错误" if index == 3 else f"[msg-{index}]") + "x" * 20_000,
+            )
+            item.vendor = {"portico.seq": index}
+            range_items.append(item)
+        surface = _surface(
+            material_through_seq=2,
+            evidence_from_seq=0,
+            checkpoint={
+                "id": "ckpt_1",
+                "material_from_seq": 0,
+                "material_through_seq": 2,
+                "evidence_from_seq": 0,
+                "summary_md": "上一版摘要",
+                "legacy": False,
+            },
+        )
+        harness.provide("context_surface", _Surface(surface, range_items))
+        req = make_request(items=range_items, model="flash", conversation_id="s1")
+        result = await compactor.compact(req, deployment=_flash(), trigger="pressure")
+        assert result.layers["summary_mode"] == "recount"
+        assert result.layers["recount"]["chunks"] >= 2
+        assert result.layers["recount"]["range"]["from"] == 0
+        assert 2 < result.layers["recount"]["range"]["through"] <= 20
+        assert result.layers["summary_error"] == "recount"
+        checkpoint = result.request.items[0].text()
+        assert "failure: NOMEM 映射错误" in checkpoint
+    finally:
+        await harness.stop()
+
+
+async def test_degrade_forces_compaction_below_trigger(tmp_path):
+    """T4：filler≥2 时即使没到 trigger 也强制压到 degrade。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.fake_llm.complete_text = VALID_SUMMARY
+        # 约 60k token：低于 85k 的 trigger，但带了 degrade 强制。
+        req = make_request(
+            items=[_msg("user", "x" * 240_000)], model="flash", conversation_id="s1"
+        )
+        result = await compactor.compact(
+            req, deployment=_flash(), trigger="pressure", degrade=True
+        )
+        assert result.compacted is True
+        assert result.layers["forced_degrade"] is True
+        assert result.layers["target_tokens"] <= result.layers["degrade_tokens"]
+        assert result.estimated_tokens_after <= result.layers["target_tokens"]
     finally:
         await harness.stop()

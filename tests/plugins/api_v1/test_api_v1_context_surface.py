@@ -433,3 +433,91 @@ async def test_manual_compact_keeps_existing_facts(client):
     surface = store.context_surface("s11")
     assert surface["checkpoint"]["trigger"] == "manual"
     assert [fact["text"] for fact in surface["facts"]] == ["不要动 /opt 只读挂载"]
+
+
+def test_recount_flag_and_same_range_guard(store: SessionStore):
+    seqs = _fill(store, "s12")
+    committed = store.commit_context_checkpoint(
+        "s12",
+        summary_md=VALID_SUMMARY,
+        facts=[],
+        anchors={"objective_seq": 1, "last_user_seq": seqs[2]},
+        pins=[],
+        material_from_seq=0,
+        material_through_seq=seqs[2],
+        evidence_from_seq=0,
+        evidence_through_seq=seqs[2],
+        trigger="pressure",
+        recount=True,
+    )
+    assert committed is not None
+    surface = store.context_surface("s12")
+    assert surface["checkpoint"]["recount"] is True
+    assert store.context_recount_exists(
+        "s12", material_from_seq=0, material_through_seq=seqs[2]
+    )
+    assert not store.context_recount_exists(
+        "s12", material_from_seq=0, material_through_seq=seqs[1]
+    )
+
+
+def test_degradation_marks_poisoned_only_after_two_turns_and_reset_clears(store: SessionStore):
+    store.create_session(session_id="s13", title="t")
+    first = store.record_context_degradation("s13", degraded=True)
+    assert first["streak"] == 1 and first["poisoned"] is False
+    second = store.record_context_degradation("s13", degraded=True)
+    assert second["streak"] == 2 and second["poisoned"] is True
+    third = store.record_context_degradation("s13", degraded=False)
+    assert third["streak"] == 0 and third["poisoned"] is True
+
+    store.add_message(
+        session_id="s13", role="user", content=[{"type": "text", "text": "hi"}]
+    )
+    store.set_compaction("s13", summary="重置", through_seq=1, trigger="reset")
+    health = store.context_health("s13")
+    assert health["poisoned"] is False and health["filler_degraded_streak"] == 0
+
+
+async def test_pulse_exposes_poisoned_and_reset_clears_it(client):
+    http, harness = client
+    store = _plugin(harness).store
+    store.create_session(session_id="s14", title="t")
+    store.add_message(
+        session_id="s14", role="user", content=[{"type": "text", "text": "hi"}]
+    )
+    store.record_context_degradation("s14", degraded=True)
+    store.record_context_degradation("s14", degraded=True)
+    pulse = (await http.get("/api/v1/sessions/s14/pulse")).json()
+    assert pulse["context_health"]["poisoned"] is True
+
+    reset = await http.post("/api/v1/sessions/s14/context/reset")
+    assert reset.status_code == 200, reset.text
+    pulse = (await http.get("/api/v1/sessions/s14/pulse")).json()
+    assert pulse["context_health"]["poisoned"] is False
+
+
+async def test_reset_is_forbidden_for_work_token_sessions(client):
+    http, harness = client
+    store = _plugin(harness).store
+    store.create_session(session_id="s15", title="t")
+    store.add_message(
+        session_id="s15", role="user", content=[{"type": "text", "text": "hi"}]
+    )
+    store._conn.executescript(
+        "CREATE TABLE IF NOT EXISTS work_tokens (id TEXT PRIMARY KEY, name TEXT NOT NULL);"
+        "CREATE TABLE IF NOT EXISTS work_token_bindings ("
+        " token_id TEXT NOT NULL, scope_type TEXT NOT NULL, scope_id TEXT NOT NULL,"
+        " created_at TEXT NOT NULL, created_by TEXT NOT NULL DEFAULT 'local',"
+        " note TEXT NOT NULL DEFAULT '',"
+        " PRIMARY KEY (token_id, scope_type, scope_id));"
+    )
+    store._conn.execute(
+        "INSERT INTO work_tokens (id, name) VALUES ('t1', 'agent')"
+    )
+    store._conn.execute(
+        "INSERT INTO work_token_bindings (token_id, scope_type, scope_id, created_at)"
+        " VALUES ('t1', 'session', 's15', '2027-01-01T00:00:00Z')"
+    )
+    store._conn.commit()
+    resp = await http.post("/api/v1/sessions/s15/context/reset")
+    assert resp.status_code == 403, resp.text

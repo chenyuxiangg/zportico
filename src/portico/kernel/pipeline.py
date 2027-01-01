@@ -304,6 +304,8 @@ class _Turn:
     filler_nudged: int = 0
     #: 下一轮是否要追加一条「退化正文」提醒（工具结果之后再追加，避免打断配对）。
     filler_nudge_pending: bool = False
+    #: 本 turn 是否已经因 filler≥2 记录过 T4 退化（只记一次）。
+    filler_degraded: bool = False
     #: 已领取、尚未落定的插话领取号：下一步开始时落定，轮次提前结束时放回。
     pending_claim: str | None = None
 
@@ -489,9 +491,10 @@ def _collapse_filler_text(items: list[Item]) -> list[Item]:
 
     工具调用必须原样留着：这一轮是**合法**的执行，只是正文退化了。
 
-    占位打上 `portico.kind=filler_collapsed` 标记：它只给人看（界面/回放），
-    组装下一次请求时会被 `_for_model` 剔除——占位若回灌，模型会照抄这句话
-    （线上 sess_af504f650fd04a21 15:10 起一条消息 133 次占位符）。
+    正文落库为空，只打 `portico.kind=filler_collapsed` 标记：占位文案由前端
+    渲染，历史里不再出现可被模型照抄的句子（线上 sess_af504f650fd04a21 15:10
+    起一条消息 133 次占位符）。`_for_model` 仍按标记剔除，旧库里的占位文本
+    也由读侧过滤。
     """
     collapsed: list[Item] = []
     for item in items:
@@ -499,7 +502,7 @@ def _collapse_filler_text(items: list[Item]) -> list[Item]:
             collapsed.append(
                 item.model_copy(
                     update={
-                        "content": [ContentPart(type="text", text=FILLER_PLACEHOLDER)],
+                        "content": [],
                         "vendor": {
                             **(item.vendor or {}),
                             "portico.kind": FILLER_COLLAPSED_KIND,
@@ -807,6 +810,7 @@ class ChatPipeline:
         trigger: CompactionTrigger,
         previous: CompactionResult | None = None,
         observed_tokens: int | None = None,
+        degrade: bool = False,
     ) -> CompactionResult | None:
         """调用压缩能力；没装压缩插件时返回 None（请求原样发给模型）。
 
@@ -831,6 +835,8 @@ class ChatPipeline:
             kwargs["previous"] = previous
         if "observed_tokens" in params and observed_tokens:
             kwargs["observed_tokens"] = int(observed_tokens)
+        if "degrade" in params and degrade:
+            kwargs["degrade"] = True
         # 压缩是一段可能失败的过程（摘要调用会打上游、可能被取消）。用一对
         # start/end 事件把它夹住：崩在中间时事件流里会留下一条没有 end 的 start，
         # 复盘能区分「压到一半」与「压完了」——这是 DSH 的事务语义里最便宜的一段。
@@ -2040,6 +2046,7 @@ class ChatPipeline:
                 trigger="pressure",
                 previous=turn.compaction,
                 observed_tokens=turn.last_input_tokens or None,
+                degrade=turn.filler_rounds >= 2,
             )
             if compaction is not None and compaction.compacted:
                 turn.compaction = compaction
@@ -2197,6 +2204,33 @@ class ChatPipeline:
                 assistant_text = FILLER_PLACEHOLDER
                 if turn.filler_nudged < self._filler_nudge_limit():
                     turn.filler_nudge_pending = True
+                # T4：同一 turn 里 filler ≥2 次 → 下一步压到 degrade，并记一轮退化。
+                # 连续两轮退化才标 poisoned；只标记、暂停 goal，绝不自动 reset。
+                if turn.filler_rounds >= 2 and not turn.filler_degraded:
+                    turn.filler_degraded = True
+                    surface_cap = self._k.capabilities.get("context_surface")
+                    record = getattr(surface_cap, "record_degradation", None)
+                    health = None
+                    if callable(record):
+                        with contextlib.suppress(Exception):
+                            health = record(req.conversation_id, degraded=True)
+                    await self._k.events.publish(
+                        "context.degraded",
+                        {
+                            "request_id": req.id,
+                            "trace_id": req.trace_id,
+                            "conversation_id": req.conversation_id,
+                            "round": round_no,
+                            "filler_rounds": turn.filler_rounds,
+                            "health": health or {},
+                        },
+                    )
+                    if health and health.get("poisoned"):
+                        state_cap = self._k.capabilities.get("agent_state")
+                        pause = getattr(state_cap, "pause_for_human", None)
+                        if callable(pause):
+                            with contextlib.suppress(Exception):
+                                pause(req.conversation_id)
                 # 实时通道：用户已经看到了那串复读；这里把最终形态再发一次，
                 # 前端据此把气泡内容替换成占位（`text.done` 不落库，不会重复）。
                 yield StreamEvent(

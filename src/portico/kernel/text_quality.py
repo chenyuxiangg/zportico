@@ -59,6 +59,22 @@ FILLER_PLACEHOLDER = "（模型在复述动作，这段正文已折叠）"
 #: 因此在第一次折叠之后整轮放过，模型越抄越多。
 FILLER_PLACEHOLDER_COPY_MIN = 3
 
+#: 折叠占位的变体：模型会改写占位措辞（「（模型在复述动作，故折叠）」等），
+#: 这些行同样只该给人看、不该回灌模型。
+FILLER_PLACEHOLDER_VARIANT = re.compile(
+    r"^[（(][^）)\n]{0,40}(?:折叠|复述动作|复述)[^）)\n]{0,40}[）)]$"
+)
+
+
+def is_filler_placeholder_line(line: str) -> bool:
+    """这一行是不是折叠占位（精确文案或已知变体）。"""
+    text = line.strip()
+    if not text:
+        return False
+    if text == FILLER_PLACEHOLDER:
+        return True
+    return bool(FILLER_PLACEHOLDER_VARIANT.match(text))
+
 #: 结构行（列表/标题/表格/引用）即使很短也不算「动作碎片」：正常回答里的
 #: 编号清单（`1. 读文件`）不该被当成退化。
 _STRUCTURED_LINE = re.compile(r"^(?:[-*+#|>]|\d+[.)、]|[一二三四五六七八九十]+、|[（(]\d+[)）])")
@@ -109,13 +125,13 @@ def filler_loop(text: str) -> str | None:
     # 又可能把正文顶过长度上限。这里先单独认「照抄占位」，再把占位行剥掉
     # 按正文重新判——否则第一次折叠之后就再也命中不了（sess_af504f650fd04a21）。
     placeholder_lines = sum(
-        1 for line in text.splitlines() if line.strip() == FILLER_PLACEHOLDER
+        1 for line in text.splitlines() if is_filler_placeholder_line(line)
     )
     if placeholder_lines >= FILLER_PLACEHOLDER_COPY_MIN:
         return f"动作复读：照抄折叠占位符 {placeholder_lines} 次"
     if placeholder_lines:
         text = "\n".join(
-            line for line in text.splitlines() if line.strip() != FILLER_PLACEHOLDER
+            line for line in text.splitlines() if not is_filler_placeholder_line(line)
         )
     if len(text) > FILLER_MAX_CHARS:
         return None
@@ -150,6 +166,8 @@ __all__ = [
     "FILLER_MIN_SHORT_LINES",
     "FILLER_PLACEHOLDER",
     "FILLER_PLACEHOLDER_COPY_MIN",
+    "FILLER_PLACEHOLDER_VARIANT",
+    "is_filler_placeholder_line",
     "FILLER_SHORT_LINE",
     "FILLER_SHORT_RATIO",
     "FILLER_LONG_SAMPLE",

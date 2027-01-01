@@ -139,7 +139,15 @@ async def test_pulse_shape_matches_status_and_defaults(client_minimal):
     pulse_response = await http.get(f"/api/v1/sessions/{session['id']}/pulse")
     assert pulse_response.status_code == 200, pulse_response.text
     pulse = pulse_response.json()
-    assert set(pulse) == {"status", "approvals", "questions", "goal", "todos", "inbox"}
+    assert set(pulse) == {
+        "status",
+        "approvals",
+        "questions",
+        "goal",
+        "todos",
+        "inbox",
+        "context_health",
+    }
 
     status = (await http.get(f"/api/v1/sessions/{session['id']}/status")).json()
     assert set(pulse["status"]) == set(status)
@@ -151,6 +159,11 @@ async def test_pulse_shape_matches_status_and_defaults(client_minimal):
     assert pulse["goal"] == {"goal": None, "armed": False}
     assert pulse["todos"] == []
     assert pulse["inbox"] == []
+    assert pulse["context_health"] == {
+        "poisoned": False,
+        "poisoned_at": None,
+        "filler_degraded_streak": 0,
+    }
 
 
 async def test_pulse_reports_goal_and_todos(client):
