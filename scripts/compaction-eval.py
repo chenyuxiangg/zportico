@@ -32,6 +32,7 @@ from portico.kernel.compaction_eval import (
     TurnMetrics,
     aggregate,
     evaluate,
+    gate_failures,
     render,
     render_compare,
     variants,
@@ -143,20 +144,9 @@ def _selected_variants(names: list[str], base: argparse.Namespace) -> list[EvalC
     return out
 
 
-def _strict_failures(metrics: TurnMetrics) -> list[str]:
-    """门禁判据：只收「客观越线」，不收主观建议。"""
-    failures: list[str] = []
-    if metrics.compactions > 8:
-        failures.append(f"压缩 {metrics.compactions} 次 > 8")
-    if metrics.hot_checks and metrics.hot_rate < 0.9:
-        failures.append(f"热目标存活 {metrics.hot_rate:.0%} < 90%")
-    if metrics.objective_checks and metrics.objective_rate < 1.0:
-        failures.append("用户目标在压缩后丢失")
-    if metrics.edit_failures_without_source:
-        failures.append(f"{metrics.edit_failures_without_source} 次编辑失败源于原文被压走")
-    if metrics.rereads_after_compaction > 5:
-        failures.append(f"压缩后被迫重读 {metrics.rereads_after_compaction} 次 > 5")
-    return failures
+def _strict_failures(metrics: TurnMetrics, config: EvalConfig | None = None) -> list[str]:
+    """门禁判据：按方案 §9.2 的 EvalGate，只收「客观越线」。"""
+    return gate_failures(metrics, config)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -207,8 +197,8 @@ def main(argv: list[str] | None = None) -> int:
         {
             failure
             for per_turn in reports.values()
-            for metrics in per_turn.values()
-            for failure in _strict_failures(metrics)
+            for config in selected
+            for failure in _strict_failures(per_turn[config.label()], config)
         }
     )
 

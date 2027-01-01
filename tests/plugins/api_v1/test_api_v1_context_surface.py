@@ -521,3 +521,18 @@ async def test_reset_is_forbidden_for_work_token_sessions(client):
     store._conn.commit()
     resp = await http.post("/api/v1/sessions/s15/context/reset")
     assert resp.status_code == 403, resp.text
+
+
+def test_degradation_poison_window_uses_ten_turns(store: SessionStore):
+    store.create_session(session_id="s16", title="t")
+    store.record_context_degradation("s16", degraded=True, turn_index=1)
+    store.record_context_degradation("s16", degraded=False, turn_index=5)
+    # 第 8 轮再次命中：距上次 7 轮，10 轮窗口内 → poisoned（即使不是连续）。
+    second = store.record_context_degradation("s16", degraded=True, turn_index=8)
+    assert second["poisoned"] is True
+
+    store.create_session(session_id="s17", title="t")
+    store.record_context_degradation("s17", degraded=True, turn_index=1)
+    store.record_context_degradation("s17", degraded=False, turn_index=12)
+    later = store.record_context_degradation("s17", degraded=True, turn_index=20)
+    assert later["streak"] == 1 and later["poisoned"] is False

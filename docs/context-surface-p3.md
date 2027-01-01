@@ -16,7 +16,9 @@ P1/P2 见 `docs/context-surface-p1.md`、`docs/context-surface-p2.md`。
 
 - `session_context_state` 新增 `filler_degraded_streak / filler_degraded_total /
   poisoned / poisoned_at`（迁移 022）。
-- 每次 `filler ≥2` 记一轮退化；连续两轮 → `poisoned=1`（不自动清上下文）。
+- 每次 `filler ≥2` 记一轮退化；连续两轮，或距上一次退化 ≤10 轮再次命中
+  （`filler_last_degraded_turn`，按日志 `turn/start` 计数）→ `poisoned=1`
+  （不自动清上下文）。
 - poisoned 时管线调用 `agent_state.pause_for_human()` 暂停 goal 自动续行，
   并发出 `context.degraded`；前端 pulse 的 `context_health` 显示横幅：
   「重置上下文」按钮 + 换模型建议。服务端不会自动 reset。
@@ -48,8 +50,8 @@ P1/P2 见 `docs/context-surface-p1.md`、`docs/context-surface-p2.md`。
 - `tests/plugins/api_v1/test_api_v1_context_surface.py`：连续两轮才 poisoned、
   reset 清零、pulse 暴露 context_health、工作令牌 reset 403。
 
-## 仍未做
+## 检索兜底
 
-- `recall(seq_range)` 检索兜底。
-- 前面 P0 的线上 D 校准仍需部署 P2/P3 后在 `/opt/zportico/config/models.yaml`
-  登记（flash 内置 85k 已可用）。
+- `recall` 新增 `seq_range`（如 `"1234-1260"`，闭区间，一次最多 500 条）：
+  facts 被降级成索引后只剩 seq，模型可以按序号取回原文。`call_id` 与
+  `seq_range` 恰好传一个，返回带 `[seq N · role]` 头的原文并受 `max_chars` 限制。

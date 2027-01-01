@@ -136,3 +136,46 @@ def _recall_provider(harness):
         binding.impl for binding in harness.kernel.capabilities.providers("tool_provider")
     ]
     return next(provider for provider in providers if hasattr(provider, "_service"))
+
+
+async def test_recall_by_seq_range_reads_original_history(client):
+    """facts 索引只剩 seq 时，recall(seq_range) 能按序号取回原文。"""
+    http, harness = client
+    session = (await http.post("/api/v1/sessions", json={})).json()
+    plugin_ = harness.kernel.plugins.get("api.v1").instance
+    for text in ("第一条原文", "第二条原文", "第三条原文"):
+        plugin_.store.add_message(
+            session_id=session["id"],
+            role="user",
+            content=[{"type": "text", "text": text}],
+        )
+    provider = _recall_provider(harness)
+    result = await provider.execute(
+        "recall",
+        {"seq_range": "1-2", "max_chars": 4000},
+        context={"session_id": session["id"]},
+    )
+    assert "第一条原文" in result.value and "第二条原文" in result.value
+    assert "[seq 1" in result.value and "[seq 2" in result.value
+    assert "第三条原文" not in result.value
+    assert result.meta["recall"]["seq_range"] == "1-2"
+
+
+async def test_recall_rejects_ambiguous_arguments(client):
+    http, harness = client
+    session_id = await _seed_output(http, harness, call_id="call_x", text="原文")
+    provider = _recall_provider(harness)
+    with pytest.raises(ValueError, match="恰好传一个"):
+        await provider.execute(
+            "recall",
+            {"call_id": "call_x", "seq_range": "1-2"},
+            context={"session_id": session_id},
+        )
+    with pytest.raises(ValueError, match="恰好传一个"):
+        await provider.execute("recall", {}, context={"session_id": session_id})
+    with pytest.raises(ValueError, match="格式"):
+        await provider.execute(
+            "recall",
+            {"seq_range": "bad"},
+            context={"session_id": session_id},
+        )

@@ -2222,6 +2222,22 @@ class SessionHistoryService:
             LOGGER.warning("读取原始工具结果失败：%s/%s", session_id, call_id, exc_info=True)
             return None
 
+    def range_items(
+        self, session_id: str, from_seq: int, through_seq: int
+    ) -> list[dict[str, Any]]:
+        """按 messages.seq 区间取回原文（`recall(seq_range)` 的检索入口）。"""
+        if not session_id or through_seq <= from_seq:
+            return []
+        try:
+            return self._store.context_range_items(
+                session_id, from_seq, through_seq, limit=200
+            )
+        except Exception:  # noqa: BLE001 - 读历史失败不该打断工具调用
+            LOGGER.warning(
+                "读取历史区间失败：%s/%s-%s", session_id, from_seq, through_seq, exc_info=True
+            )
+            return []
+
 
 class ContextSurfaceService:
     """持久上下文视图能力：给 context.compaction 读/写 surface。
