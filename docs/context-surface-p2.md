@@ -29,6 +29,10 @@ P1 的落库/装配/anchors/pins 见 `docs/context-surface-p1.md`。
   `calibrated = observed_prev + (estimate_now − estimate_prev)`。
 - `observed_at_seq < material_through_seq`（前缀已被压走）或型号/部署切换时，
   回退 `estimate × 1.1`。
+- 诊断字段：`calibration_delta = estimate_now − estimate_prev`（本轮估算增量）、
+  `calibration_bias = observed_prev − estimate_prev`（上一轮估低了多少，正 =
+  低估、负 = 高估）；`context.compaction.end`（含 skipped）与
+  `context.compacted` 的 `layers` 都会带出。
 - 只有 P1 的旧字段、还没有 surface 时，有真实值就取 `max(observed, estimate)`。
 
 ## facts 转正

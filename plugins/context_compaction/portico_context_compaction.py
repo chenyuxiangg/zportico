@@ -736,8 +736,11 @@ class ContextCompactor:
         observed_tokens: int | None,
         surface: dict[str, Any] | None,
         deployment: Deployment | None,
-    ) -> tuple[int, str]:
+    ) -> tuple[int, str, int | None, int | None]:
         """anchored 校准：observed_prev + (estimate_now − estimate_prev)。
+
+        返回 `(calibrated, source, delta, bias)`：delta 是本轮估算增量，
+        bias = observed_prev − estimate_prev（正 = 上一轮估低了）。
 
         上一轮真实值对应的前缀必须还是当前 surface（`observed_at_seq >=
         material_through`）且型号/部署没换；否则回退估算 ×1.1。
@@ -756,11 +759,12 @@ class ContextCompactor:
                 # anchored 只估增量，不再把整份估算乘系数；calibration_clamp
                 # 只作为标量兜底（当前实现没有标量路径）的预留。
                 delta = before_est - last_estimate
-                return max(1, observed + delta), "anchored"
+                bias = observed - last_estimate
+                return max(1, observed + delta), "anchored", delta, bias
         if surface is None and observed > 0:
             # 还没有 surface：有真实值就以下界锚定，别把已经过线的请求又判回去。
-            return max(observed, before_est), "observed-fallback"
-        return max(1, int(before_est * 1.1)), "estimate"
+            return max(observed, before_est), "observed-fallback", None, None
+        return max(1, int(before_est * 1.1)), "estimate", None, None
 
     def _observe_surface(
         self,
@@ -1010,11 +1014,13 @@ class ContextCompactor:
         effective_observed = int(observed_tokens or 0) or int(
             (surface or {}).get("last_observed_tokens") or 0
         )
-        before, calibration_source = self._calibrated_pressure(
-            before_est,
-            observed_tokens=effective_observed,
-            surface=surface,
-            deployment=deployment,
+        before, calibration_source, calibration_delta, calibration_bias = (
+            self._calibrated_pressure(
+                before_est,
+                observed_tokens=effective_observed,
+                surface=surface,
+                deployment=deployment,
+            )
         )
         # 每一轮都记观测：下一轮 anchored 要用「上一轮真实值 + 本轮估算」。
         self._observe_surface(
@@ -1039,6 +1045,13 @@ class ContextCompactor:
                 context_window=window,
                 context_window_source=window_source,
                 trigger=trigger,
+                layers={
+                    "calibration": calibration_source,
+                    "calibration_delta": calibration_delta,
+                    "calibration_bias": calibration_bias,
+                    "calibrated_tokens": before,
+                    "trigger_tokens": trigger_tokens,
+                },
             )
         if trigger == "pressure" and not degrade and before < trigger_tokens:
             # 同 turn 重压线就是 trigger：低于它一律复用上一版 checkpoint
@@ -1051,6 +1064,13 @@ class ContextCompactor:
                 context_window=window,
                 context_window_source=window_source,
                 trigger=trigger,
+                layers={
+                    "calibration": calibration_source,
+                    "calibration_delta": calibration_delta,
+                    "calibration_bias": calibration_bias,
+                    "calibrated_tokens": before,
+                    "trigger_tokens": trigger_tokens,
+                },
             )
 
         items = req.items
@@ -1377,7 +1397,16 @@ class ContextCompactor:
                 context_window=window,
                 context_window_source=window_source,
                 trigger=trigger,
-                layers={"converged": False, "stalled": True, "reason": "nothing-to-keep"},
+                layers={
+                    "converged": False,
+                    "stalled": True,
+                    "reason": "nothing-to-keep",
+                    "calibration": calibration_source,
+                    "calibration_delta": calibration_delta,
+                    "calibration_bias": calibration_bias,
+                    "calibrated_tokens": before,
+                    "trigger_tokens": trigger_tokens,
+                },
             )
 
         # 固定开销（system 块 + 工具声明）只算一次：后面按条目做预算拟合。
@@ -1417,6 +1446,11 @@ class ContextCompactor:
                     "checkpoint_chars": len(checkpoint.text()) if checkpoint is not None else 0,
                     "summary_error": summary_error,
                     "summary_mode": summary_mode,
+                    "calibration": calibration_source,
+                    "calibration_delta": calibration_delta,
+                    "calibration_bias": calibration_bias,
+                    "calibrated_tokens": before,
+                    "trigger_tokens": trigger_tokens,
                     "converged": False,
                     "stalled": True,
                     "reason": "no-gain",
@@ -1432,6 +1466,8 @@ class ContextCompactor:
             "degradation_token": d,
             "degradation_source": d_source,
             "calibration": calibration_source,
+            "calibration_delta": calibration_delta,
+            "calibration_bias": calibration_bias,
             "calibrated_tokens": before,
             "trigger_tokens": trigger_tokens,
             "target_tokens": target_total,
