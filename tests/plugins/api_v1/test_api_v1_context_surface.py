@@ -536,3 +536,24 @@ def test_degradation_poison_window_uses_ten_turns(store: SessionStore):
     store.record_context_degradation("s17", degraded=False, turn_index=12)
     later = store.record_context_degradation("s17", degraded=True, turn_index=20)
     assert later["streak"] == 1 and later["poisoned"] is False
+
+
+def test_legacy_backfill_after_reset_does_not_readd_old_anchors(store: SessionStore):
+    """旧版本 reset 只写了 compacted_summary；新表回填时不能把 reset 前的目标捞回来。"""
+    seqs = _fill(store, "s18")
+    store.set_compaction(
+        "s18",
+        summary="上下文已由用户重置：此前的对话不再提供。",
+        through_seq=seqs[2],
+        trigger="reset",
+    )
+    store._conn.execute("DELETE FROM session_context_state WHERE session_id = 's18'")
+    store._conn.execute("DELETE FROM context_checkpoints WHERE session_id = 's18'")
+    store._conn.commit()
+
+    surface = store.context_surface("s18")
+    assert surface is not None
+    assert surface["checkpoint"]["legacy"] is True
+    assert surface["anchors"] == {"objective_seq": None, "last_user_seq": None}
+    assert surface["checkpoint"]["material_from_seq"] == seqs[2]
+    assert surface["checkpoint"]["evidence_from_seq"] == seqs[2]
