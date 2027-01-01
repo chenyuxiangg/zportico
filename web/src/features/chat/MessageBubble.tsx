@@ -194,6 +194,10 @@ export function MessageBubble({
 
   const failure = messageError(message)
 
+  const collapsed =
+    (((message.meta ?? {}).vendor as Record<string, unknown> | undefined)?.[
+      'portico.kind'
+    ] ?? '') === 'filler_collapsed'
   return (
     <div className="flex flex-col gap-1">
       {message.content
@@ -221,7 +225,11 @@ export function MessageBubble({
 
       <MessageAttachments message={message} sessionId={sessionId} />
 
-      {message.content.some((part) => part.type === 'text') ? (
+      {collapsed ? (
+        <div className="w-full text-14 italic leading-relaxed text-ink-3">
+          （模型在复述动作，这段正文已折叠）
+        </div>
+      ) : message.content.some((part) => part.type === 'text') ? (
         <div className="w-full text-14 leading-relaxed text-ink">
           <Markdown>{messageText(message)}</Markdown>
         </div>

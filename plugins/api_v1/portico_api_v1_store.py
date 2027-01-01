@@ -33,7 +33,10 @@ from portico.kernel.context_surface import (
 )
 from portico.kernel.errors import InvalidRequest
 from portico.kernel.redaction import redact_item_secrets
-from portico.kernel.text_quality import FILLER_PLACEHOLDER, FILLER_PLACEHOLDER_COPY_MIN
+from portico.kernel.text_quality import (
+    FILLER_PLACEHOLDER_COPY_MIN,
+    is_filler_placeholder_line,
+)
 from portico.kernel.types import Item
 
 #: 折叠占位条目的 vendor 标记（与 kernel/pipeline.py 的 FILLER_COLLAPSED_KIND 同值）。
@@ -284,9 +287,13 @@ def _is_filler_collapsed_item(item: Item) -> bool:
     if (item.vendor or {}).get("portico.kind") == FILLER_COLLAPSED_KIND:
         return True
     text = item.text()
-    if text.strip() == FILLER_PLACEHOLDER:
+    lines = [line for line in text.splitlines() if line.strip()]
+    if lines and all(is_filler_placeholder_line(line) for line in lines):
         return True
-    return text.count(FILLER_PLACEHOLDER) >= FILLER_PLACEHOLDER_COPY_MIN
+    return (
+        sum(1 for line in lines if is_filler_placeholder_line(line))
+        >= FILLER_PLACEHOLDER_COPY_MIN
+    )
 
 
 def _is_empty_assistant_message(row: sqlite3.Row) -> bool:
@@ -1842,6 +1849,9 @@ class SessionStore:
             "calibration": state["calibration"],
             "model": state["model"],
             "deployment": state["deployment"],
+            "poisoned": bool(state["poisoned"]),
+            "poisoned_at": state["poisoned_at"],
+            "filler_degraded_streak": int(state["filler_degraded_streak"] or 0),
             "checkpoint": {
                 "id": checkpoint["id"],
                 "generation": int(checkpoint["generation"]),
@@ -1856,6 +1866,7 @@ class SessionStore:
                 "summary_chars": int(checkpoint["summary_chars"] or 0),
                 "facts_chars": int(checkpoint["facts_chars"] or 0),
                 "facts_format": int(checkpoint["facts_format"] or 1),
+                "recount": bool(checkpoint["recount"]),
                 "trigger": checkpoint["trigger"] or "",
                 "created_at": checkpoint["created_at"],
             },
@@ -1921,7 +1932,8 @@ class SessionStore:
                 self._conn.execute(
                     "UPDATE session_context_state SET revision = ?, material_through_seq = ?,"
                     " evidence_through_seq = ?, checkpoint_id = ?, anchors_json = ?,"
-                    " pins_json = '[]', updated_at = ? WHERE session_id = ?",
+                    " pins_json = '[]', filler_degraded_streak = 0, poisoned = 0,"
+                    " poisoned_at = NULL, updated_at = ? WHERE session_id = ?",
                     (
                         revision,
                         through,
@@ -2034,6 +2046,104 @@ class SessionStore:
             )
         return texts
 
+    def context_range_items(
+        self, session_id: str, from_seq: int, through_seq: int, *, limit: int = 4000
+    ) -> list[dict[str, Any]]:
+        """原文区间 `(from_seq, through_seq]` 的条目（全量重摘用）。
+
+        与 history_items 共用过滤/脱敏；limit 只防一次性读爆内存，调用方按
+        40k token 再分块。
+        """
+        rows = self._conn.execute(
+            "SELECT * FROM messages WHERE session_id = ? AND seq > ? AND seq <= ?"
+            " ORDER BY seq ASC LIMIT ?",
+            (session_id, int(from_seq), int(through_seq), int(limit)),
+        ).fetchall()
+        entries: list[dict[str, Any]] = []
+        for row in rows:
+            entry = self._history_entry(row)
+            if entry is not None:
+                entries.append(entry)
+        return entries
+
+    def context_recount_exists(
+        self, session_id: str, *, material_from_seq: int, material_through_seq: int
+    ) -> bool:
+        """同一 material range 是否已经全量重摘过（≤1 次）。"""
+        row = self._conn.execute(
+            "SELECT 1 FROM context_checkpoints WHERE session_id = ? AND recount = 1"
+            " AND material_from_seq = ? AND material_through_seq = ? LIMIT 1",
+            (session_id, int(material_from_seq), int(material_through_seq)),
+        ).fetchone()
+        return row is not None
+
+    def context_health(self, session_id: str) -> dict[str, Any]:
+        """上下文健康（不要求已有 checkpoint）：poisoned / 连续退化轮数。"""
+        state = self._context_state_row(session_id)
+        if state is None:
+            return {"poisoned": False, "poisoned_at": None, "filler_degraded_streak": 0}
+        return {
+            "poisoned": bool(state["poisoned"]),
+            "poisoned_at": state["poisoned_at"],
+            "filler_degraded_streak": int(state["filler_degraded_streak"] or 0),
+        }
+
+    def record_context_degradation(
+        self, session_id: str, *, degraded: bool
+    ) -> dict[str, Any]:
+        """记录一轮 filler/T4 退化：连续两轮退化即标 poisoned（只标记）。
+
+        不自动 reset、不删历史；`poisoned` 只用于暂停 goal 自动续行与前端横幅。
+        """
+        now = utcnow_iso()
+        with self.log.lease(session_id, owner=self.log.current_owner), self._conn:
+            state = self._context_state_row(session_id)
+            if state is None:
+                self._conn.execute(
+                    "INSERT INTO session_context_state"
+                    " (session_id, revision, material_through_seq, evidence_through_seq,"
+                    "  updated_at) VALUES (?, 0, 0, 0, ?)",
+                    (session_id, now),
+                )
+                state = self._context_state_row(session_id)
+            streak = int(state["filler_degraded_streak"] or 0)
+            total = int(state["filler_degraded_total"] or 0)
+            poisoned = bool(state["poisoned"])
+            poisoned_at = state["poisoned_at"]
+            if degraded:
+                streak += 1
+                total += 1
+                if streak >= 2 and not poisoned:
+                    poisoned = True
+                    poisoned_at = now
+            else:
+                streak = 0
+            self._conn.execute(
+                "UPDATE session_context_state SET filler_degraded_streak = ?,"
+                " filler_degraded_total = ?, poisoned = ?, poisoned_at = ?,"
+                " updated_at = ? WHERE session_id = ?",
+                (streak, total, 1 if poisoned else 0, poisoned_at, now, session_id),
+            )
+        return {
+            "degraded": degraded,
+            "streak": streak,
+            "total": total,
+            "poisoned": poisoned,
+            "poisoned_at": poisoned_at,
+        }
+
+    def session_has_work_token(self, session_id: str) -> bool:
+        """会话是否绑定了工作令牌（令牌发起的请求不允许 reset 上下文）。"""
+        try:
+            row = self._conn.execute(
+                "SELECT 1 FROM work_token_bindings WHERE scope_type = 'session'"
+                " AND scope_id = ? LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        return row is not None
+
     def record_context_observation(
         self,
         session_id: str,
@@ -2113,6 +2223,7 @@ class SessionStore:
         window: int | None = None,
         window_source: str | None = None,
         legacy: bool = False,
+        recount: bool = False,
         expected_revision: int | None = None,
         parent_id: str | None = None,
         break_chain: bool = False,
@@ -2148,8 +2259,8 @@ class SessionStore:
                     "  material_from_seq, material_through_seq, evidence_from_seq, evidence_through_seq,"
                     "  summary_md, facts_json, facts_format, anchors_json, pins_json,"
                     "  summary_chars, facts_chars, trigger, model, deployment, usage_json,"
-                    "  tokens_before, tokens_after, window, window_source, created_at)"
-                    " VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "  tokens_before, tokens_after, window, window_source, recount, created_at)"
+                    " VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         checkpoint_id,
                         session_id,
@@ -2175,6 +2286,7 @@ class SessionStore:
                         tokens_after,
                         window,
                         window_source,
+                        1 if recount else 0,
                         now,
                     ),
                 )
@@ -2195,10 +2307,16 @@ class SessionStore:
                         ),
                     ).rowcount
                 else:
+                    cleared_poison = (
+                        ", filler_degraded_streak = 0, poisoned = 0, poisoned_at = NULL"
+                        if break_chain
+                        else ""
+                    )
                     changed = self._conn.execute(
                         "UPDATE session_context_state SET revision = revision + 1,"
                         " material_through_seq = ?, evidence_through_seq = ?, checkpoint_id = ?,"
                         " anchors_json = ?, pins_json = ?, updated_at = ?"
+                        + cleared_poison +
                         " WHERE session_id = ? AND revision = ?",
                         (
                             int(material_through_seq),

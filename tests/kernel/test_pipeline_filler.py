@@ -154,10 +154,9 @@ async def test_zero_nudge_limit_collapses_without_reminder(harness):
 
 
 def test_collapse_marks_placeholder_as_display_only():
-    """折叠产物仍以占位文本入库给人看，但带 `filler_collapsed` 标记、不进模型请求。"""
+    """折叠产物正文落库为空（前端渲染占位），只留 `filler_collapsed` 标记。"""
     from portico.kernel.pipeline import (
         FILLER_COLLAPSED_KIND,
-        FILLER_PLACEHOLDER,
         _collapse_filler_text,
         _for_model,
     )
@@ -172,7 +171,7 @@ def test_collapse_marks_placeholder_as_display_only():
         Item(type="function_call", call_id="c1", name="bash", arguments={"command": "ls"}),
     ]
     collapsed = _collapse_filler_text(items)
-    assert collapsed[0].text() == FILLER_PLACEHOLDER
+    assert collapsed[0].text() == ""
     assert (collapsed[0].vendor or {}).get("portico.kind") == FILLER_COLLAPSED_KIND
     # 只剔占位正文，工具调用照旧留着
     assert [item.type for item in _for_model(collapsed)] == ["function_call"]

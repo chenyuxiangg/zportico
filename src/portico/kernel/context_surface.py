@@ -241,6 +241,72 @@ def render_facts(facts: Sequence[Mapping[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+_FACTS_JSON_RE = re.compile(r"<facts-json>\s*(.*?)\s*</facts-json>", re.S | re.I)
+
+
+def extract_facts_block(summary_md: str) -> tuple[str, list[dict[str, Any]]]:
+    """从模型输出里拆出 `<facts-json>` 块；返回 `(去掉块的摘要, 事实列表)`。
+
+    模型只做 keep/update/drop：块结构是
+    `[{"kind": ..., "text": ..., "quote": ..., "action": "keep|drop", "reason": ...}]`。
+    `quote` 是原文逐字摘录，由调用方解析成 evidence_seqs。解析失败只丢块，
+    不影响 8 段摘要本身。
+    """
+    match = _FACTS_JSON_RE.search(summary_md or "")
+    if match is None:
+        return summary_md, []
+    cleaned = (summary_md[: match.start()] + summary_md[match.end() :]).strip()
+    try:
+        raw = json.loads(match.group(1))
+    except (TypeError, ValueError):
+        return cleaned, []
+    facts: list[dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return cleaned, []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "").strip()
+        text = " ".join(str(item.get("text") or "").split())
+        if kind not in FACT_KINDS or kind == "goal" or not text:
+            continue
+        fact: dict[str, Any] = {"kind": kind, "text": text[:FACT_MAX_CHARS]}
+        action = str(item.get("action") or "keep").strip().lower()
+        if action in ("keep", "update", "drop"):
+            fact["action"] = action
+        quote = " ".join(str(item.get("quote") or "").split())
+        if quote:
+            fact["quote"] = quote[:500]
+        reason = " ".join(str(item.get("reason") or "").split())
+        if reason:
+            fact["reason"] = reason[:200]
+        facts.append(fact)
+    return cleaned, facts
+
+
+def resolve_fact_quotes(
+    facts: Sequence[Mapping[str, Any]],
+    messages: Mapping[int, str],
+) -> list[dict[str, Any]]:
+    """把模型给的逐字 quote 解析成 messages.seq。
+
+    quote 少于 8 个字符、或原文里找不到时留空（constraint/goal 没有证据会被
+    拒收；decision/file/failure 允许无证据）。
+    """
+    resolved: list[dict[str, Any]] = []
+    normalized = {seq: " ".join(str(text).split()) for seq, text in messages.items()}
+    for fact in facts:
+        entry = dict(fact)
+        quote = str(entry.get("quote") or "")
+        if len(quote) >= 8:
+            for seq, text in normalized.items():
+                if quote in text:
+                    entry["evidence_seqs"] = [int(seq)]
+                    break
+        resolved.append(entry)
+    return resolved
+
+
 def validate_facts(
     facts: Sequence[Mapping[str, Any]],
     *,

@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import re
 from typing import Any
@@ -39,10 +40,12 @@ from portico.kernel.context_surface import (
     CHECKPOINT_SECTION_CAPS,
     adjust_cutoff_for_pairs,
     anchor_seqs,
+    extract_facts_block,
     fit_summary,
     item_seq,
     merge_facts,
     render_facts,
+    resolve_fact_quotes,
     seed_facts,
     validate_checkpoint,
     validate_evidence,
@@ -91,11 +94,24 @@ Output EXACTLY the Markdown structure below: keep every section, in order. Use t
 - [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]
 
 Rules:
+- After the eight sections, append exactly one <facts-json> block: a JSON array of structured facts about work that is still relevant. Each item is {"kind": "constraint|decision|file|failure|next_step", "text": "...", "quote": "..."} and may add "action": "drop", "reason": "..." to retire a fact from the prior <prior-facts> list. Never emit goal facts; the task goal is anchored verbatim elsewhere.
+- "quote" must be copied verbatim (at least 8 characters) from the conversation above; do not invent or paraphrase it. Constraints must be quoted verbatim and stated exactly as the user did. If you cannot quote it, omit the fact. "text" is your one-line statement of the fact.
+- Do not drop constraints. Only drop facts that are obsolete, with a reason.
 - Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.
 - Capture user feedback and explicit instructions faithfully, especially corrections.
 - Do NOT mention this summarization request or that the context was compacted.
 - Output only the checkpoint text: do not call any tool or take any other action.
 - If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure.
+"""
+
+#: 全量重摘的 map 阶段：每块只产出 mini-narrative + facts 候选，不要求 8 段。
+CHUNK_INSTRUCTION = """You are compacting ONE CHUNK of a long conversation as part of a map-reduce pass. Do not summarize the other chunks; you only see this one.
+
+Output:
+1. A terse engineering narrative (<=800 words) covering: what the user asked, what was decided, files/errors that matter, what was in progress, and the single next step.
+2. Exactly one <facts-json> block: a JSON array of facts from THIS chunk, each {"kind": "constraint|decision|file|failure|next_step", "text": "...", "quote": "..."}. "quote" must be copied verbatim (>=8 characters) from this chunk. Never emit goal facts.
+
+Do not call tools. Do not mention this compaction request. Output only the narrative followed by the facts block.
 """
 
 SUMMARY_PREAMBLE = (
@@ -481,6 +497,8 @@ class ContextCompactor:
         req: CanonicalRequest,
         deployment: Deployment | None,
         response: Any,
+        *,
+        suffix: str = "",
     ) -> None:
         """摘要也是一次真实的模型调用：不记账，成本就只出现在厂商账单里。
 
@@ -495,7 +513,7 @@ class ContextCompactor:
         try:
             await meter.record(
                 UsageRecord(
-                    request_id=f"{req.id}:compaction",
+                    request_id=f"{req.id}:compaction{suffix}",
                     trace_id=req.trace_id,
                     conversation_id=req.conversation_id,
                     client="compaction",
@@ -516,6 +534,174 @@ class ContextCompactor:
     ) -> str | None:
         """手动 /compact：只生成摘要，不修改请求；调用方负责存 cutoff。"""
         return await self._summarize(req, items, deployment)
+
+    async def _complete_instruction(
+        self,
+        req: CanonicalRequest,
+        items: list[Item],
+        deployment: Deployment | None,
+        instruction: str,
+        *,
+        suffix: str,
+        max_tokens: int = 2048,
+    ) -> str | None:
+        """用一条独立指令跑一次模型（全量重摘的 map/reduce 阶段用）。"""
+        provider = self._provider_for(deployment)
+        if provider is None:
+            return None
+        safe_items = redact_items_secrets(items)
+        summary_req = req.model_copy(
+            update={
+                "items": [
+                    *safe_items,
+                    Item(
+                        type="message",
+                        role="user",
+                        content=[ContentPart(type="text", text=instruction)],
+                    ),
+                ],
+                "tools": [],
+                "system_blocks": self._summary_blocks(req.system_blocks),
+                "stream": False,
+                "params": req.params.model_copy(update={"max_output_tokens": max_tokens}),
+                "metadata": {
+                    **req.metadata,
+                    "compaction_summary": True,
+                    "compaction_chunk": suffix,
+                },
+            }
+        )
+        try:
+            response = await provider.complete(summary_req)
+        except Exception as exc:  # noqa: BLE001 - 分块失败由调用方回退
+            LOGGER.warning("全量重摘分块失败（%s）：%s", suffix, exc)
+            return None
+        await self._record_summary_usage(req, deployment, response, suffix=suffix)
+        text, _redacted = redact_secrets(self._response_text(response))
+        return text
+
+    @staticmethod
+    def _chunk_items(items: list[Item], max_tokens: int) -> list[list[Item]]:
+        """按估算 token 把条目切成块（单条超限也独占一块）。"""
+        chunks: list[list[Item]] = []
+        current: list[Item] = []
+        total = 0
+        for item in items:
+            cost = estimate_item_tokens(item)
+            if current and total + cost > max_tokens:
+                chunks.append(current)
+                current = []
+                total = 0
+            current.append(item)
+            total += cost
+        if current:
+            chunks.append(current)
+        return chunks
+
+    async def _full_recount(
+        self,
+        req: CanonicalRequest,
+        deployment: Deployment | None,
+        *,
+        surface_capability: Any,
+        session_id: str,
+        evidence_from: int,
+        cutoff: int,
+    ) -> tuple[str, list[dict[str, Any]], dict[int, str], dict[str, Any]] | None:
+        """全量原文分块重摘：原文 → mini-narrative+facts → 逐层 reduce → 8 段。
+
+        不拿上一版摘要当原料；同一 material range 只允许一次（checkpoint.recount）。
+        """
+        reader = getattr(surface_capability, "range_items", None)
+        exists = getattr(surface_capability, "recount_exists", None)
+        if not callable(reader) or not session_id or cutoff <= evidence_from:
+            return None
+        if callable(exists):
+            try:
+                if exists(
+                    session_id,
+                    material_from_seq=evidence_from,
+                    material_through_seq=cutoff,
+                ):
+                    LOGGER.info("同一 material range 已全量重摘过，跳过：%s", session_id)
+                    return None
+            except Exception as exc:  # noqa: BLE001 - 查询失败就不拦
+                LOGGER.warning("查询重摘标记失败：%s", exc)
+        try:
+            raw = reader(session_id, evidence_from, cutoff)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("读取全量原文失败：%s", exc)
+            return None
+        range_items = [Item(**entry) for entry in raw]
+        if not range_items:
+            return None
+        texts = {
+            seq: item.text()
+            for item in range_items
+            if (seq := item_seq(item)) is not None
+        }
+        chunks = self._chunk_items(range_items, self._cfg.summary_chunk_tokens)
+        if not chunks:
+            return None
+        facts: list[dict[str, Any]] = []
+        narratives: list[Item] = []
+        for index, chunk in enumerate(chunks):
+            text = await self._complete_instruction(
+                req,
+                chunk,
+                deployment,
+                CHUNK_INSTRUCTION,
+                suffix=f":map{index}",
+                max_tokens=2048,
+            )
+            if text is None:
+                return None
+            text, block = extract_facts_block(text)
+            facts.extend(block)
+            narratives.append(
+                Item(
+                    type="message",
+                    role="user",
+                    content=[ContentPart(type="text", text=f"[chunk {index + 1}]\n{text}")],
+                )
+            )
+        layers = 1
+        while len(narratives) > self._cfg.summary_max_chunks:
+            grouped: list[Item] = []
+            for start in range(0, len(narratives), self._cfg.summary_max_chunks):
+                group = narratives[start : start + self._cfg.summary_max_chunks]
+                text = await self._complete_instruction(
+                    req,
+                    group,
+                    deployment,
+                    CHUNK_INSTRUCTION,
+                    suffix=f":reduce{layers}-{start}",
+                    max_tokens=2048,
+                )
+                if text is None:
+                    return None
+                text, block = extract_facts_block(text)
+                facts.extend(block)
+                grouped.append(
+                    Item(
+                        type="message",
+                        role="user",
+                        content=[ContentPart(type="text", text=text)],
+                    )
+                )
+            narratives = grouped
+            layers += 1
+        summary, error = await self._summarize_with_reason(req, narratives, deployment)
+        if not summary:
+            LOGGER.warning("全量重摘 reduce 失败：%s", error)
+            return None
+        info = {
+            "chunks": len(chunks),
+            "layers": layers,
+            "range_items": len(range_items),
+            "range": {"from": evidence_from, "through": cutoff},
+        }
+        return summary, facts, texts, info
 
     # ---------- 阈值与校准（P2） ----------
 
@@ -625,10 +811,12 @@ class ContextCompactor:
         items: list[Item],
         entries: dict[int, Any],
         surface: dict[str, Any] | None,
+        model_facts: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """facts 转正：上一版 facts + 本轮确定性 seed 合并，按预算收敛。"""
+        """facts 转正：上一版 + 确定性 seed + 模型 keep/update/drop，按预算收敛。"""
         if not self._cfg.facts_enabled:
             return []
+        model_facts = model_facts or []
         objective, todos, decisions = self._durable_state(req)
         if not objective:
             objective = next(
@@ -654,10 +842,35 @@ class ContextCompactor:
             decisions=decisions,
             changed_paths=changed,
         )
-        previous = (surface or {}).get("facts") or []
+        previous = list((surface or {}).get("facts") or [])
+        # 模型的 drop 只作用于上一版 facts，且 goal/constraint 不允许被 drop。
+        for request in model_facts:
+            if str(request.get("action") or "").lower() != "drop":
+                continue
+            if request.get("kind") in ("goal", "constraint"):
+                continue
+            wanted = " ".join(str(request.get("text") or "").split())
+            previous = [
+                fact
+                for fact in previous
+                if not (
+                    fact.get("kind") == request.get("kind")
+                    and (
+                        wanted in str(fact.get("text") or "")
+                        or str(fact.get("text") or "") in wanted
+                    )
+                )
+            ]
+        incoming = [fact for fact in seeds]
+        for fact in model_facts:
+            if str(fact.get("action") or "").lower() == "drop":
+                continue
+            if fact.get("kind") in ("constraint",) and not fact.get("evidence_seqs"):
+                continue
+            incoming.append(fact)
         facts = merge_facts(
             previous,
-            seeds,
+            incoming,
             max_items=self._cfg.facts_max_items,
             max_chars=self._cfg.facts_max_chars,
             fact_max_chars=self._cfg.fact_max_chars,
@@ -686,6 +899,26 @@ class ContextCompactor:
         previous_through = int((surface or {}).get("material_through_seq") or 0)
         material: list[Item] = []
         previous_summary = str(((surface or {}).get("checkpoint") or {}).get("summary_md") or "")
+        previous_facts = list((surface or {}).get("facts") or [])
+        if previous_facts:
+            material.append(
+                Item(
+                    type="message",
+                    role="user",
+                    content=[
+                        ContentPart(
+                            type="text",
+                            text=(
+                                "<prior-facts>\n"
+                                + json.dumps(previous_facts, ensure_ascii=False)
+                                + "\n</prior-facts>\n"
+                                "These are the structured facts kept so far. Reply with "
+                                "keep/update/drop entries only, and quote evidence verbatim."
+                            ),
+                        )
+                    ],
+                )
+            )
         if previous_summary:
             material.append(
                 Item(
@@ -743,6 +976,7 @@ class ContextCompactor:
         trigger: CompactionTrigger = "pressure",
         previous: CompactionResult | None = None,
         observed_tokens: int | None = None,
+        degrade: bool = False,
     ) -> CompactionResult:
         """按预算裁剪历史；不需要压时原样返回。
 
@@ -806,7 +1040,7 @@ class ContextCompactor:
                 context_window_source=window_source,
                 trigger=trigger,
             )
-        if trigger == "pressure" and before < trigger_tokens:
+        if trigger == "pressure" and not degrade and before < trigger_tokens:
             # 同 turn 重压线就是 trigger：低于它一律复用上一版 checkpoint
             # （前缀不变，缓存命中）；一旦再次到线立即重压，不再用 0.85W。
             return CompactionResult(
@@ -872,7 +1106,9 @@ class ContextCompactor:
                 # 编辑密集：钉住集从同一个 85% 总量里切，不再额外加总。
                 legacy_ratio = max(0.30, 0.85 - pin_ratio)
             target_total = max(1, int(window * legacy_ratio))
-            degrade_total = target_total
+            degrade_total = max(1, int(target_total * 0.85))
+            if degrade:
+                target_total = degrade_total
             available = target_total
             fixed_total = fixed_system
             # 旧口径的标量校准：真实值是估算的 N 倍时，同一预算只能装下更少的
@@ -900,6 +1136,9 @@ class ContextCompactor:
                 trigger_tokens=trigger_tokens,
                 fixed=fixed_total,
             )
+            if degrade:
+                target_total = max(1, min(target_total, degrade_total))
+                available = max(1, target_total - fixed_total)
             pin_budget = max(1, int(available * pin_ratio)) if heat_cfg.enabled else 0
             budget_est = max(1, available - pin_budget)
             fit_target = target_total
@@ -1010,9 +1249,9 @@ class ContextCompactor:
             kept_items.append(item)
             kept_pairs.append((index, item))
 
-        # ---- L2 句柄 + L3 账本 + L4 摘要 ----
-        # 摘要是最后一步：先给被淘汰的素材留句柄，再生成/刷新决策账本，
-        # 最后才把「冷历史」交给模型摘要。热区与账本不进摘要，所以压完仍可编辑。
+        # ---- L2 句柄 + L4 摘要（facts 由模型 keep/update/drop + seed 合并）----
+        # 摘要是最后一步：先给被淘汰的素材留句柄，再把冷历史交给模型摘要；
+        # facts 块由确定性渲染器生成，热区与句柄不进摘要，所以压完仍可编辑。
         handles = (
             build_handles(
                 items,
@@ -1023,26 +1262,62 @@ class ContextCompactor:
             if heat_cfg.enabled and dropped_indexes
             else []
         )
-        facts = self._plan_facts(req, items, entries, surface)
         summary: str | None = None
         summary_error: str | None = None
         summary_items = 0
         summary_clip: list[str] = []
+        summary_mode = "rolling"
+        recount_info: dict[str, Any] | None = None
+        recount_used = False
+        model_facts: list[dict[str, Any]] = []
+        evidence_texts: dict[int, str] = {}
         if dropped_indexes and self._cfg.summarize:
             limit = max(dropped_indexes) + 1
             material = self._summary_material(items, surface, limit=limit)
             material_tokens = sum(estimate_item_tokens(item) for item in material)
+            raw_summary: str | None = None
             if material_tokens > self._cfg.summary_input_budget_tokens:
-                # 预算内做不了「增量 + 上一版摘要」：退回旧的全前缀（宁可多花
-                # 输入也别丢信息），并留痕；分层 map-reduce 重摘留给后续阶段。
-                material = items[:limit]
-                material_tokens = sum(estimate_item_tokens(item) for item in material)
-                summary_error = "summary-input-over-budget"
-            summary_items = len(material)
-            raw_summary, request_error = await self._summarize_with_reason(
-                req, material, deployment
-            )
-            summary_error = request_error or summary_error
+                cutoffs = [
+                    seq
+                    for item in items[:limit]
+                    if (seq := item_seq(item)) is not None
+                ]
+                cutoff = max(cutoffs) if cutoffs else 0
+                evidence_from = int(
+                    ((surface or {}).get("checkpoint") or {}).get("evidence_from_seq") or 0
+                )
+                capability = self._surface_capability()
+                recount = None
+                if capability is not None and cutoff > evidence_from:
+                    recount = await self._full_recount(
+                        req,
+                        deployment,
+                        surface_capability=capability,
+                        session_id=str(getattr(req, "conversation_id", "") or ""),
+                        evidence_from=evidence_from,
+                        cutoff=cutoff,
+                    )
+                if recount is not None:
+                    raw_summary, model_facts, evidence_texts, recount_info = recount
+                    summary_mode = "recount"
+                    recount_used = True
+                    summary_error = "recount"
+                    summary_items = int(recount_info.get("range_items") or 0)
+                else:
+                    # 重摘不可用（没有 store / 同 range 已重摘过 / 分块失败）：
+                    # 退回旧的全前缀，并留痕；不静默丢历史。
+                    material = items[:limit]
+                    material_tokens = sum(estimate_item_tokens(item) for item in material)
+                    summary_error = "summary-input-over-budget"
+                    summary_mode = "prefix-fallback"
+            if raw_summary is None:
+                raw_summary, request_error = await self._summarize_with_reason(
+                    req, material, deployment
+                )
+                summary_error = request_error or summary_error
+                summary_items = len(material)
+            if raw_summary is not None and not model_facts:
+                raw_summary, model_facts = extract_facts_block(raw_summary)
             if raw_summary is not None:
                 fitted, summary_clip = fit_summary(
                     raw_summary,
@@ -1059,6 +1334,13 @@ class ContextCompactor:
                     LOGGER.warning("checkpoint 校验失败（%s），本轮不落 surface", summary_error)
                 else:
                     summary = fitted
+        if model_facts:
+            merged_texts = {
+                seq: item.text() for item in items if (seq := item_seq(item)) is not None
+            }
+            merged_texts.update(evidence_texts)
+            model_facts = resolve_fact_quotes(model_facts, merged_texts)
+        facts = self._plan_facts(req, items, entries, surface, model_facts)
 
         parts: list[str] = []
         if facts:
@@ -1134,6 +1416,7 @@ class ContextCompactor:
                     "budget": fit_target,
                     "checkpoint_chars": len(checkpoint.text()) if checkpoint is not None else 0,
                     "summary_error": summary_error,
+                    "summary_mode": summary_mode,
                     "converged": False,
                     "stalled": True,
                     "reason": "no-gain",
@@ -1156,6 +1439,7 @@ class ContextCompactor:
             "fixed_tokens": fixed_total,
             "available_tokens": available,
             "legacy_mode": legacy_mode,
+            "forced_degrade": degrade,
             "budget_warnings": budget_warnings,
             "handles": len(handles),
             "dedup": len(dedup_records),
@@ -1166,6 +1450,8 @@ class ContextCompactor:
             "summary_replay": bool(summary and self._cfg.summary_replay_prefix),
             "summary_error": summary_error,
             "summary_clip": summary_clip,
+            "summary_mode": summary_mode,
+            "recount": recount_info,
             "budget": fit_target,
             "checkpoint_chars": len(checkpoint.text()) if checkpoint is not None else 0,
             "fit_dropped": len([r for r in fit_records if r.get("action") == "drop"]),
@@ -1225,6 +1511,7 @@ class ContextCompactor:
             window=window,
             window_source=window_source,
             trigger=trigger,
+            recount=recount_used,
             result=result,
         )
         return result
@@ -1285,6 +1572,7 @@ class ContextCompactor:
         window: int,
         window_source: str,
         trigger: CompactionTrigger,
+        recount: bool = False,
         result: CompactionResult,
     ) -> None:
         """把这一代 checkpoint 写进 surface（单事务、CAS、双写旧字段）。
@@ -1387,6 +1675,7 @@ class ContextCompactor:
                 trigger=trigger,
                 model=model,
                 deployment=deployment.model if deployment else None,
+                recount=recount,
                 tokens_before=before,
                 tokens_after=after,
                 window=window,
@@ -1413,6 +1702,7 @@ class ContextCompactor:
                 "from": evidence_from,
                 "through": committed["evidence_through_seq"],
             },
+            "recount": bool(recount),
             "anchors_count": sum(1 for seq in anchors.values() if seq),
             "pins_count": len(pins_payload),
             "facts_count": len(facts),

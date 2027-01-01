@@ -191,6 +191,14 @@ def test_filler_loop_strips_single_placeholder_before_ratio():
     assert reason is not None and "动作复读" in reason
 
 
+def test_filler_loop_detects_placeholder_variants():
+    """模型改写占位措辞（「故折叠」等）同样按照抄占位判复读。"""
+    variant = "（模型在复述动作，故折叠）"
+    text = "\n\n".join([variant, "写。"] * 40)
+    reason = filler_loop(text)
+    assert reason is not None and "照抄折叠占位符" in reason
+
+
 def test_filler_loop_ignores_single_placeholder_only():
     """只有一条占位（折叠后的正文）不是复读，不能再折叠一次。"""
     assert filler_loop(FILLER_PLACEHOLDER) is None
