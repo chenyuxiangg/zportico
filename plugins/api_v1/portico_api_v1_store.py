@@ -42,6 +42,9 @@ from portico.kernel.types import Item
 #: 折叠占位条目的 vendor 标记（与 kernel/pipeline.py 的 FILLER_COLLAPSED_KIND 同值）。
 FILLER_COLLAPSED_KIND = "filler_collapsed"
 
+#: /reset 写入的摘要前缀：这类 legacy 回填必须当硬边界，不能补 reset 之前的 anchors。
+RESET_SUMMARY_PREFIX = "上下文已由用户重置"
+
 ROLES = ("system", "user", "assistant", "tool")
 
 #: 状态事件（改名、审批、压缩、停止…）不属于任何一轮生成，统一落在这个合成轮次里。
@@ -1880,7 +1883,15 @@ class SessionStore:
         """旧字段 → 一条 legacy=1 的 active checkpoint + 一行 state。"""
         through = int(legacy["through_seq"])
         summary = str(legacy.get("summary") or "")
-        anchors = self._legacy_anchors(session_id, through)
+        is_reset = summary.lstrip().startswith(RESET_SUMMARY_PREFIX)
+        # reset 是硬边界：legacy 回填也不能把重置前的目标/最后指令当 anchors 捞回来。
+        anchors = (
+            {"objective_seq": None, "last_user_seq": None}
+            if is_reset
+            else self._legacy_anchors(session_id, through)
+        )
+        material_from = through if is_reset else 0
+        evidence_from = through if is_reset else 0
         now = utcnow_iso()
         with self._conn:
             state = self._context_state_row(session_id)
@@ -1898,12 +1909,14 @@ class SessionStore:
                 "  material_from_seq, material_through_seq, evidence_from_seq, evidence_through_seq,"
                 "  summary_md, facts_json, facts_format, anchors_json, pins_json,"
                 "  summary_chars, facts_chars, trigger, created_at)"
-                " VALUES (?, ?, ?, NULL, 'active', 1, 0, ?, 0, ?, ?, '[]', ?, ?, '[]', ?, 0, 'manual', ?)",
+                " VALUES (?, ?, ?, NULL, 'active', 1, ?, ?, ?, ?, ?, '[]', ?, ?, '[]', ?, 0, 'manual', ?)",
                 (
                     checkpoint_id,
                     session_id,
                     generation,
+                    material_from,
                     through,
+                    evidence_from,
                     through,
                     summary,
                     FACTS_FORMAT_VERSION,
