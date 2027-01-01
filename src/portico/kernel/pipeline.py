@@ -899,6 +899,17 @@ class ChatPipeline:
                     "context_window": result.context_window,
                 }
             )
+            # 校准诊断：skipped 的轮次也要能直接看到「这轮估高/估低了多少」。
+            for key in (
+                "calibration",
+                "calibration_delta",
+                "calibration_bias",
+                "calibrated_tokens",
+                "trigger_tokens",
+                "forced_degrade",
+            ):
+                if key in result.layers:
+                    payload[key] = result.layers[key]
         if error is not None:
             payload["error"] = f"{type(error).__name__}: {str(error)[:160]}"
         await self._k.events.publish("context.compaction.end", payload)

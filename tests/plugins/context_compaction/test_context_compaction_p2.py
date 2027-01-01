@@ -427,3 +427,32 @@ async def test_degrade_forces_compaction_below_trigger(tmp_path):
         assert result.estimated_tokens_after <= result.layers["target_tokens"]
     finally:
         await harness.stop()
+
+
+async def test_negative_delta_anchored_corrects_overestimate(tmp_path):
+    """上一轮估高了：observed < estimate_prev，负 delta 要能把压力降下来。"""
+    harness, compactor = await _boot(tmp_path)
+    try:
+        harness.provide(
+            "context_surface",
+            _Surface(
+                _surface(
+                    last_observed_tokens=50_000,
+                    last_estimate_tokens=90_000,
+                    observed_at_seq=10,
+                )
+            ),
+        )
+        # 本轮估算 60k；delta = 60k − 90k = −30k，bias = 50k − 90k = −40k，
+        # calibrated = 50k − 30k = 20k，远低于 85k 的 trigger。
+        req = make_request(
+            items=[_msg("user", "x" * 240_000)], model="flash", conversation_id="s1"
+        )
+        result = await compactor.compact(req, deployment=_flash(), trigger="pressure")
+        assert result.compacted is False
+        assert result.layers["calibration"] == "anchored"
+        assert result.layers["calibration_delta"] == -30_000
+        assert result.layers["calibration_bias"] == -40_000
+        assert result.layers["calibrated_tokens"] == 20_000
+    finally:
+        await harness.stop()
