@@ -16,7 +16,9 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -189,6 +191,19 @@ class Config(BaseModel):
     #: 持久 surface（P1）：压缩成功后把 checkpoint 落库，下一轮从
     #: `material_through_seq` 之后装配，不再每个 turn 从全量 messages 重压。
     persist_surface: bool = True
+    #: 提交语义。`best_effort` = 旧行为（落库失败也照裁剪）；`strict` = 不落库不裁剪。
+    #: 灰度期按会话切换，出问题改回 best_effort 即可回到 0.1.158 的行为。
+    persist_surface_mode: Literal["best_effort", "strict"] = "best_effort"
+    #: 摘要不可用时用「facts + next_step + 上一代摘要」造一个最小 checkpoint，
+    #: 而不是退化成「只裁剪、零摘要」。
+    minimal_checkpoint: bool = True
+    #: 逐字保留的近期历史预算（token）。None = 用 retain_ratio 从模型窗口推导。
+    retain_tokens: int | None = Field(default=None, gt=0)
+    #: 与 DSH compaction-basic 对齐：保留 `retain_ratio × (W − O)` 的近期历史。
+    #: 0 = 关闭（默认，保持旧行为）；线上按型号显式打开或直接给 retain_tokens。
+    retain_ratio: float = Field(default=0.0, ge=0.0, lt=1.0)
+    #: 保留预算不得超过触发点的这个比例：压完必须留下 headroom。
+    retain_max_fraction_of_trigger: float = Field(default=0.4, gt=0.0, lt=1.0)
     #: facts（P1 shadow）：生成并落库，但暂不参与请求；P2 转正后渲染 facts 块。
     facts_enabled: bool = True
     #: 保留 active + 最近多少版 superseded（元数据）。
@@ -212,6 +227,27 @@ class Config(BaseModel):
 
 
 
+@dataclass
+class SurfaceOutcome:
+    """一次 surface 提交的结果。
+
+    `committed` / `reused` 才算「这一轮压缩可以生效」：前者写入了新一代
+    checkpoint，后者发现同代（或更靠后）的 checkpoint 已被别的写者提交，
+    直接复用。`skipped` / `conflict` 一律表示**没有落库**——strict 模式下
+    调用方必须据此放弃裁剪。
+    """
+
+    status: Literal["committed", "reused", "skipped", "conflict"]
+    reason: str = ""
+    detail: dict[str, Any] = dataclass_field(default_factory=dict)
+
+    def ok(self) -> bool:
+        return self.status in ("committed", "reused")
+
+    def layer(self) -> dict[str, Any]:
+        return {"status": self.status, "reason": self.reason, **self.detail}
+
+
 class ContextCompactor:
     """压缩能力的实现。"""
 
@@ -219,6 +255,93 @@ class ContextCompactor:
         self._cfg = config
         self._catalog = catalog
         self._ctx = ctx
+
+    # ---------- surface 提交结果 ----------
+
+    def _skip(
+        self, result: CompactionResult, reason: str, **detail: Any
+    ) -> SurfaceOutcome:
+        """统一记录「这次没有落库」：日志 + 事件字段，绝不静默。"""
+        outcome = SurfaceOutcome("skipped", reason, detail)
+        result.layers["surface"] = outcome.layer()
+        LOGGER.info("surface 未提交：reason=%s detail=%s", reason, detail or "-")
+        return outcome
+
+    def _retain_floor(
+        self, *, window: int, deployment: Deployment | None
+    ) -> int:
+        """逐字保留的近期历史预算（token）。
+
+        显式配置优先；否则按 DSH 的口径 `retain_ratio × (W − O)`，W 取模型
+        真实上下文窗口、O 取输出预留。窗口查不到时退回压缩窗口。
+        """
+        if self._cfg.retain_tokens:
+            return int(self._cfg.retain_tokens)
+        if self._cfg.retain_ratio <= 0:
+            return 0
+        caps = getattr(deployment, "caps", None) if deployment is not None else None
+        context_window = int(getattr(caps, "context_window", 0) or 0)
+        output_reserve = int(getattr(caps, "max_output_tokens", 0) or 0)
+        base = context_window if context_window > 0 else window
+        available = max(0, base - output_reserve)
+        if available <= 0:
+            return 0
+        return int(self._cfg.retain_ratio * available)
+
+    def _minimal_checkpoint(
+        self,
+        facts: list[dict[str, Any]],
+        surface: dict[str, Any] | None,
+        *,
+        trigger: CompactionTrigger,
+    ) -> str | None:
+        """摘要不可用时的最小 checkpoint：facts + next_step + 上一代摘要片段。
+
+        结构必须能过 `validate_checkpoint`（8 段、Primary 非空、Next Step 非空），
+        否则落库会被结构校验挡住、又退回「只裁剪、零摘要」。
+        """
+        by_kind: dict[str, list[str]] = {}
+        for fact in facts or []:
+            kind = str(fact.get("kind") or "")
+            text = str(fact.get("text") or "").strip()
+            if kind and text:
+                by_kind.setdefault(kind, []).append(text)
+
+        previous = (surface or {}).get("checkpoint") or {}
+        previous_facts = previous.get("facts") or []
+        previous_next = ""
+        for fact in previous_facts:
+            if str(fact.get("kind")) == "next_step":
+                previous_next = str(fact.get("text") or "").strip()
+        previous_summary = str(previous.get("summary_md") or "").strip()
+
+        def joined(kind: str, limit: int) -> str:
+            items = by_kind.get(kind) or []
+            return "\n".join(f"- {item}" for item in items)[:limit]
+
+        primary = (by_kind.get("goal") or ["继续上一轮任务"])[0][:900]
+        next_step = (
+            (by_kind.get("next_step") or [previous_next or "继续当前任务"])[0]
+        )[:200]
+        critical = joined("decision", 1300)
+        if not critical:
+            critical = joined("constraint", 1300)
+        if not critical and previous_summary:
+            critical = previous_summary[:1300]
+        sections = [
+            ("Primary Request and Intent", primary),
+            ("Key Technical Concepts", joined("constraint", 400)),
+            ("Files and Code", joined("file", 1200)),
+            ("Errors and Fixes", joined("failure", 800)),
+            ("Pending Jobs", ""),
+            ("Current Work", f"- 压缩回退（{trigger}）：只保留了确认过的事实"),
+            ("Next Step", next_step),
+            ("Critical Context", critical),
+        ]
+        text = "\n\n".join(
+            f"## {name}\n{body or '(none)'}" for name, body in sections
+        )
+        return text[: self._cfg.checkpoint_max_chars]
 
     def _durable_state(
         self, req: CanonicalRequest
@@ -1159,6 +1282,24 @@ class ContextCompactor:
             if degrade:
                 target_total = max(1, min(target_total, degrade_total))
                 available = max(1, target_total - fixed_total)
+            # 逐字保留的近期历史：把压后目标抬到「固定开销 + 保留区」，上限是
+            # 触发点的 40%/一半，保证压完仍然有 headroom（对齐 DSH retainTokens）。
+            retain_floor = self._retain_floor(window=window, deployment=deployment)
+            if retain_floor and not degrade:
+                retain_cap = max(
+                    1,
+                    min(
+                        int(trigger_tokens * self._cfg.retain_max_fraction_of_trigger),
+                        int(trigger_tokens * 0.5),
+                    ),
+                )
+                lifted = min(
+                    fixed_total + min(retain_floor, retain_cap),
+                    max(1, trigger_tokens - 1),
+                )
+                if lifted > target_total:
+                    target_total = lifted
+                    available = max(1, target_total - fixed_total)
             pin_budget = max(1, int(available * pin_ratio)) if heat_cfg.enabled else 0
             budget_est = max(1, available - pin_budget)
             fit_target = target_total
@@ -1361,6 +1502,14 @@ class ContextCompactor:
             merged_texts.update(evidence_texts)
             model_facts = resolve_fact_quotes(model_facts, merged_texts)
         facts = self._plan_facts(req, items, entries, surface, model_facts)
+        # L1：摘要缺失/不合规时不退化成「只裁剪、零摘要」——用 facts + next_step
+        # 造一个最小 checkpoint，让「模型看到的」与「落库的」保持一致。
+        # 小窗口（<64K）走 legacy 比例口径，固定 8 段 checkpoint 自己就会吃掉
+        # 大半个预算——那里保持旧行为，不硬塞最小 checkpoint。
+        if self._cfg.minimal_checkpoint and not summary and not legacy_mode:
+            summary = self._minimal_checkpoint(facts, surface, trigger=trigger)
+            if summary:
+                summary_error = summary_error or "minimal-checkpoint"
 
         parts: list[str] = []
         if facts:
@@ -1510,7 +1659,7 @@ class ContextCompactor:
             window_source,
             "是" if converged else "否",
         )
-        result = CompactionResult(
+        candidate = CompactionResult(
             request=compacted,
             dropped=dropped,
             kept_items=len(result_items),
@@ -1525,15 +1674,9 @@ class ContextCompactor:
             checkpoint_text=checkpoint.text() if checkpoint is not None else None,
             layers=layers,
         )
-        # 真正发出去的是压后的请求：修正 last_estimate，下一轮 anchored 的
-        # 增量才从「模型看到的这份前缀」起算。
-        self._observe_surface(
-            req,
-            observed_tokens=0,
-            estimate_tokens=after,
-            deployment=deployment,
-        )
-        await self._persist_compaction_surface(
+        # 先落库、后裁剪：commit 成功（或被同伴覆盖而复用）才把裁剪应用到本轮；
+        # strict 模式下没落库就返回原请求，历史一个字都不动。
+        outcome = await self._persist_compaction_surface(
             req=req,
             deployment=deployment,
             items=items,
@@ -1548,9 +1691,28 @@ class ContextCompactor:
             window_source=window_source,
             trigger=trigger,
             recount=recount_used,
-            result=result,
+            result=candidate,
         )
-        return result
+        applied = outcome.ok() or self._cfg.persist_surface_mode == "best_effort"
+        # 只有真正发出去的前缀才更新 last_estimate：没裁剪就沿用压缩前的量。
+        self._observe_surface(
+            req,
+            observed_tokens=0,
+            estimate_tokens=after if applied else before,
+            deployment=deployment,
+        )
+        if applied:
+            return candidate
+        return CompactionResult(
+            request=req,
+            kept_items=len(items),
+            estimated_tokens_before=before,
+            estimated_tokens_after=before,
+            context_window=window,
+            context_window_source=window_source,
+            trigger=trigger,
+            layers={**candidate.layers, "applied": False},
+        )
 
     # ---------- 持久 surface（P1） ----------
 
@@ -1610,22 +1772,24 @@ class ContextCompactor:
         trigger: CompactionTrigger,
         recount: bool = False,
         result: CompactionResult,
-    ) -> None:
+    ) -> SurfaceOutcome:
         """把这一代 checkpoint 写进 surface（单事务、CAS、双写旧字段）。
 
-        失败不影响本次压缩：内存里的请求照常发给模型，下一次触发再重试。
+        所有退出路径都返回 `SurfaceOutcome`：`skipped` / `conflict` 表示**没有落库**，
+        strict 模式据此放弃本轮裁剪。落库失败不阻断主请求，但也不再静默——
+        每个分支都留下 reason，`context.compacted` 事件里能查到。
         """
-        if not self._cfg.persist_surface or not summary:
-            return
+        if not self._cfg.persist_surface:
+            return self._skip(result, "disabled")
         session_id = str(getattr(req, "conversation_id", "") or "")
         capability = self._surface_capability()
         if not session_id or capability is None:
-            return
+            return self._skip(result, "no_capability", session=bool(session_id))
         try:
             surface = capability.surface(session_id)
         except Exception as exc:  # noqa: BLE001 - 读失败就按首次压缩处理
             LOGGER.warning("读取持久 surface 失败，本轮不落库：%s", exc)
-            return
+            return self._skip(result, "read_surface_failed", error=type(exc).__name__)
         previous_through = int(surface["material_through_seq"]) if surface else 0
         previous_revision = int(surface["revision"]) if surface else None
         previous_checkpoint = (surface or {}).get("checkpoint") or {}
@@ -1635,7 +1799,12 @@ class ContextCompactor:
             if not anchors.get(key) and previous_anchors.get(key):
                 anchors[key] = int(previous_anchors[key])
         if not anchors.get("objective_seq"):
-            return
+            # 首条 user 已经被上一代裁掉：退回最近一条用户指令，再退回 material 起点。
+            anchors["objective_seq"] = (
+                anchors.get("last_user_seq") or previous_through or None
+            )
+        if not anchors.get("objective_seq"):
+            return self._skip(result, "no_objective")
         cutoff = self._surface_cutoff(
             items,
             result_items,
@@ -1644,14 +1813,25 @@ class ContextCompactor:
             previous_through=previous_through,
         )
         if cutoff is None:
-            return
-        # 摘要质量：P1 只做结构/必填/总长校验（分段预算 P2 再接）；不合法就不
-        # 推进 surface（内存请求照常，下一次触发重试）。
-        errors = validate_checkpoint(summary, section_caps={})
-        if errors:
+            return self._skip(result, "no_cutoff", previous_through=previous_through)
+        # L1：摘要不可用/结构不合规 → 最小 checkpoint（facts + next_step + 上一代摘要），
+        # 而不是退化成「只裁剪、零摘要」。
+        # 小窗口走 legacy 比例口径：8 段固定结构会吃掉大半预算，保持旧行为。
+        if not summary and self._cfg.minimal_checkpoint and window >= 64_000:
+            summary = self._minimal_checkpoint(facts, surface, trigger=trigger)
+        errors = (
+            validate_checkpoint(summary, section_caps={})
+            if summary
+            else ["摘要为空"]
+        )
+        if errors and self._cfg.minimal_checkpoint and window >= 64_000:
+            fallback = self._minimal_checkpoint(facts, surface, trigger=trigger)
+            if fallback:
+                summary = fallback
+                errors = validate_checkpoint(summary, section_caps={})
+        if errors or not summary:
             LOGGER.warning("checkpoint 结构校验失败，不落库：%s", "；".join(errors[:3]))
-            result.layers["surface_error"] = errors[:3]
-            return
+            return self._skip(result, "checkpoint_invalid", errors=errors[:3])
         pins_payload: list[dict[str, Any]] = []
         for index in sorted(pins):
             seq = item_seq(items[index])
@@ -1687,16 +1867,37 @@ class ContextCompactor:
                 texts = reader(session_id, seqs)
             except Exception as exc:  # noqa: BLE001 - 校验读不到就降级为无内容校验
                 LOGGER.warning("读取 evidence 原文失败：%s", exc)
-        evidence_errors = validate_evidence(
-            new_facts,
-            evidence_from=evidence_from,
-            evidence_through=cutoff,
-            messages=texts or {seq: "" for seq in seqs},
-        ) if texts else []
-        if evidence_errors:
-            LOGGER.warning("facts 证据校验失败，不落 surface：%s", "；".join(evidence_errors[:3]))
-            result.layers["surface_error"] = evidence_errors[:3]
-            return
+        # facts 逐条校验：坏的丢弃，好的照常落库——整批放弃会让 checkpoint
+        # 永远写不进去（线上 22 次压缩 0 条落库就是这个分支）。
+        dropped_facts: list[dict[str, str]] = []
+        if texts:
+            bad_keys: set[tuple[str, str]] = set()
+            for fact in new_facts:
+                fact_seqs = [int(s) for s in (fact.get("evidence_seqs") or [])]
+                if fact_seqs and not any(seq in texts for seq in fact_seqs):
+                    # 原文取不到：保留，不假装验证过。
+                    continue
+                evidence_errors = validate_evidence(
+                    [fact],
+                    evidence_from=evidence_from,
+                    evidence_through=cutoff,
+                    messages=texts,
+                )
+                if evidence_errors:
+                    bad_keys.add((str(fact.get("kind")), str(fact.get("text"))))
+                    dropped_facts.append(
+                        {
+                            "kind": str(fact.get("kind")),
+                            "text": str(fact.get("text"))[:120],
+                            "error": evidence_errors[0][:160],
+                        }
+                    )
+            if bad_keys:
+                facts = [
+                    fact
+                    for fact in facts
+                    if (str(fact.get("kind")), str(fact.get("text"))) not in bad_keys
+                ]
         try:
             committed = capability.commit(
                 session_id,
@@ -1720,14 +1921,56 @@ class ContextCompactor:
                 keep_versions=self._cfg.checkpoint_keep_versions,
             )
         except Exception as exc:  # noqa: BLE001 - 落库失败不阻断主请求
-            LOGGER.warning("持久 surface 写入失败（本轮继续用旧 surface）：%s", exc)
-            result.layers["surface_error"] = f"{type(exc).__name__}: {exc}"[:200]
-            return
+            LOGGER.warning("持久 surface 写入失败（本轮不裁剪）：%s", exc)
+            return self._skip(result, "commit_error", error=type(exc).__name__)
         if committed is None:
-            LOGGER.info("持久 surface CAS 冲突，下一次触发重试")
-            result.layers["surface"] = {"status": "conflict"}
-            return
-        result.layers["surface"] = {
+            # CAS 冲突：对方可能已经覆盖同一段（或更后）→ 复用；否则带新 revision
+            # 重试一次。单会话单写者，重试一次足够。
+            try:
+                latest = capability.surface(session_id)
+            except Exception:  # noqa: BLE001 - 读不到就按冲突处理
+                latest = None
+            if latest and int(latest["material_through_seq"]) >= cutoff:
+                outcome = SurfaceOutcome(
+                    "reused",
+                    "covered_by_peer",
+                    {
+                        "through": int(latest["material_through_seq"]),
+                        "checkpoint_id": latest.get("checkpoint_id"),
+                    },
+                )
+                result.layers["surface"] = outcome.layer()
+                return outcome
+            try:
+                committed = capability.commit(
+                    session_id,
+                    summary_md=summary,
+                    facts=facts,
+                    anchors=anchors,
+                    pins=pins_payload,
+                    material_from_seq=material_from,
+                    material_through_seq=cutoff,
+                    evidence_from_seq=evidence_from,
+                    evidence_through_seq=cutoff,
+                    trigger=trigger,
+                    model=model,
+                    deployment=deployment.model if deployment else None,
+                    recount=recount,
+                    tokens_before=before,
+                    tokens_after=after,
+                    window=window,
+                    window_source=window_source,
+                    expected_revision=(
+                        int(latest["revision"]) if latest is not None else None
+                    ),
+                    keep_versions=self._cfg.checkpoint_keep_versions,
+                )
+            except Exception as exc:  # noqa: BLE001 - 重试失败按冲突落定
+                LOGGER.warning("持久 surface 重试失败：%s", exc)
+                return self._skip(result, "commit_error", error=type(exc).__name__)
+            if committed is None:
+                return self._skip(result, "cas_conflict")
+        detail = {
             **committed,
             "parent_id": previous_checkpoint.get("id"),
             "material": {
@@ -1742,7 +1985,13 @@ class ContextCompactor:
             "anchors_count": sum(1 for seq in anchors.values() if seq),
             "pins_count": len(pins_payload),
             "facts_count": len(facts),
+            "facts_dropped": len(dropped_facts),
         }
+        if dropped_facts:
+            detail["facts_dropped_detail"] = dropped_facts[:4]
+        outcome = SurfaceOutcome("committed", "", detail)
+        result.layers["surface"] = outcome.layer()
+        return outcome
 
     def _fit_to_budget(
         self,

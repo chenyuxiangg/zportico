@@ -1095,6 +1095,13 @@ class ChatPipeline:
             lines.append("")
             lines.append(f"**改过的文件**（{len(files)} 个）：")
             lines.extend(f"- `{path}`" for path in files)
+        else:
+            # 只有取证、没有产物的轮次以前和「正常收尾」长得一样，用户只能靠翻
+            # 记录才知道一个字没写。收口报告里直接点名。
+            lines.append("")
+            lines.append(
+                "**本轮产物**：没有 `write`/`edit`/`apply_patch`，只有取证。"
+            )
         if steps:
             lines.append("")
             lines.append(f"**最后几步**：{' → '.join(steps)}")
@@ -1212,7 +1219,26 @@ class ChatPipeline:
         result: CompactionResult | None,
     ) -> None:
         """压缩留痕：被裁掉的内容进事件流，不进模型。"""
-        if result is None or not result.compacted:
+        if result is None:
+            return
+        surface = result.layers.get("surface") or {}
+        if not result.compacted:
+            # 没压成也要留痕：strict 模式下「落库失败 → 不裁剪」以前完全看不见，
+            # 线上只能靠猜。这里把 reason 写成一条状态事件。
+            if surface.get("status") in ("skipped", "conflict"):
+                with contextlib.suppress(Exception):
+                    await self._k.events.publish(
+                        "context.compaction.skipped",
+                        {
+                            "request_id": req.id,
+                            "trace_id": req.trace_id,
+                            "conversation_id": req.conversation_id,
+                            "reason": str(surface.get("reason") or ""),
+                            "status": str(surface.get("status") or ""),
+                            "estimated_tokens": result.estimated_tokens_before,
+                            "context_window": result.context_window,
+                        },
+                    )
             return
         payload = {
             "request_id": req.id,
@@ -1231,6 +1257,20 @@ class ChatPipeline:
             "context.compacted",
             payload,
         )
+        # 全量重压：压缩前一刻的估算已经超过窗口的一半，说明上一代 checkpoint
+        # 没有跨轮复用（0.1.158 线上每轮起手 572k→20.8k 就是这种形状）。
+        if result.estimated_tokens_before > int(0.5 * max(1, result.context_window)):
+            with contextlib.suppress(Exception):
+                await self._k.events.publish(
+                    "context.compaction.full_recompress",
+                    {
+                        "request_id": req.id,
+                        "conversation_id": req.conversation_id,
+                        "estimated_tokens_before": result.estimated_tokens_before,
+                        "context_window": result.context_window,
+                        "surface": surface,
+                    },
+                )
 
     @staticmethod
     def _is_context_overflow(err: GatewayError) -> bool:
