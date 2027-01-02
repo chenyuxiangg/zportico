@@ -1253,6 +1253,9 @@ class ChatPipeline:
         if result.layers.get("surface"):
             # 持久 surface 的提交结果：两组 range 与 revision，审计「这一代压了什么」。
             payload["surface"] = result.layers["surface"]
+        if result.layers.get("surface_candidate"):
+            # 本轮条目还没有 messages.seq、无法提交：把候选交给 api.v1，轮末补提交。
+            payload["surface_candidate"] = result.layers["surface_candidate"]
         await self._k.events.publish(
             "context.compacted",
             payload,

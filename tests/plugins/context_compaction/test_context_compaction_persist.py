@@ -399,6 +399,11 @@ async def test_strict_mode_still_compacts_when_items_have_no_seq(tmp_path):
         assert layer["status"] == "skipped"
         assert layer["reason"] in ("no_objective", "no_cutoff")
         assert layer.get("volatile") is True
+        # 延后落库候选：轮末条目落库拿到 seq 后由 api.v1 补提交。
+        candidate = result.layers["surface_candidate"]
+        assert candidate["cutoff_index"] >= candidate["new_items_start"]
+        assert candidate["cutoff_seq_hint"] is None
+        assert "## Next Step" in candidate["summary_md"]
         assert result.layers.get("applied") is not False
     finally:
         await harness.stop()

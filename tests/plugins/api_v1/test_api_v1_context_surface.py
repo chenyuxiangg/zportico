@@ -557,3 +557,31 @@ def test_legacy_backfill_after_reset_does_not_readd_old_anchors(store: SessionSt
     assert surface["anchors"] == {"objective_seq": None, "last_user_seq": None}
     assert surface["checkpoint"]["material_from_seq"] == seqs[2]
     assert surface["checkpoint"]["evidence_from_seq"] == seqs[2]
+
+
+def test_resolve_deferred_through_maps_history_and_turn_items():
+    """延后落库：历史条目用 seq hint，本轮新条目用落库顺序里的 seq。"""
+    from portico_api_v1 import resolve_deferred_through
+
+    assert (
+        resolve_deferred_through(
+            {"cutoff_index": 3, "new_items_start": 10, "cutoff_seq_hint": 42}, []
+        )
+        == 42
+    )
+    assert (
+        resolve_deferred_through(
+            {"cutoff_index": 12, "new_items_start": 10, "cutoff_seq_hint": None},
+            [100, 101, 102],
+        )
+        == 102
+    )
+    assert (
+        resolve_deferred_through({"cutoff_index": 10, "new_items_start": 10}, [100])
+        == 100
+    )
+    assert (
+        resolve_deferred_through({"cutoff_index": 99, "new_items_start": 10}, [100])
+        is None
+    )
+    assert resolve_deferred_through({}, []) is None

@@ -343,6 +343,56 @@ class ContextCompactor:
         )
         return text[: self._cfg.checkpoint_max_chars]
 
+    # ---------- 延后落库（turn 结束时补） ----------
+
+    @staticmethod
+    def _dropped_positions(items: list[Item], result_items: list[Item]) -> list[int]:
+        kept = {id(item) for item in result_items}
+        return [index for index, item in enumerate(items) if id(item) not in kept]
+
+    def _surface_candidate(
+        self,
+        *,
+        items: list[Item],
+        result_items: list[Item],
+        summary: str | None,
+        facts: list[dict[str, Any]],
+        anchors: dict[str, int | None],
+        previous_checkpoint: dict[str, Any],
+        trigger: CompactionTrigger,
+    ) -> dict[str, Any] | None:
+        """本轮压不了了（没有 seq 可对齐 / 提交失败）时，留一份「延后落库」的候选。
+
+        新会话第一轮里，本轮新产生的条目还没有 `messages.seq`（seq 在轮末落库时
+        才分配），所以 `anchor_seqs`/`_surface_cutoff` 都拿不到序号、checkpoint
+        无法提交。把「压到第几条、摘要、facts、锚点」交给 api.v1，等轮末条目
+        落库拿到 seq 之后再补一次提交——这样第一轮也能有 surface，下一轮不必
+        从全量历史重压。
+        """
+        dropped = self._dropped_positions(items, result_items)
+        if not dropped or not summary:
+            return None
+        cutoff_index = max(dropped)
+        new_start = min(
+            (
+                index
+                for index, item in enumerate(items)
+                if item_seq(item) is None
+            ),
+            default=len(items),
+        )
+        return {
+            "summary_md": summary,
+            "facts": facts,
+            "anchors": {key: value for key, value in anchors.items() if value},
+            "cutoff_index": cutoff_index,
+            "new_items_start": new_start,
+            "cutoff_seq_hint": item_seq(items[cutoff_index]),
+            "material_from": int(previous_checkpoint.get("material_from_seq") or 0),
+            "evidence_from": int(previous_checkpoint.get("evidence_from_seq") or 0),
+            "trigger": trigger,
+        }
+
     def _durable_state(
         self, req: CanonicalRequest
     ) -> tuple[str | None, list[Any], list[str]]:
@@ -1809,6 +1859,25 @@ class ContextCompactor:
         previous_revision = int(surface["revision"]) if surface else None
         previous_checkpoint = (surface or {}).get("checkpoint") or {}
         previous_anchors = (surface or {}).get("anchors") or {}
+
+        def defer(reason: str, **detail: Any) -> SurfaceOutcome:
+            """记下「延后落库」的候选；轮末条目落库拿到 seq 后由 api.v1 补提交。"""
+            text = summary
+            if not text and self._cfg.minimal_checkpoint and window >= 64_000:
+                text = self._minimal_checkpoint(facts, surface, trigger=trigger)
+            candidate = self._surface_candidate(
+                items=items,
+                result_items=result_items,
+                summary=text,
+                facts=facts,
+                anchors=anchors,
+                previous_checkpoint=previous_checkpoint,
+                trigger=trigger,
+            )
+            if candidate is not None:
+                result.layers["surface_candidate"] = candidate
+            return self._skip(result, reason, **detail)
+
         anchors = anchor_seqs(items)
         for key in ("objective_seq", "last_user_seq"):
             if not anchors.get(key) and previous_anchors.get(key):
@@ -1819,7 +1888,7 @@ class ContextCompactor:
                 anchors.get("last_user_seq") or previous_through or None
             )
         if not anchors.get("objective_seq"):
-            return self._skip(result, "no_objective")
+            return defer("no_objective")
         cutoff = self._surface_cutoff(
             items,
             result_items,
@@ -1828,7 +1897,7 @@ class ContextCompactor:
             previous_through=previous_through,
         )
         if cutoff is None:
-            return self._skip(result, "no_cutoff", previous_through=previous_through)
+            return defer("no_cutoff", previous_through=previous_through)
         # L1：摘要不可用/结构不合规 → 最小 checkpoint（facts + next_step + 上一代摘要），
         # 而不是退化成「只裁剪、零摘要」。
         # 小窗口走 legacy 比例口径：8 段固定结构会吃掉大半预算，保持旧行为。
@@ -1937,7 +2006,7 @@ class ContextCompactor:
             )
         except Exception as exc:  # noqa: BLE001 - 落库失败不阻断主请求
             LOGGER.warning("持久 surface 写入失败（本轮不裁剪）：%s", exc)
-            return self._skip(result, "commit_error", error=type(exc).__name__)
+            return defer("commit_error", error=type(exc).__name__)
         if committed is None:
             # CAS 冲突：对方可能已经覆盖同一段（或更后）→ 复用；否则带新 revision
             # 重试一次。单会话单写者，重试一次足够。
@@ -1982,9 +2051,9 @@ class ContextCompactor:
                 )
             except Exception as exc:  # noqa: BLE001 - 重试失败按冲突落定
                 LOGGER.warning("持久 surface 重试失败：%s", exc)
-                return self._skip(result, "commit_error", error=type(exc).__name__)
+                return defer("commit_error", error=type(exc).__name__)
             if committed is None:
-                return self._skip(result, "cas_conflict")
+                return defer("cas_conflict")
         detail = {
             **committed,
             "parent_id": previous_checkpoint.get("id"),

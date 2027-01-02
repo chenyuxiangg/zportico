@@ -864,6 +864,34 @@ def _failure_meta(error: Any, *, status: str = "") -> dict[str, Any]:
     }
 
 
+def resolve_deferred_through(
+    candidate: dict[str, Any], seqs: list[int]
+) -> int | None:
+    """把压缩候选的「压到第几条」映射成 `messages.seq`。
+
+    历史条目自带 seq（用候选里的 `cutoff_seq_hint`）；本轮新产生的条目在轮末
+    落库时才拿到 seq，按落库顺序（与 `turn.items` 一致）用 `seqs[ordinal]` 取。
+    """
+    try:
+        index = int(candidate.get("cutoff_index"))
+        start = int(candidate.get("new_items_start"))
+    except (TypeError, ValueError):
+        return None
+    if index < start:
+        hint = candidate.get("cutoff_seq_hint")
+        return int(hint) if hint else None
+    ordinal = index - start
+    if 0 <= ordinal < len(seqs):
+        return int(seqs[ordinal])
+    return None
+
+
+def _remember_seq(seqs: list[int], entry: Any) -> None:
+    """记下一条落库条目的 seq（供延后落库把“第几条”映射成 seq）。"""
+    if isinstance(entry, dict) and entry.get("seq") is not None:
+        seqs.append(int(entry["seq"]))
+
+
 async def _clone_repo(repo_url: str, workspace: Path, mirror: str = "") -> None:
     """克隆仓库：配了镜像就先走镜像（仅 GitHub），失败再回退直连。
 
@@ -3478,6 +3506,9 @@ class Plugin(PluginBase):
         parent_id = pending.get("parent_id")
         written = False
         raw_items = [raw for raw in (payload.get("items") or []) if isinstance(raw, dict)]
+        # 本轮新条目落库时分配的 seq，按落库顺序；延后落库的候选靠它把
+        # 「压到第几条」映射成 messages.seq。
+        persisted_seqs: list[int] = []
         # 已经产生的条目本身是「已完成」的：正文、工具调用、工具结果都真的发生过，
         # 文件也真的改了。轮次级的失败/取消另由一条标记消息承担——
         # 否则界面上每一条正文都会挂一个同样的错误条（一轮几百条时没法看）。
@@ -3530,7 +3561,7 @@ class Plugin(PluginBase):
                     # 被过滤（只给人看），丢了标记就会被当成助手说过的话再发回模型。
                     if raw.get("vendor"):
                         item_meta = {**item_meta, "vendor": raw["vendor"]}
-                    self.store.add_item(
+                    entry = self.store.add_item(
                         session_id=pending["session_id"],
                         item_type="message",
                         role=role,
@@ -3543,9 +3574,10 @@ class Plugin(PluginBase):
                         message_id=ident,
                         turn_id=pending.get("turn_id"),
                     )
+                    _remember_seq(persisted_seqs, entry)
                     written = True
                 elif kind in ("function_call", "function_call_output"):
-                    self.store.add_item(
+                    entry = self.store.add_item(
                         session_id=pending["session_id"],
                         item_type=kind,
                         role="assistant" if kind == "function_call" else "tool",
@@ -3560,6 +3592,7 @@ class Plugin(PluginBase):
                         status=item_status,
                         turn_id=pending.get("turn_id"),
                     )
+                    _remember_seq(persisted_seqs, entry)
                     written = True
             if status in ("failed", "cancelled"):
                 # 失败/取消的一轮：已经产生的条目留在上面（那是这一轮做过的事），
@@ -3599,6 +3632,12 @@ class Plugin(PluginBase):
                     status=status,
                     message_id=pending["message_id"],
                     turn_id=pending.get("turn_id"),
+                )
+            # 延后落库：本轮新条目已经拿到 seq，把压缩插件留下的候选补提交。
+            candidate = pending.get("surface_candidate")
+            if candidate:
+                self._commit_deferred_surface(
+                    str(pending["session_id"]), candidate, persisted_seqs
                 )
             self.store.touch_session(pending["session_id"])
         except Exception as exc:  # noqa: BLE001
@@ -7773,6 +7812,48 @@ class Plugin(PluginBase):
     #: checkpoint 事件的正文上限：它是诊断快照，不是给模型的内容。
     _CHECKPOINT_MAX_CHARS = 32_000
 
+    def _commit_deferred_surface(
+        self,
+        session_id: str,
+        candidate: dict[str, Any],
+        seqs: list[int],
+    ) -> None:
+        """轮末补提交 checkpoint：本轮条目已落库，位置能映射成 messages.seq。"""
+        through = resolve_deferred_through(candidate, seqs)
+        if not through:
+            return
+        try:
+            surface = self._store.context_surface(session_id) or {}
+            committed = self._store.commit_context_checkpoint(
+                session_id,
+                summary_md=str(candidate.get("summary_md") or ""),
+                facts=candidate.get("facts") or [],
+                anchors=candidate.get("anchors") or {},
+                pins=[],
+                material_from_seq=int(candidate.get("material_from") or 0),
+                material_through_seq=int(through),
+                evidence_from_seq=int(candidate.get("evidence_from") or 0),
+                evidence_through_seq=int(through),
+                trigger=str(candidate.get("trigger") or "pressure"),
+                expected_revision=(
+                    int(surface["revision"]) if surface.get("revision") is not None else None
+                ),
+                keep_versions=3,
+            )
+        except Exception as exc:  # noqa: BLE001 - 补提交失败不影响落库
+            LOGGER.warning("延后落库失败（session=%s）：%s", session_id, exc)
+            return
+        with contextlib.suppress(Exception):
+            self.store.append_state_event(
+                session_id=session_id,
+                type="context.compaction.surface_deferred",
+                payload={
+                    "through_seq": int(through),
+                    "committed": bool(committed),
+                    "checkpoint_id": (committed or {}).get("checkpoint_id"),
+                },
+            )
+
     def _on_context_compacted(self, name: str, payload: dict[str, Any]) -> None:
         """收下压缩留痕：被裁掉的内容模型这一轮没看到，但用户要能查到。"""
         request_id = payload.get("request_id")
@@ -7803,6 +7884,10 @@ class Plugin(PluginBase):
             # 持久 surface 提交结果（两组 range / revision / facts 预算）。
             record["surface"] = payload["surface"]
         records.append(record)
+        # 本轮压不了（新条目还没有 seq / 提交失败）时，压缩插件会留一份延后落库的
+        # 候选；轮末条目落库拿到 seq 后在这里补提交。
+        if payload.get("surface_candidate"):
+            pending["surface_candidate"] = payload["surface_candidate"]
         # `turn.context` 每轮只写一次，第二次以后的压缩以前查不到。这里补一条
         # 状态事件：事件流里每次压缩都看得见（不带 dropped 明细，避免事件膨胀）。
         with contextlib.suppress(Exception):
