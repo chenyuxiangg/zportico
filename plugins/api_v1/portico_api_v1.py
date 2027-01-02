@@ -2618,6 +2618,14 @@ class Plugin(PluginBase):
         # 压缩事务：start 没有配对的 end，就说明进程崩/被取消在压缩中间。
         ctx.events.subscribe("context.compaction.start", self._on_context_compaction_phase)
         ctx.events.subscribe("context.compaction.end", self._on_context_compaction_phase)
+        # 落库诊断：没压成（skipped）与全量重压（full_recompress）以前完全看不见，
+        # 复盘只能靠猜「为什么每轮起手都要压一遍」。两条都落状态事件。
+        ctx.events.subscribe(
+            "context.compaction.skipped", self._on_context_compaction_note
+        )
+        ctx.events.subscribe(
+            "context.compaction.full_recompress", self._on_context_compaction_note
+        )
         # 进程重启对账：有 turn.context 没有 turn.end 的轮次补 interrupted
         self._reconcile_interrupted()
         # 重启恢复：marker 扫描 + 恢复卡/自动续跑
@@ -7855,6 +7863,34 @@ class Plugin(PluginBase):
         "context_window",
         "error",
     )
+
+    def _on_context_compaction_note(self, name: str, payload: dict[str, Any]) -> None:
+        """落库诊断事件：skipped / full_recompress 各落一条，供复盘与回归门禁。
+
+        以前这两类信息只在内核日志里，事件流和会话页都看不到——「为什么每轮
+        起手都要重压一遍」「落库到底卡在哪」只能靠猜。
+        """
+        session_id = str(payload.get("conversation_id") or "")
+        if not session_id:
+            return
+        with contextlib.suppress(Exception):
+            self.store.append_state_event(
+                session_id=session_id,
+                type=name,
+                payload={
+                    key: payload[key]
+                    for key in (
+                        "request_id",
+                        "reason",
+                        "status",
+                        "estimated_tokens",
+                        "estimated_tokens_before",
+                        "context_window",
+                        "surface",
+                    )
+                    if key in payload
+                },
+            )
 
     def _on_context_compaction_phase(self, name: str, payload: dict[str, Any]) -> None:
         """压缩事务留痕：真正压过（ok/failed）才把 start/end 成对写进事件流。
