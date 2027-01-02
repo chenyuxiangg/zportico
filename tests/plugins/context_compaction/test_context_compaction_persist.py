@@ -374,3 +374,31 @@ async def test_strict_mode_still_applies_on_context_overflow(tmp_path):
         assert result.layers["surface"]["status"] == "skipped"
     finally:
         await harness.stop()
+
+
+async def test_strict_mode_still_compacts_when_items_have_no_seq(tmp_path):
+    """新会话第一轮：条目还没有 messages.seq，落库结构上不可能，但必须照旧裁剪。
+
+    否则 strict 会把「第一轮压不了」变成「第一轮永远不压」，上下文一路涨到溢出。
+    """
+    harness, compactor = await _boot(tmp_path, persist_surface_mode="strict")
+    try:
+        surface = _Surface()
+        harness.provide("context_surface", surface)
+        items = [
+            Item(
+                type="message",
+                role="user" if index % 2 == 0 else "assistant",
+                content=[ContentPart(type="text", text="x" * 8_000)],
+            )
+            for index in range(120)
+        ]
+        result = await _run(compactor, items, summary=None)
+        assert result.compacted is True
+        layer = result.layers["surface"]
+        assert layer["status"] == "skipped"
+        assert layer["reason"] in ("no_objective", "no_cutoff")
+        assert layer.get("volatile") is True
+        assert result.layers.get("applied") is not False
+    finally:
+        await harness.stop()

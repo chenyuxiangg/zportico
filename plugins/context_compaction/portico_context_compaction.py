@@ -1693,11 +1693,20 @@ class ContextCompactor:
             recount=recount_used,
             result=candidate,
         )
-        # strict 的唯一例外是「上游已明确说装不下」：这时不裁剪会让请求直接失败，
-        # 宁可先压（落库失败留痕）也不能把用户卡死在溢出错误上。
+        # strict 的两个例外：
+        # 1) `no_objective` / `no_cutoff`：本轮条目还没有 messages.seq（新会话第一轮、
+        #    或整轮都是本轮新产生的条目），落库在结构上不可能。这不是「提交失败」，
+        #    而是「这一代没有可对齐的序号」——照旧裁剪，否则第一轮就永远不压、
+        #    上下文一路涨到溢出。
+        # 2) `context-overflow`：上游已明确说装不下，不裁剪请求会直接失败。
+        volatile = outcome.reason in ("no_objective", "no_cutoff")
+        if volatile and outcome.status == "skipped":
+            # 让事件里一眼看出「不是提交失败，是这一代没有 seq 可对齐」。
+            candidate.layers.setdefault("surface", {})["volatile"] = True
         applied = (
             outcome.ok()
             or self._cfg.persist_surface_mode == "best_effort"
+            or volatile
             or trigger == "context-overflow"
         )
         # 只有真正发出去的前缀才更新 last_estimate：没裁剪就沿用压缩前的量。
