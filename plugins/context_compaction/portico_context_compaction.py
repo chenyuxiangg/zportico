@@ -1693,7 +1693,13 @@ class ContextCompactor:
             recount=recount_used,
             result=candidate,
         )
-        applied = outcome.ok() or self._cfg.persist_surface_mode == "best_effort"
+        # strict 的唯一例外是「上游已明确说装不下」：这时不裁剪会让请求直接失败，
+        # 宁可先压（落库失败留痕）也不能把用户卡死在溢出错误上。
+        applied = (
+            outcome.ok()
+            or self._cfg.persist_surface_mode == "best_effort"
+            or trigger == "context-overflow"
+        )
         # 只有真正发出去的前缀才更新 last_estimate：没裁剪就沿用压缩前的量。
         self._observe_surface(
             req,

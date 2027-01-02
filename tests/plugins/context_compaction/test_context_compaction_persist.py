@@ -356,3 +356,21 @@ async def test_missing_objective_anchor_falls_back_to_previous_through(tmp_path)
         assert surface.calls[0]["anchors"]["objective_seq"] == 5
     finally:
         await harness.stop()
+
+
+async def test_strict_mode_still_applies_on_context_overflow(tmp_path):
+    """上游已明确报溢出：strict 也必须压，否则请求直接失败。"""
+    harness, compactor = await _boot(tmp_path, persist_surface_mode="strict")
+    try:
+        surface = _Surface(raise_on_commit=True)
+        harness.provide("context_surface", surface)
+        req = make_request(
+            items=_seq_items(), model="flash", conversation_id="s1"
+        )
+        result = await compactor.compact(
+            req, deployment=_flash(), trigger="context-overflow"
+        )
+        assert result.compacted is True
+        assert result.layers["surface"]["status"] == "skipped"
+    finally:
+        await harness.stop()
